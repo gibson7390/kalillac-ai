@@ -739,6 +739,12 @@ def test_the_rounding_disclosure_is_printed_on_the_chart_and_only_when_needed():
 # The benchmark report had pages left half empty because a table or chart was never divided or moved,
 # a callout whose title was stranded at the foot of a page, Word tables cut after a row or two, and
 # chart labels cut short where there was room to wrap. Each defect has its test here.
+#
+# The independent review of that work (PR #42, findings F1 to F4 and F6) found that its corrections
+# were not all dependable: page flow that did not settle and changed the reading order, an invisible
+# table column exposed to assistive technology, rows bound into pieces taller than a page, and wrapped
+# labels that made a valid chart too tall. Those have their tests here too, built from the review's
+# own reproductions.
 
 FILLER = ("The practice has sensible foundations and a dependable support provider, and the weaknesses are in how "
           "systems are accessed and recovered, not in the systems themselves. ") * 3
@@ -765,37 +771,125 @@ def _foot_gap(data, page_index):
     return lowest - quality.FOOTER_BAND
 
 
-def test_table_flow_keeps_a_small_table_whole_and_binds_three_rows_at_each_end_of_any_other():
-    def rows(count, size=10, heavy=()):
-        return [["x" * (500 if index in heavy else size), "1"] for index in range(count)]
-    assert typeset.table_flow(rows(5)) == (True, None)
-    assert typeset.table_flow(rows(6)) == (False, [3, 3])
-    assert typeset.table_flow(rows(9)) == (False, [3, 1, 1, 1, 3])
-    # A row holding a great deal of text may itself break, and is never bound to its neighbours.
-    assert typeset.table_flow(rows(9, heavy=(4,))) == (False, [3, 1, 0, 1, 3])
-    assert typeset.table_flow(rows(8, heavy=(0,))) == (False, [0, 1, 1, 1, 1, 3])
-    assert typeset.table_flow(rows(4, size=400)) == (False, [0, 0, 0, 0])
+def _structure(data):
+    """The tagged structure of a PDF as (type, attributes, children) nodes, in reading order."""
+    def node(item):
+        item = item.get_object() if hasattr(item, "get_object") else item
+        if not isinstance(item, dict) or "/S" not in item:
+            return None
+        kids = item.get("/K", [])
+        kids = kids.get_object() if hasattr(kids, "get_object") else kids
+        kids = kids if isinstance(kids, list) else [kids]
+        return str(item["/S"]), str(item.get("/A", "")), [found for found in map(node, kids) if found], kids
+    root = pypdf.PdfReader(io.BytesIO(data)).trailer["/Root"]["/StructTreeRoot"]
+    return node({"/S": "/Root", "/K": root["/K"]})
 
 
-def test_a_table_begins_where_the_text_ends_and_never_leaves_a_fragment_on_either_page():
+def _tags(tree):
+    yield tree[0]
+    for child in tree[2]:
+        yield from _tags(child)
+
+
+def _tables(tree):
+    if tree[0] == "/Table":
+        yield tree
+    for child in tree[2]:
+        yield from _tables(child)
+
+
+def test_table_flow_decides_from_estimated_heights_never_from_a_count_of_rows():
+    import random
+    page = typeset.TEXT_HEIGHT["a4"]
+    low = 20.0                                                   # A row of one line.
+    assert typeset.table_flow([low] * 5, page) == (True, None)
+    assert typeset.table_flow([low] * 6, page) == (False, [3, 3])
+    assert typeset.table_flow([low] * 9, page) == (False, [3, 1, 1, 1, 3])
+    # A row that is tall on the page may itself break, and is never bound to its neighbours.
+    tall = page * 0.3
+    assert typeset.table_flow([low] * 4 + [tall] + [low] * 4, page) == (False, [3, 1, 0, 1, 3])
+    assert typeset.table_flow([tall] + [low] * 7, page) == (False, [0, 1, 1, 1, 1, 3])
+    # PR #42 review, F4: five rows are one piece only while the five are small on the page. Rows of
+    # thirty-five lines are not, however few characters they hold; before, the count alone decided.
+    assert typeset.table_flow([460.0] * 5, page) == (False, [0] * 5)
+    assert typeset.table_flow([page * 0.09] * 5, page) == (False, [1] * 5)
+    # Three rows are bound at an end only while the three are small on the page.
+    assert typeset.table_flow([page * 0.12] * 8, page) == (False, [1] * 8)
+    # Whatever the rows, nothing that must stay on one page is taller than two fifths of a page.
+    rng = random.Random(42)
+    for _ in range(500):
+        heights = [rng.choice((14.0, 30.0, 80.0, 160.0, 400.0, 900.0)) for _ in range(rng.randint(1, 30))]
+        keep, groups = typeset.table_flow(heights, page)
+        if keep:
+            assert sum(heights) <= typeset.TABLE_WHOLE_SHARE * page
+            continue
+        assert sum(max(group, 1) for group in groups) == len(heights)
+        position = 0
+        for group in groups:
+            if group:
+                assert sum(heights[position:position + group]) <= typeset.TABLE_WHOLE_SHARE * page
+            position += max(group, 1)
+    # Every explicit line break is a line; a long line is the lines it wraps onto.
+    assert typeset.text_lines("x\n" * 34 + "x", 99) == 35
+    assert typeset.text_lines("word " * 40, 50) == 4 and typeset.text_lines("", 10) == 1
+    assert typeset.row_heights([["a", "x\nx\nx"], ["b", "c"]], [99, 99], 12.0, 14.0) == [50.0, 26.0]
+
+
+def test_a_table_begins_where_the_text_ends_and_never_cuts_a_row_or_strands_its_header():
     table = {"type": "table", "caption": "Register", "header": ["Finding", "Score"],
-             "rows": [[f"Row{index:02d} of the register", str(index)] for index in range(12)]}
+             "rows": [[f"Row{index:02d} of the register, described at enough length that the entry takes a second "
+                       f"line in its column and a page edge could fall inside it End{index:02d}", str(index)]
+                      for index in range(12)]}
     divided = 0
     for lead in range(2, 9):
         data = pdf_of({"title": "Flow", "blocks": _filler(lead) + [table] + _filler(1, "TAIL")})
         assert quality.inspect_pdf(data).sound
         pages = text_pages(data)
         counts = [sum(f"Row{index:02d}" in text for index in range(12)) for text in pages]
+        ends = [sum(f"End{index:02d}" in text for index in range(12)) for text in pages]
+        assert sum(counts) == 12 and counts == ends, (lead, counts, ends)     # Every row is whole, on one page.
         holding = [index for index, count in enumerate(counts) if count]
-        assert sum(counts) == 12 and all(counts[index] >= 3 for index in holding), (lead, counts)
+        # The header is on every page that holds rows, and on no page without one.
+        assert [index for index, text in enumerate(pages) if "FINDING" in text] == holding, lead
         if len(holding) == 2:
             divided += 1
             first, second = holding
             assert "LEAD" in pages[first]                       # It started on the page the text was on,
-            assert _foot_gap(data, first) < 40                  # filled that page,
-            assert all("finding" in pages[index].lower() for index in holding)     # and repeats its header.
-            assert "Register" in pages[first] and "Register" not in pages[second]  # The caption is not repeated.
+            assert _foot_gap(data, first) < 60                  # filled that page to within a row,
+            assert "Register" in pages[first] and "Register" not in pages[second]  # and its caption is not repeated.
     assert divided >= 2      # Before: never divided; the whole table moved on and left the page empty.
+
+
+def test_a_tagged_table_has_exactly_the_cells_of_the_specification():
+    # PR #42 review, F3: rows were kept together by an invisible leading column, which a tagged PDF
+    # exposes to assistive technology as a real, unlabelled column of empty cells.
+    def table(columns, rows, long=None, total=False):
+        body = [[f"R{r}C{c} entry" for c in range(columns)] for r in range(rows)]
+        if long is not None:
+            body[long][1] = "\n".join(f"line {number}" for number in range(40))     # A row that may itself break.
+        return {"type": "table", "caption": "Schedule", "header": [f"Head {c}" for c in range(columns)],
+                "rows": body, **({"total_row": True} if total else {})}
+    specified = [table(3, 4), table(4, 14), table(2, 9, long=4), table(6, 30, total=True), table(3, 6)]
+    blocks = []
+    for index, block in enumerate(specified):
+        blocks += _filler(2, f"T{index}LEAD") + [block]
+    data = pdf_of({"title": "Tables", "blocks": blocks})
+    assert quality.inspect_pdf(data).sound and len(text_pages(data)) >= 3     # Tables cross pages.
+    found = list(_tables(_structure(data)))
+    assert len(found) == len(specified)
+    for block, tagged in zip(specified, found):
+        columns = len(block["header"])
+        rows = [row for section in tagged[2] for row in section[2] if row[0] == "/TR"]
+        assert [section[0] for section in tagged[2]] == ["/THead", "/TBody"]
+        assert len(rows) == len(block["rows"]) + 1
+        for position, row in enumerate(rows):
+            assert [cell[0] for cell in row[2]] == ["/TH" if position == 0 else "/TD"] * columns, position
+            for cell in row[2]:
+                assert cell[3], "an empty cell"                        # Every cell holds content.
+                assert "/RowSpan" not in cell[1] and "/ColSpan" not in cell[1]
+        # Every data cell names one header of its own table, and each header is named by its column.
+        headers = re.findall(r"'/Headers': \['([^']+)'\]", "".join(cell[1] for row in rows[1:] for cell in row[2]))
+        assert len(headers) == columns * len(block["rows"]) and len(set(headers)) == columns
 
 
 def test_a_callout_is_never_parted_from_its_title():
@@ -814,41 +908,142 @@ def test_a_callout_is_never_parted_from_its_title():
                 assert "FIXEND" in pages[title], (length, words)  # A short callout is one piece.
 
 
-def test_text_after_a_chart_fills_the_space_the_chart_could_not_use():
-    def build(lead, after):
-        return {"title": "Flow", "blocks": _filler(lead) + [FLOW_CHART] + _filler(after, "AFTER") + [
-            {"type": "heading", "level": 1, "text": "Next section"}] + _filler(1, "TAIL")}
-    # A chart that fits is set exactly where the document has it.
-    page = text_pages(pdf_of(build(2, 3)))[0]
-    assert page.index("Chart title") < page.index("AFTER0")
-    reordered = 0
-    for lead in range(4, 9):
-        data = pdf_of(build(lead, 3))
+def test_tall_content_of_few_characters_is_never_forced_onto_one_page():
+    # Found while correcting PR #42 review F4: "short" was judged by characters, so a callout or a table
+    # of many explicit lines became one piece taller than a page and the document was refused.
+    lines = "\n".join(["x"] * 120)
+    callout = {"title": "T", "blocks": _filler(1) + [{"type": "callout", "tone": "info", "title": "Note", "text": lines},
+                                                     {"type": "paragraph", "text": "ENDMARK"}]}
+    assert typeset.document_data(spec.validate_document(callout))["blocks"][1]["keep"] is False
+    data = generate(callout, "pdf").data                         # Before: pdf_layout_failed.
+    assert quality.inspect_pdf(data).sound and len(text_pages(data)) >= 3
+    for rows, count in ((5, 35), (5, 12), (12, 20), (3, 60), (9, 30)):
+        table = {"type": "table", "caption": "Schedule", "header": ["Item", "Notes"],
+                 "rows": [[f"ROW{index}", "\n".join(["x"] * count)] for index in range(rows)]}
+        raw = {"title": "T", "blocks": [{"type": "heading", "level": 1, "text": "Schedule"}, table,
+                                        {"type": "paragraph", "text": "ENDMARK"}]}
+        data = generate(raw, "pdf").data                         # Refused before, and by the original engine.
+        pages = text_pages(data)
+        assert quality.inspect_pdf(data).sound and "ROW0" in pages[0], (rows, count)   # It starts under its heading.
+        assert sum(text.count("ROW") for text in pages) == rows and "ENDMARK" in pages[-1]
+        assert generate(raw, "docx").data
+    # Content that is small on the page is still one piece.
+    small = {"type": "callout", "tone": "info", "title": "Note", "text": "Three\nshort\nlines."}
+    assert typeset.document_data(spec.validate_document({"title": "T", "blocks": [small]}))["blocks"][0]["keep"] is True
+
+
+def _sections(rng):
+    """The documents of PR #42 review F1: sections of paragraphs around a chart (probe_renderer.py)."""
+    chart = {"type": "chart", "kind": "column", "title": "Chart marker", "caption": "Figure caption",
+             "categories": ["A", "B", "C"], "series": [{"name": "S", "values": [1, 2, 3]}]}
+    blocks = []
+    for section in range(rng.randint(4, 9)):
+        blocks.append({"type": "heading", "level": 1, "text": f"Section {section}"})
+        blocks += [{"type": "paragraph", "text": f"PRE{section}.{index} " + FILLER[:rng.randint(80, 490)]}
+                   for index in range(rng.randint(2, 6))]
+        blocks.append(chart)
+        blocks += [{"type": "paragraph", "text": f"POST{section}.{index} " + FILLER[:rng.randint(80, 490)]}
+                   for index in range(rng.randint(1, 3))]
+    return blocks
+
+
+def test_the_layout_always_settles_and_one_that_did_not_is_never_delivered(monkeypatch):
+    import random
+    import typst
+    # PR #42 review, F1: page flow read the previous layout pass, and in documents of several sections
+    # the passes never agreed; the typesetter gave up after five and its last attempt was delivered.
+    template = typeset.TEMPLATE.read_text(encoding="utf-8")
+    assert "flow-" not in template and "<flow" not in template        # That mechanism is gone:
+    assert template.count("query(") == 1 and "query(<section>)" in template   # the running header reads positions,
+    assert template.count(".final()") == 1                             # and "page n of m" the page count.
+    rng = random.Random(4208850)                       # The reviewer's seed: cases 9 and 12 did not settle.
+    fonts = [str(path) for path in typeset.FONT_PATHS if path.is_dir()]
+    for case in range(20):
+        raw = {"title": "Complex flow", "page": rng.choice(["a4", "letter"]),
+               "theme": rng.choice(["modern", "editorial"]), "contents": case % 5 == 0, "blocks": _sections(rng)}
+        document = spec.validate_document(raw)
+        payload = json.dumps(typeset._strip_none(typeset.document_data(document)), ensure_ascii=False,
+                             separators=(",", ":"))
+        data, warnings = typst.compile_with_warnings(str(typeset.TEMPLATE), root=str(typeset.TEMPLATE.parent),
+                                                     font_paths=fonts, ignore_system_fonts=True,
+                                                     sys_inputs={"doc": payload}, format="pdf")
+        assert not typeset.unsettled(warnings), (case, [warning.message for warning in warnings])
+        assert typeset.typeset(document) == data, case                # The same bytes, every time.
         assert quality.inspect_pdf(data).sound
+        whole = "\n".join(text_pages(data))
+        marks = [whole.index(f"{tag}{section}.0") for section in range(sum(b["type"] == "heading" for b in raw["blocks"]))
+                 for tag in ("PRE", "POST")]
+        assert marks == sorted(marks), case                           # Nothing lost, nothing out of order.
+    # The typesetter's own verdict decides: a source that can never settle is recognised as such,
+    never_settles = b"#context { let n = query(<a>).len(); for i in range(n + 1) [#metadata(1) <a>] }"
+    assert typeset.unsettled(typst.compile_with_warnings(never_settles)[1])
+    assert not typeset.unsettled(typst.compile_with_warnings(b"Settled.")[1])
+    # and a document whose layout did not settle is refused, not returned.
+    real = typst.compile_with_warnings
+    monkeypatch.setattr(typst, "compile_with_warnings",
+                        lambda *args, **options: (real(*args, **options)[0], real(never_settles)[1]))
+    with pytest.raises(SpecError) as refusal:
+        generate(REPORT, "pdf")
+    assert refusal.value.code == "pdf_layout_failed"
+
+
+def test_every_block_is_set_in_the_order_of_the_specification():
+    import random
+    # PR #42 review, F2: text that followed a chart was set in front of it. Fifty actions moved ahead of
+    # the figure they depend on; "read the figure above" came to stand before the figure.
+    actions = {"type": "list", "ordered": True, "items": [f"ACTION{index}: " + FILLER[:110] for index in range(50)]}
+    conclusion = {"type": "paragraph", "text": "CONCLUSION: Read the figure above before approving the plan. " + FILLER}
+    for lead in range(3, 9):
+        data = pdf_of({"title": "Flow", "blocks": _filler(lead) + [FLOW_CHART, actions]})
         pages = text_pages(data)
         whole = "\n".join(pages)
-        # Nothing is lost or repeated, the text keeps its own order, and the chart stays in its own section
-        # (TAIL0 is the first text of the next one; the heading's own words also appear in page headers).
-        assert [whole.count(f"AFTER{index}") for index in range(3)] == [1, 1, 1] and whole.count("Chart title") == 1
-        assert whole.index("AFTER0") < whole.index("AFTER1") < whole.index("AFTER2") < whole.index("TAIL0")
-        assert whole.index("Chart title") < whole.index("TAIL0")
-        chart_page = _page_of(pages, "Chart title")
-        if chart_page > _page_of(pages, f"LEAD{lead - 1}") or whole.index("AFTER0") < whole.index("Chart title"):
-            # The chart did not fit under the text before it: the page it left is full, not half empty.
-            assert _foot_gap(data, chart_page - 1) < 110, lead
-            reordered += whole.index("AFTER0") < whole.index("Chart title")
-    assert reordered >= 1
-
-
-def test_a_chart_is_never_set_after_text_that_belongs_to_the_next_section():
-    blocks = _filler(5) + [FLOW_CHART, {"type": "heading", "level": 1, "text": "Next section"}] + _filler(3, "AFTER")
-    marked = typeset.document_data(spec.validate_document({"title": "Flow", "blocks": blocks}))["blocks"]
+        assert whole.index("Chart title") < whole.index("Caption.") < whole.index("ACTION0:"), lead
+        assert _page_of(pages, "Chart title") <= _page_of(pages, "ACTION0:"), lead
+        tags = list(_tags(_structure(data)))
+        assert tags.index("/Figure") < tags.index("/L"), lead         # The logical order, too.
+        data = pdf_of({"title": "Flow", "blocks": _filler(lead) + [FLOW_CHART, conclusion]})
+        whole = "\n".join(text_pages(data))
+        assert whole.index(f"LEAD{lead - 1}") < whole.index("Chart title") < whole.index("CONCLUSION"), lead
+    # No block is marked to be set anywhere but in its place.
+    marked = typeset.document_data(spec.validate_document(
+        {"title": "Flow", "blocks": _filler(1) + [FLOW_CHART] + _filler(5, "AFTER")}))["blocks"]
     assert all("ahead" not in block for block in marked)
-    # Straight after a heading the chart stays bound to it; after running text it may follow up to three blocks.
-    opening = [{"type": "heading", "level": 1, "text": "Section"}, FLOW_CHART] + _filler(5, "AFTER")
-    assert "ahead" not in typeset.document_data(spec.validate_document({"title": "F", "blocks": opening}))["blocks"][1]
-    running = _filler(1) + [FLOW_CHART] + _filler(5, "AFTER")
-    assert typeset.document_data(spec.validate_document({"title": "F", "blocks": running}))["blocks"][1]["ahead"] == 3
+    # Any arrangement of blocks reads in the order it was written, in the text and in the tags.
+    rng = random.Random(7)
+    kinds = ("paragraph", "heading", "chart", "table", "callout", "list", "comparison", "steps", "quote")
+    for case in range(12):
+        blocks, expected = [], []
+        for index in range(rng.randint(12, 40)):
+            mark, kind = f"M{case}x{index:02d}", "heading" if index == 0 else rng.choice(kinds)
+            expected.append(mark)
+            text = f"{mark} " + FILLER[:rng.randint(40, 500)]
+            if kind == "paragraph":
+                blocks.append({"type": "paragraph", "text": text})
+            elif kind == "heading":
+                # One section: its name is in every running header, so it must be the first block.
+                blocks.append({"type": "heading", "level": 1 if index == 0 else 2, "text": f"{mark} heading"})
+            elif kind == "chart":
+                blocks.append({**FLOW_CHART, "title": f"{mark} chart"})
+            elif kind == "table":
+                blocks.append({"type": "table", "caption": f"{mark} table", "header": ["Item", "Value"],
+                               "rows": [[f"Item {row}", str(row)] for row in range(rng.randint(2, 20))]})
+            elif kind == "callout":
+                blocks.append({"type": "callout", "tone": "info", "title": f"{mark} note", "text": text[:300]})
+            elif kind == "list":
+                blocks.append({"type": "list", "ordered": False, "items": [f"{mark} item", "Second item"]})
+            elif kind == "comparison":
+                blocks.append({"type": "comparison", "columns": [{"title": f"{mark} left", "items": ["One", "Two"]},
+                                                                 {"title": "Right", "items": ["One", "Two"]}]})
+            elif kind == "steps":
+                blocks.append({"type": "steps", "items": [{"title": f"{mark} step", "text": "First."},
+                                                          {"title": "Second step", "text": "Then."}]})
+            else:
+                blocks.append({"type": "quote", "text": f"{mark} quoted words."})
+        data = pdf_of({"title": "Order", "blocks": blocks})
+        assert quality.inspect_pdf(data).sound
+        whole = "\n".join(text_pages(data)).upper()      # Table captions and headings may be set in capitals.
+        found = [whole.index(mark.upper()) for mark in expected]
+        assert found == sorted(found), case
 
 
 def test_long_category_names_wrap_onto_a_second_line_before_they_are_ever_cut():
@@ -871,9 +1066,8 @@ def test_long_category_names_wrap_onto_a_second_line_before_they_are_ever_cut():
     svg = charts.chart_svg(column(names))
     assert "…" not in svg and ">Access and<" in svg and ">passwords<" in svg      # Before: "Access and passwo…".
     assert not charts.check_bounds(column(names))
-    height = lambda text: float(re.search(r'viewBox="0 0 \d+ (\d+)"', text).group(1))  # noqa: E731
     # The second line lengthens the canvas; the plot itself is not squeezed.
-    assert height(svg) == height(charts.chart_svg(column(list("ABCDEF")))) + charts.LINE
+    assert _svg_height(svg) == _svg_height(charts.chart_svg(column(list("ABCDEF")))) + charts.LINE
     bars = spec.validate_document({"title": "T", "blocks": [{
         "type": "chart", "kind": "bar", "categories": ["Two workstations run an operating system without updates",
                                                        "Short name"],
@@ -884,18 +1078,108 @@ def test_long_category_names_wrap_onto_a_second_line_before_they_are_ever_cut():
     assert ">12<" in drawn and ">4<" in drawn
 
 
+def _svg_height(svg):
+    return float(re.search(r'viewBox="0 0 \d+ (\d+(?:\.\d+)?)"', svg).group(1))
+
+
+def _long_bars(count):
+    return {"title": "Long bars", "blocks": [{
+        "type": "chart", "kind": "bar",
+        "categories": [f"Long category {index}: systems that require annual updates" for index in range(count)],
+        "series": [{"name": "Amount", "values": list(range(1, count + 1))}]}]}
+
+
+def test_wrapped_names_never_make_a_bar_chart_too_tall_for_its_page():
+    # PR #42 review, F6: two-line names made every row of a bar chart taller, so a chart of forty
+    # categories, which the original engine set on one page, no longer fitted any page and was refused.
+    for count, pages in ((13, 1), (18, 1), (24, 1), (30, 1), (40, 2)):
+        raw = _long_bars(count)
+        chart = spec.validate_document(raw).blocks[0]
+        svg = charts.chart_svg(chart)
+        assert _svg_height(svg) == count * 24 + 34, count           # The height it has with single-line names.
+        assert not charts.check_bounds(chart)
+        data = generate(raw, "pdf").data                            # Forty: pdf_layout_failed before.
+        assert quality.inspect_pdf(data).sound and len(text_pages(data)) == pages, count
+        assert all(f">{value}<" in svg for value in (1, count))     # The values are the data's own.
+        assert generate(raw, "docx").data
+    # A chart that stays compact still wraps instead of cutting: twelve long names take two lines each.
+    twelve = charts.chart_svg(spec.validate_document(_long_bars(12)).blocks[0])
+    assert "…" not in twelve and _svg_height(twelve) == 12 * 32 + 34 <= charts.WRAPPED_BARS_HEIGHT
+    assert not charts.check_bounds(spec.validate_document(_long_bars(12)).blocks[0])
+    # Short, mixed and dense names: every chart the grammar allows is drawn inside its canvas and fits a page.
+    import random
+    rng = random.Random(11)
+    words = ("Access", "Backup and recovery", "Network", "A considerably longer category name about vendors",
+             "Email", "Devices that are waiting for their operating system updates", "Staff")
+    for kind in ("bar", "column", "line"):
+        for count in (2, 5, 9, 12, 13, 24, 40):
+            categories = [f"{rng.choice(words)} {index}"[:60] for index in range(count)]
+            raw = {"title": "T", "blocks": [{"type": "chart", "kind": kind, "categories": categories,
+                                             "series": [{"name": "Amount", "values": [rng.randint(1, 900) for _ in categories]}]}]}
+            assert not charts.check_bounds(spec.validate_document(raw).blocks[0]), (kind, count)
+            assert quality.inspect_pdf(generate(raw, "pdf").data).sound, (kind, count)
+
+
+def _word_rows(raw, first_header):
+    document = docx.Document(io.BytesIO(generate(raw, "docx").data))
+    table = next(t for t in document.tables if t.rows[0].cells[0].text == first_header)
+    kept = [all(bool(p.paragraph_format.keep_with_next) for cell in row.cells for p in cell.paragraphs)
+            for row in table.rows]
+    whole = ["w:cantSplit" in row._tr.trPr.xml for row in table.rows]
+    return document, kept, whole
+
+
 def test_word_keeps_a_short_table_whole_and_three_rows_together_at_each_end_of_a_long_one():
     def bound(count):
         raw = {"title": "T", "blocks": [{"type": "table", "caption": "Schedule", "header": ["Milestone", "Share"],
                                          "rows": [[f"Step {index}", f"{index}%"] for index in range(count)]}]}
-        document = docx.Document(io.BytesIO(generate(raw, "docx").data))
-        table = next(t for t in document.tables if t.rows[0].cells[0].text == "Milestone")
+        document, kept, whole = _word_rows(raw, "Milestone")
         caption = next(p for p in document.paragraphs if p.text == "Schedule")
         assert caption.paragraph_format.keep_with_next          # The caption stays with its table.
-        assert all("w:cantSplit" in row._tr.trPr.xml for row in table.rows)
-        return [all(bool(p.paragraph_format.keep_with_next) for cell in row.cells for p in cell.paragraphs)
-                for row in table.rows]
+        assert all(whole)                                       # No row of a line or two is ever cut.
+        return kept
     # Header and every row but the last are kept with the row after them: Word cannot divide the table.
     assert bound(4) == [True, True, True, True, False]         # Before: divided after two rows.
     # A longer table: the header with its first three rows, and the last three rows together.
     assert bound(10) == [True, True, True, False, False, False, False, False, True, True, False]
+
+
+def test_word_never_binds_rows_into_a_piece_that_cannot_fit_a_page():
+    import random
+    # PR #42 review, F4: five rows of thirty-five lines were bound together because they were five. Word
+    # cannot keep 175 lines on one page; it pushed the heading and the table onto pages of their own
+    # (five pages became seven). Rows are bound by their height on the page, and a row that is tall on
+    # the page may continue on the next.
+    def tall(rows, lines):
+        return {"title": "T", "blocks": [
+            {"type": "heading", "level": 1, "text": "Schedule"},
+            {"type": "table", "caption": "Schedule", "header": ["Item", "Notes"],
+             "rows": [[f"ROW{index}", "\n".join(["x"] * lines)] for index in range(rows)]},
+            {"type": "paragraph", "text": "ENDMARK"}]}
+    for rows, lines in ((5, 35), (6, 35), (9, 30)):
+        _document, kept, whole = _word_rows(tall(rows, lines), "Item")
+        assert kept == [True] + [False] * rows, (rows, lines)      # Only the header is kept with the row under it.
+        assert whole == [True] + [False] * rows, (rows, lines)     # A row this tall may cross a page.
+    # Six rows of ten lines: each row is whole, but three of them are too tall to be bound together.
+    _document, kept, whole = _word_rows(tall(6, 10), "Item")
+    assert kept == [True] + [False] * 6 and all(whole)
+    # Whatever the rows hold, the rows Word must keep on one page never amount to a page: even at a
+    # generous 14 pt a line and 12 pt of padding a row, they stay under three fifths of a page's 694 pt.
+    rng = random.Random(3)
+    for case in range(40):
+        counts = [rng.choice((1, 1, 2, 3, 5, 8, 14, 30, 60)) for _ in range(rng.randint(1, 16))]
+        raw = {"title": "T", "blocks": [{"type": "table", "header": ["Item", "Notes"],
+                                         "rows": [[f"R{index}", "\n".join(["x"] * count)]
+                                                  for index, count in enumerate(counts)]}]}
+        _document, kept, whole = _word_rows(raw, "Item")
+        chain, longest = 22.0, 0.0                    # The header row; kept[n] binds row n to row n + 1.
+        for index, count in enumerate(counts, start=1):
+            if not kept[index - 1]:
+                chain = 0.0
+            if whole[index]:
+                chain += count * 14.0 + 12.0
+            else:
+                assert not kept[index], case          # A row that may break is bound to nothing after it,
+                chain += 26.0                         # and only its first line must stay with what precedes it.
+            longest = max(longest, chain)
+        assert longest <= 0.6 * 694.5, (case, counts, kept)

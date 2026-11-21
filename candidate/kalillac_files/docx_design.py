@@ -28,7 +28,7 @@ from . import charts
 from .package import application_record, drop_relationships, fixed_dates, own_record
 from .spec import (_NUMERIC, Callout, Chart, Code, Comparison, Heading, ListBlock, Metrics, PageBreak, Paragraph,
                    Quote, Steps, Table, plain)
-from .typeset import FONTS, LABELS, RTL, cover_art_png, direction, svg_png, table_flow
+from .typeset import FONTS, LABELS, RTL, cover_art_png, direction, row_heights, svg_png, table_flow
 
 NAVY, BLUE, BLUE_DEEP, BLUE_SOFT = "0B1737", "0069FF", "0053CF", "EAF3FF"
 INK, BODY, MUTED, HAIR, RULE, PAPER = "0E1526", "1D2538", "5C677E", "E2E9F4", "CDD8EA", "F6F8FC"
@@ -693,18 +693,27 @@ class _Writer:
         widths = self.column_widths(block)
         table = self.table(1 + len(block.rows), columns, widths)
         last = len(block.rows)
-        # Which rows Word keeps on the page of the row after them ("keep with next" on their paragraphs).
-        # The same rule as the PDF (typeset.table_flow): a table of a few rows is never divided; any other
-        # keeps its header with its first rows and never leaves fewer than three rows on either side of
-        # a page break. Rows themselves are never cut (cantSplit).
-        keep, groups = table_flow(block.rows)
+        # Which rows Word keeps on the page of the row after them ("keep with next" on their paragraphs),
+        # decided from estimated row heights (typeset.table_flow), never from a count of rows: a table that
+        # is small on the page is not divided; any other keeps its header with its first row and, while
+        # they are small on the page, its first three rows together and its last three. A chain of kept
+        # rows is therefore always a fraction of a page. A chain taller than a page is worse than none:
+        # Word cannot honour it and pushes the table, and the heading above it, onto pages of their own.
+        # Estimate: 9 pt type at about 0.55 em a character, 13 pt of cell margins across; lines 12.9 pt
+        # apart (11.2 pt for the tighter right-to-left setting) and 10 pt of margins and rule a row.
+        fits = [max(3, int((width * 2.8346 - 13.0) / (9.0 * 0.55))) for width in widths]
+        heights = row_heights(block.rows, fits, 9.0 * 1.21 * self.leading(1.18), 10.0)
+        keep, groups = table_flow(heights, (self.page_height - MARGIN_TOP - MARGIN_BOTTOM) * 2.8346)
         bound = set(range(last)) if keep else {0}
+        divisible = set()       # Rows tall enough on the page that Word may continue them on the next.
         position = 1
         for group in groups or ():
             bound.update(range(position, position + group - 1))
+            if group == 0:
+                divisible.add(position)
             position += max(group, 1)
         for r_index, row in enumerate(table.rows):
-            self.row_rules(row, header=r_index == 0)
+            self.row_rules(row, header=r_index == 0, cant_split=r_index not in divisible)
             total = block.total_row and r_index == last
             values = block.header if r_index == 0 else block.rows[r_index - 1]
             for c_index, cell in enumerate(row.cells):

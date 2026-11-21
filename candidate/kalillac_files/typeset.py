@@ -207,63 +207,61 @@ def _table_layout(table, available):
     return widths, size
 
 
-# How a table may cross a page (templates/document.typ, data-table). A table of a few short rows is one
-# unbreakable block: splitting it would leave a fragment. Any other table breaks between rows, with its
-# header repeated, and never leaves fewer than TABLE_EDGE_ROWS rows on either side of the break: the
-# first rows and the last rows are bound together. A row is never cut in two unless it holds so much
-# text that it could be taller than the space left on a page.
+# The height of a body page between its margins, in points (templates/document.typ sets the margins).
+TEXT_HEIGHT = {"a4": (297.0 - 52.0) * 2.8346, "letter": (279.4 - 52.0) * 2.8346}
+
+# How a table may cross a page, decided from the estimated height of its rows and never from a count of
+# rows or characters alone: twelve explicit lines in a cell are as tall as twelve lines of prose.
+# A table of a few rows that is small on the page is one unbreakable piece: dividing it would leave a
+# fragment, and keeping it whole can never leave more than TABLE_WHOLE_SHARE of a page empty. Any other
+# table breaks between rows with its header repeated. Where the renderer can bind rows (Word), the first
+# and the last TABLE_EDGE_ROWS rows stay together while they are small on the page. A row is never cut
+# in two unless it is tall on the page; then it may break, because a row that could not would leave the
+# space above it empty or, taller than a page, could not be set at all.
 TABLE_WHOLE_ROWS = 5
-TABLE_WHOLE_CHARS = 1_200
+TABLE_WHOLE_SHARE = 0.40
 TABLE_EDGE_ROWS = 3
-TABLE_LONG_ROW = 400
-# A callout this short is never taller than a fraction of a page, so it is kept in one piece; a longer
-# one may break, with its title bound to its first lines.
-CALLOUT_WHOLE_CHARS = 900
+TABLE_EDGE_SHARE = 0.30
+TABLE_ROW_SHARE = 0.25
+# A callout of at most this many estimated lines is kept in one piece; a longer one may break, with its
+# title bound to its first lines.
+CALLOUT_WHOLE_LINES = 12
+CALLOUT_LINE_CHARS = 80
 
 
-def table_flow(rows):
-    """(keep, groups) for a table's body rows.
+def text_lines(text, fit):
+    """How many lines text takes where a line holds `fit` characters. Every explicit line break counts."""
+    fit = max(1, int(fit))
+    return sum(max(1, -(-len(line) // fit)) for line in text.split("\n"))
+
+
+def row_heights(rows, fits, pitch, padding):
+    """Estimated height of each row: its tallest cell's lines at `pitch` a line, plus the cell padding.
+
+    fits: how many characters a line of each column holds. The estimate is deliberately generous (a
+    wide average character), so it errs towards letting a table break, never towards a piece that
+    cannot fit."""
+    return [max(text_lines(cell, fit) for cell, fit in zip(row, fits)) * pitch + padding for row in rows]
+
+
+def table_flow(heights, page):
+    """(keep, groups) for a table's body rows of these estimated heights on a body page `page` high.
 
     keep: the whole table is one unbreakable block. Otherwise groups lists consecutive runs of rows:
     n > 0 is n rows that stay on one page, 0 is a single row that may itself break.
     """
-    count = len(rows)
-    weights = [sum(len(cell) for cell in row) for row in rows]
-    if count <= TABLE_WHOLE_ROWS and sum(weights) <= TABLE_WHOLE_CHARS:
+    count = len(heights)
+    if count <= TABLE_WHOLE_ROWS and sum(heights) <= TABLE_WHOLE_SHARE * page:
         return True, None
-    solid = [weight <= TABLE_LONG_ROW for weight in weights]
+    solid = [height <= TABLE_ROW_SHARE * page for height in heights]
     groups = [1 if ok else 0 for ok in solid]
     edge = TABLE_EDGE_ROWS
     if count >= 2 * edge:
-        if all(solid[-edge:]):
+        if all(solid[-edge:]) and sum(heights[-edge:]) <= TABLE_EDGE_SHARE * page:
             groups[-edge:] = [edge]
-        if all(solid[:edge]):
+        if all(solid[:edge]) and sum(heights[:edge]) <= TABLE_EDGE_SHARE * page:
             groups[:edge] = [edge]
     return False, groups
-
-
-# An indivisible block (a chart, a table kept whole, a comparison) followed directly by running text may
-# be set after up to this many of those paragraphs or lists when it would otherwise leave the foot of a
-# page empty (templates/document.typ, flowing). Never across a heading, and not straight after one: a
-# heading is bound to the block it introduces.
-FLOW_AHEAD = 3
-
-
-def _flow(blocks, data):
-    """Mark each indivisible block with how many flowing blocks directly follow it."""
-    for index, block in enumerate(blocks):
-        kind = type(block)
-        if not (kind in (Chart, Comparison) or kind is Table and data[index]["keep"]):
-            continue
-        if index == 0 or type(blocks[index - 1]) in (Heading, PageBreak):
-            continue
-        ahead = 0
-        while (ahead < FLOW_AHEAD and index + 1 + ahead < len(blocks)
-               and type(blocks[index + 1 + ahead]) in (Paragraph, ListBlock)):
-            ahead += 1
-        if ahead:
-            data[index]["ahead"] = ahead
-    return data
 
 
 def _texts(document):
@@ -306,7 +304,7 @@ def _texts(document):
                 yield from column.items
 
 
-def _block(block, rtl, available):
+def _block(block, rtl, available, page):
     kind = type(block)
     if kind is Heading:
         short = block.text if len(block.text) <= 60 else block.text[:58].rstrip() + "\u2026"
@@ -321,7 +319,6 @@ def _block(block, rtl, available):
         dirs = [[_own_direction(cell, rtl, numeric=bool(cell.strip()) and _NUMERIC.fullmatch(cell) is not None)
                  for cell in row] for row in block.rows]
         widths, size = _table_layout(block, available)
-        keep, groups = table_flow(block.rows)
         # How many characters fit a line of each column: the break interval for unbreakable tokens.
         inset = 9.0 if len(widths) > 8 else 16.0
         share = sum(w for w in widths if w != "auto")
@@ -330,17 +327,23 @@ def _block(block, rtl, available):
         per_char = size * 0.62
         fits = [99 if w == "auto" else max(3, int(((available - auto_room) * w / share - inset) / per_char))
                 for w in widths]
+        # Rows are 1.33 em apart (0.58 em of leading) and each row has 13.2 pt of padding and a rule.
+        keep, groups = table_flow(row_heights(block.rows, fits, size * 1.33, 14.0), page)
+        # The typesetter has no way to bind rows without adding cells, so in a PDF a group is only its
+        # rows, each kept whole: one row may stand alone at the head or the foot of a page.
+        solid = None if keep else [group != 0 for group in groups for _ in range(max(group, 1))]
         return {"t": "table", "header": [soften(cell, min(12, fits[i]), fits[i]) for i, cell in enumerate(block.header)],
                 "rows": [[soften(cell, min(14, fits[i]), fits[i]) for i, cell in enumerate(row)] for row in block.rows],
                 "align": list(block.align), "widths": widths, "size": size, "caption": soften(block.caption or "") or None,
-                "total": block.total_row, "keep": keep, "groups": groups,
+                "total": block.total_row, "keep": keep, "solid": solid,
                 "dirs": [[cell or "" for cell in row] for row in dirs] if any(any(row) for row in dirs) else None}
     if kind is PageBreak:
         return {"t": "pagebreak"}
     if kind is Callout:
         return {"t": "callout", "tone": block.tone, "title": soften(block.title or "") or None,
                 "runs": _runs(block.runs), "dir": _own_direction(plain(block.runs), rtl),
-                "keep": len(plain(block.runs)) + len(block.title or "") <= CALLOUT_WHOLE_CHARS}
+                "keep": text_lines(plain(block.runs), CALLOUT_LINE_CHARS) + bool(block.title)
+                <= CALLOUT_WHOLE_LINES}
     if kind is Metrics:
         inner = (available - 9 * (len(block.items) - 1)) / len(block.items) - 27
         return {"t": "metrics", "size": _fit_size([m.value for m in block.items], inner, 21.0, 10.0, "semibold"),
@@ -399,7 +402,8 @@ def document_data(document):
         "cover": document.cover, "contents": document.contents,
         "fonts": font_stacks(document.language, document.theme),
         "labels": dict(zip(("contents", "page", "of", "summary"), labels)),
-        "blocks": _flow(document.blocks, [_block(block, primary in RTL, available) for block in document.blocks]),
+        "blocks": [_block(block, primary in RTL, available, TEXT_HEIGHT[document.page])
+                   for block in document.blocks],
     }
 
 
@@ -422,9 +426,23 @@ def typeset(document, format="pdf", ppi=None):
     if ppi is not None:
         options["ppi"] = ppi
     try:
-        return typst.compile(str(TEMPLATE), **options)
+        output, warnings = typst.compile_with_warnings(str(TEMPLATE), **options)
     except typst.TypstError:
         raise SpecError("pdf_layout_failed") from None
+    if unsettled(warnings):
+        raise SpecError("pdf_layout_failed")
+    return output
+
+
+def unsettled(warnings):
+    """True when the typesetter says the layout it returned is not final.
+
+    The running header, the contents page and "page n of m" read the finished layout, so the typesetter
+    lays the document out again until nothing changes, and gives up after five attempts with a warning
+    while still returning its last attempt. A layout that did not settle is not delivered: the document
+    is refused, exactly as one that cannot be laid out at all."""
+    return any("did not converge" in warning.message or "did not stabilize" in warning.message
+               for warning in warnings)
 
 
 def svg_png(svg, width, height, ppi=220):

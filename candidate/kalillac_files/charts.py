@@ -51,6 +51,11 @@ def fit(text, width, size=LABEL, weight="regular"):
 
 
 LINE = 13.0  # Distance between the two lines of a wrapped label.
+# Two-line names make every row of a bar chart taller. A chart is one piece on the page, so its names
+# wrap only while the whole chart stays this compact (canvas pixels: about two fifths of a page when
+# the chart is set at text width). A longer chart keeps single-line names, shortened where they must
+# be, at its ordinary row height: wrapping must never make a chart that fitted a page too tall for one.
+WRAPPED_BARS_HEIGHT = 420
 
 
 def wrap(text, width, size=LABEL, weight="regular", lines=2):
@@ -337,9 +342,12 @@ def _bars(chart):
     low, high, step = nice_scale(min(known), max(known))
     labels = [wrap(c, 230) for c in chart.categories]
     if any(len(lines) > 1 for lines in labels):
-        row = max(row, 32)             # Two lines of a name need a taller row.
-        height = count * row + 34
-        canvas = _Canvas(WIDTH, height)
+        if count * max(row, 32) + 34 <= WRAPPED_BARS_HEIGHT:
+            row = max(row, 32)         # Two lines of a name need a taller row.
+            height = count * row + 34
+            canvas = _Canvas(WIDTH, height)
+        else:
+            labels = [[fit(c, 230)] for c in chart.categories]
     left = max(text_width(line) for lines in labels for line in lines) + 14
     value_room = max(text_width(format_value(v, chart.prefix, chart.suffix), SMALL, "medium") for v in known) + 10
     right = WIDTH - value_room
