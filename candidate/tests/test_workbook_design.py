@@ -162,8 +162,12 @@ def test_forecast_is_built_to_financial_model_conventions():
     assert total.font.b and total.border.bottom.style == "double" and total.border.top.style == "thin"
     sheets = {name: zipfile.ZipFile(io.BytesIO(data)).read(f"xl/worksheets/sheet{i}.xml").decode()
               for i, name in enumerate(book.sheetnames, start=1)}
-    # One page wide (fitToWidth defaults to 1), as many pages tall as needed.
-    assert 'fitToPage="1"' in sheets["Forecast"] and 'fitToHeight="0"' in sheets["Forecast"]
+    # One page wide, as many pages tall as needed: at a stated scale that fits its nine columns across the
+    # page, with no break between columns. (It was "fit to one page wide" until the review of PR #42, F5:
+    # fitting lets Excel choose any scale, however small.)
+    scale, landscape, across, down = _print_setup(sheets["Forecast"])
+    assert "fitTo" not in sheets["Forecast"] and (landscape, across, down) == (True, [], []) and scale >= 78
+    assert sum(_screen_pixels(_width(forecast, index)) for index in range(1, 10)) * scale / 100 <= PAPER[True]
     assert 'orientation="landscape"' in sheets["Forecast"] and "printOptions gridLines" not in sheets["Forecast"]
     assert "&amp;P of &amp;N" in sheets["Forecast"]                   # "Page X of Y" in the footer.
     assert sheets["Forecast"].count("<conditionalFormatting") == 3
@@ -324,6 +328,10 @@ def test_the_about_sheet_shows_its_colour_samples_as_numbers_not_text():
 # In Microsoft Excel the benchmark budget showed dashboard charts covering each other, a doughnut whose
 # colours repeated and whose labels collided, headings hidden under filter buttons, axis labels running
 # together, and a 19-column sheet printed too small to read. Each defect has its test here.
+#
+# The independent review of that work (PR #42, finding F5) showed the print setup still let Excel print
+# far below the readable size: the tests then repeated the implementation's own width estimate. The
+# print tests below read the scale and the page breaks out of the file and do the arithmetic themselves.
 
 _AMOUNTS = [185588, 140070, 15408, 38400, 7800, 21836, 14193, 4560, 3480, 3000, 3600]
 _WIDE = ["Month"] + [f"Operating cost line {index:02d}" for index in range(1, 19)]
@@ -466,40 +474,196 @@ def test_filter_buttons_never_cover_a_heading():
     assert _width(again, 1) >= 10 and _width(again, 2) >= 60
 
 
-def test_a_wide_sheet_prints_readably_on_two_pages_instead_of_tiny_on_one():
+def _print_setup(xml):
+    """(scale in percent, landscape, columns that start a new page, rows that start a new page) of a sheet."""
+    setup = re.search(r"<pageSetup[^>]*>", xml).group(0)
+    scale = int(re.search(r'scale="(\d+)"', setup).group(1)) if 'scale="' in setup else 100
+
+    def breaks(tag):
+        found = re.search(f"<{tag}.*?</{tag}>", xml, re.S)
+        return [int(value) for value in re.findall(r'<brk id="(\d+)"', found.group(0))] if found else []
+    return scale, 'orientation="landscape"' in setup, breaks("colBreaks"), breaks("rowBreaks")
+
+
+def _screen_pixels(characters):
+    """Excel's own rule for the screen width of a column of so many characters (Calibri 11, 96 dpi)."""
+    return int(int(characters) * 7 + 0.5) + 5
+
+
+def _pages_across(widths, breaks, repeat):
+    """Screen pixels of each printed page across: its columns, plus the repeated first column after page one."""
+    edges = [0] + breaks + [len(widths)]
+    return [sum(widths[start:stop]) + (widths[0] if repeat and page else 0)
+            for page, (start, stop) in enumerate(zip(edges, edges[1:]))]
+
+
+PAPER = {False: 7.27 * 96, True: 10.0 * 96}      # Portrait A4 and landscape US Letter: the narrower in each direction.
+WIDE_REPEAT = {"title": "Wide repeated label column", "sheets": [{
+    "name": "Wide",
+    "columns": [{"header": "Description", "format": "text", "width": 80}]
+    + [{"header": f"Value {index}", "format": "number", "width": 80} for index in range(1, 7)],
+    "rows": [["A detailed item label " + str(row)] + [row * 10 + index for index in range(1, 7)]
+             for row in range(1, 8)]}]}
+
+
+def test_a_sheet_is_never_printed_smaller_than_the_readable_scale():
+    # PR #42 review, F5: seven columns of the greatest width were "fitted to three pages wide". The page
+    # count had been estimated without the label column that repeats on every page, and fitting to pages
+    # lets Excel choose any scale: it printed 10 pt type at 3.96 pt.
+    book, archive, sheets = _parts(WIDE_REPEAT)
+    xml, workbook = sheets["Wide"], archive.read("xl/workbook.xml").decode()
+    assert "fitTo" not in xml                                   # Never fitted to pages: the scale is stated.
+    scale, landscape, across, _down = _print_setup(xml)
+    assert round(xlsx_design.PRINT_MIN_SCALE * 100) == 78
+    assert landscape and scale >= 78
+    assert re.search(r"Print_Titles[^>]*>Wide!\$A:\$A,Wide!\$1:\$1<", workbook)   # Label column and header row repeat.
+    widths = [_screen_pixels(_width(book["Wide"], index)) for index in range(1, 8)]
+    # One value column to a page, each beside the repeated label column, and nothing left out.
+    assert across == [2, 3, 4, 5, 6]
+    pages = _pages_across(widths, across, repeat=True)
+    assert len(pages) == 6 and all(width * scale / 100 <= PAPER[True] for width in pages)
+    assert "Print_Area" not in workbook                          # The whole sheet prints.
+    # The running header and footer keep their own size instead of shrinking with the sheet.
+    assert 'scaleWithDoc="0"' in xml
+    # A narrow sheet is one portrait page at full size, as before.
+    small = _print_setup(sheets_of(BUDGET)["Small"])
+    assert small == (100, False, [], [])
+
+
+def sheets_of(raw):
+    return _parts(raw)[2]
+
+
+def test_every_printed_page_holds_whole_columns_within_the_paper_at_a_readable_scale():
+    import random
+    rng = random.Random(20261121)
+    for case in range(80):
+        count = rng.randint(1, 30)
+        label = rng.random() < 0.6
+        widths = [rng.choice((4, 9, 12, 18, 30, 48, 80)) for _ in range(count)]
+        columns = [{"header": "Name" if label and index == 0 else f"V{index}",
+                    "format": "text" if label and index == 0 else "number", "width": width}
+                   for index, width in enumerate(widths)]
+        charts = rng.choice((0, 0, 1, 3)) if count > 1 else 0
+        sheet = {"name": "Data", "columns": columns,
+                 "rows": [[f"Row {row}" if label and index == 0 else row + index for index in range(count)]
+                          for row in range(1, 6)]}
+        if charts:
+            sheet["charts"] = [{"kind": "column", "category": columns[0]["header"], "series": [columns[1]["header"]]}
+                               for _ in range(charts)]
+        book, archive, sheets = _parts({"title": "Print", "sheets": [sheet]})
+        xml, workbook = sheets["Data"], archive.read("xl/workbook.xml").decode()
+        scale, landscape, across, down = _print_setup(xml)
+        assert "fitTo" not in xml and 78 <= scale <= 100, (case, scale)
+        pixels = [_screen_pixels(_width(book["Data"], index)) for index in range(1, count + 1)]
+        repeat = "Data!$A:$A" in workbook
+        assert across == sorted(set(across)) and all(0 < column < count for column in across), (case, across)
+        assert "Data!$1:$1" in workbook                             # The header row is on every page.
+        area = re.search(r"Print_Area[^>]*>([^<]+)<", workbook)
+        beside = bool(charts) and area is None
+        pages = _pages_across(pixels, across, repeat)
+        if beside:
+            pages[-1] += xlsx_design.CHART_BLOCK                    # Table and charts share the one page across.
+            assert across == [] and down == [1 + index * xlsx_design.CHART_ROWS for index in range(1, charts)]
+        for width in pages:
+            assert width * scale / 100 <= PAPER[landscape] + 1e-6, (case, widths, scale, across)
+        if repeat:
+            assert label and len(pages) > 1 and count > 2
+        if charts and not beside:
+            # Charts that cannot share a page with their table print after it, each as an area of its own.
+            areas = area.group(1).split(",")
+            assert len(areas) == 1 + charts and areas[0].startswith("Data!$A$1:"), (case, areas)
+            assert all(re.fullmatch(r"Data!\$[A-Z]+\$\d+:\$[A-Z]+\$\d+", found) for found in areas)
+            assert xlsx_design.CHART_BLOCK * scale / 100 <= PAPER[landscape]
+        elif not charts:
+            assert area is None                                     # Nothing is left out of a sheet without charts.
+
+
+def test_the_print_plan_accounts_for_the_repeated_column_on_every_page():
+    plan = xlsx_design._print_plan
+    budget = PAPER[True] * xlsx_design.PRINT_SLACK
+    wide = [xlsx_design._pixels(80)] * 7
+    assert plan(wide, True) == (True, 78, [2, 3, 4, 5, 6], True, False)
+    # Without a label column nothing repeats, so each page holds what fits it: here one column at full size.
+    assert plan(wide, False) == (True, 100, [1, 2, 3, 4, 5, 6], False, False)
+    # A sheet that fits one page keeps one page, portrait while that is at 85% or more.
+    assert plan([100, 100, 100]) == (False, 100, [], False, False)
+    assert plan([250, 250, 250]) == (True, 100, [], False, False)
+    # Pages across are as few as the smallest scale allows, counting the repeated column on each.
+    narrow = [xlsx_design._pixels(9)] + [xlsx_design._pixels(14)] * 18
+    landscape, scale, across, repeat, apart = plan(narrow, True)
+    assert landscape and repeat and not apart and 78 <= scale <= 100
+    pages = _pages_across(narrow, across, True)
+    assert all(width * scale / 100 <= budget for width in pages)
+    assert (sum(narrow) + narrow[0] * (len(pages) - 2)) * 0.78 > budget * (len(pages) - 1)   # One fewer cannot hold it.
+    # Charts share the page when table and charts fit it; otherwise they print apart, and the table's
+    # pages are divided exactly as if it stood alone.
+    block = xlsx_design.CHART_BLOCK
+    assert plan([110, 110], True, block) == (True, 93, [], False, False)
+    assert plan([110] * 8, True, block) == (True, 98, [], False, True)
+    assert plan([110] * 30, True, block) == (*plan([110] * 30, True)[:4], True)
+    # The scale never goes below the floor, whatever the widths.
+    import random
+    rng = random.Random(5)
+    for _ in range(3000):
+        pixels = [xlsx_design._pixels(rng.randint(4, 80)) for _ in range(rng.randint(1, 100))]
+        found = plan(pixels, rng.random() < 0.5, block if rng.random() < 0.3 else 0)
+        assert 78 <= found[1] <= 100 and found[2] == sorted(set(found[2]))
+
+
+def test_charts_beside_a_table_are_printed_whole_and_never_left_out():
+    # Before, a chart beside a table too wide to share its page was left out of the print area.
+    beside = copy.deepcopy(BUDGET)
+    beside["sheets"][1]["charts"] = [{"kind": "line", "category": "Month", "series": _WIDE[1:2]},
+                                     {"kind": "column", "category": "Month", "series": _WIDE[2:3]}]
+    book, archive, sheets = _parts(beside)
+    workbook = archive.read("xl/workbook.xml").decode()
+    # The table, then each chart on the rows and columns it stands on (one column right of the table).
+    assert re.search(r"Print_Area[^>]*>Wide!\$A\$1:\$S\$14,Wide!\$U\$2:\$AD\$18,Wide!\$U\$20:\$AD\$36<", workbook)
+    anchors, _found = _anchors(archive, 2)
+    for (start, stop), (top, bottom) in zip(anchors, ((2, 18), (20, 36))):
+        assert start[0] == 20 and stop[0] <= 29                    # Columns U to AD (0-based 20 to 29).
+        assert top - 1 <= start[2] and stop[2] <= bottom - 1         # Inside the rows of its print area.
+    assert _print_setup(sheets["Wide"])[3] == []                    # No forced break in the table's own rows.
+    # A chart that fits the page of its table prints beside it, as before (Parts), with no print area.
+    assert sorted(re.findall(r"Print_Area[^>]*>([^<!]+)!", workbook)) == ["Dashboard", "Wide"]
+    # Several charts beside a small table: each after the first starts a page, so none is cut by a page edge.
+    stacked = {"title": "Charts", "sheets": [{"name": "Data", "columns": [
+        {"header": "Item", "format": "text"}, {"header": "Amount", "format": "number"}],
+        "rows": [[f"Item {row}", row] for row in range(1, 31)],
+        "charts": [{"kind": "column", "category": "Item", "series": ["Amount"]}] * 3}]}
+    _book, archive, sheets = _parts(stacked)
+    assert "Print_Area" not in archive.read("xl/workbook.xml").decode()
+    assert _print_setup(sheets["Data"])[3] == [19, 37]
+
+
+def test_a_wide_sheet_prints_readably_on_several_pages_instead_of_tiny_on_one():
     book, archive, sheets = _parts(BUDGET)
     workbook = archive.read("xl/workbook.xml").decode()
     # Nineteen columns: several pages across in landscape, each repeating the header row and the Month
     # column. Before: one page across, at a scale nobody could read.
-    assert 'fitToHeight="0"' in sheets["Wide"]
-    assert 'orientation="landscape"' in sheets["Wide"]
+    scale, landscape, across, _down = _print_setup(sheets["Wide"])
+    assert landscape and len(across) >= 1 and 78 <= scale <= 100 and "fitTo" not in sheets["Wide"]
     assert re.search(r"Print_Titles[^>]*>Wide!\$A:\$A,Wide!\$1:\$1<", workbook)
-    # A narrow sheet stays portrait on one page across, as before.
-    assert "fitToWidth" not in sheets["Small"] and 'fitToPage="1"' in sheets["Small"]
-    assert 'orientation="landscape"' not in sheets["Small"]
-    pixels = sum(xlsx_design._pixels(int(_width(book["Wide"], index))) for index in range(1, 20))
-    across = int(re.search(r'fitToWidth="(\d+)"', sheets["Wide"]).group(1))
-    scale = lambda pages: pages * xlsx_design.PRINT_LANDSCAPE / (pixels / 96)  # noqa: E731
-    # As few pages as keep the type at 70% or more: one fewer would shrink it below that.
-    assert across >= 2 and scale(across) >= xlsx_design.PRINT_MIN_SCALE > scale(across - 1)
-    # A chart beside a table prints with it while both fit a page at a readable scale (Parts); beside a
-    # table that needs the page to itself, the table is the print area and the chart stays on screen.
+    pixels = [_screen_pixels(_width(book["Wide"], index)) for index in range(1, 20)]
+    pages = _pages_across(pixels, across, repeat=True)
+    assert all(width * scale / 100 <= PAPER[True] * xlsx_design.PRINT_SLACK for width in pages)
+    # As few pages as the readable scale allows: one fewer could not hold the columns and the repeated Month.
+    assert (sum(pixels) + pixels[0] * (len(pages) - 2)) * 0.78 > PAPER[True] * xlsx_design.PRINT_SLACK * (len(pages) - 1)
     assert re.findall(r"Print_Area[^>]*>([^<!]+)!", workbook) == ["Dashboard"]
-    beside = copy.deepcopy(BUDGET)
-    beside["sheets"][1]["charts"] = [{"kind": "line", "category": "Month", "series": _WIDE[1:2]}]
-    assert re.search(r"Print_Area[^>]*>Wide!\$A\$1:\$S\$14<", _parts(beside)[1].read("xl/workbook.xml").decode())
-    # The forecast benchmark is unchanged: nine columns still fit one landscape page.
-    forecast = _parts(FORECAST_WORKBOOK)[2]["Forecast"]
-    assert "fitToWidth" not in forecast and 'orientation="landscape"' in forecast
+    # The forecast benchmark still prints on one landscape page.
+    forecast = _print_setup(_parts(FORECAST_WORKBOOK)[2]["Forecast"])
+    assert forecast[1] and forecast[2] == [] and forecast[0] >= 78
 
 
 def test_a_printed_dashboard_never_cuts_a_chart_in_two():
     _book, archive, sheets = _parts(BUDGET)
     dashboard = sheets["Dashboard"]
     scale = int(re.search(r'<pageSetup[^>]*scale="(\d+)"', dashboard).group(1))
-    assert 70 <= scale <= 100 and "fitToPage" not in dashboard and 'orientation="landscape"' in dashboard
+    assert 78 <= scale <= 100 and "fitTo" not in dashboard and 'orientation="landscape"' in dashboard
     width = sum(xlsx_design._pixels(xlsx_design._dashboard_width(column)) for column in range(13)) / 96
-    assert width * scale / 100 <= xlsx_design.PRINT_LANDSCAPE      # The whole grid fits across the page.
+    # The whole grid fits across the page, with the same reserve as any sheet (PR #42 review, F5).
+    assert width * scale / 100 <= xlsx_design.PRINT_LANDSCAPE * xlsx_design.PRINT_SLACK
     top = 4 + 4 * 2                                               # Five tiles: two rows of tiles.
     breaks = re.search(r'<rowBreaks count="1" manualBreakCount="1"><brk id="(\d+)"', dashboard)
     assert breaks and int(breaks.group(1)) == top + xlsx_design.CHART_ROWS   # A new page before the second chart row.

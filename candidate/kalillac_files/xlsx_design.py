@@ -13,9 +13,9 @@ write_xlsx(workbook) builds the file with XlsxWriter:
   * number formats per column (thousands separators, currency symbol,
     negatives in red parentheses, percentages, dates), widths measured from
     the content, a frozen header row, filters whose buttons never cover a
-    heading, and print setup that keeps the type readable: one page across
-    while that holds, otherwise several, each repeating the header row and
-    the column that names the rows;
+    heading, and print setup at a fixed scale that is never below 70%: one
+    page across while that holds, otherwise several, divided between columns,
+    each repeating the header row and the column that names the rows;
   * conditional formatting, drop-down and range validation, native Excel
     charts that stay linked to the cells, dashboard sheets with metric tiles
     and charts that stand on the tile grid and cannot overlap,
@@ -48,9 +48,19 @@ FILTER_BUTTON = 3
 # Printing. Usable page widths in inches with the half-inch margins set below; the narrower of A4 and
 # US Letter in each orientation, so the result holds on either paper.
 PRINT_PORTRAIT, PRINT_LANDSCAPE, PRINT_LANDSCAPE_HEIGHT = 7.27, 10.0, 6.77
-# A sheet is never shrunk below this to fit one page across: 10 pt type at 70% is 7 pt, about the
-# smallest that reads comfortably on paper. A wider sheet prints on more pages across instead.
-PRINT_MIN_SCALE = 0.70
+# A sheet is never printed smaller than this. The scale is written into the file as a fixed percentage
+# (never "fit to N pages wide", which lets Excel choose any scale at all), so it is the smallest Excel can
+# print the sheet; a sheet too wide for one page at this scale prints on more pages across instead.
+# Why 78 and not 70: 7 pt is about the smallest type that reads comfortably on paper, and Excel does not
+# print 10 pt type at 10 pt everywhere. On a machine whose display is scaled it lays the sheet out with
+# wider columns and prints it smaller to match: measured in Excel at 150% display scaling, 10 pt type
+# prints at 9.24 pt at a stated 100%, at 7.08 pt at 78% and at 6.96 pt at 77%.
+PRINT_MIN_SCALE = 0.78
+# The share of the page width that is planned for. For the same reason a printed page holds fewer
+# columns than its paper and margins suggest: measured at 150% display scaling, about 92% of them; by
+# the same arithmetic about 90.5% at 200%. A page planned to the last pixel would push its last column
+# onto a page of its own, so a tenth is held back. The scale itself does not depend on any of this.
+PRINT_SLACK = 0.90
 # A sheet stays portrait while it fits a portrait page at this scale or more; wider, it turns.
 PRINT_TURN_SCALE = 0.85
 # Dashboard grid, in character widths: a margin column, then four tiles of two columns each with a
@@ -152,6 +162,77 @@ def _display_width(value, number_format):
 
 
 CHART_WIDTH = 620          # A chart beside a table, in screen pixels.
+# What stands to the right of a charted table, in whole default columns: the column that separates
+# table and chart, then the columns a chart covers.
+CHART_COLUMNS = -(-(8 + CHART_WIDTH) // _pixels(8.43))
+CHART_HEIGHT = 330         # And its height; CHART_SPAN is the rows of standard height it covers.
+CHART_SPAN = -(-(4 + CHART_HEIGHT) // ROW_PIXELS)
+CHART_BLOCK = _pixels(8.43) * (1 + CHART_COLUMNS)
+
+
+def _print_plan(pixels, label=False, block=0):
+    """How a sheet prints: (landscape, scale in percent, columns that start a new page, repeat column A,
+    charts apart).
+
+    pixels: the screen width of each printed column. label: the first column names the rows.
+    block: the width of the charts that stand right of the columns (CHART_BLOCK), or 0.
+
+    One page across when everything fits one at a readable size: portrait at PRINT_TURN_SCALE or more,
+    else landscape at PRINT_MIN_SCALE or more. When table and charts together do not, the charts are
+    printed apart: the table first, then each chart whole on a page of its own. A table too wide for
+    one page is divided between columns over landscape pages. Every page after the first gives up the
+    width of the repeated label column and no column is ever divided, so the pages are counted with
+    exactly those rules, at the smallest scale; then the largest scale that needs no more pages is
+    used. The scale is never below PRINT_MIN_SCALE."""
+    items = [float(width) for width in pixels]
+    least = round(PRINT_MIN_SCALE * 100)
+
+    def one_page(width):
+        for landscape, floor in ((False, round(PRINT_TURN_SCALE * 100)), (True, least)):
+            room = (PRINT_LANDSCAPE if landscape else PRINT_PORTRAIT) * 96 * PRINT_SLACK
+            percent = min(100, int(room / width * 100))
+            if percent >= floor:
+                return landscape, percent
+        return None
+    found = one_page(sum(items) + block)
+    if found:
+        return (*found, [], False, False)
+    apart = bool(block)
+    found = one_page(max(sum(items), block)) if apart else None
+    if found:
+        return (*found, [], False, True)
+
+    def breaks_at(percent, repeat, reserve=True):
+        """Columns that start a new page at this scale, or None when a piece cannot be set at it.
+
+        A piece is a column with the label column beside it where that repeats. With reserve, every
+        piece must fit the planned share of the page. Without, a piece wider than that still takes a
+        page of its own if the whole page holds it: only at the smallest scale, so that the label
+        column is still repeated beside a column of the greatest width the grammar allows."""
+        budget = PRINT_LANDSCAPE * 96 * PRINT_SLACK * 100.0 / percent
+        limit = budget if reserve else PRINT_LANDSCAPE * 96 * 100.0 / percent
+        lead = items[0] if repeat else 0.0
+        found, used = [], 0.0
+        for index, width in enumerate(items):
+            if width + (lead if index else 0.0) > limit:
+                return None
+            if used > lead and used + width > budget:
+                found.append(index)
+                used = lead
+            used += width
+        return found
+    repeat = label and breaks_at(least, True, reserve=False) is not None
+    plan = breaks_at(least, repeat, reserve=False)
+    if plan is None:
+        # Not reachable within the widths the grammar allows. Excel divides the piece itself; the scale holds.
+        return True, least, [], False, apart
+    percent = least
+    for candidate in range(100, least, -1):
+        found = breaks_at(candidate, repeat)
+        if found is not None and len(found) == len(plan):
+            percent, plan = candidate, found
+            break
+    return True, percent, plan, repeat, apart
 
 
 def _chart_breaks(top, chart_rows, row_room, extra=0):
@@ -380,14 +461,24 @@ class _Writer:
         for index, chart in enumerate(sheet.charts):
             page.insert_chart(1 + index * CHART_ROWS, anchor_column, self.chart(chart, sheet), {"x_offset": 8,
                                                                                                "y_offset": 4})
-        table_pixels = sum(_pixels(width) for width in widths)
-        chart_pixels = _pixels(8.43) + 8 + CHART_WIDTH if sheet.charts else 0   # One default column, then the chart.
-        if chart_pixels and (table_pixels + chart_pixels) / 96.0 * PRINT_MIN_SCALE > PRINT_LANDSCAPE:
-            # Table and charts together would print too small to read, and a chart must not be cut by a
-            # page edge: the table is printed, readably, and its charts stay on screen.
+        apart = self.print_setup(page, [_pixels(width) for width in widths],
+                                 label_column=labels and len(columns) > 2, block=CHART_BLOCK if sheet.charts else 0)
+        if apart:
+            # The table, then every chart as a print area of its own: Excel starts each area on a new
+            # page, so no chart is ever cut and the table's pages are divided as if it stood alone.
+            # A chart's area is the rows it is anchored to. (XlsxWriter's print_area takes one range;
+            # several are its ranges joined, as Excel itself writes them.)
             page.print_area(0, 0, count, len(columns) - 1)
-            chart_pixels = 0
-        self.print_setup(page, table_pixels + chart_pixels, sheet.name, label_column=labels and len(columns) > 2)
+            areas = [page.print_area_range]
+            for index in range(len(sheet.charts)):
+                top = 1 + index * CHART_ROWS
+                page.print_area(top, anchor_column, top + CHART_SPAN - 1, anchor_column + CHART_COLUMNS - 1)
+                areas.append(page.print_area_range)
+            page.print_area_range = ",".join(areas)
+        else:
+            # Beside their table on its page; every chart after the first starts a page down, whatever
+            # height the rows take, so a page edge never falls through a chart.
+            page.set_h_pagebreaks([1 + index * CHART_ROWS for index in range(1, len(sheet.charts))])
 
     def conditional(self, page, sheet, data_bottom):
         if data_bottom < 2:
@@ -437,28 +528,28 @@ class _Writer:
             page.data_validation(*target, {"validate": kind, **criteria, "error_title": "Value out of range",
                                            "error_message": message})
 
-    def print_setup(self, page, pixels, name, label_column=False, header_row=True):
-        """Paper, orientation and scaling for a sheet whose content is `pixels` wide on screen.
-
-        The sheet turns to landscape when a portrait page would shrink it much. It is fitted to one page
-        across only while that keeps the type readable (PRINT_MIN_SCALE); a wider sheet is spread over
-        as many pages across as that takes, each repeating the column that names the rows."""
-        inches = pixels / 96.0
-        landscape = inches * PRINT_TURN_SCALE > PRINT_PORTRAIT
+    def print_setup(self, page, pixels, label_column=False, header_row=True, block=0):
+        """Paper, orientation, scale and page breaks for a sheet whose columns are `pixels` wide on screen
+        (_print_plan). The scale is fixed, so the type Excel prints is exactly the planned size.
+        Returns whether the charts beside the columns print apart from them."""
+        landscape, percent, breaks, repeat, apart = _print_plan(pixels, label_column, block)
         if landscape:
             page.set_landscape()
-        room = PRINT_LANDSCAPE if landscape else PRINT_PORTRAIT
-        across = max(1, -(-int(inches * PRINT_MIN_SCALE * 1000) // int(room * 1000)))
-        page.set_paper(9)  # A4; fits Letter as well at fit-to-width.
-        page.fit_to_pages(across, 0)
+        page.set_paper(9)  # A4. The plan uses the narrower of A4 and US Letter, so it holds on either.
+        page.set_print_scale(percent)
+        if breaks:
+            page.set_v_pagebreaks(breaks)
         if header_row:
             page.repeat_rows(0)
-        if across > 1 and label_column:
+        if repeat:
             page.repeat_columns(0)
         page.set_margins(left=0.5, right=0.5, top=0.75, bottom=0.75)
         title = self.spec.title.replace("&", "&&")[:60]
-        page.set_header(f'&L&"{FONT},Bold"&9{title}&R&"{FONT},Regular"&9&A')
-        page.set_footer(f'&L&"{FONT},Regular"&8Kalillac AI&R&"{FONT},Regular"&8Page &P of &N')
+        # The running header and footer keep their own size whatever scale the sheet prints at.
+        page.set_header(f'&L&"{FONT},Bold"&9{title}&R&"{FONT},Regular"&9&A', {"scale_with_doc": False})
+        page.set_footer(f'&L&"{FONT},Regular"&8Kalillac AI&R&"{FONT},Regular"&8Page &P of &N',
+                        {"scale_with_doc": False})
+        return apart
 
     # --- charts -----------------------------------------------------------------------------
 
@@ -558,7 +649,7 @@ class _Writer:
                 chart.set_x_axis(category_axis)
         chart.set_chartarea({"border": {"color": HAIR}, "fill": {"color": "#FFFFFF"}})
         chart.set_plotarea({"fill": {"none": True}})
-        chart.set_size({"width": CHART_WIDTH, "height": 330})
+        chart.set_size({"width": CHART_WIDTH, "height": CHART_HEIGHT})
         return chart
 
     # --- dashboards and the About sheet -----------------------------------------------------
@@ -607,7 +698,7 @@ class _Writer:
         pixels = sum(_pixels(_dashboard_width(column)) for column in range(13))
         page.set_landscape()
         page.set_paper(9)
-        scale = min(100, int(PRINT_LANDSCAPE / (pixels / 96.0) * 100) - 2)
+        scale = min(100, int(PRINT_LANDSCAPE * PRINT_SLACK / (pixels / 96.0) * 100))
         page.set_print_scale(scale)
         page.print_area(0, 0, max(bottom - 1, 8), 12)
         row_room = int(PRINT_LANDSCAPE_HEIGHT * 96 / (scale / 100.0)) // ROW_PIXELS
@@ -616,8 +707,10 @@ class _Writer:
         page.set_h_pagebreaks(_chart_breaks(top, chart_rows, row_room, extra=-(-tall // ROW_PIXELS)))
         page.set_margins(left=0.5, right=0.5, top=0.75, bottom=0.75)
         title = self.spec.title.replace("&", "&&")[:60]
-        page.set_header(f'&L&"{FONT},Bold"&9{title}&R&"{FONT},Regular"&9&A')
-        page.set_footer(f'&L&"{FONT},Regular"&8Kalillac AI&R&"{FONT},Regular"&8Page &P of &N')
+        # The running header and footer keep their own size whatever scale the sheet prints at.
+        page.set_header(f'&L&"{FONT},Bold"&9{title}&R&"{FONT},Regular"&9&A', {"scale_with_doc": False})
+        page.set_footer(f'&L&"{FONT},Regular"&8Kalillac AI&R&"{FONT},Regular"&8Page &P of &N',
+                        {"scale_with_doc": False})
 
     def about(self):
         names = {sheet.name.lower() for sheet in self.spec.sheets}
@@ -659,7 +752,7 @@ class _Writer:
             row += 1
             page.write_number(row, 1, sample, cell_format)
             page.write_string(row, 2, meaning, self.formats.get(font_color=INK))
-        self.print_setup(page, _pixels(3) + _pixels(26) + _pixels(72), name, header_row=False)
+        self.print_setup(page, [_pixels(3), _pixels(26), _pixels(72)], header_row=False)
         page.activate()
 
     def build(self):
