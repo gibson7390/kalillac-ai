@@ -110,12 +110,14 @@
   // A callout written in the other direction from the document reads, and is marked, from its own side.
   let reversed = if opt(b, "dir") == "rtl" { not rtl-doc } else if opt(b, "dir") == "ltr" { rtl-doc } else { false }
   let from-right = rtl-doc != reversed
+  // A short callout is one piece. A long one may cross a page, but its title stays with its first lines.
   directed(opt(b, "dir"), block(width: 100%, above: 1.35em, below: 1.35em, fill: tone.soft,
+    breakable: not b.at("keep", default: false),
     radius: if from-right { (left: 5pt) } else { (right: 5pt) },
     stroke: if from-right { (right: 3pt + tone.accent) } else { (left: 3pt + tone.accent) },
     inset: (left: 14pt, right: 14pt, top: 11pt, bottom: 12pt), {
       if opt(b, "title") != none {
-        block(below: 0.7em, text(weight: "semibold", fill: tone.deep, b.title))
+        block(below: 0.7em, sticky: true, text(weight: "semibold", fill: tone.deep, b.title))
       }
       rich(b.runs)
     }))
@@ -161,7 +163,13 @@
   let cell-dir(i, j) = if dirs == none or dirs.at(i).at(j) == "" { none } else { dirs.at(i).at(j) }
   let count = b.rows.len()
   let total = b.at("total", default: false)
-  // A short table stays on one page; a long one breaks between rows and repeats its header.
+  // A table that is small on the page stays on one page. Any other breaks between rows and repeats its
+  // header; the typesetter never leaves a header without a row under it. A row is cut in two only when it
+  // is tall enough to need it (typeset.table_flow decides both from estimated heights). A row is kept
+  // whole by its own cells: the table holds exactly the cells of the specification, so its tagged
+  // structure has the specified columns and nothing else.
+  let solid = opt(b, "solid")
+  let whole(i) = solid != none and solid.at(i)
   block(width: 100%, above: 1.4em, below: 1.4em, breakable: not b.at("keep", default: false), {
     if opt(b, "caption") != none {
       block(below: 0.75em, sticky: true, text(size: 8.5pt, fill: muted, weight: "medium", b.caption))
@@ -181,9 +189,12 @@
         else { (bottom: 0.5pt + hairline) },
       table.header(..b.header.map(h => text(size: b.size * 0.85pt, weight: "semibold", fill: navy,
         tracking: 0.035em, upper(h)))),
-      ..b.rows.enumerate().map(((i, row)) => row.enumerate().map(((j, cell)) => directed(cell-dir(i, j),
-        figures(j, if total and i == count - 1 { text(weight: "semibold", fill: ink, cell) }
-          else if j == 0 { text(fill: ink, cell) } else { cell })))).flatten(),
+      ..b.rows.enumerate().map(((i, row)) => row.enumerate().map(((j, cell)) => {
+        let body = directed(cell-dir(i, j),
+          figures(j, if total and i == count - 1 { text(weight: "semibold", fill: ink, cell) }
+            else if j == 0 { text(fill: ink, cell) } else { cell }))
+        if whole(i) { table.cell(breakable: false, body) } else { body }
+      })).flatten(),
     )
   })
 }
@@ -382,4 +393,7 @@
   })
 }
 
+// Every block is set where the specification puts it, in its order. A block that cannot be divided and
+// does not fit in what is left of a page moves to the next page whole; nothing that follows it is ever
+// set in front of it, so the page order and the tagged reading order are the order of the specification.
 #for b in data.blocks { render(b) }
