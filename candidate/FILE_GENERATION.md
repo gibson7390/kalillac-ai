@@ -150,7 +150,9 @@ formula:
 `deck.py` validates a deck and `pptx_design.py` writes it as a 16:9 PowerPoint file in the same
 design system (dark title, section and closing slides with the brand artwork; light content slides
 with a running section label, a fitted title, an accent rule and a numbered footer). There is no free
-positioning: each slide uses one of eleven layouts, which carry the design.
+positioning: each slide uses one of thirteen layouts, which carry the design. A layout is chosen for
+what the slide must show: a process as a diagram, two positions as a comparison read row by row, a
+conclusion as a statement, a number trend as a chart.
 
 | Layout | Holds |
 |---|---|
@@ -162,9 +164,17 @@ positioning: each slide uses one of eleven layouts, which carry the design.
 | `chart` | A native chart (column, bar, stacked, line, area, donut) with an optional key takeaway |
 | `table` | Up to six columns and eight rows, numbers right-aligned, optional total row |
 | `quote`, `statement`, `timeline` | A pull quote; one large sentence; three to six numbered steps |
+| `statement` with `support` | The sentence on the reading side; two or three items that make it concrete on a full-height navy panel |
+| `diagram`, `flow` | One or two rows of two to four boxes, each row read in order, with arrows between them; the rows share one grid, so a box lines up with the box of the other row it answers |
+| `diagram`, `cycle` | Three to five steps that repeat, on a shaded panel with a return path from the last step to the first and an optional label on it; a box may lead into the loop and one follow it |
+| `compare` | Two named sides set against each other row by row (two to four rows), each row optionally naming the aspect it compares, and an optional conclusion on a navy band |
 
 Every slide may carry speaker notes. Everything is a native, editable PowerPoint object: text boxes,
-shapes, tables, and charts with their data embedded as a workbook (Edit Data works).
+shapes, tables, and charts with their data embedded as a workbook (Edit Data works). A diagram box
+holds its own label and detail, so box and words move together; every arrow is a connector glued to
+the boxes it joins (it follows them when they are moved); the loop's return path is an open freeform
+with an arrowhead. A diagram box may be marked `emphasis` (navy with white text) for the step that
+matters most.
 
 * **Text never overflows.** Each piece of text is wrapped and measured with Carlito, which has
   Calibri's metrics (the deck uses Calibri, present wherever Office or Google Slides is), and set at
@@ -175,18 +185,28 @@ shapes, tables, and charts with their data embedded as a workbook (Edit Data wor
   0.03 in more than text and margins there (measured).
 * **Limits that fit.** The text limits in `deck.py` are set so that every layout, with every field at
   its limit in ordinary prose, fits; the tests prove it layout by layout. Only a table dense in
-  every cell is refused (`slide_text_too_long`), so the author shortens it.
-* **Even lines.** Titles, subtitles, statements, quotes, leads and takeaways are balanced: set at
+  every cell is refused (`slide_text_too_long`), so the author shortens it. This is why a flow has
+  single boxes (a stage cannot stack several) and a comparison at most four rows: denser forms did not
+  fit at a legible size with every field full.
+* **Even lines.** Titles, subtitles, statements, quotes, leads, takeaways and comparison rows are balanced: set at
   the narrowest width that keeps their line count, so no line ends with a stray word.
 * **Charts** have no repeated title (the slide title names them), axis ticks as precise as their
   step (`$6M`, not `$6.0M`), value labels on single-series bars instead of an axis, and the deck
   palette.
 * **Right-to-left decks** (Arabic, Hebrew, ...) are mirrored: the title column, cards, metric
-  order, table columns, timeline, chart and takeaway, footer and the artwork itself.
+  order, table columns, timeline, chart and takeaway, footer and the artwork itself; diagrams read
+  from the right with arrows glued from each box's left side to the next box's right side, a
+  comparison puts its aspect column and first side on the right, and a statement's panel moves left.
+* **Contrast.** Text on the diagram, comparison and statement layouts is at least 4.5:1 against what
+  it stands on (3:1 for large text), and diagram arrows at least 3:1 against white and the loop's
+  panel; a test reads every run's colour and its background from the file.
 * **Chinese, Japanese and Korean** text wraps between characters and names the language's own
   East Asian face (Yu Gothic, Microsoft YaHei, Microsoft JhengHei, Malgun Gothic).
 * **Rendered and inspected in Microsoft PowerPoint**: the benchmark deck, the at-the-limits deck
-  and an Arabic deck, exported to PDF and reviewed slide by slide (development check, not CI).
+  and an Arabic deck, exported to PDF and reviewed slide by slide (development check, not CI). The
+  diagram, comparison and supported-statement layouts (2026-11-21) have not yet been opened in
+  PowerPoint: their geometry is checked from the file and with an approximate drawing of it, and
+  PowerPoint's own rendering of them is still to be reviewed.
 
 ## Package hygiene
 

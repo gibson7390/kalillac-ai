@@ -145,7 +145,11 @@ jobs:
       # were replaced by tests that the specification's order is kept and the layout settles, and the
       # tagged table structure, tall content, dense bar charts and tall Word rows each gained a test),
       # 4 workbook (5 print tests where the pass had 1) and 1 assistant (refusal positions). The
-      # worker's memory-limit test runs only on POSIX, so it must run here.
+      # visual deck layouts (2026-11-21: diagrams, an editorial comparison, a statement with support)
+      # added 48: 47 deck-design (29 refusals of the new limits, 10 layouts at their limits, and tests of
+      # the six-slide explainer, glued connectors, the loop, right-to-left mirroring, paired rows,
+      # contrast, editing and an unchanged board deck) and 1 assistant (the stated grammar matches the
+      # validator). The worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         run: |
           python - "$RUNNER_TEMP/file-generation.xml" <<'PY'
@@ -155,6 +159,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1132, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1180, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the file verification did not run completely")
           PY

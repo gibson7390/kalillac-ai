@@ -25,7 +25,8 @@ from kalillac_files import generate  # noqa: E402
 from kalillac_files import pptx_design as design  # noqa: E402
 from kalillac_files.deck import MAX_SLIDES, validate_deck  # noqa: E402
 from kalillac_files.spec import SpecError  # noqa: E402
-from quality_benchmark import EXECUTIVE_DECK  # noqa: E402
+from kalillac_files.editing import _text_height  # noqa: E402
+from quality_benchmark import EXECUTIVE_DECK, UNDERSTANDING_AI_DECK  # noqa: E402
 
 PROSE = ("Operating margins improved across every region as procurement savings offset higher freight costs, "
          "while the wholesale channel continued to expand faster than retail and subscriptions combined. ") * 20
@@ -103,6 +104,51 @@ def test_the_benchmark_deck_validates_with_every_layout():
     ({"layout": "two_columns", "title": "T", "left": {"heading": "L", "points": ["a"]}}, "invalid_structure"),
     ({"layout": "statement", "text": "x" * 161}, "invalid_slide"),
     ({"layout": "quote", "quote": "Q", "notes": 3}, "invalid_slide"),
+    # Diagrams: exactly one of flow and cycle, rows of 2-4 boxes, loops of 3-5 steps and six boxes at most.
+    ({"layout": "diagram", "title": "T"}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a"}] * 2}],
+      "cycle": {"steps": [{"label": "a"}] * 3}}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": []}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a"}] * 2}] * 3}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a"}]}]}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a"}] * 5}]}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a" * 29}] * 2}]}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a", "detail": "d" * 45}] * 2}]},
+     "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a", "emphasis": "yes"}] * 2}]},
+     "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a", "icon": "x"}] * 2}]},
+     "invalid_structure"),
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [[{"label": "a"}], {"label": "b"}]}]},
+     "invalid_slide"),                                             # A box, never a stack of boxes.
+    ({"layout": "diagram", "title": "T", "flow": [{"steps": [{"label": "a"}] * 2, "label": "x" * 41}]},
+     "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "cycle": {"steps": [{"label": "a"}] * 2}}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "cycle": {"steps": [{"label": "a"}] * 6}}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "cycle": {"steps": [{"label": "a"}] * 5, "before": {"label": "b"},
+                                                   "after": {"label": "c"}}}, "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "cycle": {"steps": [{"label": "a"}] * 3, "repeat": "r" * 41}},
+     "invalid_slide"),
+    ({"layout": "diagram", "title": "T", "cycle": {"steps": [{"label": "a"}] * 3}, "caption": "c" * 161},
+     "invalid_slide"),
+    # Comparisons: two named sides, 2-4 rows, every row with its aspect or none.
+    ({"layout": "compare", "title": "T", "left": "A", "right": "B", "rows": [{"left": "a", "right": "b"}]},
+     "invalid_slide"),
+    ({"layout": "compare", "title": "T", "left": "A", "right": "B", "rows": [{"left": "a", "right": "b"}] * 5},
+     "invalid_slide"),
+    ({"layout": "compare", "title": "T", "left": "A", "right": "B",
+      "rows": [{"left": "a", "right": "b", "aspect": "c"}, {"left": "a", "right": "b"}]}, "invalid_slide"),
+    ({"layout": "compare", "title": "T", "left": "A" * 33, "right": "B", "rows": [{"left": "a", "right": "b"}] * 2},
+     "invalid_slide"),
+    ({"layout": "compare", "title": "T", "left": "A", "right": "B", "rows": [{"left": "a" * 81, "right": "b"}] * 2},
+     "invalid_slide"),
+    ({"layout": "compare", "title": "T", "left": "A", "right": "B", "rows": [{"left": "a"}] * 2},
+     "invalid_structure"),
+    # A statement's support: two or three short items.
+    ({"layout": "statement", "text": "S", "support": [{"title": "a"}]}, "invalid_slide"),
+    ({"layout": "statement", "text": "S", "support": [{"title": "a"}] * 4}, "invalid_slide"),
+    ({"layout": "statement", "text": "S", "support": [{"title": "a" * 31}] * 2}, "invalid_slide"),
+    ({"layout": "statement", "text": "S", "support": [{"title": "a", "text": "t" * 101}] * 2}, "invalid_slide"),
 ])
 def test_malformed_slides_are_refused_with_a_stable_code(slide, code):
     assert refused(deck_of(slide)) == code
@@ -252,6 +298,10 @@ def check_geometry(deck):
             if shape.name == "Quote mark":   # A decorative glyph, larger than its box by design.
                 continue
             frame = shape.text_frame
+            if len(frame.paragraphs) > 1:     # A diagram box: label and detail inside the shape's margins.
+                needed, _inner, insets, _autofit = _text_height(frame._txBody, inches(shape.width))
+                assert needed <= inches(shape.height) - insets + 0.001, (number, shape.name, frame.text)
+                continue
             paragraph = frame.paragraphs[0]
             run = paragraph.runs[0]
             size = run.font.size.pt
@@ -321,6 +371,22 @@ def at_the_limits():
         yield {"layout": "timeline", "title": words(110), "steps": [{"title": words(30), "text": words(120)}] * count}
     yield {"layout": "statement", "text": words(160), "eyebrow": words(60)}
     yield {"layout": "closing", "title": words(100), "subtitle": words(160)}
+    node = {"label": words(28), "detail": words(44)}
+    for rows, steps in ((1, 4), (2, 4), (2, 2)):
+        yield {"layout": "diagram", "title": words(110), "caption": words(160),
+               "flow": [{"label": words(40), "steps": [node] * steps}] * rows}
+    yield {"layout": "diagram", "title": words(110), "flow": [{"steps": [node] * 4}] * 2}
+    for steps, extra in ((5, ("before",)), (4, ("before", "after")), (3, ())):
+        yield {"layout": "diagram", "title": words(110), "caption": words(160),
+               "cycle": {"steps": [node] * steps, "repeat": words(40), **{key: node for key in extra}}}
+    pair = {"aspect": words(24), "left": words(80), "right": words(80)}
+    yield {"layout": "compare", "title": words(110), "left": words(32), "right": words(32), "rows": [pair] * 4,
+           "conclusion": words(160)}
+    yield {"layout": "compare", "title": words(110), "left": words(32), "right": words(32),
+           "rows": [{"left": words(80), "right": words(80)}] * 4}
+    yield {"layout": "statement", "text": words(160), "eyebrow": words(60),
+           "support": [{"title": words(30), "text": words(100)}] * 3}
+    yield {"layout": "statement", "text": words(160), "support": [{"title": words(30)}] * 2}
 
 
 @pytest.mark.parametrize("slide", list(at_the_limits()), ids=lambda slide: slide["layout"])
@@ -442,3 +508,266 @@ def test_fitting_takes_the_largest_size_that_fits_and_refuses_what_never_will():
     assert error.value.code == "slide_text_too_long"
     assert design._Writer.clip(words(200), 3.0, 12).endswith("…")
     assert design.width(design._Writer.clip(words(200), 3.0, 12), 12) <= 3.0
+
+
+# --- visual layouts (2026-11-21): diagrams, editorial comparison, a statement grounded in practice ---------
+
+from pptx.oxml.ns import qn  # noqa: E402
+
+CXN = qn("p:cxnSp")
+
+
+def connectors(slide):
+    """(begin shape id, begin site, end shape id, end site, has arrowhead, connector) of every connector."""
+    found = []
+    for shape in slide.shapes:
+        if shape._element.tag != CXN:
+            continue
+        locks = shape._element.find(qn("p:nvCxnSpPr")).find(qn("p:cNvCxnSpPr"))
+        start, end = locks.find(qn("a:stCxn")), locks.find(qn("a:endCxn"))
+        line = shape._element.find(qn("p:spPr")).find(qn("a:ln"))
+        found.append((int(start.get("id")), int(start.get("idx")), int(end.get("id")), int(end.get("idx")),
+                      line.find(qn("a:tailEnd")) is not None, shape))
+    return found
+
+
+def named(slide, name):
+    return [shape for shape in slide.shapes if shape.name == name]
+
+
+def label_of(shape):
+    return shape.text_frame.paragraphs[0].text
+
+
+def fill_of(shape):
+    return str(shape.fill.fore_color.rgb) if shape.fill.type == 1 else None
+
+
+def _luminance(colour):
+    channels = [int(colour[index:index + 2], 16) / 255 for index in (0, 2, 4)]
+    red, green, blue = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def contrast(one, other):
+    light, dark = sorted((_luminance(one), _luminance(other)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+FLOW = {"layout": "diagram", "title": "Traditional software follows rules; machine learning finds them",
+        "flow": [{"label": "Traditional software", "steps": [
+                     {"label": "Rules and data", "detail": "Written by a person"},
+                     {"label": "Program", "detail": "Applies the rules", "emphasis": True},
+                     {"label": "Answers"}]},
+                 {"label": "Machine learning", "steps": [
+                     {"label": "Examples and answers"}, {"label": "Training", "emphasis": True},
+                     {"label": "Rules", "detail": "Learned from the examples"}]}],
+        "caption": "Machine learning turns the arrows around.", "notes": "Spam filters."}
+CYCLE = {"layout": "diagram", "title": "Training is a loop",
+         "cycle": {"before": {"label": "Collect examples"},
+                   "steps": [{"label": "Make a guess"}, {"label": "Measure the error"}, {"label": "Adjust"}],
+                   "repeat": "Repeated many times", "after": {"label": "Test on new data", "emphasis": True}}}
+
+
+def test_the_explainer_benchmark_sets_every_new_composition_with_all_its_text_and_notes():
+    deck = presentation(UNDERSTANDING_AI_DECK)
+    assert len(deck.slides) == 6
+    check_geometry(deck)
+    layouts = [(slide["layout"], "flow" in slide, "cycle" in slide, bool(slide.get("support")))
+               for slide in UNDERSTANDING_AI_DECK["slides"]]
+    assert layouts == [("title", False, False, False), ("diagram", True, False, False),
+                       ("diagram", False, True, False), ("compare", False, False, False),
+                       ("statement", False, False, True), ("closing", False, False, False)]
+    for spec, slide in zip(UNDERSTANDING_AI_DECK["slides"], deck.slides):
+        assert slide.notes_slide.notes_text_frame.text == spec["notes"]
+        shown = "\n".join(shape.text_frame.text for shape in slide.shapes if shape.has_text_frame)
+
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    if key not in ("layout", "notes"):
+                        yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
+        for text in strings(spec):
+            assert text in shown or text.upper() in shown, (spec["layout"], text)   # Nothing dropped or cut.
+
+
+def test_a_flow_is_boxes_in_reading_order_joined_by_arrows_glued_to_them():
+    slide = presentation(deck_of(FLOW)).slides[0]
+    boxes = named(slide, "Box")
+    assert [label_of(box) for box in boxes] == ["Rules and data", "Program", "Answers", "Examples and answers",
+                                                "Training", "Rules"]
+    for shape in boxes:                                 # Text inside the shape: box and words move together.
+        assert shape.shape_type == pptx.enum.shapes.MSO_SHAPE_TYPE.AUTO_SHAPE
+        paragraphs = shape.text_frame.paragraphs
+        assert paragraphs[0].runs[0].font.bold and all(not run.font.bold for p in paragraphs[1:] for run in p.runs)
+    emphasis = {label_of(shape): fill_of(shape) for shape in boxes}
+    assert emphasis["Program"] == emphasis["Training"] == design.NAVY != emphasis["Answers"]
+    found = connectors(slide)
+    ids = [box.shape_id for box in boxes]
+    assert [(begin, end) for begin, _, end, _, _, _ in found] == [(ids[0], ids[1]), (ids[1], ids[2]),
+                                                                  (ids[3], ids[4]), (ids[4], ids[5])]
+    for begin, begin_site, end, end_site, arrowhead, connector in found:
+        assert (begin_site, end_site) == (3, 1) and arrowhead        # Right side to left side, pointing on.
+        start = next(shape for shape in boxes if shape.shape_id == begin)
+        finish = next(shape for shape in boxes if shape.shape_id == end)
+        assert connector.height == 0                                  # Level: the boxes share a row.
+        assert abs(inches(connector.left) - box(start)[2]) < 0.001 and abs(box(connector)[2] - box(finish)[0]) < 0.001
+    # The two rows share one grid: each box sits above the box of the other row that answers it.
+    assert [round(box(b)[0], 3) for b in boxes[:3]] == [round(box(b)[0], 3) for b in boxes[3:]]
+    assert len({round(box(b)[1], 3) for b in boxes[:3]}) == 1 and box(boxes[3])[1] > box(boxes[0])[3]
+    caption = named(slide, "Caption")[0]
+    assert box(caption)[1] > max(box(b)[3] for b in boxes) + 0.3   # The reading follows the diagram.
+    check_geometry(presentation(deck_of(FLOW)))
+
+
+def test_a_cycle_loops_back_from_its_last_step_to_its_first_inside_its_panel():
+    slide = presentation(deck_of(CYCLE)).slides[0]
+    outside, steps = named(slide, "Box"), named(slide, "Step box")
+    panel = named(slide, "Loop panel")[0]
+    assert [label_of(b) for b in outside] == ["Collect examples", "Test on new data"]
+    assert [label_of(b) for b in steps] == ["Make a guess", "Measure the error", "Adjust"]
+    p = box(panel)
+    for step in steps:                                   # The steps that repeat are grouped on the panel,
+        b = box(step)
+        assert p[0] < b[0] and b[2] < p[2] and p[1] < b[1] and b[3] < p[3]
+    assert box(outside[0])[2] < p[0] and p[2] < box(outside[1])[0]   # what leads in and follows is outside it.
+    order = [outside[0]] + steps + [outside[1]]
+    assert [(begin, end) for begin, _, end, _, _, _ in connectors(slide)] == \
+        [(a.shape_id, b.shape_id) for a, b in zip(order, order[1:])]
+    path = named(slide, "Return path")[0]
+    geometry = path._element.find(qn("p:spPr")).find(qn("a:custGeom"))
+    commands = [child.tag.split("}")[1] for child in geometry.find(qn("a:pathLst")).find(qn("a:path"))]
+    assert commands == ["moveTo", "lnTo", "lnTo", "lnTo"]                # Open: down, back, up; never closed.
+    assert path._element.find(qn("p:spPr")).find(qn("a:ln")).find(qn("a:tailEnd")) is not None
+    left, top, right, bottom = box(path)
+    first, last = box(steps[0]), box(steps[-1])
+    assert abs(left - (first[0] + first[2]) / 2) < 0.01 and abs(right - (last[0] + last[2]) / 2) < 0.01
+    assert abs(top - first[3]) < 0.01 and bottom < p[3]
+    label = named(slide, "Repeat label")[0]
+    assert label.text_frame.text == "Repeated many times" and left < box(label)[0] and box(label)[2] < right
+
+
+def test_diagrams_read_from_the_right_in_a_right_to_left_deck():
+    flow = {"layout": "diagram", "title": "كيف يتعلم النظام",
+            "flow": [{"label": "البرمجيات التقليدية", "steps": [{"label": "القواعد والبيانات"},
+                                                               {"label": "البرنامج"}, {"label": "الإجابات"}]}]}
+    cycle = {"layout": "diagram", "title": "التدريب حلقة",
+             "cycle": {"steps": [{"label": "تخمين"}, {"label": "قياس الخطأ"}, {"label": "تعديل"}],
+                       "after": {"label": "اختبار"}}}
+    deck = presentation(deck_of(flow, cycle, title="الذكاء الاصطناعي", language="ar"))
+    check_geometry(deck)
+    boxes = named(deck.slides[0], "Box")
+    assert [box(b)[0] for b in boxes] == sorted((box(b)[0] for b in boxes), reverse=True)   # First on the right.
+    assert all(paragraph._p.pPr.get("rtl") == "1" for b in boxes for paragraph in b.text_frame.paragraphs)
+    assert {(s, e) for _, s, _, e, _, _ in connectors(deck.slides[0])} == {(1, 3)}          # Left side to right.
+    steps = named(deck.slides[1], "Step box")
+    assert box(steps[0])[0] > box(steps[-1])[0] and box(named(deck.slides[1], "Box")[0])[2] < box(steps[-1])[0]
+    path = box(named(deck.slides[1], "Return path")[0])
+    assert abs(path[2] - (box(steps[0])[0] + box(steps[0])[2]) / 2) < 0.01       # Back up into the first step.
+
+
+def test_a_comparison_sets_each_rows_two_sides_level_with_each_other():
+    compare = {"layout": "compare", "title": "AI is strong at patterns and weak at judgment",
+               "left": "Where it helps", "right": "Where it needs care",
+               "rows": [{"aspect": "Writing", "left": "Drafting, summarising and rewording text",
+                         "right": "It can state false things with confidence"},
+                        {"aspect": "Data", "left": "Finding patterns in large amounts of data",
+                         "right": "It can repeat bias present in its examples"}],
+               "conclusion": "It cannot take responsibility for a decision."}
+    slide = presentation(deck_of(compare)).slides[0]
+    points, aspects = named(slide, "Side point"), named(slide, "Aspect")
+    assert [p.text_frame.text for p in points] == ["Drafting, summarising and rewording text",
+                                                   "It can state false things with confidence",
+                                                   "Finding patterns in large amounts of data",
+                                                   "It can repeat bias present in its examples"]
+    for row in range(2):
+        left, right = points[2 * row], points[2 * row + 1]
+        assert box(left)[1] == box(right)[1] and box(left)[2] < box(right)[0]     # Read across, level.
+        assert box(aspects[row])[2] < box(left)[0] and abs(box(aspects[row])[1] - box(left)[1]) < 0.06
+    headings = named(slide, "Side heading")
+    assert [h.text_frame.text for h in headings] == ["Where it helps", "Where it needs care"]
+    assert abs(box(headings[0])[0] - box(points[0])[0]) < 0.001 and abs(box(headings[1])[0] - box(points[1])[0]) < 0.001
+    assert not any(shape.name == "Card" for shape in slide.shapes)          # Not two identical cards.
+    band, conclusion = named(slide, "Conclusion band")[0], named(slide, "Conclusion")[0]
+    assert fill_of(band) == design.NAVY and str(conclusion.text_frame.paragraphs[0].runs[0].font.color.rgb) == "FFFFFF"
+    assert box(band)[1] > box(points[-1])[3]
+    plain = presentation(deck_of({**compare, "rows": [{"left": r["left"], "right": r["right"]}
+                                                      for r in compare["rows"]]})).slides[0]
+    assert not named(plain, "Aspect") and box(named(plain, "Side point")[0])[0] == design.MARGIN   # Full width.
+
+
+def test_a_statement_with_support_sets_its_grounds_on_a_navy_panel_beside_it():
+    statement = UNDERSTANDING_AI_DECK["slides"][4]
+    for language, rtl in (("en", False), ("ar", True)):
+        slide = presentation(deck_of(statement, language=language)).slides[0]
+        panel = box(named(slide, "Panel")[0])
+        assert panel[1] == 0 and panel[3] == design.HEIGHT                   # Full height, off the reading side.
+        assert (panel[0] == 0) if rtl else (abs(panel[2] - design.WIDTH) < 0.001)
+        text = box(named(slide, "Statement")[0])
+        assert (text[0] > panel[2]) if rtl else (text[2] < panel[0])
+        inside = named(slide, "Support title") + named(slide, "Support text") + named(slide, "Slide number")
+        assert len(named(slide, "Support title")) == 3
+        for shape in inside:
+            b = box(shape)
+            assert panel[0] <= b[0] and b[2] <= panel[2], shape.name
+        check_geometry(presentation(deck_of(statement, language=language)))
+    plain = presentation(deck_of({"layout": "statement", "text": statement["text"]})).slides[0]
+    assert not named(plain, "Panel")                                          # Without support: as before.
+
+
+def test_text_on_the_new_layouts_keeps_its_contrast_against_what_it_stands_on():
+    deck = presentation(UNDERSTANDING_AI_DECK)
+    checked = 0
+    for slide in list(deck.slides)[1:5]:            # The title and closing slides stand on the cover artwork.
+        background = str(slide.background.fill.fore_color.rgb) if slide.background.fill.type == 1 else "FFFFFF"
+        filled = [shape for shape in slide.shapes if shape._element.tag != CXN and shape.shape_type == 1
+                  and fill_of(shape)]
+        for shape in slide.shapes:
+            if not shape.has_text_frame or not shape.text_frame.text.strip():
+                continue
+            b = box(shape)
+            under = fill_of(shape) or next((fill_of(other) for other in reversed(filled) if other is not shape
+                                            and box(other)[0] <= b[0] and box(other)[1] <= b[1]
+                                            and b[2] <= box(other)[2] and b[3] <= box(other)[3]), background)
+            for paragraph in shape.text_frame.paragraphs:
+                for run in paragraph.runs:
+                    size, colour = run.font.size.pt, str(run.font.color.rgb)
+                    large = size >= 18 or (size >= 14 and run.font.bold)
+                    assert contrast(colour, under) >= (3.0 if large else 4.5), (shape.name, run.text, colour, under)
+                    checked += 1
+        for *_, connector in connectors(slide):     # Arrows are graphics: 3:1 against white and the loop panel.
+            colour = str(connector.line.color.rgb)
+            assert contrast(colour, "FFFFFF") >= 3 and contrast(colour, design.BLUE_SOFT) >= 3
+    assert checked > 40
+
+
+def test_diagram_text_stays_editable_and_an_edit_that_would_overflow_a_box_is_refused():
+    from kalillac_files.editing import edit, outline
+    data = generate(copy.deepcopy(UNDERSTANDING_AI_DECK), "pptx").data
+    result = edit(data, "ai.pptx", [{"op": "replace_text", "find": "Finds the patterns", "replace": "Finds the rules",
+                                     "expect": 1}])
+    slide = pptx.Presentation(io.BytesIO(result.data)).slides[1]
+    assert "Finds the rules" in [shape.text_frame.paragraphs[1].text for shape in named(slide, "Box")]
+    before = [(b, e) for b, _, e, _, _, _ in connectors(pptx.Presentation(io.BytesIO(data)).slides[1])]
+    assert [(b, e) for b, _, e, _, _, _ in connectors(slide)] == before       # The arrows stay glued.
+    found = outline(data, "ai.pptx")
+    unit = next(unit for unit in found.units if unit.kind == "shape" and unit.text.startswith("Program"))
+    with pytest.raises(SpecError) as error:
+        edit(data, "ai.pptx", [{"op": "set_text", "at": unit.address, "text": words(400)}])
+    assert error.value.code == "slide_text_too_long"
+
+
+EXECUTIVE_DECK_DIGEST = "c7790812d4676ef4eeb852a69353e51244c25f4f6f682d6d1345029ce2fb3340"
+
+
+def test_the_earlier_layouts_and_decks_are_drawn_exactly_as_before():
+    """The new compositions are additions: a deck that uses none of them is the same file, byte for byte, as
+    the engine wrote it before (the digest is of the reviewed engine's output for the board deck)."""
+    import hashlib
+    data = generate(copy.deepcopy(EXECUTIVE_DECK), "pptx").data
+    assert hashlib.sha256(data).hexdigest() == EXECUTIVE_DECK_DIGEST

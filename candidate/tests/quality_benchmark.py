@@ -438,3 +438,80 @@ def report_edit(outline):
 WORKBOOK_EDIT = [{"op": "set_cell", "at": "Inputs!B2", "value": 1500},
                  {"op": "replace_text", "find": "Paying accounts on 1 January 2027",
                   "replace": "Paying accounts on 1 January 2027, after the pre-launch campaign"}]
+
+# --- An explainer presentation: diagrams, an editorial comparison and a grounded statement -----------
+# The six-slide proof of the visual layouts (2026-11-21). Its facts are those of the earlier sixteen-slide
+# "Understanding Artificial Intelligence" sample; nothing was added to make a slide look fuller.
+
+UNDERSTANDING_AI_DECK = {'title': 'Understanding Artificial Intelligence',
+ 'subtitle': 'What it is, how it learns, and how to use it well',
+ 'organization': 'An introduction for non-specialists',
+ 'slides': [{'layout': 'title',
+             'title': 'Understanding Artificial Intelligence',
+             'subtitle': 'What it is, how it learns, and how to use it well',
+             'notes': 'Welcome. This is a plain-language introduction: no mathematics and no jargon that we do '
+                      'not explain. By the end you should be able to say what AI is, how it learns, and what '
+                      'to check before you rely on it.'},
+            {'layout': 'diagram',
+             'title': 'Traditional software follows rules; machine learning finds them',
+             'flow': [{'label': 'Traditional software',
+                       'steps': [{'label': 'Rules and data',
+                                  'detail': 'Rules written by a person, applied to a case'},
+                                 {'label': 'Program', 'detail': 'Applies the rules', 'emphasis': True},
+                                 {'label': 'Answers', 'detail': 'Same input, same result'}]},
+                      {'label': 'Machine learning',
+                       'steps': [{'label': 'Examples and answers',
+                                  'detail': 'Many past cases, each with its right result'},
+                                 {'label': 'Training', 'detail': 'Finds the patterns', 'emphasis': True},
+                                 {'label': 'Rules', 'detail': 'Learned from the examples'}]}],
+             'caption': 'Machine learning turns the arrows around: examples and their answers go in, and the '
+                        'rules come out.',
+             'notes': 'The spam filter is a useful example. Nobody can write down every rule for spam, but we '
+                      'can show a system thousands of messages labelled spam or not spam, and it finds the '
+                      'rules itself.'},
+            {'layout': 'diagram',
+             'title': 'Training is a loop of guessing and correcting',
+             'cycle': {'before': {'label': 'Collect examples',
+                                  'detail': 'Many examples, such as labelled photographs'},
+                       'steps': [{'label': 'Make a guess', 'detail': 'The model predicts an answer'},
+                                 {'label': 'Measure the error', 'detail': 'Compare it with the right answer'},
+                                 {'label': 'Adjust', 'detail': 'Nudge internal settings to shrink the error'}],
+                       'repeat': 'Repeated millions of times',
+                       'after': {'label': 'Test on new data',
+                                 'detail': 'Check it on examples it has never seen',
+                                 'emphasis': True}},
+             'caption': 'A model that only does well on the examples it studied has memorised, not learned.',
+             'notes': 'Steps two to four repeat millions of times. The final step matters most: a model that '
+                      'only performs well on the examples it studied has memorised, not learned.'},
+            {'layout': 'compare',
+             'title': 'AI is strong at patterns and weak at judgment',
+             'left': 'Where it helps',
+             'right': 'Where it needs care',
+             'rows': [{'aspect': 'Writing',
+                       'left': 'Drafting, summarising and rewording text',
+                       'right': 'It can state false things with confidence'},
+                      {'aspect': 'Data',
+                       'left': 'Finding patterns in large amounts of data',
+                       'right': 'It can repeat bias present in its examples'},
+                      {'aspect': 'Questions',
+                       'left': 'Answering routine questions at any hour',
+                       'right': 'It may not know about recent events'}],
+             'conclusion': 'It cannot take responsibility for a decision. That stays with a person.',
+             'notes': 'Neither column is a reason to avoid the tools or to trust them blindly. They tell you '
+                      'where to put human attention.'},
+            {'layout': 'statement',
+             'eyebrow': 'The takeaway',
+             'text': 'AI extends what people can do. It does not replace the judgment of the person using it.',
+             'support': [{'title': 'Check the facts',
+                          'text': 'Check facts, figures and quotations against a source you trust'},
+                         {'title': 'Own the draft',
+                          'text': 'Treat the output as a draft: you remain the author'},
+                         {'title': 'Keep people responsible',
+                          'text': 'Keep a person responsible for every decision that affects people'}],
+             'notes': 'Pause here before closing. If time is short, stress checking and responsibility: '
+                      'verification and accountability are the two habits that prevent most problems.'},
+            {'layout': 'closing',
+             'title': 'Start small, check the results, keep people in charge',
+             'subtitle': 'Understanding Artificial Intelligence',
+             'notes': 'Suggest one low-risk task the audience could try this week, such as summarising a long '
+                      'document they already know well, so they can judge the result.'}]}

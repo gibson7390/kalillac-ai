@@ -378,3 +378,22 @@ def test_the_instructions_state_the_options_and_limits_the_engine_enforces():
             generate({"title": "T", "blocks": [{"type": "metrics", "items": [item, item]}]}, "md")
     # The guidance is kept compact: it is sent with every file request.
     assert len(FILE_INSTRUCTIONS) < 9_000
+
+
+def test_the_deck_layouts_the_instructions_state_are_the_ones_the_validator_accepts_at_their_limits():
+    from kalillac_files.deck import LAYOUTS
+    for layout in LAYOUTS:
+        assert f'"layout":"{layout}"' in FILE_INSTRUCTIONS or f'"{layout}"' in FILE_INSTRUCTIONS, layout
+    for stated in ("support title 30, text 100", "box label 28, detail 44", "flow label, repeat 40", "caption 160",
+                   "compare side 32, aspect 24, row 80, conclusion 160", "(6 boxes)", "(2-4)"):
+        assert stated in FILE_INSTRUCTIONS, stated
+    box = {"label": "x" * 28, "detail": "x" * 44, "emphasis": True}
+    slides = [{"layout": "statement", "text": "S", "support": [{"title": "x" * 30, "text": "x" * 100}] * 3},
+              {"layout": "diagram", "title": "T", "caption": "x" * 160,
+               "flow": [{"label": "x" * 40, "steps": [box] * 4}] * 2},
+              {"layout": "diagram", "title": "T", "cycle": {"steps": [box] * 4, "before": box, "after": box,
+                                                           "repeat": "x" * 40}},
+              {"layout": "compare", "title": "T", "left": "x" * 32, "right": "x" * 32, "conclusion": "x" * 160,
+               "rows": [{"aspect": "x" * 24, "left": "x" * 80, "right": "x" * 80}] * 4}]
+    from kalillac_files.deck import validate_deck
+    assert len(validate_deck({"title": "T", "slides": slides}).slides) == 4
