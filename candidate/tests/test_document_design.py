@@ -1183,3 +1183,154 @@ def test_word_never_binds_rows_into_a_piece_that_cannot_fit_a_page():
                 chain += 26.0                         # and only its first line must stay with what precedes it.
             longest = max(longest, chain)
         assert longest <= 0.6 * 694.5, (case, counts, kept)
+
+
+# --- Word viewer compatibility (2026-11-21): the cover under Word's dark page appearance, and the page total ---
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _luminance(colour):
+    channels = [int(colour[index:index + 2], 16) / 255 for index in (0, 2, 4)]
+    red, green, blue = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _contrast(one, other):
+    light, dark = sorted((_luminance(one), _luminance(other)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def _fill(properties):
+    shading = properties.find(_W + "shd") if properties is not None else None
+    return shading.get(_W + "fill") if shading is not None else None
+
+
+def test_word_cover_text_stands_on_shading_of_the_artwork_s_own_colour():
+    """Word recolours text for its dark page appearance from the background it knows, and a picture behind
+    the text is not one: light cover text with no shading was darkened against the navy artwork. Whether
+    Word then shows the cover well is seen only in Word; this holds what the file must say."""
+    from kalillac_files.docx_design import NAVY
+    # The shading is the colour the artwork is painted on, so it does not show where the artwork is plain.
+    assert f'rgb("#{NAVY.lower()}")' in (typeset.TEMPLATE.parent / "cover.typ").read_text(encoding="utf-8")
+    cases = [dict(REPORT), {**REPORT, "page": "letter"}, {k: v for k, v in REPORT.items() if k not in ("subtitle", "organization", "date")},
+             {**REPORT, "title": "عنوان التقرير السنوي", "language": "ar"},
+             {**REPORT, "title": "A title long enough to be set on three lines of the cover page of a report " * 2}]
+    for raw in cases:
+        data, _archive, _xml = docx_parts(raw)
+        document = docx.Document(io.BytesIO(data))
+        cover = document.tables[0]
+        seen = []
+        for paragraph in (p for row in cover.rows for cell in row.cells for p in cell.paragraphs):
+            band = _fill(paragraph._p.pPr)
+            for run in paragraph.runs:
+                if not run.text.strip():
+                    continue
+                background = _fill(run._r.rPr) or band
+                assert background == NAVY, (raw["title"][:20], run.text[:20])
+                colour = str(run.font.color.rgb)            # An explicit colour, never "automatic".
+                assert _contrast(colour, background) >= 4.5, (run.text[:20], colour)
+                seen.append(run.text)
+        assert raw["title"] in "".join(seen)                # Still text: editable, searchable, read aloud.
+        # No cell is shaded, so the artwork behind the empty parts of the cover stays visible,
+        assert all(_fill(cell._tc.tcPr) is None for row in cover.rows for cell in row.cells)
+        # the organization's line (which the artwork passes behind) is shaded only under its letters,
+        top = cover.rows[0].cells[0].paragraphs[0]
+        assert _fill(top._p.pPr) is None
+        # and the artwork is still the one picture, behind the text.
+        assert _xml.count("<wp:anchor ") == 1 and 'behindDoc="1"' in _xml and "<wp:inline" not in _xml.split("</w:tbl>")[0]
+
+
+def _footer_fields(archive):
+    """The footer that numbers pages, read two ways: as a program shows it that calculates no field (text
+    outside fields and stored results only), and its field instructions with nested fields in place."""
+    from xml.etree import ElementTree
+    numbered = [name for name in archive.namelist()
+                if name.startswith("word/footer") and b"instrText" in archive.read(name)]
+    assert len(numbered) == 1                                # Only the body's footer holds fields.
+    root = ElementTree.fromstring(archive.read(numbered[0]))
+    shown, stack, instructions = [], [], []
+    for node in root.iter():
+        if node.tag == _W + "fldChar":
+            kind = node.get(_W + "fldCharType")
+            if kind == "begin":
+                stack.append({"code": "", "phase": "code", "result": ""})
+            elif kind == "separate":
+                stack[-1]["phase"] = "result"
+            else:
+                done = stack.pop()
+                instructions.append(done["code"])
+                if stack and stack[-1]["phase"] == "code":
+                    stack[-1]["code"] += "{" + done["code"].strip() + "}"
+                elif all(field["phase"] == "result" for field in stack):
+                    shown.append(done["result"])
+        elif node.tag == _W + "instrText":
+            assert stack and stack[-1]["phase"] == "code"
+            stack[-1]["code"] += node.text
+        elif node.tag == _W + "t":
+            if not stack:
+                shown.append(node.text)
+            elif stack[-1]["phase"] == "result":
+                stack[-1]["result"] += node.text
+            else:
+                raise AssertionError("text inside a field instruction")
+        elif node.tag == _W + "tab":
+            shown.append("\t")
+    assert not stack                                         # Every field is closed.
+    return "".join(shown), instructions
+
+
+def _calculated(instruction, pages):
+    """What the total's IF field yields once SECTIONPAGES is known."""
+    match = re.fullmatch(r' IF \{SECTIONPAGES\} > 0 "(.*)\{SECTIONPAGES\}" "" ', instruction)
+    assert match, instruction
+    return (match.group(1) + str(pages)).replace('\\"', '"').replace("\\\\", "\\") if pages > 0 else ""
+
+
+def test_word_never_shows_a_page_total_that_was_not_calculated():
+    """The total of pages is known only to a program that lays the document out. The footer used to store
+    "1" for it, and a program that did not calculate the field showed "Page 4 of 1"."""
+    for cover in (True, False):
+        for contents in (True, False):
+            for extra in (0, 40, 400):                       # One page of body, a few, and many.
+                raw = {**REPORT, "cover": cover, "contents": contents,
+                       "blocks": REPORT["blocks"] + [{"type": "paragraph", "text": "More. " * 60}] * extra}
+                _data, archive, xml = docx_parts(raw)
+                stale, instructions = _footer_fields(archive)
+                # Not calculated: the page number's own stored result, and no total at all.
+                assert stale.endswith("\tPage 1"), stale
+                assert not re.search(r"\d", stale.split("\t")[-1][:-1])
+                # Calculated: the pages of the body, which is one section numbered from 1.
+                assert instructions.count(" SECTIONPAGES ") == 2 and " PAGE " in instructions
+                assert " NUMPAGES " not in instructions      # That would count the cover and contents too.
+                total = next(i for i in instructions if i.startswith(" IF "))
+                assert _calculated(total, 6) == " of 6" and _calculated(total, 1) == " of 1"
+                sections = re.findall(r"<w:sectPr\b.*?</w:sectPr>", xml, flags=re.S)
+                assert len(sections) == 1 + cover + contents
+                assert ["<w:pgNumType" in section for section in sections] == [False] * (cover + contents) + [True]
+                assert '<w:pgNumType w:start="1"/>' in sections[-1]
+                # Nothing asks Word to recalculate every field on opening, and nothing is a stored count.
+                assert "updateFields" not in archive.read("word/settings.xml").decode()
+                assert xml.count('w:dirty="true"') == int(contents)      # Only the table of contents.
+    # Every language's word for "of" is carried inside the field, in its own script.
+    for language, labels in typeset.LABELS.items():
+        _data, archive, _xml = docx_parts({**REPORT, "language": language})
+        stale, instructions = _footer_fields(archive)
+        assert stale.endswith(labels[1] + " 1"), language
+        total = next(i for i in instructions if i.startswith(" IF "))
+        assert _calculated(total, 12) == f" {labels[2]} 12", language
+
+
+def test_word_document_refers_to_nothing_outside_itself():
+    """Word warns that fields "may refer to other files" when a field is marked for recalculation on
+    opening. The only such field is the table of contents, and no part of the file points outside it."""
+    _data, archive, xml = docx_parts(REPORT)
+    for name in archive.namelist():
+        if name.endswith(".rels"):
+            assert "TargetMode" not in archive.read(name).decode(), name     # No external target of any kind.
+    codes = re.findall(r"<w:instrText[^>]*>([^<]*)</w:instrText>", "".join(
+        archive.read(name).decode() for name in archive.namelist() if name.startswith("word/") and name.endswith(".xml")))
+    kinds = {code.split()[0] for code in codes if code.strip() and code.split()[0].isalpha()}
+    assert kinds == {"TOC", "PAGE", "SECTIONPAGES", "STYLEREF", "IF"}        # None reads another file.
+    marked = re.findall(r'<w:fldChar w:fldCharType="begin" w:dirty="true"/>.*?<w:instrText[^>]*>([^<]*)<', xml, flags=re.S)
+    assert [code.split()[0] for code in marked] == ["TOC"]

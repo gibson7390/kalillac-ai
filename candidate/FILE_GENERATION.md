@@ -45,6 +45,25 @@ and numbered captions, and the
 Inter faces embedded in the file so it looks the same on any machine. Right-to-left documents are
 mirrored and carry their own complex-script font, also embedded.
 
+Word page numbers: the cover and the contents page carry no number, and the body is one section
+numbered from 1, so the footer, the contents page and the PDF agree ("Page 4 of 6" counts the body's
+pages). Only a program that lays the pages out knows the total, so the file stores none: the words
+"of N" are the result of one field (`IF SECTIONPAGES > 0 " of SECTIONPAGES"`) whose stored result is
+empty. A program that calculates fields shows "Page 4 of 6"; one that does not shows "Page 4", never
+a total that was not calculated (a stored "1" used to read "Page 4 of 1"). A section break added to
+the body by hand makes the total count that section only.
+
+Word cover: the artwork is a picture behind the text, and the text is ordinary editable paragraphs.
+Word recolours text for its dark page appearance from the background it knows, and a picture is not
+one, so every cover text carries shading in the artwork's own navy: a band under the title, subtitle
+and byline, where the artwork is plain navy and the band does not show, and shading under the letters
+only for the organization's line and the accent mark, which the artwork passes behind or near. Tests
+hold what the file says; how Word then draws the cover in each appearance is seen only in Word.
+
+The contents field is marked to be recalculated when Word opens the file (page numbers cannot be
+known before Word lays the document out). Word may ask before it recalculates; the file holds no
+link, no external relationship and no field that reads another file, which a test asserts.
+
 **Charts** (`charts.py`) are drawn deterministically: round axis steps that include zero for bars
 and areas (a line whose values sit in a narrow band far from zero gets an axis fitted to the band,
 so its changes show; PowerPoint charts follow the same rule), compact values ("$4.2M"), labels measured

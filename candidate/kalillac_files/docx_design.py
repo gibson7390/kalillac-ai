@@ -373,16 +373,23 @@ class _Writer:
             tr_pr.append(_element("w:trHeight", val=int(height_mm / 25.4 * 1440), hRule="exact" if exact else "atLeast"))
 
     def field(self, paragraph, instruction, cached="", size=None, color=None, dirty=False):
-        """A Word field (PAGE, SECTIONPAGES, STYLEREF, TOC) with the text shown until Word updates it."""
+        """A Word field (PAGE, SECTIONPAGES, STYLEREF, TOC, IF) with the text shown until it is calculated.
+
+        The instruction is text, or a sequence of text and (instruction, cached) pairs, each pair a field
+        nested inside this one's instruction."""
         def piece(kind, **extra):
             run = self.run(paragraph, "", size=size, color=color)
             run._r.append(_element("w:fldChar", fldCharType=kind, **extra))
         piece("begin", **({"dirty": "true"} if dirty else {}))
-        run = self.run(paragraph, "", size=size, color=color)
-        text = _element("w:instrText")
-        text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        text.text = " " + instruction + " "
-        run._r.append(text)
+        for part in ((" " + instruction + " ",) if isinstance(instruction, str) else instruction):
+            if not isinstance(part, str):
+                self.field(paragraph, *part, size=size, color=color)
+                continue
+            run = self.run(paragraph, "", size=size, color=color)
+            text = _element("w:instrText")
+            text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            text.text = part
+            run._r.append(text)
         piece("separate")
         if cached:
             self.run(paragraph, cached, size=size, color=color)
@@ -481,6 +488,19 @@ class _Writer:
         anchor.append(graphic)
         inline.getparent().replace(inline, anchor)
 
+    def on_cover(self, paragraph, band=True):
+        """Tell Word what the cover's text stands on. The artwork is a picture behind the text, and Word
+        does not look at pictures when it recolours text for its dark page appearance: it took the light
+        text to be standing on the page, and darkened it against the navy picture. Shading in the artwork's
+        own navy gives the text a background Word knows, as every shaded table and callout in the body has.
+        A band shades the paragraph from edge to edge (the artwork is plain navy there, so it does not
+        show); otherwise only the text itself is shaded, where a band would cut across the artwork."""
+        if band:
+            paragraph._p.get_or_add_pPr().append(_element("w:shd", val="clear", color="auto", fill=NAVY))
+        else:
+            for run in paragraph.runs:
+                run._r.get_or_add_rPr().append(_element("w:shd", val="clear", color="auto", fill=NAVY))
+
     def cover(self):
         spec = self.spec
         section = self.word.sections[0]
@@ -503,17 +523,21 @@ class _Writer:
         self.spacing(paragraph, before=14, after=0)
         if spec.organization:
             self.run(paragraph, spec.organization.upper(), size=8.5, color="D5DEF2", font=SEMIBOLD, tracking=1.2)
+            self.on_cover(paragraph, band=False)  # The artwork passes behind this line.
         middle.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
         accent = middle.paragraphs[0]
         self.spacing(accent, 0, 12, line=1.0)
         self.run(accent, "━━", size=13, color="4D94FF", bold=True)
+        self.on_cover(accent, band=False)  # Nearest the artwork: only the mark itself.
         title = middle.add_paragraph()
         self.spacing(title, 0, 0, line=1.02)
         self.run(title, spec.title, size=36, color="FFFFFF", bold=True, tracking=-0.8)
+        self.on_cover(title)
         if spec.subtitle:
             subtitle = middle.add_paragraph()
             self.spacing(subtitle, 16, 0, line=1.2)
             self.run(subtitle, spec.subtitle, size=14.5, color=COVER_TEXT)
+            self.on_cover(subtitle)
         bottom.vertical_alignment = WD_ALIGN_VERTICAL.BOTTOM
         meta = bottom.paragraphs[0]
         self.spacing(meta, 0, 0)
@@ -523,6 +547,7 @@ class _Writer:
         self.run(meta, left, size=9, color=COVER_TEXT)
         if spec.date:
             self.run(meta, "\t" + spec.date, size=9, color=COVER_TEXT)
+        self.on_cover(meta)
         tail = self.word.add_paragraph()  # Word needs a paragraph after a table; keep it invisible.
         self.spacing(tail, 0, 0)
         self.run(tail, "", size=1)
@@ -573,8 +598,15 @@ class _Writer:
         meta = " · ".join(v for v in (self.spec.organization, self.spec.author, self.spec.date) if v)
         self.run(footer, meta + "\t" + self.labels["page"] + " ", size=7.6, color=MUTED)
         self.field(footer, "PAGE", cached="1", size=7.6, color=MUTED)
-        self.run(footer, " " + self.labels["of"] + " ", size=7.6, color=MUTED)
-        self.field(footer, "SECTIONPAGES", cached="1", size=7.6, color=MUTED)
+        # " of N", N being the pages of the body: numbering begins at 1 on the body's first page, as in the
+        # PDF and on the contents page, and the cover and contents pages carry no number. Only a program
+        # that lays the pages out knows the total, so the file cannot hold it. The words and the number are
+        # therefore one field with no stored result: a program that calculates fields shows "Page 4 of 6",
+        # one that does not shows "Page 4", and none shows a total that was never calculated (a stored "1"
+        # used to read "Page 4 of 1" there).
+        quoted = self.labels["of"].replace("\\", "\\\\").replace('"', '\\"')
+        self.field(footer, (" IF ", ("SECTIONPAGES", "0"), ' > 0 " ' + quoted + " ", ("SECTIONPAGES", ""), '" "" '),
+                   size=7.6, color=MUTED)
         assert section._sectPr.find(qn("w:pgNumType")) is not None
 
     def opening(self):
