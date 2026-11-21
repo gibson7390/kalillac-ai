@@ -440,49 +440,68 @@ WORKBOOK_EDIT = [{"op": "set_cell", "at": "Inputs!B2", "value": 1500},
                   "replace": "Paying accounts on 1 January 2027, after the pre-launch campaign"}]
 
 # --- An explainer presentation: diagrams, an editorial comparison and a grounded statement -----------
-# The six-slide proof of the visual layouts (2026-11-21). Its facts are those of the earlier sixteen-slide
-# "Understanding Artificial Intelligence" sample; nothing was added to make a slide look fuller.
+# The six-slide proof of the visual layouts (2026-11-21), refined after the product owner's review in
+# PowerPoint: training ends in a trained model (not rules), the loop predicts with the model as last
+# adjusted, and the opening and closing carry the talk's route and its actions. Its facts are those of the
+# earlier sixteen-slide "Understanding Artificial Intelligence" sample; nothing was added to make a slide
+# look fuller.
 
 UNDERSTANDING_AI_DECK = {'title': 'Understanding Artificial Intelligence',
  'subtitle': 'What it is, how it learns, and how to use it well',
  'organization': 'An introduction for non-specialists',
  'slides': [{'layout': 'title',
              'title': 'Understanding Artificial Intelligence',
-             'subtitle': 'What it is, how it learns, and how to use it well',
-             'notes': 'Welcome. This is a plain-language introduction: no mathematics and no jargon that we do '
-                      'not explain. By the end you should be able to say what AI is, how it learns, and what '
-                      'to check before you rely on it.'},
+             'subtitle': 'Plain language, no mathematics, no unexplained jargon',
+             'points': ['How machine learning differs from rules',
+                        'How a model is trained',
+                        'Where it helps and where it needs care',
+                        'How to use it well'],
+             'notes': 'Welcome. This is a plain-language introduction: no mathematics and no '
+                      'jargon that we do not explain. By the end you should be able to say what AI '
+                      'is, how it learns, and what to check before you rely on it.'},
             {'layout': 'diagram',
-             'title': 'Traditional software follows rules; machine learning finds them',
+             'title': 'Traditional software follows written rules; machine learning learns a model '
+                      'from examples',
              'flow': [{'label': 'Traditional software',
-                       'steps': [{'label': 'Rules and data',
-                                  'detail': 'Rules written by a person, applied to a case'},
-                                 {'label': 'Program', 'detail': 'Applies the rules', 'emphasis': True},
-                                 {'label': 'Answers', 'detail': 'Same input, same result'}]},
-                      {'label': 'Machine learning',
-                       'steps': [{'label': 'Examples and answers',
-                                  'detail': 'Many past cases, each with its right result'},
-                                 {'label': 'Training', 'detail': 'Finds the patterns', 'emphasis': True},
-                                 {'label': 'Rules', 'detail': 'Learned from the examples'}]}],
-             'caption': 'Machine learning turns the arrows around: examples and their answers go in, and the '
-                        'rules come out.',
-             'notes': 'The spam filter is a useful example. Nobody can write down every rule for spam, but we '
-                      'can show a system thousands of messages labelled spam or not spam, and it finds the '
-                      'rules itself.'},
+                       'steps': [{'label': 'Rules + input data',
+                                  'detail': 'Written rules, and the case at hand'},
+                                 {'label': 'Program',
+                                  'detail': 'Applies the rules as written',
+                                  'emphasis': True},
+                                 {'label': 'Output', 'detail': 'Same input, same result'}]},
+                      {'label': 'Machine learning: training',
+                       'steps': [{'label': 'Examples + expected outputs',
+                                  'detail': 'Past cases, each with its right result'},
+                                 {'label': 'Training algorithm',
+                                  'detail': 'Fits the model to the examples',
+                                  'emphasis': True},
+                                 {'label': 'Trained model',
+                                  'detail': 'Used later to predict new cases'}]}],
+             'caption': 'Training produces a model. Using it to predict new cases is a separate, '
+                        'later step.',
+             'notes': 'The spam filter is a useful example. Nobody can write down every rule for '
+                      'spam, but we can show a system thousands of messages labelled spam or not '
+                      'spam. Training produces a model that predicts whether a new message is '
+                      'spam; that prediction happens later, each time a message arrives.'},
             {'layout': 'diagram',
-             'title': 'Training is a loop of guessing and correcting',
+             'title': 'Training is a loop of predicting and correcting',
              'cycle': {'before': {'label': 'Collect examples',
-                                  'detail': 'Many examples, such as labelled photographs'},
-                       'steps': [{'label': 'Make a guess', 'detail': 'The model predicts an answer'},
-                                 {'label': 'Measure the error', 'detail': 'Compare it with the right answer'},
-                                 {'label': 'Adjust', 'detail': 'Nudge internal settings to shrink the error'}],
-                       'repeat': 'Repeated millions of times',
+                                  'detail': 'Each paired with its expected output'},
+                       'steps': [{'label': 'Make a prediction',
+                                  'detail': 'Using the model as last adjusted'},
+                                 {'label': 'Measure the error',
+                                  'detail': 'Compare it with the expected output'},
+                                 {'label': 'Adjust the model',
+                                  'detail': 'Change its settings to reduce the error'}],
+                       'repeat': 'Repeat with more training examples',
                        'after': {'label': 'Test on new data',
                                  'detail': 'Check it on examples it has never seen',
                                  'emphasis': True}},
-             'caption': 'A model that only does well on the examples it studied has memorised, not learned.',
-             'notes': 'Steps two to four repeat millions of times. The final step matters most: a model that '
-                      'only performs well on the examples it studied has memorised, not learned.'},
+             'caption': 'A model that only does well on the examples it studied has memorised, not '
+                        'learned.',
+             'notes': 'The three steps in the panel repeat, example after example: each adjustment '
+                      'changes the next prediction. The final step matters most: a model that only '
+                      'performs well on the examples it studied has memorised, not learned.'},
             {'layout': 'compare',
              'title': 'AI is strong at patterns and weak at judgment',
              'left': 'Where it helps',
@@ -496,22 +515,30 @@ UNDERSTANDING_AI_DECK = {'title': 'Understanding Artificial Intelligence',
                       {'aspect': 'Questions',
                        'left': 'Answering routine questions at any hour',
                        'right': 'It may not know about recent events'}],
-             'conclusion': 'It cannot take responsibility for a decision. That stays with a person.',
-             'notes': 'Neither column is a reason to avoid the tools or to trust them blindly. They tell you '
-                      'where to put human attention.'},
+             'conclusion': 'It cannot take responsibility for a decision. That stays with a '
+                           'person.',
+             'notes': 'Neither column is a reason to avoid the tools or to trust them blindly. '
+                      'They tell you where to put human attention.'},
             {'layout': 'statement',
              'eyebrow': 'The takeaway',
-             'text': 'AI extends what people can do. It does not replace the judgment of the person using it.',
+             'text': 'AI extends what people can do. It does not replace the judgment of the '
+                     'person using it.',
              'support': [{'title': 'Check the facts',
                           'text': 'Check facts, figures and quotations against a source you trust'},
                          {'title': 'Own the draft',
                           'text': 'Treat the output as a draft: you remain the author'},
                          {'title': 'Keep people responsible',
-                          'text': 'Keep a person responsible for every decision that affects people'}],
-             'notes': 'Pause here before closing. If time is short, stress checking and responsibility: '
-                      'verification and accountability are the two habits that prevent most problems.'},
+                          'text': 'Keep a person responsible for every decision that affects '
+                                  'people'}],
+             'notes': 'Pause here before closing. If time is short, stress checking and '
+                      'responsibility: verification and accountability are the two habits that '
+                      'prevent most problems.'},
             {'layout': 'closing',
              'title': 'Start small, check the results, keep people in charge',
              'subtitle': 'Understanding Artificial Intelligence',
-             'notes': 'Suggest one low-risk task the audience could try this week, such as summarising a long '
-                      'document they already know well, so they can judge the result.'}]}
+             'points': ['Try one low-risk task this week',
+                        'Judge the result against what you know',
+                        'Keep a person responsible for each decision'],
+             'notes': 'Suggest one low-risk task the audience could try this week, such as '
+                      'summarising a long document they already know well, so they can judge the '
+                      'result.'}]}

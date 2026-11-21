@@ -149,6 +149,14 @@ def test_the_benchmark_deck_validates_with_every_layout():
     ({"layout": "statement", "text": "S", "support": [{"title": "a"}] * 4}, "invalid_slide"),
     ({"layout": "statement", "text": "S", "support": [{"title": "a" * 31}] * 2}, "invalid_slide"),
     ({"layout": "statement", "text": "S", "support": [{"title": "a", "text": "t" * 101}] * 2}, "invalid_slide"),
+    # An opening's route and a closing's actions: two to four short single lines; a section takes none.
+    ({"layout": "title", "title": "T", "points": ["a"]}, "invalid_slide"),
+    ({"layout": "title", "title": "T", "points": ["a"] * 5}, "invalid_slide"),
+    ({"layout": "title", "title": "T", "points": "a, b"}, "invalid_slide"),
+    ({"layout": "closing", "title": "T", "points": ["a" * 49, "b"]}, "invalid_slide"),
+    ({"layout": "closing", "title": "T", "points": ["a", "two\nlines"]}, "invalid_slide"),
+    ({"layout": "closing", "title": "T", "points": ["a", 2]}, "invalid_slide"),
+    ({"layout": "section", "title": "T", "points": ["a", "b"]}, "invalid_structure"),
 ])
 def test_malformed_slides_are_refused_with_a_stable_code(slide, code):
     assert refused(deck_of(slide)) == code
@@ -371,6 +379,10 @@ def at_the_limits():
         yield {"layout": "timeline", "title": words(110), "steps": [{"title": words(30), "text": words(120)}] * count}
     yield {"layout": "statement", "text": words(160), "eyebrow": words(60)}
     yield {"layout": "closing", "title": words(100), "subtitle": words(160)}
+    for count in (2, 4):  # The opt-in route of an opening and actions of a closing.
+        yield {"layout": "title", "title": words(100), "subtitle": words(160), "points": [words(48)] * count}
+        yield {"layout": "closing", "title": words(100), "subtitle": words(160), "points": [words(48)] * count}
+    yield {"layout": "closing", "title": words(100), "points": [words(48)] * 3}
     node = {"label": words(28), "detail": words(44)}
     for rows, steps in ((1, 4), (2, 4), (2, 2)):
         yield {"layout": "diagram", "title": words(110), "caption": words(160),
@@ -554,19 +566,21 @@ def contrast(one, other):
     return (light + 0.05) / (dark + 0.05)
 
 
-FLOW = {"layout": "diagram", "title": "Traditional software follows rules; machine learning finds them",
+FLOW = {"layout": "diagram", "title": "Traditional software follows written rules; machine learning learns a model",
         "flow": [{"label": "Traditional software", "steps": [
-                     {"label": "Rules and data", "detail": "Written by a person"},
-                     {"label": "Program", "detail": "Applies the rules", "emphasis": True},
-                     {"label": "Answers"}]},
-                 {"label": "Machine learning", "steps": [
-                     {"label": "Examples and answers"}, {"label": "Training", "emphasis": True},
-                     {"label": "Rules", "detail": "Learned from the examples"}]}],
-        "caption": "Machine learning turns the arrows around.", "notes": "Spam filters."}
+                     {"label": "Rules + input data", "detail": "Written rules, and the case at hand"},
+                     {"label": "Program", "detail": "Applies the rules as written", "emphasis": True},
+                     {"label": "Output"}]},
+                 {"label": "Machine learning: training", "steps": [
+                     {"label": "Examples + expected outputs"}, {"label": "Training algorithm", "emphasis": True},
+                     {"label": "Trained model", "detail": "Used later to predict new cases"}]}],
+        "caption": "Training produces a model.", "notes": "Spam filters."}
 CYCLE = {"layout": "diagram", "title": "Training is a loop",
          "cycle": {"before": {"label": "Collect examples"},
-                   "steps": [{"label": "Make a guess"}, {"label": "Measure the error"}, {"label": "Adjust"}],
-                   "repeat": "Repeated many times", "after": {"label": "Test on new data", "emphasis": True}}}
+                   "steps": [{"label": "Make a prediction"}, {"label": "Measure the error"},
+                             {"label": "Adjust the model"}],
+                   "repeat": "Repeat with more training examples",
+                   "after": {"label": "Test on new data", "emphasis": True}}}
 
 
 def test_the_explainer_benchmark_sets_every_new_composition_with_all_its_text_and_notes():
@@ -594,19 +608,23 @@ def test_the_explainer_benchmark_sets_every_new_composition_with_all_its_text_an
                     yield from strings(item)
         for text in strings(spec):
             assert text in shown or text.upper() in shown, (spec["layout"], text)   # Nothing dropped or cut.
+    # The machine-learning row ends in what training produces, a model, never in "rules".
+    assert [label_of(shape) for shape in named(deck.slides[1], "Box")][3:] == \
+        ["Examples + expected outputs", "Training algorithm", "Trained model"]
+    assert named(deck.slides[0], "Route point") and named(deck.slides[5], "Action")   # The opt-in ends.
 
 
 def test_a_flow_is_boxes_in_reading_order_joined_by_arrows_glued_to_them():
     slide = presentation(deck_of(FLOW)).slides[0]
     boxes = named(slide, "Box")
-    assert [label_of(box) for box in boxes] == ["Rules and data", "Program", "Answers", "Examples and answers",
-                                                "Training", "Rules"]
+    assert [label_of(box) for box in boxes] == ["Rules + input data", "Program", "Output",
+                                                "Examples + expected outputs", "Training algorithm", "Trained model"]
     for shape in boxes:                                 # Text inside the shape: box and words move together.
         assert shape.shape_type == pptx.enum.shapes.MSO_SHAPE_TYPE.AUTO_SHAPE
         paragraphs = shape.text_frame.paragraphs
         assert paragraphs[0].runs[0].font.bold and all(not run.font.bold for p in paragraphs[1:] for run in p.runs)
     emphasis = {label_of(shape): fill_of(shape) for shape in boxes}
-    assert emphasis["Program"] == emphasis["Training"] == design.NAVY != emphasis["Answers"]
+    assert emphasis["Program"] == emphasis["Training algorithm"] == design.NAVY != emphasis["Output"]
     found = connectors(slide)
     ids = [box.shape_id for box in boxes]
     assert [(begin, end) for begin, _, end, _, _, _ in found] == [(ids[0], ids[1]), (ids[1], ids[2]),
@@ -630,7 +648,7 @@ def test_a_cycle_loops_back_from_its_last_step_to_its_first_inside_its_panel():
     outside, steps = named(slide, "Box"), named(slide, "Step box")
     panel = named(slide, "Loop panel")[0]
     assert [label_of(b) for b in outside] == ["Collect examples", "Test on new data"]
-    assert [label_of(b) for b in steps] == ["Make a guess", "Measure the error", "Adjust"]
+    assert [label_of(b) for b in steps] == ["Make a prediction", "Measure the error", "Adjust the model"]
     p = box(panel)
     for step in steps:                                   # The steps that repeat are grouped on the panel,
         b = box(step)
@@ -648,8 +666,17 @@ def test_a_cycle_loops_back_from_its_last_step_to_its_first_inside_its_panel():
     first, last = box(steps[0]), box(steps[-1])
     assert abs(left - (first[0] + first[2]) / 2) < 0.01 and abs(right - (last[0] + last[2]) / 2) < 0.01
     assert abs(top - first[3]) < 0.01 and bottom < p[3]
+    assert str(path.line.color.rgb) == design.BLUE_DEEP                 # The way back stands out from the steps.
     label = named(slide, "Repeat label")[0]
-    assert label.text_frame.text == "Repeated many times" and left < box(label)[0] and box(label)[2] < right
+    assert label.text_frame.text == "Repeat with more training examples"
+    assert left < box(label)[0] and box(label)[2] < right
+    # Under the path and unfilled: it names the way back without covering any of it.
+    assert box(label)[1] >= bottom + 0.05 and box(label)[3] < p[3] and fill_of(label) is None
+    assert str(label.text_frame.paragraphs[0].runs[0].font.color.rgb) == design.BLUE_DEEP
+    plain = presentation(deck_of({**CYCLE, "cycle": {k: v for k, v in CYCLE["cycle"].items() if k != "repeat"}}))
+    assert not named(plain.slides[0], "Repeat label")
+    assert box(named(plain.slides[0], "Loop panel")[0])[3] - box(named(plain.slides[0], "Return path")[0])[3] < \
+        p[3] - bottom                                                     # Without a label, no room kept for one.
 
 
 def test_diagrams_read_from_the_right_in_a_right_to_left_deck():
@@ -723,7 +750,7 @@ def test_a_statement_with_support_sets_its_grounds_on_a_navy_panel_beside_it():
 def test_text_on_the_new_layouts_keeps_its_contrast_against_what_it_stands_on():
     deck = presentation(UNDERSTANDING_AI_DECK)
     checked = 0
-    for slide in list(deck.slides)[1:5]:            # The title and closing slides stand on the cover artwork.
+    for number, slide in enumerate(deck.slides, start=1):   # Opt-in ends included: no artwork under them.
         background = str(slide.background.fill.fore_color.rgb) if slide.background.fill.type == 1 else "FFFFFF"
         filled = [shape for shape in slide.shapes if shape._element.tag != CXN and shape.shape_type == 1
                   and fill_of(shape)]
@@ -740,19 +767,24 @@ def test_text_on_the_new_layouts_keeps_its_contrast_against_what_it_stands_on():
                     large = size >= 18 or (size >= 14 and run.font.bold)
                     assert contrast(colour, under) >= (3.0 if large else 4.5), (shape.name, run.text, colour, under)
                     checked += 1
-        for *_, connector in connectors(slide):     # Arrows are graphics: 3:1 against white and the loop panel.
+        # Lines are graphics: 3:1 against what they cross (white and the loop panel; the opening's route panel;
+        # the closing's navy band).
+        surfaces = {1: (design.ROUTE_PANEL,), 6: (design.NAVY,)}.get(number, ("FFFFFF", design.BLUE_SOFT))
+        for *_, connector in connectors(slide):
             colour = str(connector.line.color.rgb)
-            assert contrast(colour, "FFFFFF") >= 3 and contrast(colour, design.BLUE_SOFT) >= 3
-    assert checked > 40
+            assert all(contrast(colour, surface) >= 3 for surface in surfaces), (number, connector.name)
+        for path in named(slide, "Return path"):
+            assert contrast(str(path.line.color.rgb), design.BLUE_SOFT) >= 3
+    assert checked > 60
 
 
 def test_diagram_text_stays_editable_and_an_edit_that_would_overflow_a_box_is_refused():
     from kalillac_files.editing import edit, outline
     data = generate(copy.deepcopy(UNDERSTANDING_AI_DECK), "pptx").data
-    result = edit(data, "ai.pptx", [{"op": "replace_text", "find": "Finds the patterns", "replace": "Finds the rules",
-                                     "expect": 1}])
+    result = edit(data, "ai.pptx", [{"op": "replace_text", "find": "Fits the model to the examples",
+                                     "replace": "Fits the model to the data", "expect": 1}])
     slide = pptx.Presentation(io.BytesIO(result.data)).slides[1]
-    assert "Finds the rules" in [shape.text_frame.paragraphs[1].text for shape in named(slide, "Box")]
+    assert "Fits the model to the data" in [shape.text_frame.paragraphs[1].text for shape in named(slide, "Box")]
     before = [(b, e) for b, _, e, _, _, _ in connectors(pptx.Presentation(io.BytesIO(data)).slides[1])]
     assert [(b, e) for b, _, e, _, _, _ in connectors(slide)] == before       # The arrows stay glued.
     found = outline(data, "ai.pptx")
@@ -760,6 +792,94 @@ def test_diagram_text_stays_editable_and_an_edit_that_would_overflow_a_box_is_re
     with pytest.raises(SpecError) as error:
         edit(data, "ai.pptx", [{"op": "set_text", "at": unit.address, "text": words(400)}])
     assert error.value.code == "slide_text_too_long"
+
+
+OPENING = {"layout": "title", "title": "Understanding Artificial Intelligence", "subtitle": "Plain language",
+           "points": ["How machine learning differs from rules", "How a model is trained",
+                      "Where it helps and where it needs care", "How to use it well"]}
+CLOSING = {"layout": "closing", "title": "Start small, check the results, keep people in charge",
+           "subtitle": "Understanding Artificial Intelligence",
+           "points": ["Try one low-risk task this week", "Judge the result against what you know",
+                      "Keep a person responsible for each decision"]}
+
+
+def centre(shape):
+    left, top, right, bottom = box(shape)
+    return (left + right) / 2, (top + bottom) / 2
+
+
+def ends_of(connector):
+    return (connector.begin_x, connector.begin_y), (connector.end_x, connector.end_y)
+
+
+def test_an_opening_with_points_draws_the_talks_route_where_the_artwork_would_be():
+    for language, rtl in (("en", False), ("ar", True)):
+        deck = presentation(deck_of(OPENING, language=language))
+        check_geometry(deck)
+        slide = deck.slides[0]
+        assert not named(slide, "Background artwork")
+        assert not [shape for shape in slide.shapes if shape.shape_type == pptx.enum.shapes.MSO_SHAPE_TYPE.PICTURE]
+        panel, title = box(named(slide, "Route panel")[0]), box(named(slide, "Title")[0])
+        assert panel[1] == 0 and panel[3] == design.HEIGHT                    # Full height, beside the title.
+        assert (title[0] > panel[2]) if rtl else (title[2] < panel[0])
+        markers, points = named(slide, "Route marker"), named(slide, "Route point")
+        assert [label_of(marker) for marker in markers] == ["1", "2", "3", "4"]
+        assert [point.text_frame.text for point in points] == OPENING["points"]
+        assert all(marker.auto_shape_type == pptx.enum.shapes.MSO_SHAPE.OVAL for marker in markers)
+        assert [box(m)[1] for m in markers] == sorted(box(m)[1] for m in markers)   # Read top to bottom,
+        for marker, point in zip(markers, points):                                  # each name level with its
+            assert abs(centre(marker)[1] - centre(point)[1]) < 0.01                  # number, on its far side.
+            assert (box(point)[2] < box(marker)[0]) if rtl else (box(point)[0] > box(marker)[2])
+            assert panel[0] <= box(marker)[0] and box(point)[2] <= panel[2]
+        found = connectors(slide)
+        ids = [marker.shape_id for marker in markers]
+        # Glued bottom (an ellipse's site 4) to top (site 0), and drawn exactly between those two points.
+        assert [(b, bs, e, es) for b, bs, e, es, _, _ in found] == [(ids[i], 4, ids[i + 1], 0) for i in range(3)]
+        for (_, _, _, _, head, connector), upper, lower in zip(found, markers, markers[1:]):
+            assert not head
+            assert ends_of(connector) == ((upper.left + upper.width // 2, upper.top + upper.height),
+                                          (lower.left + lower.width // 2, lower.top))
+
+
+def test_a_closing_with_points_sets_its_line_above_the_actions_it_ends_on():
+    for language, rtl in (("en", False), ("ar", True)):
+        deck = presentation(deck_of(CLOSING, language=language))
+        check_geometry(deck)
+        slide = deck.slides[0]
+        assert not named(slide, "Background artwork")
+        band = box(named(slide, "Action band")[0])
+        assert band[0] == 0 and abs(band[2] - design.WIDTH) < 0.001 and abs(band[3] - design.HEIGHT) < 0.001
+        title = named(slide, "Title")[0]
+        assert box(title)[3] < band[1] and str(title.text_frame.paragraphs[0].runs[0].font.color.rgb) == design.NAVY
+        assert box(named(slide, "Subtitle")[0])[3] < band[1]
+        markers, actions = named(slide, "Action marker"), named(slide, "Action")
+        assert [label_of(marker) for marker in markers] == ["1", "2", "3"]
+        assert [action.text_frame.text for action in actions] == CLOSING["points"]
+        assert all(fill_of(marker) == design.BLUE for marker in markers)            # Filled: steps to take.
+        lefts = [box(marker)[0] for marker in markers]
+        assert lefts == sorted(lefts, reverse=rtl)                                  # In reading order.
+        for marker, action in zip(markers, actions):                                # Each under its number,
+            assert band[1] < box(marker)[1] and box(marker)[3] < box(action)[1]     # on the band, aligned to
+            edge = 2 if rtl else 0                                                  # the reading edge.
+            assert abs(box(marker)[edge] - box(action)[edge]) < 0.001
+        found = connectors(slide)
+        ids = [marker.shape_id for marker in markers]
+        sites = (2, 6) if rtl else (6, 2)                       # An ellipse's sites: 2 left, 6 right.
+        assert [(b, bs, e, es) for b, bs, e, es, _, _ in found] == \
+            [(ids[i], sites[0], ids[i + 1], sites[1]) for i in range(2)]
+        for (_, _, _, _, head, connector), earlier, later in zip(found, markers, markers[1:]):
+            middle = earlier.top + earlier.height // 2
+            leaving = earlier.left if rtl else earlier.left + earlier.width
+            entering = later.left + later.width if rtl else later.left
+            assert not head and ends_of(connector) == ((leaving, middle), (entering, middle))
+
+
+def test_title_and_closing_slides_without_points_keep_their_artwork_and_composition():
+    deck = presentation(deck_of({"layout": "title", "title": OPENING["title"], "subtitle": "Plain language"},
+                                {"layout": "closing", "title": CLOSING["title"]}))
+    for slide in deck.slides:
+        assert named(slide, "Background artwork") and not connectors(slide)
+        assert not named(slide, "Route panel") and not named(slide, "Action band")
 
 
 EXECUTIVE_DECK_DIGEST = "c7790812d4676ef4eeb852a69353e51244c25f4f6f682d6d1345029ce2fb3340"

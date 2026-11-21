@@ -10,7 +10,8 @@ cell can still be refused, with slide_text_too_long, so the author shortens it.
 Deck:   {"title": str, "subtitle"?: str, "author"?: str, "organization"?: str, "date"?: str,
          "language"?: BCP 47, "slides": [slide, ...]}
 slide:  every slide may carry "notes": speaker notes (plain text).
-        {"layout": "title", "title": str (100), "subtitle"?: str (160)}
+        {"layout": "title", "title": str (100), "subtitle"?: str (160), "points"?: [str (48), ...] (2-4)}
+            points: the parts of the talk, drawn as a numbered route beside the title.
         {"layout": "section", "title": str (100), "subtitle"?: str (160)}
         {"layout": "points", "title": str (110), "points": [str (160), ...] (1-6), "lead"?: str (180)}
         {"layout": "two_columns", "title": str,
@@ -24,7 +25,9 @@ slide:  every slide may carry "notes": speaker notes (plain text).
         {"layout": "timeline", "title": str, "steps": [{"title": str (30), "text"?: str (120)}] (3-6)}
         {"layout": "statement", "text": str, "eyebrow"?: str,
          "support"?: [{"title": str (30), "text"?: str (100)}] (2-3)}
-        {"layout": "closing", "title": str (100), "subtitle"?: str (160)}
+        {"layout": "closing", "title": str (100), "subtitle"?: str (160), "points"?: [str (48), ...] (2-4)}
+            points: the actions the talk ends on, drawn as numbered steps under the closing line.
+            Without points, title and closing slides are drawn exactly as before.
         {"layout": "diagram", "title": str, "flow" | "cycle", "caption"?: str (160)}
             flow:  [{"label"?: str (40), "steps": [node] (2-4)}] (1-2 rows); each row reads in order,
                    with an arrow from every box to the next.
@@ -189,8 +192,13 @@ def _slide(value):
         return _text(value["title"], limit, code, single_line=True)
 
     if layout in ("title", "section", "closing"):
-        _keys(value, ("layout", "title"), ("subtitle", "notes"))
-        return Slide(layout, title(100), _optional(value, "subtitle", 160, code), notes=notes)
+        allowed = ("subtitle", "notes") if layout == "section" else ("subtitle", "points", "notes")
+        _keys(value, ("layout", "title"), allowed)
+        points = ()
+        if "points" in value:   # Opt-in: the opening's route or the closing's actions.
+            points = tuple(_text(item, 48, code, single_line=True)
+                           for item in _list(value["points"], 4, code, minimum=2))
+        return Slide(layout, title(100), _optional(value, "subtitle", 160, code), points=points, notes=notes)
     if layout == "points":
         _keys(value, ("layout", "title", "points"), ("lead", "notes"))
         return Slide(layout, title(), points=_points(value["points"], 6, 160, code),

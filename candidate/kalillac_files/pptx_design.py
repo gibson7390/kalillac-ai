@@ -37,6 +37,8 @@ SERIES = ("0069FF", "0B1737", "12A15C", "F59F00", "7C5CFF", "E8590C")
 ARROW = "6B7893"      # Diagram arrows: 4.5:1 on white, 4:1 on the soft blue of a loop's panel.
 PANEL_RULE = "39466B"  # Rules on navy.
 NODE_PAD_X, NODE_PAD_Y = 0.16, 0.1  # A diagram box's inner margins, in inches.
+MARKER = 0.6          # The numbered circles of an opening's route and a closing's actions, in inches.
+ROUTE_PANEL = "13234F"  # The opening's route stands on a panel a step lighter than the navy beside it.
 DETAIL_GAP = 3.0      # Points between a box's label and its detail.
 TRENDS = {"up": ("▲ ", "0B7A44"), "down": ("▼ ", "A1221A"), "flat": ("– ", MUTED)}
 FONT = "Calibri"
@@ -348,10 +350,15 @@ class _Writer:
     # --- layouts --------------------------------------------------------------------------
 
     def title_slide(self, slide_spec, closing=False):
+        if closing and slide_spec.points:
+            return self.closing_actions_slide(slide_spec)
         slide = self.new_slide(slide_spec.notes)
         self.background(slide, NAVY)
-        self.artwork(slide)
-        column = 6.3  # The reading side of the slide; the artwork owns the other.
+        if slide_spec.points:
+            self.route(slide, slide_spec.points)  # In place of the artwork: what the talk will cover.
+        else:
+            self.artwork(slide)
+        column = 6.3  # The reading side of the slide; the artwork (or the route) owns the other.
         left = MARGIN if not self.rtl else WIDTH - MARGIN - column
         top = 2.35 if not closing else 2.7
         if self.deck.organization and not closing:
@@ -372,6 +379,119 @@ class _Writer:
         if meta and not closing:
             self.shape(slide, "rect", left, 6.45, column, 0.01, "39466B", name="Meta rule")
             self.text(slide, self.clip(meta, column, 13), left, 6.6, column, 0.3, 13, COVER_TEXT, name="Byline")
+
+    # --- an opening's route and a closing's actions (opt-in, with "points") ---------------------------
+    # Both draw the same marks, numbered circles joined by a line, so a deck that uses them opens and ends in
+    # one vocabulary: outlined on the opening (the parts still to come), filled on the closing (steps to take).
+
+    def marker(self, slide, number, left, top, filled, name):
+        from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
+        circle = self.shape(slide, "oval", left, top, MARKER, MARKER, BLUE if filled else ROUTE_PANEL,
+                            line=None if filled else (1.75, LIGHT_BLUE), name=name)
+        frame = circle.text_frame
+        frame.word_wrap = False
+        frame.auto_size = MSO_AUTO_SIZE.NONE
+        frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
+        frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+        paragraph = frame.paragraphs[0]
+        paragraph.alignment = PP_ALIGN.CENTER
+        run = paragraph.add_run()
+        run.text = str(number)
+        self.font(run.font, 16, "FFFFFF" if filled else LIGHT_BLUE, bold=True)
+        return circle
+
+    def join(self, slide, start, end, vertical, name):
+        """A plain line glued between two markers. An ellipse's connection sites are 0 top, 2 left, 4 bottom
+        and 6 right; python-pptx places only a rectangle's four, so the ends are placed here."""
+        from pptx.enum.shapes import MSO_CONNECTOR
+        from pptx.util import Pt
+
+        def site(shape, index):
+            x, y, w, h = shape.left, shape.top, shape.width, shape.height
+            return {0: (x + w // 2, y), 2: (x, y + h // 2), 4: (x + w // 2, y + h), 6: (x + w, y + h // 2)}[index]
+        sites = (4, 0) if vertical else (2, 6) if self.rtl else (6, 2)
+        (begin_x, begin_y), (end_x, end_y) = site(start, sites[0]), site(end, sites[1])
+        connector = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, begin_x, begin_y, end_x, end_y)
+        connector._connect_begin_to(start, sites[0])
+        connector._connect_end_to(end, sites[1])
+        connector.name = name
+        connector.line.color.rgb = self._color(LIGHT_BLUE)
+        connector.line.width = Pt(1.5)
+        self.note_box(name, inches_of(connector.left), inches_of(connector.top), inches_of(connector.width),
+                      inches_of(connector.height))
+        return connector
+
+    @staticmethod
+    def marked_size(points, box_width, largest, smallest, max_lines, bold):
+        """One size for every point beside or under a marker, the largest at which each keeps to max_lines."""
+        size = largest
+        while True:
+            lines = [len(wrap(point, box_width, size, bold)) for point in points]
+            if max(lines) <= max_lines:
+                return size, lines
+            if size <= smallest:
+                raise SpecError("slide_text_too_long")
+            size = max(smallest, size - 0.5)
+
+    def route(self, slide, points):
+        """The parts of the talk in order, on the side the artwork otherwise takes: a numbered circle for each
+        part, joined top to bottom, with the part's name beside it."""
+        panel_left = 7.55
+        self.shape(slide, "rect", self.x(panel_left, WIDTH - panel_left), 0, WIDTH - panel_left, HEIGHT, ROUTE_PANEL,
+                   name="Route panel")
+        left = panel_left + 0.6
+        text_left = left + MARKER + 0.3
+        inner = WIDTH - MARGIN - text_left
+        size, lines = self.marked_size(points, inner, 22.0, 16.0, 2, False)
+        tallest = max(max(MARKER, count * size * LINE / 72) for count in lines)
+        pitch = min(1.55, (4.9 - tallest) / (len(points) - 1))
+        first = HEIGHT / 2 - (len(points) - 1) * pitch / 2
+        markers = []
+        for index, (point, count) in enumerate(zip(points, lines)):
+            center = first + index * pitch
+            markers.append(self.marker(slide, index + 1, self.x(left, MARKER), center - MARKER / 2, False,
+                                       "Route marker"))
+            height = count * size * LINE / 72 + 0.04
+            self.text(slide, point, self.x(text_left, inner), center - height / 2, inner, height, size, "FFFFFF",
+                      anchor="middle", name="Route point", balance=True)
+        for earlier, later in zip(markers, markers[1:]):
+            self.join(slide, earlier, later, True, "Route line")
+
+    def closing_actions_slide(self, slide_spec):
+        """The closing line, large, on the light side; under it, on a navy band, the actions the talk ends on,
+        numbered and joined in reading order."""
+        slide = self.new_slide(slide_spec.notes)
+        points = slide_spec.points
+        gap = 0.5
+        column = (CONTENT - gap * (len(points) - 1)) / len(points)
+        size, lines = self.marked_size(points, column, 24.0, 15.0, 3, True)
+        text_height = max(lines) * size * LINE / 72
+        band = 0.55 + MARKER + 0.3 + text_height + 0.6
+        band_top = HEIGHT - band
+        self.shape(slide, "rect", 0, band_top, WIDTH, band, NAVY, name="Action band")
+        markers = []
+        for index, (point, count) in enumerate(zip(points, lines)):
+            left = MARGIN + index * (column + gap)
+            markers.append(self.marker(slide, index + 1, self.x(left, MARKER), band_top + 0.55, True,
+                                       "Action marker"))
+            self.text(slide, point, self.x(left, column), band_top + 0.55 + MARKER + 0.3, column,
+                      count * size * LINE / 72 + 0.04, size, "FFFFFF", bold=True, name="Action", balance=True)
+        for earlier, later in zip(markers, markers[1:]):
+            self.join(slide, earlier, later, False, "Action line")
+        reading = 10.8
+        area_top, area_bottom = 0.9, band_top - 0.5
+        sub_fit = fit(slide_spec.subtitle, reading, 0.8, 22, 15, max_lines=2) if slide_spec.subtitle else None
+        below = sub_fit.height() + 0.3 if sub_fit else 0.0
+        title_fit = fit(slide_spec.title, reading, area_bottom - area_top - below, 44, 28, bold=True, spacing=0.9,
+                        max_lines=3)
+        block = title_fit.height(0.9) + below
+        top = area_top + (area_bottom - area_top - block) / 2
+        self.shape(slide, "rect", self.x(MARGIN, 0.6), top - 0.32, 0.6, 0.07, BLUE, name="Accent rule")
+        self.text(slide, slide_spec.title, self.x(MARGIN, reading), top, reading, title_fit.height(0.9) + 0.05,
+                  title_fit.size, NAVY, bold=True, name="Title", balance=True, spacing=0.9)
+        if sub_fit:
+            self.text(slide, slide_spec.subtitle, self.x(MARGIN, reading), top + title_fit.height(0.9) + 0.3,
+                      reading, sub_fit.height() + 0.05, sub_fit.size, MUTED, name="Subtitle", balance=True)
 
     def section_slide(self, slide_spec):
         self.sections += 1
@@ -858,7 +978,7 @@ class _Writer:
         top = bottom - height
         self.shape(slide, "rect", self.x(MARGIN, 0.06), top + 0.03, 0.06, height - 0.06, BLUE, name="Caption rule")
         self.text(slide, text, self.x(MARGIN + 0.3, CONTENT - 0.3), top, CONTENT - 0.3, height, cap_fit.size, NAVY,
-                  name="Caption")
+                  name="Caption", balance=True)
         return top
 
     def diagram_slide(self, slide_spec):
@@ -909,11 +1029,12 @@ class _Writer:
         count = len(steps) + len(outside)
         box_width = min(2.6, (CONTENT - (len(steps) - 1) * step_gap - 2 * pad - outer_gap * len(outside)) / count)
         path_depth, label_height = 0.5, 0.34
-        room = bottom - top - 2 * pad - path_depth - label_height / 2 - 0.1
+        tail = 0.08 + label_height + 0.2 if cycle.repeat else pad  # Under the path: its label, then the panel's edge.
+        room = bottom - top - pad - path_depth - tail - 0.1
         size, detail, needed = self.node_sizes(steps + outside, box_width, min(2.0, room))
         box_height = min(room, max(needed + 0.24, 1.55))
         panel_width = len(steps) * box_width + (len(steps) - 1) * step_gap + 2 * pad
-        panel_height = 2 * pad + box_height + path_depth + label_height / 2
+        panel_height = pad + box_height + path_depth + tail
         span = panel_width + (box_width + outer_gap) * len(outside)
         left = MARGIN + (CONTENT - span) / 2
         panel_top = top + max(0.0, (bottom - top - panel_height) / 2 - 0.1)
@@ -948,18 +1069,15 @@ class _Writer:
         path.name = "Return path"
         path.shadow.inherit = False
         path.fill.background()
-        path.line.color.rgb = self._color(ARROW)
-        path.line.width = Pt(2)
+        path.line.color.rgb = self._color(BLUE_DEEP)  # The way back, in the accent: what the loop is about.
+        path.line.width = Pt(2.25)
         self.arrowhead(path.line)
         self.note_box("Return path", min(first_x, last_x), box_top + box_height, abs(last_x - first_x), path_depth)
-        if cycle.repeat:
-            label_width = min(abs(last_x - first_x) - 0.4, width(cycle.repeat, 14, True) + 0.4)
-            label_fit = fit(cycle.repeat, label_width - 0.2, label_height, 14, 11, bold=True, max_lines=1)
-            label = self.text(slide, cycle.repeat, (first_x + last_x) / 2 - label_width / 2, floor - label_height / 2,
-                              label_width, label_height, label_fit.size, BLUE_DEEP, bold=True, align="center",
-                              anchor="middle", name="Repeat label")
-            label.fill.solid()  # Interrupts the path under it, so the words sit on the loop.
-            label.fill.fore_color.rgb = self._color(BLUE_SOFT)
+        if cycle.repeat:  # Under the path, in its colour, so it names the way back without breaking it.
+            label_width = min(abs(last_x - first_x), width(cycle.repeat, 14, True) + 0.3)
+            label_fit = fit(cycle.repeat, label_width, label_height, 14, 11, bold=True, max_lines=1)
+            self.text(slide, cycle.repeat, (first_x + last_x) / 2 - label_width / 2, floor + 0.08, label_width,
+                      label_height, label_fit.size, BLUE_DEEP, bold=True, align="center", name="Repeat label")
 
     # --- editorial comparison ------------------------------------------------------------------
 

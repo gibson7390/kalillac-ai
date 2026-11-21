@@ -157,6 +157,8 @@ conclusion as a statement, a number trend as a chart.
 | Layout | Holds |
 |---|---|
 | `title`, `closing` | Title and subtitle beside the artwork; the title slide adds organization, author and date |
+| `title` with `points` | Opt-in: two to four parts of the talk as a route (numbered outlined circles joined top to bottom, each part named beside its circle) on a panel where the artwork would be |
+| `closing` with `points` | Opt-in: the closing line large on a light field and, under it on a navy band, two to four actions as numbered filled circles joined in reading order |
 | `section` | Numbered section divider; its title becomes the running label of the slides after it |
 | `points` | Up to six points, with an optional lead sentence |
 | `two_columns` | Two cards, each a heading and up to five points |
@@ -166,7 +168,7 @@ conclusion as a statement, a number trend as a chart.
 | `quote`, `statement`, `timeline` | A pull quote; one large sentence; three to six numbered steps |
 | `statement` with `support` | The sentence on the reading side; two or three items that make it concrete on a full-height navy panel |
 | `diagram`, `flow` | One or two rows of two to four boxes, each row read in order, with arrows between them; the rows share one grid, so a box lines up with the box of the other row it answers |
-| `diagram`, `cycle` | Three to five steps that repeat, on a shaded panel with a return path from the last step to the first and an optional label on it; a box may lead into the loop and one follow it |
+| `diagram`, `cycle` | Three to five steps that repeat, on a shaded panel with a return path, in the accent colour, from the last step to the first and an optional label under it (never across it); a box may lead into the loop and one follow it |
 | `compare` | Two named sides set against each other row by row (two to four rows), each row optionally naming the aspect it compares, and an optional conclusion on a navy band |
 
 Every slide may carry speaker notes. Everything is a native, editable PowerPoint object: text boxes,
@@ -174,7 +176,10 @@ shapes, tables, and charts with their data embedded as a workbook (Edit Data wor
 holds its own label and detail, so box and words move together; every arrow is a connector glued to
 the boxes it joins (it follows them when they are moved); the loop's return path is an open freeform
 with an arrowhead. A diagram box may be marked `emphasis` (navy with white text) for the step that
-matters most.
+matters most. The circles of an opening's route and a closing's actions are joined by plain lines glued
+to the circles' own connection sites (an ellipse has eight; python-pptx places only a rectangle's four,
+so the ends are placed by the writer). Without `points`, title and closing slides are drawn exactly as
+before (a deck without them is the same file, byte for byte; a test holds the board deck's digest).
 
 * **Text never overflows.** Each piece of text is wrapped and measured with Carlito, which has
   Calibri's metrics (the deck uses Calibri, present wherever Office or Google Slides is), and set at
@@ -188,7 +193,8 @@ matters most.
   every cell is refused (`slide_text_too_long`), so the author shortens it. This is why a flow has
   single boxes (a stage cannot stack several) and a comparison at most four rows: denser forms did not
   fit at a legible size with every field full.
-* **Even lines.** Titles, subtitles, statements, quotes, leads, takeaways and comparison rows are balanced: set at
+* **Even lines.** Titles, subtitles, statements, quotes, leads, takeaways, comparison rows, diagram
+  captions, an opening's route and a closing's actions are balanced: set at
   the narrowest width that keeps their line count, so no line ends with a stray word.
 * **Charts** have no repeated title (the slide title names them), axis ticks as precise as their
   step (`$6M`, not `$6.0M`), value labels on single-series bars instead of an axis, and the deck
@@ -196,17 +202,20 @@ matters most.
 * **Right-to-left decks** (Arabic, Hebrew, ...) are mirrored: the title column, cards, metric
   order, table columns, timeline, chart and takeaway, footer and the artwork itself; diagrams read
   from the right with arrows glued from each box's left side to the next box's right side, a
-  comparison puts its aspect column and first side on the right, and a statement's panel moves left.
-* **Contrast.** Text on the diagram, comparison and statement layouts is at least 4.5:1 against what
-  it stands on (3:1 for large text), and diagram arrows at least 3:1 against white and the loop's
-  panel; a test reads every run's colour and its background from the file.
+  comparison puts its aspect column and first side on the right, a statement's panel moves left, an
+  opening's route moves to the left of its title and a closing's actions read from the right.
+* **Contrast.** Text on the diagram, comparison and statement layouts and on an opening and closing
+  with points is at least 4.5:1 against what it stands on (3:1 for large text), and lines at least 3:1
+  against what they cross (white, the loop's panel, the route's panel, the navy band); a test reads
+  every run's colour and its background from the file.
 * **Chinese, Japanese and Korean** text wraps between characters and names the language's own
   East Asian face (Yu Gothic, Microsoft YaHei, Microsoft JhengHei, Malgun Gothic).
 * **Rendered and inspected in Microsoft PowerPoint**: the benchmark deck, the at-the-limits deck
   and an Arabic deck, exported to PDF and reviewed slide by slide (development check, not CI). The
-  diagram, comparison and supported-statement layouts (2026-11-21) have not yet been opened in
-  PowerPoint: their geometry is checked from the file and with an approximate drawing of it, and
-  PowerPoint's own rendering of them is still to be reviewed.
+  six-slide explainer with the diagram, comparison and supported-statement layouts was opened in
+  PowerPoint by the product owner (2026-11-21). The refinement after that review (the loop's label
+  under its path, the opt-in opening and closing with points) has not yet been opened in PowerPoint:
+  its geometry is checked from the file and with an approximate drawing of it.
 
 ## Package hygiene
 

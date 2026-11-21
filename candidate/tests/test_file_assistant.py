@@ -385,7 +385,8 @@ def test_the_deck_layouts_the_instructions_state_are_the_ones_the_validator_acce
     for layout in LAYOUTS:
         assert f'"layout":"{layout}"' in FILE_INSTRUCTIONS or f'"{layout}"' in FILE_INSTRUCTIONS, layout
     for stated in ("support title 30, text 100", "box label 28, detail 44", "flow label, repeat 40", "caption 160",
-                   "compare side 32, aspect 24, row 80, conclusion 160", "(6 boxes)", "(2-4)"):
+                   "compare side 32, aspect 24, row 80, conclusion 160", "(6 boxes)", "(2-4)",
+                   '"subtitle"?,"points"?:[str] (2-4)}', "point 160 (title, closing 48)"):
         assert stated in FILE_INSTRUCTIONS, stated
     box = {"label": "x" * 28, "detail": "x" * 44, "emphasis": True}
     slides = [{"layout": "statement", "text": "S", "support": [{"title": "x" * 30, "text": "x" * 100}] * 3},
@@ -394,6 +395,8 @@ def test_the_deck_layouts_the_instructions_state_are_the_ones_the_validator_acce
               {"layout": "diagram", "title": "T", "cycle": {"steps": [box] * 4, "before": box, "after": box,
                                                            "repeat": "x" * 40}},
               {"layout": "compare", "title": "T", "left": "x" * 32, "right": "x" * 32, "conclusion": "x" * 160,
-               "rows": [{"aspect": "x" * 24, "left": "x" * 80, "right": "x" * 80}] * 4}]
+               "rows": [{"aspect": "x" * 24, "left": "x" * 80, "right": "x" * 80}] * 4},
+              {"layout": "title", "title": "T", "points": ["x" * 48] * 4},
+              {"layout": "closing", "title": "T", "points": ["x" * 48] * 4}]
     from kalillac_files.deck import validate_deck
-    assert len(validate_deck({"title": "T", "slides": slides}).slides) == 4
+    assert len(validate_deck({"title": "T", "slides": slides}).slides) == 6
