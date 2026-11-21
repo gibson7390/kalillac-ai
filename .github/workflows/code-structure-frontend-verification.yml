@@ -187,7 +187,8 @@ jobs:
                       unexpected.append(f"{case.get('classname')}::{case.get('name')}: {reason.strip()}")
           for line in unexpected:
               print("unexpected skip:", line)
-          expected = {"tests": 1981, "passed": 1962, "skipped": 19, "failures": 0, "errors": 0}
+          # +6 error-contract tests: reasoning modes whose availability is not known (1981 -> 1987).
+          expected = {"tests": 1987, "passed": 1968, "skipped": 19, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

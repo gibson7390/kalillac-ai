@@ -80,8 +80,15 @@ not select one, including Spaces sends, which do not carry a mode yet.
 ## The control in the chat
 
 A three-way control (Quick, Balanced, Deep) above the composer: an accessible radio group (arrow keys
-move the choice), Balanced selected when the page opens, the choice sent as `reasoning_mode` with
-every message. It appears only when the deployment marks the page (`<html
+move the choice). Which modes this browser may use comes from `GET /api/chat/reasoning-modes`, the
+chat's own rule; the server's default is selected when that answer arrives, and the choice is sent as
+`reasoning_mode` with every message. Until a usable answer arrives, and whenever it cannot be had (an
+error, a malformed answer, a lost connection), no mode is selected or selectable, every mode is shown
+disabled and no mode is sent, so the request runs the server's default, which every plan may use; a
+failure is said beside the picker, without any mention of Premium, and the question is asked again
+after 2, 6 and 15 seconds. Unknown availability never enables a mode. Scenarios `reasoning_modes_failed`,
+`reasoning_modes_malformed`, `reasoning_modes_recovers`, `reasoning_modes_delayed`,
+`reasoning_server_default` and `reasoning_anonymous`. It appears only when the deployment marks the page (`<html
 data-kalillac-reasoning="on">`), which a release enabling modes must do; otherwise the page sends no
 mode and behaves exactly as before. The choice lives only as long as the page: the chat script stores
 nothing in the browser (an existing privacy rule its tests enforce). A refused mode shows fixed copy,

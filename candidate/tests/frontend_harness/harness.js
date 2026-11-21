@@ -57,7 +57,8 @@
               var win = frame.contentWindow;
               var done = win && win.__HARNESS_RESULT__;
 
-              if (done || waited >= 20000) {
+              // Virtual time: a scenario that waits through the reasoning-modes retries needs more than 20 s.
+              if (done || waited >= 40000) {
                 window.removeEventListener("message", onMessage);
                 results[name] = done || { error: "timeout" };
                 results[name].parentMessages = messages;
@@ -93,7 +94,8 @@
   if (scenarioName.indexOf("reasoning_") === 0 || scenarioName === "spaces_with_modes") {
     document.documentElement.setAttribute("data-kalillac-reasoning", "on");
   }
-  if (scenarioName === "reasoning_learn_more_accounts" || scenarioName === "reasoning_unoffered") {
+  if (scenarioName === "reasoning_learn_more_accounts" || scenarioName === "reasoning_unoffered" ||
+      scenarioName === "reasoning_anonymous") {
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
 
@@ -262,8 +264,23 @@
   // the scripted queue, and recorded on its own: every mode by default, Quick and Balanced for a Free account.
   var modeRequests = [];
   var FREE_MODES = scenarioName === "reasoning_free_account" || scenarioName.indexOf("reasoning_learn_more") === 0 ||
-                   scenarioName.indexOf("reasoning_keyboard") === 0;
-  var MODES_ANSWER = scenarioName === "reasoning_unoffered"
+                   scenarioName.indexOf("reasoning_keyboard") === 0 || scenarioName === "reasoning_anonymous";
+  var FREE_ANSWER = { status: 200, json: { modes: ["quick", "balanced"], default: "balanced", premium: ["deep"] } };
+  var MODES_ANSWERS = {
+    // The availability question fails every time it is asked: the proxy's own 500, as when the application
+    // behind it is down.
+    reasoning_modes_failed: { status: 500, body: "Internal Server Error", contentType: "text/plain; charset=utf-8" },
+    // A lost connection, then a gateway error, then the Free answer on the second retry.
+    reasoning_modes_recovers: [{ reject: "Failed to fetch" }, { status: 502, body: "" }, FREE_ANSWER],
+    // The Free answer, late.
+    reasoning_modes_delayed: { status: 200, json: FREE_ANSWER.json, delay: 1500 },
+    // A 200 that names no mode this page knows: not an answer.
+    reasoning_modes_malformed: { status: 200, json: { modes: ["turbo"], default: "turbo", premium: [] } },
+    // The server's default is Quick (as the development preview configures it), not the page's Balanced.
+    reasoning_server_default: { status: 200, json: { modes: ["quick", "balanced"], default: "quick", premium: ["deep"] } }
+  };
+  var MODES_ANSWER = MODES_ANSWERS[scenarioName] ? MODES_ANSWERS[scenarioName]
+    : scenarioName === "reasoning_unoffered"
     // A deployment that offers Deep to no plan: it is in neither list.
     ? { status: 200, json: { modes: ["quick", "balanced"], default: "balanced", premium: [] } }
     : scenarioName === "reasoning_premium_unstated"
@@ -289,7 +306,9 @@
     }
     if (String(url) === "/api/chat/reasoning-modes") {
       modeRequests.push({ url: String(url), method: init && init.method });
-      return respond(MODES_ANSWER, null);
+      // A list answers the requests in turn; its last entry answers any later one.
+      return respond(Array.isArray(MODES_ANSWER)
+        ? MODES_ANSWER[Math.min(modeRequests.length, MODES_ANSWER.length) - 1] : MODES_ANSWER, null);
     }
     var record = { url: String(url), method: init && init.method };
     try { record.body = JSON.parse(init.body); } catch (e) { record.body = null; }
@@ -736,7 +755,13 @@
         }) : null,
         learn: $("mode-learn") && !$("mode-note").hidden
           ? [$("mode-learn").tagName, $("mode-learn").type, text($("mode-learn")), $("mode-learn").getAttribute("aria-haspopup")]
-          : null
+          : null,
+        // While the server's answer is not known: why no mode can be chosen.
+        status: $("mode-status") && !$("mode-status").hidden ? [text($("mode-status")),
+                                                              $("mode-status").getAttribute("role")] : null,
+        busy: picker ? picker.getAttribute("aria-busy") : null,
+        locks: picker ? picker.querySelectorAll("svg.mode-lock").length : null,
+        modeRequests: modeRequests.length
       });
     },
     clickMode: function (mode) {
@@ -1622,6 +1647,7 @@
 
   // Reasoning modes on: Balanced by default, a chosen mode goes with the message, arrows move the choice.
   SCENARIOS.reasoning_offered = async function (a) {
+    await a.wait(60);                            // The server's answer: until then no mode is selectable.
     a.modes("start");
     a.respondWith(ok("Quick answer.", "s-1"), ok("Deep answer.", "s-1"));
     await a.send("first question");
@@ -2522,6 +2548,76 @@
   }
   SCENARIOS.reasoning_unoffered = unoffered;
   SCENARIOS.reasoning_premium_unstated = unoffered;
+
+  // Availability not known. Nothing can be chosen, by click or keys, and no mode is sent (the request runs
+  // the server's default); the page says why, never mentioning Premium, and asks again a few times.
+  SCENARIOS.reasoning_modes_failed = async function (a) {
+    await a.wait(60);
+    a.modes("start");
+    await a.clickMode("deep");
+    a.modes("deep-clicked");
+    await a.keyOnMode("quick", "ArrowRight");
+    a.modes("arrow-right");
+    a.respondWith(ok("Answer.", "s-1"));
+    await a.send("question");
+    await a.wait(30000);                           // Past every retry.
+    a.modes("after-retries");
+    a.snap("sent");
+  };
+  SCENARIOS.reasoning_modes_malformed = SCENARIOS.reasoning_modes_failed;
+
+  // A passing failure: the page recovers on a retry, and only then may a mode be chosen and sent.
+  SCENARIOS.reasoning_modes_recovers = async function (a) {
+    await a.wait(60);
+    a.modes("failed");
+    a.respondWith(ok("Answer.", "s-1"), ok("Answer two.", "s-1"));
+    await a.send("while unknown");
+    await a.wait(2200);                            // The first retry: a 502.
+    a.modes("failed-again");
+    await a.wait(6200);                            // The second: the answer.
+    a.modes("recovered");
+    await a.send("after the answer");
+    await a.wait(20000);
+    a.modes("settled");                            // No more questions once answered.
+    a.snap("sent");
+  };
+
+  // A late answer: until it arrives nothing is selected or sent; a click says it is still loading.
+  SCENARIOS.reasoning_modes_delayed = async function (a) {
+    a.modes("pending");
+    await a.clickMode("deep");
+    a.modes("pending-clicked");
+    a.respondWith(ok("Answer.", "s-1"), ok("Answer two.", "s-1"));
+    await a.send("before the answer");
+    await a.wait(1600);
+    a.modes("answered");
+    await a.send("after the answer");
+    a.snap("sent");
+  };
+
+  // The server's default is what is selected once it answers.
+  SCENARIOS.reasoning_server_default = async function (a) {
+    await a.wait(60);
+    a.modes("start");
+    a.respondWith(ok("Answer.", "s-1"));
+    await a.send("question");
+    a.snap("sent");
+  };
+
+  // An anonymous visitor on an accounts deployment: the server answers with the Free modes (it has verified
+  // no Premium plan), so Deep is locked and is never sent, however it is reached.
+  SCENARIOS.reasoning_anonymous = async function (a) {
+    await a.wait(60);
+    a.modes("start");
+    await a.clickMode("deep");
+    a.modes("deep-clicked");
+    await a.keyOnMode("balanced", "ArrowRight");
+    await a.keyOnMode("quick", "ArrowLeft");
+    a.modes("keys");
+    a.respondWith(ok("Answer.", "s-1"));
+    await a.send("question");
+    a.snap("sent");
+  };
 
   // The keyboard's own route to the explanation: the arrow keys move among the usable modes and skip the
   // unavailable one, yet Learn more is in the page and the tab order (out of sight until focused) from the

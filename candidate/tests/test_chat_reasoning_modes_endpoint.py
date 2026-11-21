@@ -53,6 +53,9 @@ async def run():
         if a.reasoning_modes.CONFIG is not None:
             refused = await c.post("/api/chat", headers=headers("free"), json={"message": "Hi there", "reasoning_mode": "deep"})
             out["chat_free_deep"] = [refused.status_code, refused.json().get("error")]
+            # A direct request from an anonymous visitor, with no page in between.
+            refused = await c.post("/api/chat", headers=headers(), json={"message": "Hi there", "reasoning_mode": "deep"})
+            out["chat_anonymous_deep"] = [refused.status_code, refused.json().get("error")]
     return out
 print(json.dumps(asyncio.run(run())))
 '''
@@ -75,6 +78,7 @@ def test_the_modes_a_browser_may_use_follow_the_chats_own_rule():
     assert status == 200 and body == {"modes": ["quick", "balanced", "deep"], "default": "balanced", "premium": []}
     # The chat refuses what the answer withholds, before any work.
     assert out["chat_free_deep"] == [403, "reasoning_mode_not_allowed"]
+    assert out["chat_anonymous_deep"] == [403, "reasoning_mode_not_allowed"]
 
 
 def test_without_reasoning_modes_there_is_nothing_to_choose():
