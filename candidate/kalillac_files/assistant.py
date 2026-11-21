@@ -353,100 +353,47 @@ def _named(item, key, vocabulary):
 
 
 def _where(spec, file_format, code):
-    """Which part of a refused specification the validator stopped at, found again in this process (the
-    worker returns only the code): "blocks[4] (table)", "slides[2] (points)", "sheets[1] cell C7".
+    """Which part of a refused specification the validator stopped at: "blocks[4] (table)",
+    "slides[2] (points)", "sheets[1] row 3", "sheets[1] cell C7".
 
-    The answer is built from positions and the grammar's own type names only. Nothing the
-    specification says, not a title, a cell or a sheet name, is ever part of it."""
-    if _LOCATED.fullmatch(code) is None or file_format not in FORMATS:
+    The worker returns only the code, so the specification is validated again here, by the same
+    validator, and the position is the one that validator records on its refusal (SpecError.at). It is
+    never worked out separately: when the validator stopped for a reason that belongs to no single item,
+    or refuses with a different code than the worker did, there is no position, and the hint alone
+    states the rule. The answer is built from positions and the grammar's own type names only. Nothing
+    the specification says, not a title, a cell or a sheet name, is ever part of it."""
+    if _LOCATED.fullmatch(code) is None or file_format not in FORMATS or type(spec) is not dict:
         return None
     from copy import deepcopy
     from . import deck as slides
     from . import spec as grammar
-    kind = FORMATS[file_format][0]
-
-    def first(items, check):
-        """Index of the first item the validator refuses with this same code."""
-        for index, item in enumerate(items):
-            try:
-                check(deepcopy(item))
-            except SpecError as error:
-                return index if error.code == code else None
+    validate = {"document": grammar.validate_document, "deck": slides.validate_deck,
+                "workbook": grammar.validate_workbook}.get(FORMATS[file_format][0])
+    if validate is None:
         return None
     try:
-        if kind == "document":
-            blocks = spec.get("blocks")
-            if type(blocks) is list and len(blocks) <= grammar.MAX_BLOCKS:
-                index = first(blocks, grammar._block)
-                if index is not None:
-                    return f"blocks[{index}]" + _named(blocks[index], "type", _BLOCK_TYPES)
-        elif kind == "deck":
-            deck = spec.get("slides")
-            if type(deck) is list and len(deck) <= slides.MAX_SLIDES:
-                index = first(deck, slides._slide)
-                if index is not None:
-                    return f"slides[{index}]" + _named(deck[index], "layout", slides.LAYOUTS)
-        elif kind == "workbook":
-            return _where_in_workbook(spec, code, grammar)
-    except (SpecError, AttributeError, TypeError, ValueError, RecursionError):
+        validate(deepcopy(spec))
         return None
-    return None
-
-
-def _where_in_workbook(spec, code, grammar):
-    sheets = spec.get("sheets")
-    if type(sheets) is not list or len(sheets) > grammar.MAX_SHEETS:
+    except SpecError as error:
+        at = error.at if error.code == code else None
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return None
-    cells = sum(len(item["rows"]) * max(1, len(item["columns"])) for item in sheets
-                if type(item) is dict and type(item.get("rows")) is list and type(item.get("columns")) is list)
-    if cells > grammar.MAX_WORKBOOK_CELLS:
+    if not at:
         return None
-    columns_by_sheet = {}
-    for index, item in enumerate(sheets):            # The same order as validate_workbook: names and columns.
-        try:
-            if type(item) is not dict or type(item.get("name")) is not str:
-                raise SpecError("invalid_structure")
-            name = grammar._sheet_name(item["name"])
-            if name.lower() in columns_by_sheet:
-                raise SpecError("invalid_sheet_name")
-            sheet_kind = item.get("kind", "table")
-            if sheet_kind == "dashboard":
-                columns_by_sheet[name.lower()] = ()
-            elif sheet_kind == "table" and "columns" in item:
-                columns_by_sheet[name.lower()] = tuple(
-                    grammar._column(column) for column in grammar._list(
-                        item["columns"], grammar.MAX_SHEET_COLUMNS, "invalid_column", minimum=1))
-            else:
-                raise SpecError("invalid_structure")
-        except SpecError as error:
-            return f"sheets[{index}]" if error.code == code else None
-    for index, item in enumerate(sheets):
-        try:
-            if item.get("kind") == "dashboard":
-                grammar._dashboard(item, columns_by_sheet)
-            else:
-                grammar._table_sheet(item, columns_by_sheet)
-        except SpecError as error:
-            if error.code != code:
-                return None
-            place = f"sheets[{index}]"
-            if code in ("invalid_cell", "invalid_date", "invalid_formula", "invalid_rows"):
-                columns = columns_by_sheet[item["name"].lower()]
-                rows = item.get("rows") if type(item.get("rows")) is list else []
-                last = len(rows) - 1
-                for r, row in enumerate(rows):
-                    if type(row) is not list or len(row) != len(columns):
-                        return f"{place} row {r + 2}"
-                    for c, cell in enumerate(row):
-                        if r == last and item.get("total_row") is True and type(cell) is str \
-                                and columns[c].format != "date":
-                            continue                 # A total row's label is allowed in a numeric column.
-                        try:
-                            grammar._cell(cell, columns[c])
-                        except SpecError:
-                            return f"{place} cell {_column_letters(c)}{r + 2}"
-            return place
-    return None
+    try:
+        name, index, rest = at[0], at[1], at[2:]
+        place = f"{name}[{index}]"
+        if name == "blocks":
+            place += _named(spec["blocks"][index], "type", _BLOCK_TYPES)
+        elif name == "slides":
+            place += _named(spec["slides"][index], "layout", slides.LAYOUTS)
+        if rest[:1] == ("row",):
+            place += f" row {rest[1]}"
+        elif rest[:1] == ("cell",):
+            place += f" cell {_column_letters(rest[2])}{rest[1]}"
+        return place
+    except (IndexError, KeyError, TypeError):
+        return None
 
 
 def _total_detail(spec, file_format):

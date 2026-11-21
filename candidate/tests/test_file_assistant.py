@@ -282,6 +282,84 @@ def test_a_refusal_never_repeats_what_the_specification_says(store):
     assert assistant._where({"title": "T", "blocks": "x"}, "nonsense", "invalid_blocks") is None
 
 
+def test_a_refusal_points_at_the_error_the_validator_stopped_at_or_at_nothing(store):
+    import re
+    from kalillac_files import deck, spec
+    # PR #42 review, F7: the position was worked out by a second scan that did not follow the validator's
+    # order. A row with a bad cell, then a row one cell short, was refused for its rows (the validator
+    # checks every row's shape before any cell) but the position named the bad cell of the sound row.
+    columns = [{"header": "Name", "format": "text"}, {"header": "Amount", "format": "number"},
+               {"header": "When", "format": "date"}]
+
+    def book(rows, **more):
+        return {"title": "T", "sheets": [{"name": "Data", "columns": columns, "rows": rows, **more}]}
+
+    def refused(file_format, raw):
+        result = _refusal(store, file_format, raw)
+        assert result["status"] == "refused" and SECRET not in json.dumps(result)
+        assert re.fullmatch(r"(blocks|slides|sheets)\[\d+\]( \([a-z_]+\))?( (cell [A-Z]+\d+|row \d+))?",
+                            result.get("where", "blocks[0]")), result
+        return result["code"], result.get("where")
+    good = ["A", 1, "2026-01-31"]
+    # The reviewer's case, and its mirror.
+    assert refused("xlsx", book([["A", SECRET, "2026-01-31"], ["B"]])) == ("invalid_rows", "sheets[0] row 3")
+    assert refused("xlsx", book([["A"], ["B", SECRET, "2026-01-31"]])) == ("invalid_rows", "sheets[0] row 2")
+    # Several malformed rows: the first of them. Several malformed cells: the first in reading order.
+    assert refused("xlsx", book([good, ["B"], ["C", 1, "2026-01-31", 4], SECRET])) == ("invalid_rows", "sheets[0] row 3")
+    assert refused("xlsx", book([good, ["B", 2, SECRET], [7, SECRET, SECRET]])) == ("invalid_date", "sheets[0] cell C3")
+    assert refused("xlsx", book([good, ["B", SECRET, SECRET], [7, 2, "2026-01-31"]])) == ("invalid_cell", "sheets[0] cell B3")
+    # Different failures in one specification: the one the validator meets first is the one reported.
+    assert refused("xlsx", book([good, ["B", {"formula": SECRET}, "2026-01-31"], ["C", SECRET, "2026-01-31"]])) \
+        == ("invalid_formula", "sheets[0] cell B3")
+    assert refused("xlsx", book([["A", SECRET, "2026-01-31"]], charts=[{"kind": SECRET}])) \
+        == ("invalid_cell", "sheets[0] cell B2")
+    # A refusal that belongs to the sheet and to no row or cell says so, whatever else is wrong beyond it.
+    assert refused("xlsx", book([good], total_row=SECRET)) == ("invalid_rows", "sheets[0]")
+    assert refused("xlsx", book([good], description=SECRET * 40)) == ("invalid_rows", "sheets[0]")
+    assert refused("xlsx", book(SECRET)) == ("invalid_rows", "sheets[0]")
+    # Every sheet's name and columns are checked before any sheet's cells: the second sheet's bad column
+    # is met before the first sheet's bad cell.
+    two = book([["A", SECRET, "2026-01-31"]])
+    two["sheets"].append({"name": "Other", "columns": [{"header": "H", "format": SECRET}], "rows": []})
+    assert refused("xlsx", two) == ("invalid_column", "sheets[1]")
+    # A refusal that belongs to no single item has no position at all: the hint alone states the rule.
+    dashboards = {"title": "T", "sheets": [{"name": "D", "kind": "dashboard", "title": "D", "metrics": [
+        {"label": "L", "formula": "=1+1", "format": "number"}]}]}
+    assert refused("xlsx", dashboards) == ("invalid_sheets", None)
+    bad_block = {"type": "table", "header": ["", SECRET], "rows": [[SECRET, "1"]]}
+    assert refused("pdf", {"title": SECRET * 20, "blocks": [bad_block]}) == ("invalid_title", None)
+    assert refused("pdf", {"title": "T", "language": SECRET, "blocks": [{"type": "paragraph", "text": "x"}]}) \
+        == ("invalid_options", None)
+    assert refused("pptx", {"title": "T", "language": SECRET, "slides": [{"layout": "title", "title": "x"}]}) \
+        == ("invalid_options", None)
+    # Documents and decks: the first refused item, with its own code, never a later one.
+    document = {"title": "T", "blocks": [{"type": "paragraph", "text": "fine"},
+                                         {"type": "chart", "kind": SECRET, "categories": [], "series": []},
+                                         bad_block]}
+    assert refused("pdf", document) == ("invalid_chart", "blocks[1] (chart)")
+    assert refused("docx", {"title": "T", "blocks": [bad_block, document["blocks"][1]]}) \
+        == ("invalid_table", "blocks[0] (table)")
+    slides = {"title": "T", "slides": [{"layout": "title", "title": "x"},
+                                       {"layout": "points", "title": "x", "points": [SECRET] * 7},
+                                       {"layout": SECRET, "title": "x"}]}
+    assert refused("pptx", slides) == ("invalid_slide", "slides[1] (points)")
+    # The position is the validator's own record, read back; the assistant never works one out.
+    for validate, raw, at in (
+            (spec.validate_workbook, book([["A", SECRET, "2026-01-31"], ["B"]]), ("sheets", 0, "row", 3)),
+            (spec.validate_workbook, book([good, ["B", 2, SECRET]]), ("sheets", 0, "cell", 3, 2)),
+            (spec.validate_workbook, dashboards, None),
+            (spec.validate_document, document, ("blocks", 1)),
+            (spec.validate_document, {"title": "T", "blocks": []}, None),
+            (deck.validate_deck, slides, ("slides", 1))):
+        with pytest.raises(SpecError) as refusal:
+            validate(copy.deepcopy(raw))
+        assert refusal.value.at == at
+    # When the validator here does not refuse with the code that was reported, nothing is claimed.
+    assert assistant._where(book([["A", SECRET, "2026-01-31"], ["B"]]), "xlsx", "invalid_cell") is None
+    assert assistant._where(book([good]), "xlsx", "invalid_cell") is None
+    assert assistant._where(document, "pdf", "invalid_table") is None
+
+
 def test_the_instructions_state_the_options_and_limits_the_engine_enforces():
     for stated in ('"align"?', '{"value","format","symbol"?}', '"y_title"', "Slide text limits", "(2-8)",
                    "(2-3 columns)", "metric label 60, value 24, detail 80", "every header cell has text",

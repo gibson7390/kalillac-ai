@@ -30,8 +30,8 @@ validation applies; they become native, editable PowerPoint charts.
 """
 from dataclasses import dataclass
 
-from .spec import (_LANGUAGE, CHART_KINDS, TRENDS, Chart, SpecError, _auto_align, _chart, _keys, _list, _optional,
-                   _text)
+from .spec import (_LANGUAGE, CHART_KINDS, TRENDS, Chart, SpecError, _auto_align, _chart, _each, _keys, _list,
+                   _optional, _text)
 
 MAX_SLIDES = 60
 LAYOUTS = ("title", "section", "points", "two_columns", "metrics", "chart", "table", "quote", "timeline",
@@ -179,7 +179,7 @@ def _slide(value):
 def validate_deck(value):
     _keys(value, ("title", "slides"), ("subtitle", "author", "organization", "date", "language"))
     title = _text(value["title"], 130, "invalid_title", single_line=True)
-    slides = tuple(_slide(item) for item in _list(value["slides"], MAX_SLIDES, "invalid_slides", minimum=1))
+    slides = _each(_list(value["slides"], MAX_SLIDES, "invalid_slides", minimum=1), _slide, "slides")
     language = value.get("language", "en")
     if type(language) is not str or _LANGUAGE.fullmatch(language) is None:
         raise SpecError("invalid_options")
