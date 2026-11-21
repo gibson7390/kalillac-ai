@@ -40,7 +40,8 @@ charts as vector art with alternative text. The document arrives as JSON data, n
 
 **Word** (`docx_design.py`) uses real named styles, a refreshable table-of-contents field, a
 section header that follows the current Heading 1, page-number fields, tables that repeat their
-header and do not split rows, charts as images with alternative text and numbered captions, and the
+header and do not split a row unless it is tall on the page, charts as images with alternative text
+and numbered captions, and the
 Inter faces embedded in the file so it looks the same on any machine. Right-to-left documents are
 mirrored and carry their own complex-script font, also embedded.
 
@@ -49,25 +50,40 @@ and areas (a line whose values sit in a narrow band far from zero gets an axis f
 so its changes show; PowerPoint charts follow the same rule), compact values ("$4.2M"), labels measured
 with the real font so that a long category name wraps onto a second line (and is shortened with an
 ellipsis only when two lines cannot hold it) rather than overlapping, and a bounds check that every mark
-stays on its canvas. A second line of names lengthens the chart; the plot keeps its height.
+stays on its canvas. A second line of names lengthens the chart; the plot keeps its height. In a bar
+chart two-line names make every row taller, so they are used only while the whole chart stays compact
+(`WRAPPED_BARS_HEIGHT`, about two fifths of a page); a longer chart keeps single-line names at its
+ordinary row height, shortened where they must be, so wrapping never makes a chart too tall for a page.
 
-**Page flow** (`typeset.table_flow`, `templates/document.typ`). A document should read as typeset, not
-as blocks dropped one under another:
+**Page flow** (`typeset.table_flow`, `templates/document.typ`). Every block is set where the
+specification puts it: the order on the page and the tagged reading order are the order of the
+specification, always. Within that:
 
-* A table of up to five short rows is one piece. Any other table breaks between rows with its header
-  repeated, and never leaves fewer than three rows on either side of the break; a row is cut only when
-  it holds so much text that it could be taller than the space left. Word follows the same rule ("keep
-  with next" on the bound rows; rows are never split), so a short table is never divided there either.
-* A callout of ordinary length is one piece; a long one may cross a page, its title bound to its text.
+* What may be kept on one page is decided from estimated height (`typeset.row_heights`: lines, counting
+  every explicit line break, at the renderer's line pitch), never from a count of rows or characters.
+  The estimate is generous, so it errs towards letting a piece break.
+* A table of up to five rows that is small on the page (two fifths of it at most) is one piece. Any
+  other table breaks between rows with its header repeated; a header is never left without a row under
+  it. A row is kept whole unless it is tall on the page (over a quarter of it); then it may continue
+  on the next page, so no row can be too tall to set.
+* In Word, where rows can be bound without adding cells ("keep with next"), the first three rows and
+  the last three also stay together while the three are small on the page (three tenths of it). In a
+  PDF they do not: the only way to bind rows there is an extra, empty cell spanning them, which a
+  tagged PDF exposes to assistive technology as a column that is not in the table. A PDF table holds
+  exactly the specified cells, so one row may stand alone at the head or the foot of a page.
+* A callout of up to twelve lines is one piece; a longer one may cross a page, its title bound to its text.
 * A chart, a small table or a comparison cannot be divided. When one does not fit in what is left of a
-  page and running text follows it, up to three of those paragraphs or lists are set first and fill the
-  space, and the block follows them. Text is never moved across a heading, and a block straight after
-  a heading stays with it. The decision reads the previous layout pass; every outcome is a valid
-  document in the document's own order of sections.
+  page it moves to the next page whole and the space it leaves stays empty. Nothing that follows it is
+  set in front of it.
 * Headings stay with what they introduce, captions with their tables.
 
-Not done: a chart that follows a heading, a table or another chart directly still moves whole and can
-leave space above it; Word decides its own pagination for charts and cards.
+The typesetter lays a document out repeatedly until the running header, the contents page and "page n
+of m" agree with the pages. `typeset.unsettled` reads its verdict: a layout that did not settle within
+its attempts is refused (`pdf_layout_failed`), never delivered. Nothing in the template makes a layout
+decision from an earlier pass, so the layout of any valid document settles.
+
+Not done: space left by a chart or a small table that did not fit is not filled; Word decides its own
+pagination for charts and cards.
 
 **Layout inspection** (`quality.py`) reads every generated PDF back with PDFium and refuses one with
 a visible glyph past a margin, a blank page in the middle or missing glyphs. In justified text,
@@ -99,12 +115,23 @@ formula:
 * **Usable sheets.** Widths measured from the content, frozen header and label column, filters whose
   buttons never cover a heading (right-aligned headings are indented clear of the button and the column
   is wide enough for both), "Page X of Y", gridlines on screen only.
-* **Printing that can be read.** A sheet turns to landscape when a portrait page would shrink it much,
-  and is fitted to one page across only while that keeps the type at 70% or more. A wider sheet prints
-  on as many pages across as that takes, each repeating the header row and the column that names the
-  rows. A chart beside a table prints with it when both fit a page at that scale; otherwise the table
-  is the print area. A dashboard prints at one fixed scale with a page break before any chart row that
-  the page cannot hold whole, so no chart is cut in two.
+* **Printing that can be read** (`xlsx_design._print_plan`). Every sheet prints at a scale stated in
+  the file, never "fit to N pages", which lets Excel choose any scale: the stated scale is the smallest
+  Excel can print the sheet, and it is never below 78%. A sheet is one page across when that holds
+  (portrait at 85% or more, else landscape); a wider one is divided between columns, with explicit
+  breaks, over as few landscape pages as 78% allows and then at the largest scale those pages allow.
+  Each page repeats the header row and, where there is one, the column that names the rows; the
+  repeated column's width is counted on every page after the first. The running header and footer
+  keep their own size. Charts beside a table print with it on its page when both fit; otherwise the
+  table prints first and each chart follows whole, as a print area of its own, so no chart is cut by
+  a page edge or left out. A dashboard prints at one fixed scale with a page break before any chart
+  row that the page cannot hold whole.
+  Two measured facts set the numbers. On a machine whose display is scaled, Excel lays a sheet out with
+  wider columns and prints it smaller than the stated scale (at 150% scaling: 10 pt type prints at
+  9.24 pt at 100% and at 7.08 pt at 78%), so the floor is 78%, not 70%. And a printed page then holds
+  about 92% of the columns its paper and margins suggest, so pages are planned to nine tenths of
+  their width (`PRINT_SLACK`); only a label column beside a column of the greatest allowed width may
+  use more.
 * **Dashboards.** Charts stand on the tile grid, each exactly as wide as the columns under it and tied
   to them, so two charts cannot overlap. A pie or doughnut gives each slice its own colour (twelve
   before any repeats), labels only the slices with room for a percentage, in a colour that reads on
@@ -389,9 +416,13 @@ connect the cores to customers. The shape:
    and tries again, within the loop's bounds (6 tool rounds, 10 tool calls, 4 files per request).
    Every refusal a specification can meet has a hint: one fixed sentence stating the rule that was
    broken, with its limits (`assistant.HINTS`). The position (`where`: `blocks[2] (table)`,
-   `slides[1] (points)`, `sheets[1] cell B3`) is found by validating the refused specification again
-   in the service, piece by piece, as `table_total_mismatch` is located. It is built from indices and
-   the grammar's own type names only: nothing a specification says is ever repeated in a refusal.
+   `slides[1] (points)`, `sheets[1] row 3`, `sheets[1] cell B3`) is the validator's own: each validator
+   records on its refusal which item of a list it stopped at (`SpecError.at`, positions only), and the
+   service validates the refused specification again and reads that record. No position is worked
+   out separately, so it cannot name a different error from the one that was refused; a refusal that
+   belongs to no single item (a title, an option, a total size) has no position and the hint states the
+   rule. The position is built from indices and the grammar's own type names only: nothing a
+   specification says is ever repeated in a refusal.
    The model's instructions state the options the engine accepts (table alignment, typed cells,
    chart axis titles) and the text limits that refuse a slide or a metric.
 4. **Storing.** `FileStore` keeps each file under a random 128-bit identifier in a directory named
@@ -453,7 +484,8 @@ Carlito faces in `fonts/metrics/` (OFL) only measure slide text; they are never 
 ## Tests
 
 The counts below are the original record; the workflow's own comment holds the current numbers, and
-the 2026-11-21 renderer-quality pass added 18 regression tests (7 workbook, 7 document, 4 assistant).
+the 2026-11-21 renderer-quality pass added 18 regression tests (7 workbook, 7 document, 4 assistant),
+and the corrections after its independent review 9 more (4 document, 4 workbook, 1 assistant).
 
 `tests/test_workbook_design.py` (178: the engine against Excel, the forecast benchmark, conventions,
 charts, refusals), `tests/test_file_generation.py` (166), `tests/test_file_intake.py` (65),
