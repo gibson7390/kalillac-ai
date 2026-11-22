@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 import unicodedata
 
-from . import charts
+from . import charts, severity
 from .spec import (_NUMERIC, Callout, Chart, Code, Comparison, Heading, ListBlock, Metrics, PageBreak, Paragraph,
                    Quote, SpecError, Steps, Table, plain)
 
@@ -332,10 +332,15 @@ def _block(block, rtl, available, page):
         # The typesetter has no way to bind rows without adding cells, so in a PDF a group is only its
         # rows, each kept whole: one row may stand alone at the head or the foot of a page.
         solid = None if keep else [group != 0 for group in groups for _ in range(max(group, 1))]
+        # Risk ratings keep their colour by meaning: a tinted cell with the rating word in its deep shade.
+        rated = severity.table_columns(block)
+        tints = [[{"fill": severity.COLORS[rated[j][i]][1], "ink": severity.COLORS[rated[j][i]][2]}
+                  if j in rated and rated[j][i] else None for j in range(len(block.header))]
+                 for i in range(len(block.rows))] if rated else None
         return {"t": "table", "header": [soften(cell, min(12, fits[i]), fits[i]) for i, cell in enumerate(block.header)],
                 "rows": [[soften(cell, min(14, fits[i]), fits[i]) for i, cell in enumerate(row)] for row in block.rows],
                 "align": list(block.align), "widths": widths, "size": size, "caption": soften(block.caption or "") or None,
-                "total": block.total_row, "keep": keep, "solid": solid,
+                "total": block.total_row, "keep": keep, "solid": solid, "tints": tints,
                 "dirs": [[cell or "" for cell in row] for row in dirs] if any(any(row) for row in dirs) else None}
     if kind is PageBreak:
         return {"t": "pagebreak"}

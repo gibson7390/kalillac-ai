@@ -7,7 +7,8 @@ is opened and stays consistent when it is edited:
     navigation pane, the table of contents and later restyling all work;
   * a cover page, a contents page (a real TOC field), and a body section with
     a running header (the current section, via STYLEREF) and a footer with
-    "Page X of Y" fields, numbered from the first body page;
+    "Page X of Y" fields, numbered from the first body page; the total is shown
+    only where it has been calculated, never as a stored number;
   * tables with a repeated header row, rows that do not split across pages,
     quantities right-aligned, and an emphasised total row;
   * callouts, metric cards, comparisons and steps built from tables, which
@@ -19,12 +20,14 @@ is opened and stays consistent when it is edited:
 
 Nothing is executed and no field reaches outside the document.
 """
+from functools import lru_cache
 import io
 import re
+import unicodedata
 import uuid
 import zipfile
 
-from . import charts
+from . import charts, severity
 from .package import application_record, drop_relationships, fixed_dates, own_record
 from .spec import (_NUMERIC, Callout, Chart, Code, Comparison, Heading, ListBlock, Metrics, PageBreak, Paragraph,
                    Quote, Steps, Table, plain)
@@ -211,6 +214,27 @@ def _child(parent, tag):
     return found
 
 
+@lru_cache(maxsize=1)
+def _inter_advances():
+    """Each character's advance width in ems, from Inter's own tables."""
+    from fontTools.ttLib import TTFont
+    font = TTFont(str(FONTS / "Inter-Regular.ttf"), lazy=True)
+    try:
+        em, metrics = font["head"].unitsPerEm, font["hmtx"].metrics
+        return {code: metrics[glyph][0] / em for code, glyph in font.getBestCmap().items()}
+    finally:
+        font.close()
+
+
+def _line_width(text, size):
+    """Width in points of one line of text at size points. Kerning is not applied, which only overstates
+    the width; a full-width character counts one em, and a character Inter lacks 0.6 em (another face
+    draws it, and such letters are rarely wider)."""
+    advances = _inter_advances()
+    return size * sum(1.0 if unicodedata.east_asian_width(char) in ("W", "F") else advances.get(ord(char), 0.6)
+                      for char in text)
+
+
 class _Writer:
     def __init__(self, document):
         from docx import Document as Word
@@ -373,17 +397,25 @@ class _Writer:
             tr_pr.append(_element("w:trHeight", val=int(height_mm / 25.4 * 1440), hRule="exact" if exact else "atLeast"))
 
     def field(self, paragraph, instruction, cached="", size=None, color=None, dirty=False):
-        """A Word field (PAGE, SECTIONPAGES, STYLEREF, TOC) with the text shown until Word updates it."""
+        """A Word field (PAGE, SECTIONPAGES, STYLEREF, TOC, IF) with the text shown until it is calculated.
+
+        The instruction is text, or a sequence of text and (instruction, cached) pairs, each pair a field
+        nested inside this one's instruction. A cached value of None stores no result at all."""
         def piece(kind, **extra):
             run = self.run(paragraph, "", size=size, color=color)
             run._r.append(_element("w:fldChar", fldCharType=kind, **extra))
         piece("begin", **({"dirty": "true"} if dirty else {}))
-        run = self.run(paragraph, "", size=size, color=color)
-        text = _element("w:instrText")
-        text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-        text.text = " " + instruction + " "
-        run._r.append(text)
-        piece("separate")
+        for part in ((" " + instruction + " ",) if isinstance(instruction, str) else instruction):
+            if not isinstance(part, str):
+                self.field(paragraph, *part, size=size, color=color)
+                continue
+            run = self.run(paragraph, "", size=size, color=color)
+            text = _element("w:instrText")
+            text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            text.text = part
+            run._r.append(text)
+        if cached is not None:
+            piece("separate")
         if cached:
             self.run(paragraph, cached, size=size, color=color)
         piece("end")
@@ -570,12 +602,43 @@ class _Writer:
         self.clear_tabs(footer)
         self.tab_stop(footer, self.text_width)
         self.border(footer, "top", 0.5, HAIR, space=5)
-        meta = " · ".join(v for v in (self.spec.organization, self.spec.author, self.spec.date) if v)
-        self.run(footer, meta + "\t" + self.labels["page"] + " ", size=7.6, color=MUTED)
+        self.run(footer, self.footer_meta() + "\t" + self.labels["page"] + " ", size=7.6, color=MUTED)
         self.field(footer, "PAGE", cached="1", size=7.6, color=MUTED)
-        self.run(footer, " " + self.labels["of"] + " ", size=7.6, color=MUTED)
-        self.field(footer, "SECTIONPAGES", cached="1", size=7.6, color=MUTED)
+        # " of N", N being the body's pages: numbering begins at 1 on the body's first page, as in the PDF
+        # and on the contents page, and the cover and contents pages carry no number. Only a program that
+        # lays the pages out knows N, so the file cannot hold it. The words and the number are therefore
+        # one IF field with no stored result, which shows them only when the total it calculates is at
+        # least the page's own number:
+        #   * a program that calculates fields shows "Page 4 of 6";
+        #   * one that shows stored results shows "Page 4": neither the IF nor the fields inside it store
+        #     anything, so no stray number is read either, even by a program that reads every stored text;
+        #   * a total below the page's own number (a stored "1" used to read "Page 4 of 1") is never shown.
+        quoted = self.labels["of"].replace("\\", "\\\\").replace('"', '\\"')
+        self.field(footer, (" IF ", ("SECTIONPAGES", None), " >= ", ("PAGE", None), ' " ' + quoted + " ",
+                            ("SECTIONPAGES", None), '" "" '), size=7.6, color=MUTED)
         assert section._sectPr.find(qn("w:pgNumType")) is not None
+
+    FOOTER_SIZE = 7.6
+    FOOTER_GAP = 12.0  # Points kept clear between the footer's text and its page number, as in the PDF.
+
+    def footer_meta(self):
+        """The footer's left part (organization, author, date), on one line with the page number.
+
+        A line that fits is left whole. One that would reach the page number has its longest part
+        shortened with an ellipsis until it fits. The room is measured with Inter's own advance widths
+        against the widest page number the footer can show ("Page 9999 of 9999"), so the right tab
+        never falls on a second line."""
+        parts = [v for v in (self.spec.organization, self.spec.author, self.spec.date) if v]
+        separator = " \u00b7 "
+        widest = self.labels["page"] + " 9999 " + self.labels["of"] + " 9999"
+        room = self.text_width * 72 / 25.4 - _line_width(widest, self.FOOTER_SIZE) - self.FOOTER_GAP
+        while parts and _line_width(separator.join(parts), self.FOOTER_SIZE) > room:
+            longest = max(range(len(parts)), key=lambda i: len(parts[i].rstrip("\u2026")))
+            base = parts[longest].rstrip("\u2026").rstrip()
+            if len(base) <= 1:
+                break
+            parts[longest] = base[:-1].rstrip() + "\u2026"
+        return separator.join(parts)
 
     def opening(self):
         spec = self.spec
@@ -712,6 +775,7 @@ class _Writer:
             if group == 0:
                 divisible.add(position)
             position += max(group, 1)
+        rated = severity.table_columns(block)  # Risk ratings keep their colour by meaning.
         for r_index, row in enumerate(table.rows):
             self.row_rules(row, header=r_index == 0, cant_split=r_index not in divisible)
             total = block.total_row and r_index == last
@@ -739,10 +803,15 @@ class _Writer:
                         self.direct(paragraph, "x")  # Quantities stay left-to-right.
                     else:
                         self.direct(paragraph, value)
+                    rating = rated[c_index][r_index - 1] if c_index in rated and not total else None
+                    if rating:
+                        self.shade(cell, severity.COLORS[rating][1].lstrip("#").upper())
+                    color = (severity.COLORS[rating][2].lstrip("#").upper() if rating
+                             else INK if total or c_index == 0 else None)
                     lines = value.split("\n")
                     for l_index, line in enumerate(lines):
-                        self.run(paragraph, line, size=9, color=INK if total or c_index == 0 else None,
-                                 font=SEMIBOLD if total else None, ltr=numeric)
+                        self.run(paragraph, line, size=9, color=color,
+                                 font=SEMIBOLD if total or rating else None, ltr=numeric)
                         if l_index < len(lines) - 1:
                             paragraph.add_run().add_break()
         self.spacer(10)
