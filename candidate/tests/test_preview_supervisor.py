@@ -263,3 +263,80 @@ def test_passwords_are_printed_only_by_the_credentials_command():
         assert "demo-accounts" not in ast.unparse(_function(name)), name
     assert "demo-accounts" in ast.unparse(_function("credentials"))
     assert "ls.status = quiet_status" in source                # Local staging's own status prints the file.
+
+
+# --- real GPT-6 Luna for an authorized test: off by default, and never above the $3 plan ---------------------------
+
+def _real_model_facts(tmp_path):
+    code = textwrap.dedent("""
+        import json, sys
+        from pathlib import Path
+        sys.path[:0] = [sys.argv[1], sys.argv[1] + "/.."]
+        import acceptance_preview as a
+        from verify_provisioned_boot import template_settings
+        tmp = Path(sys.argv[2])
+        settings = template_settings(str(tmp / "files"))
+        prices = {"KALILLAC_PRICE_OPENAI_INPUT_USD_PER_MTOK": "1.25", "KALILLAC_PRICE_OPENAI_CACHED_INPUT_USD_PER_MTOK": "0.125",
+                  "KALILLAC_PRICE_OPENAI_CACHE_WRITE_USD_PER_MTOK": "1.25", "KALILLAC_PRICE_OPENAI_OUTPUT_USD_PER_MTOK": "10",
+                  "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_ABOVE_INPUT_TOKENS": "none"}
+        facts = {"template_has_openai_key": bool(settings.get("OPENAI_API_KEY"))}
+        merged = a.plan_settings(settings, prices)
+        from kalillac_finance.config import load_financial_config
+        config = load_financial_config(merged)
+        facts["plan_loads"] = config is not None
+        key = {"OPENAI_API_KEY": "sk-" + "x" * 30}
+        facts["no_key"] = a.real_model_problems(settings, {})
+        facts["key_with_default_ceilings"] = a.real_model_problems({**settings, "KALILLAC_FINANCE_DAY_GLOBAL_LIMIT_USD": "100"}, key)
+        facts["key_with_plan"] = a.real_model_problems(merged, key)
+        facts["brave_key"] = a.real_model_problems(merged, {**key, "BRAVE_API_KEY": "b"})
+        facts["other_model"] = a.real_model_problems({**merged, "OPENAI_MODEL": "gpt-other"}, key)
+        try:
+            a.plan_settings(settings, {**prices, "KALILLAC_PRICE_OPENAI_OUTPUT_USD_PER_MTOK": "ten"})
+            facts["bad_price_refused"] = False
+        except SystemExit:
+            facts["bad_price_refused"] = True
+        path = tmp / "settings.env"
+        path.write_text("# header\\nKALILLAC_FINANCE_DAY_GLOBAL_LIMIT_USD=100\\nOTHER=1\\n")
+        a._write_settings(path, {"KALILLAC_FINANCE_DAY_GLOBAL_LIMIT_USD": "3.00", "OTHER": "1"})
+        facts["rewritten"] = path.read_text()
+        a.ls.ROOT = tmp
+        facts["state_without_key"] = a.real_model_state()[0]
+        print(json.dumps(facts))
+    """)
+    proc = subprocess.run([sys.executable, "-B", "-c", code, str(TOOLS), str(tmp_path)], capture_output=True, text=True,
+                          timeout=60)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_real_gpt6_luna_is_off_by_default_and_held_to_the_three_dollar_plan(tmp_path):
+    facts = _real_model_facts(tmp_path)
+    assert facts["state_without_key"] == "simulated"            # The simulator is the default: no key, no real model.
+    assert facts["plan_loads"]                                  # The application's own loader accepts the plan.
+    assert facts["no_key"] == []
+    assert any("KALILLAC_FINANCE_DAY_GLOBAL_LIMIT_USD" in p for p in facts["key_with_default_ceilings"])
+    assert facts["key_with_plan"] == []
+    assert any("BRAVE_API_KEY" in p for p in facts["brave_key"])   # Only the model may be real.
+    assert any("gpt-6-luna" in p for p in facts["other_model"])     # No other model is ever substituted.
+    assert facts["bad_price_refused"]
+    assert facts["rewritten"] == "# header\nKALILLAC_FINANCE_DAY_GLOBAL_LIMIT_USD=3.00\nOTHER=1\n"
+
+
+def test_the_plan_never_lets_spending_exceed_three_dollars():
+    code = textwrap.dedent("""
+        import json, sys
+        sys.path[:0] = [sys.argv[1], sys.argv[1] + "/.."]
+        import acceptance_preview as a
+        print(json.dumps({"plan": a.REAL_MODEL_PLAN, "cap": a.REAL_MODEL_CAP_USD}))
+    """)
+    proc = subprocess.run([sys.executable, "-B", "-c", code, str(TOOLS)], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    data = json.loads(proc.stdout)
+    plan, cap = {k: float(v) for k, v in data["plan"].items()}, float(data["cap"])
+    for period in ("DAY", "MONTH"):
+        global_limit = plan[f"KALILLAC_FINANCE_{period}_GLOBAL_LIMIT_USD"]
+        assert global_limit <= cap == 3.0
+        assert plan[f"KALILLAC_FINANCE_{period}_OPENAI_LIMIT_USD"] <= global_limit
+        # Free (anonymous and signed-in Free) can never take more than a few cents of the real model.
+        assert plan[f"KALILLAC_FINANCE_{period}_FREE_LIMIT_USD"] <= 0.05
+    assert plan["KALILLAC_FINANCE_MAX_REQUEST_FREE_USD"] <= plan["KALILLAC_FINANCE_DAY_FREE_LIMIT_USD"]

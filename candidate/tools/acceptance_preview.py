@@ -8,6 +8,8 @@ own browser testing. Local development only: nothing here is used in production.
     python3 -B tools/acceptance_preview.py stop         stop the application, the front server and PostgreSQL
     python3 -B tools/acceptance_preview.py credentials  print the synthetic Free and Premium accounts (terminal only)
     python3 -B tools/acceptance_preview.py reset        delete it entirely (after stop)
+    python3 -B tools/acceptance_preview.py real-model-on   real GPT-6 Luna, for an owner-authorized test only ($3 cap)
+    python3 -B tools/acceptance_preview.py real-model-off  back to the simulator (the default)
 
 Run as root in WSL (wsl -u root ...) from this candidate/ directory, as tools/dev_preview.py is.
 
@@ -20,7 +22,8 @@ preview (8020). Every process runs inside the preview network fence (tools/previ
 local staging's ports and, added here, the development preview's.
 
 Providers are simulated (tools/local_staging_sim.py): no OpenAI, Brave, Tavily, Stripe or email traffic leaves the
-machine, and every answer says it is simulated. Premium comes from the simulated Stripe test-mode checkout.
+machine, and every answer says it is simulated. Premium comes from the simulated Stripe test-mode checkout. Only
+`real-model-on` (below) lets the real GPT-6 Luna answer, under a $3 spending ceiling; `real-model-off` undoes it.
 
 `start` leaves a supervisor running (tools/preview_supervisor.py): when the application ends (for instance on
 SINGLETON_LOCK_LOST, which it does on purpose when its lock's database session is gone), it is started again after
@@ -160,6 +163,7 @@ def supervise(args):
         ls.fail("the acceptance preview is not set up: run setup first")
     if supervisor_pid() not in (None, os.getpid()):
         ls.fail("a supervisor is already running")
+    mode = refuse_unsafe_real_model()
     (p["run"] / PID_FILE).write_text(str(os.getpid()))
     log = open(p["state"] / SUPERVISOR_LOG, "a", buffering=1)
 
@@ -203,7 +207,8 @@ def supervise(args):
     stopping = []
     signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
     signal.signal(signal.SIGINT, lambda *_: stopping.append(True))
-    record(f"supervisor started (pid {os.getpid()}): {ORIGIN}")
+    record(f"supervisor started (pid {os.getpid()}): {ORIGIN}; model: "
+           + ("REAL GPT-6 Luna (ceiling $%s)" % REAL_MODEL_CAP_USD if mode == "real" else "simulated"))
     last_health = 0.0
     health = {"application": None, "front_server": None}
 
@@ -248,6 +253,171 @@ def supervise(args):
         record("supervisor stopped")
 
 
+# --- real GPT-6 Luna, for an owner-authorized test only (off by default) --------------------------------------
+#
+# The preview simulates every provider. `real-model-on` lets the real GPT-6 Luna answer, and nothing else: Brave,
+# Tavily, Stripe and email stay simulated. It never runs by itself, and it needs, in this one terminal:
+#   * the prices OpenAI publishes for gpt-6-luna, typed by the owner (the preview's prices are synthetic, and the
+#     ceiling below is only as good as the prices it reserves at: a price set too low under-reserves);
+#   * the OpenAI key, read without echo, kept in this preview's own root only (secrets/, root-only) and never printed.
+# It sets the preview's spending ceilings to REAL_MODEL_PLAN (at most $3.00 in all, of which at most $2.70 for OpenAI;
+# a FREE scope of $0.05 with a $0.05 request ceiling, below what any single chat reserves, so anonymous and Free
+# requests are refused and only Premium can reach the real model), checked by the application's own loader before
+# anything is written. The ceilings are enforced by the application's database ledger (kalillac_db finance ledger):
+# an attempt is admitted only if its worst-case cost fits, under row locks, before it is sent.
+# `real-model-off` removes the key and restores the simulator's settings. A preview that holds an OpenAI key with
+# ceilings above the plan, or a Brave or Tavily key at all, refuses to start (real_model_problems).
+
+REAL_MODEL_CAP_USD = "3.00"
+REAL_MODEL_PLAN = {
+    **{f"KALILLAC_FINANCE_{period}_GLOBAL_LIMIT_USD": "3.00" for period in ("DAY", "MONTH")},
+    **{f"KALILLAC_FINANCE_{period}_PAID_LIMIT_USD": "2.65" for period in ("DAY", "MONTH")},
+    **{f"KALILLAC_FINANCE_{period}_FREE_LIMIT_USD": "0.05" for period in ("DAY", "MONTH")},
+    **{f"KALILLAC_FINANCE_{period}_OPENAI_LIMIT_USD": "2.70" for period in ("DAY", "MONTH")},
+    **{f"KALILLAC_FINANCE_{period}_{provider}_LIMIT_USD": "0.10" for period in ("DAY", "MONTH")
+       for provider in ("BRAVE", "TAVILY")},
+    "KALILLAC_FINANCE_MAX_REQUEST_PAID_USD": "1.00",
+    "KALILLAC_FINANCE_MAX_REQUEST_FREE_USD": "0.05",
+}
+PRICE_PROMPTS = (
+    ("KALILLAC_PRICE_OPENAI_INPUT_USD_PER_MTOK", "input, USD per 1M tokens"),
+    ("KALILLAC_PRICE_OPENAI_CACHED_INPUT_USD_PER_MTOK", "cached input, USD per 1M tokens"),
+    ("KALILLAC_PRICE_OPENAI_CACHE_WRITE_USD_PER_MTOK", "cache write, USD per 1M tokens (the input price if none)"),
+    ("KALILLAC_PRICE_OPENAI_OUTPUT_USD_PER_MTOK", "output (reasoning included), USD per 1M tokens"),
+    ("KALILLAC_PRICE_OPENAI_LONG_CONTEXT_ABOVE_INPUT_TOKENS",
+     "input tokens above which a long-context price applies ('none' if gpt-6-luna has none)"),
+)
+KEY_FILE, MARK_FILE, SIMULATOR_SETTINGS = "provider-keys.env", "real-model.json", "settings.env.simulator"
+
+
+def _usd(text):
+    from decimal import Decimal, InvalidOperation
+    try:
+        return Decimal(str(text))
+    except (InvalidOperation, TypeError):
+        return None
+
+
+def real_model_problems(settings: dict, keys: dict) -> list:
+    """Why this preview must not start with these settings and provider keys (empty: it may)."""
+    problems = []
+    for name in ("BRAVE_API_KEY", "TAVILY_API_KEY", "KALILLAC_RESEND_API_KEY"):
+        if keys.get(name):
+            problems.append(f"{name} is set: only the model may be real in this preview")
+    if not keys.get("OPENAI_API_KEY"):
+        return problems
+    for name, limit in REAL_MODEL_PLAN.items():
+        value = _usd(settings.get(name))
+        if value is None or value > _usd(limit):
+            problems.append(f"an OpenAI key is present but {name} is not at most {limit}")
+    if settings.get("OPENAI_MODEL") != "gpt-6-luna" or settings.get("KALILLAC_PRICE_OPENAI_MODEL") != "gpt-6-luna":
+        problems.append("the model must be gpt-6-luna")
+    return problems
+
+
+def real_model_state():
+    """('simulated' | 'real', problems) for this preview's root."""
+    settings = ls.read_env(ls.ROOT / "settings.env")
+    keys = ls.read_env(ls.ROOT / "secrets" / KEY_FILE)
+    return ("real" if keys.get("OPENAI_API_KEY") else "simulated"), real_model_problems(settings, keys)
+
+
+def refuse_unsafe_real_model():
+    mode, problems = real_model_state()
+    if problems:
+        ls.fail("refusing to start: " + "; ".join(problems) + ". Run `real-model-off` to return to the simulator.")
+    return mode
+
+
+def plan_settings(settings: dict, prices: dict) -> dict:
+    """The settings with the test ceilings and the owner's prices, validated by the application's own loader."""
+    from kalillac_finance.config import load_financial_config
+    from kalillac_finance.pricing import PricingConfigError
+    merged = {**settings, **REAL_MODEL_PLAN, **prices}
+    try:
+        load_financial_config(merged)
+    except PricingConfigError as refused:
+        ls.fail(f"the test settings were refused, nothing was changed: {refused}")
+    return merged
+
+
+def _write_settings(path: Path, merged: dict):
+    lines, seen = [], set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key = line.split("=", 1)[0] if "=" in line and not line.startswith("#") else None
+        if key in merged:
+            lines.append(f"{key}={merged[key]}")
+            seen.add(key)
+        else:
+            lines.append(line)
+    lines += [f"{key}={value}" for key, value in merged.items() if key not in seen and key.startswith(("KALILLAC_PRICE_", "KALILLAC_FINANCE_"))]
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def real_model_on(args):
+    import getpass
+    configure()
+    if real_model_state()[0] == "real":
+        ls.fail("real GPT-6 Luna is already on (`real-model-off` returns to the simulator)")
+    if not sys.stdin.isatty():
+        ls.fail("run this in a terminal: it asks for the prices and the key itself")
+    settings = ls.read_env(ls.ROOT / "settings.env")
+    print("Real GPT-6 Luna for this preview only, with at most $%s of spending in all (OpenAI at most $%s)." % (
+        REAL_MODEL_CAP_USD, REAL_MODEL_PLAN["KALILLAC_FINANCE_DAY_OPENAI_LIMIT_USD"]))
+    print("Type the prices OpenAI publishes for gpt-6-luna. The values shown are this preview's SYNTHETIC ones.")
+    prices = {}
+    for name, label in PRICE_PROMPTS:
+        value = input(f"  {label} [synthetic: {settings.get(name, '?')}]: ").strip()
+        if not value:
+            ls.fail("every price must be typed; nothing was changed")
+        prices[name] = value
+    merged = plan_settings(settings, prices)
+    key = getpass.getpass("  OpenAI API key (not shown): ").strip()
+    if not key.startswith("sk-") or len(key) < 20 or any(c.isspace() for c in key):
+        ls.fail("that does not look like an OpenAI API key; nothing was changed")
+    if input("Enable real GPT-6 Luna now? Type 'yes': ").strip() != "yes":
+        ls.fail("not enabled; nothing was changed")
+    running = supervisor_pid() is not None
+    if running:
+        stop(None)
+    backup = ls.ROOT / SIMULATOR_SETTINGS
+    if not backup.exists():
+        backup.write_text((ls.ROOT / "settings.env").read_text(encoding="utf-8"), encoding="utf-8")
+        os.chmod(backup, 0o600)
+    _write_settings(ls.ROOT / "settings.env", merged)
+    secrets_dir = ls.ROOT / "secrets"
+    secrets_dir.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(secrets_dir, 0o700)
+    fd = os.open(secrets_dir / KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as out:
+        out.write(f"OPENAI_API_KEY={key}\n")
+    (secrets_dir / MARK_FILE).write_text(json.dumps({"cap_usd": REAL_MODEL_CAP_USD, "enabled": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                                    "prices": prices}, indent=1) + "\n")
+    ls.say(f"real GPT-6 Luna enabled for {ORIGIN} with a ${REAL_MODEL_CAP_USD} ceiling; Brave, Tavily, Stripe and "
+           "email stay simulated")
+    if running:
+        start(None)
+
+
+def real_model_off(args):
+    configure()
+    running = supervisor_pid() is not None
+    if running:
+        stop(None)
+    (ls.ROOT / "secrets" / KEY_FILE).unlink(missing_ok=True)
+    (ls.ROOT / "secrets" / MARK_FILE).unlink(missing_ok=True)
+    backup = ls.ROOT / SIMULATOR_SETTINGS
+    if backup.exists():
+        os.replace(backup, ls.ROOT / "settings.env")
+        os.chmod(ls.ROOT / "settings.env", 0o644)
+    ls.say("real GPT-6 Luna off: the preview simulates every provider again")
+    if running:
+        start(None)
+
+
 # --- commands ------------------------------------------------------------------------------------------------
 
 
@@ -267,6 +437,7 @@ def start(args):
     if supervisor_pid() is not None:
         ls.say(f"already running (supervisor {supervisor_pid()}): {ORIGIN}")
         return
+    refuse_unsafe_real_model()
     for name in ("app", "web"):                        # Anything local staging's own start left behind.
         if ls._running(ls.paths(), name):
             ls.fail(f"a {name} process from an unsupervised start is running: `stop` first")
@@ -309,6 +480,10 @@ def status(args):
     quiet_status(args)
     pid = supervisor_pid()
     ls.say(f"  supervisor: {'running (pid %d)' % pid if pid else 'not running'}")
+    mode, problems = real_model_state()
+    ls.say("  model: " + ("REAL GPT-6 Luna, spending ceiling $%s (OpenAI at most $%s)" % (
+        REAL_MODEL_CAP_USD, REAL_MODEL_PLAN["KALILLAC_FINANCE_DAY_OPENAI_LIMIT_USD"]) if mode == "real"
+        else "simulated (the default)") + ("; REFUSED: " + "; ".join(problems) if problems else ""))
     try:
         data = json.loads((ls.ROOT / "state" / STATUS_FILE).read_text())
     except (OSError, ValueError):
@@ -346,7 +521,8 @@ def reset(args):
 
 
 COMMANDS = {"setup": setup, "start": start, "status": status, "restart": restart, "stop": stop,
-            "credentials": credentials, "reset": reset, "supervise": supervise}
+            "credentials": credentials, "reset": reset, "supervise": supervise,
+            "real-model-on": real_model_on, "real-model-off": real_model_off}
 
 
 def main(argv=None):

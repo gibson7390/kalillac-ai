@@ -559,8 +559,9 @@ jobs:
           print(totals)
           # 747, plus the development preview's isolation (32: every preview process in every lifecycle, and libpq
           # services; mock services only).
-          # 779, and 13 for the acceptance preview's restart supervision (tests/test_preview_supervisor.py).
-          assert totals == {"tests": 792, "skipped": 0, "failures": 0, "errors": 0}
+          # 779, and 15 for the acceptance preview (tests/test_preview_supervisor.py): 13 for its restart
+          # supervision, 2 for its real-model switch (off by default, held to the $3 test plan).
+          assert totals == {"tests": 794, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an
