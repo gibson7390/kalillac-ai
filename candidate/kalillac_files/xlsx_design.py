@@ -16,10 +16,14 @@ write_xlsx(workbook) builds the file with XlsxWriter:
     heading, and print setup at a fixed scale that is never below 70%: one
     page across while that holds, otherwise several, divided between columns,
     each repeating the header row and the column that names the rows;
-  * conditional formatting, drop-down and range validation, native Excel
-    charts that stay linked to the cells, dashboard sheets with metric tiles
-    and charts that stand on the tile grid and cannot overlap,
-    and an optional About sheet that explains the workbook and its colours.
+  * conditional formatting, drop-down and range validation over exactly the
+    rows the calculations read, native Excel charts that stay linked to the
+    cells, dashboard sheets with metric tiles and charts that stand on the tile
+    grid and cannot overlap, and an optional About sheet that explains the
+    workbook and its colours;
+  * a records sheet (records.py) as a native Excel table a customer adds rows
+    to: its calculated columns and every structured reference to it take in
+    the new rows, where a fixed range would not.
 
 Text is always written as text: no string is ever turned into a formula, a
 number or a link.
@@ -28,6 +32,7 @@ from datetime import date, datetime
 import io
 
 from . import formula_engine as fe
+from . import records as rec
 from .spec import Formula, SpecError, Typed
 
 NAVY, BLUE, BLUE_DEEP, INK, MUTED, HAIR, PAPER = "#0B1737", "#0069FF", "#0053CF", "#0E1526", "#5C677E", "#E2E9F4", \
@@ -273,9 +278,20 @@ def _engine_value(value):
     return value
 
 
+def _a1(formula, tables, sheet, row=None):
+    """A formula as the engine evaluates it: every structured reference to a records table replaced by the
+    A1 range or cell it means for the rows written (records.to_a1). The specification check has already
+    refused any reference that names no table or column."""
+    try:
+        return rec.to_a1(formula, tables, sheet, row)
+    except rec.RecordsError:
+        raise SpecError("invalid_records_reference") from None
+
+
 def _build_model(workbook, positions):
     """The formula engine's view of the workbook, cell for cell as it will be written."""
     model = fe.Workbook()
+    tables = rec.tables_of(workbook)
     for sheet in workbook.sheets:
         model.add_sheet(sheet.name)
         if sheet.kind == "table":
@@ -283,15 +299,21 @@ def _build_model(workbook, positions):
                 model.set(sheet.name, 1, column_index, column.header)
             for row_index, row in enumerate(sheet.rows, start=2):
                 for column_index, value in enumerate(row, start=1):
+                    formula = sheet.columns[column_index - 1].formula
+                    if formula is not None:      # A records table's calculated column, row by row.
+                        model.set_formula(sheet.name, row_index, column_index,
+                                          _a1(formula, tables, sheet.name, row_index))
+                        continue
                     if value is None:
                         continue
                     value = _engine_value(value)
                     if isinstance(value, tuple):
-                        model.set_formula(sheet.name, row_index, column_index, value[1])
+                        model.set_formula(sheet.name, row_index, column_index,
+                                          _a1(value[1], tables, sheet.name, row_index))
                     else:
                         model.set(sheet.name, row_index, column_index, value)   # Text is text, even "=...".
     for (sheet_name, row, column), formula in positions.items():
-        model.set_formula(sheet_name, row, column, formula)
+        model.set_formula(sheet_name, row, column, _a1(formula, tables, sheet_name))
     return model
 
 
@@ -355,9 +377,29 @@ class _Writer:
                                   "creator": "Kalillac AI", "comments": workbook.summary or ""})
         self.formats = _Formats(self.book)
         self.evaluation = check_formulas(workbook)
+        self.tables = rec.tables_of(workbook)
 
     def value_of(self, sheet, row, column):
         return self.evaluation.values.get((sheet, row, column))
+
+    def reads_another_sheet(self, formula, sheet):
+        """Whether a formula reads another sheet: through a sheet reference, or through a structured
+        reference to a records table on another sheet (green, by the workbook's colour convention)."""
+        if "!" in formula:
+            return True
+        try:
+            return any(kind == "column" and table is not None and table.lower() in self.tables
+                       and self.tables[table.lower()].sheet.lower() != sheet.lower()
+                       for kind, table, _column in rec.references(formula))
+        except rec.RecordsError:
+            return False
+
+    def stored(self, formula, sheet, row=None):
+        """A formula as the file stores it: structured references in Excel's stored form."""
+        try:
+            return rec.to_file(formula, self.tables, sheet, row)
+        except rec.RecordsError:
+            raise SpecError("invalid_records_reference") from None
 
     # --- table sheets -----------------------------------------------------------------------
 
@@ -365,32 +407,78 @@ class _Writer:
         page = self.book.add_worksheet(sheet.name)
         page.hide_gridlines(1)  # Gridlines on screen, never on paper.
         columns = sheet.columns
-        count, last_data = len(sheet.rows), len(sheet.rows) + 1
+        # A records table's calculated column, as the formula it is in every row (its cells are empty in the
+        # specification), so that widths, decimals and cached values are worked out as for any formula.
+        rows = [tuple(Formula(column.formula) if column.formula else cell for cell, column in zip(row, columns))
+                for row in sheet.rows]
+        count, last_data = len(rows), len(rows) + 1
         has_inputs = any(column.role == "input" for column in columns)
         if has_inputs:
             page.set_tab_color("#F5C542")
         page.set_row(0, 30)
-        filtered = count >= 5
+        # A records table always carries its own filter buttons; other tables from five rows.
+        filtered = count >= 5 or sheet.records
+
         def plain(cell, r, i):
             if isinstance(cell, Formula):
                 return None if cell.format else self.value_of(sheet.name, r, i + 1)
             return None if isinstance(cell, Typed) else cell
-        decimals = [_auto_decimals(column, [plain(row[i], r, i) for r, row in enumerate(sheet.rows, start=2)])
+        decimals = [_auto_decimals(column, [plain(row[i], r, i) for r, row in enumerate(rows, start=2)])
                     for i, column in enumerate(columns)]
         # Money columns of one table share one precision: whole amounts beside cents look like an error.
         money = [i for i, column in enumerate(columns) if column.format == "currency" and column.decimals is None]
         if money and sum(decimals[i] == 0 for i in money) * 2 >= len(money):
             for i in money:
-                values = [plain(row[i], r, i) for r, row in enumerate(sheet.rows, start=2)]
+                values = [plain(row[i], r, i) for r, row in enumerate(rows, start=2)]
                 if all(abs(v) >= 1 or v == 0 for v in values
                        if isinstance(v, (int, float)) and not isinstance(v, bool)):
                     decimals[i] = 0
         number_formats = [_number_format(column.format, column.symbol, decimals[i]) for i, column in enumerate(columns)]
         for i, column in enumerate(columns):
             computed = [self.value_of(sheet.name, r, i + 1) if isinstance(row[i], Formula) else row[i]
-                        for r, row in enumerate(sheet.rows, start=2)]
+                        for r, row in enumerate(rows, start=2)]
             if _is_year_column(column, computed):
                 number_formats[i] = "0"
+
+        def formatted(value, index, row_index, is_total=False):
+            """A cell's value as written and its format: the column's number format (or the cell's own),
+            input fill, the colour of a typed number or of a formula, the total row's rules."""
+            column = columns[index]
+            properties = {"num_format": number_formats[index], "bottom": 1, "bottom_color": HAIR}
+            override = value.format if isinstance(value, (Formula, Typed)) else None
+            if override:
+                shown = value.value if isinstance(value, Typed) else self.value_of(sheet.name, row_index + 1,
+                                                                                   index + 1)
+                properties["num_format"] = _number_format(override, value.symbol or column.symbol,
+                                                          _cell_decimals(override, shown))
+            if isinstance(value, Typed):
+                value = value.value
+            if column.format == "text":
+                # Indented like its heading, so text never touches the figures of the column before it.
+                properties.update(text_wrap=True, valign="top", indent=1)
+            if column.role == "input" and not is_total:
+                properties.update(bg_color=INPUT_FILL)
+            if isinstance(value, Formula):
+                properties["font_color"] = LINK_FONT if self.reads_another_sheet(value.text, sheet.name) else INK
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                properties["font_color"] = INPUT_FONT
+            if is_total:
+                properties.update(bold=True, top=1, top_color=NAVY, bottom=6, bottom_color=NAVY, bg_color=PAPER)
+            return value, self.formats.get(**properties)
+        if sheet.records:
+            # The table first: XlsxWriter writes its headers and calculated column without the workbook's
+            # formats or cached values, and every cell is written again below with both. Each table column
+            # carries its cells' format (its dataDxfId), which Excel gives a row added to the table: the
+            # number format (a date, not a serial number), the input fill, the colour of a typed number or
+            # of the calculated column's formula.
+            def typical(column):
+                return Formula(column.formula) if column.formula else 0 if column.format in (
+                    "number", "integer", "currency", "percent") else None
+            page.add_table(0, 0, count, len(columns) - 1, {
+                "name": sheet.name, "style": None, "autofilter": True,
+                "columns": [{"header": column.header, "format": formatted(typical(column), index, 1)[1],
+                             **({"formula": self.stored(column.formula, sheet.name, 2)} if column.formula else {})}
+                            for index, column in enumerate(columns)]})
         widths = []
         for index, column in enumerate(columns):
             right = column.format != "text"
@@ -403,43 +491,22 @@ class _Writer:
                    "indent": clear - 1 if right and filtered else 1 if not right else 0}))
             shown = [self.value_of(sheet.name, r, index + 1) if isinstance(row[index], Formula) else
                      (row[index].value if isinstance(row[index], Typed) else row[index])
-                     for r, row in enumerate(sheet.rows, start=2)]
+                     for r, row in enumerate(rows, start=2)]
             longest = max([_display_width(v, number_formats[index]) for v in shown] + [0])
             header_need = min(len(column.header), 24) + 2 + clear
             widths.append(max(column.width, min(header_need, 30)) if column.width
                           else max(9, min(48, max(longest + 2, header_need))))
             page.set_column(index, index, widths[-1])
-        for offset, row in enumerate(sheet.rows):
+        for offset, row in enumerate(rows):
             row_index = offset + 1
             is_total = sheet.total_row and offset == count - 1
             for index, value in enumerate(row):
-                column = columns[index]
-                properties = {"num_format": number_formats[index], "bottom": 1, "bottom_color": HAIR}
-                override = value.format if isinstance(value, (Formula, Typed)) else None
-                if override:
-                    shown = value.value if isinstance(value, Typed) else self.value_of(sheet.name, row_index + 1,
-                                                                                       index + 1)
-                    properties["num_format"] = _number_format(override, value.symbol or column.symbol,
-                                                              _cell_decimals(override, shown))
-                if isinstance(value, Typed):
-                    value = value.value
-                if column.format == "text":
-                    # Indented like its heading, so text never touches the figures of the column before it.
-                    properties.update(text_wrap=True, valign="top", indent=1)
-                if column.role == "input" and not is_total:
-                    properties.update(bg_color=INPUT_FILL)
-                if isinstance(value, Formula):
-                    properties["font_color"] = LINK_FONT if "!" in value.text else INK
-                elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    properties["font_color"] = INPUT_FONT
-                if is_total:
-                    properties.update(bold=True, top=1, top_color=NAVY, bottom=6, bottom_color=NAVY, bg_color=PAPER)
-                cell_format = self.formats.get(**properties)
+                value, cell_format = formatted(value, index, row_index, is_total)
                 if value is None:
                     page.write_blank(row_index, index, None, cell_format)
                 elif isinstance(value, Formula):
-                    page.write_formula(row_index, index, value.text, cell_format,
-                                       _cached(self.value_of(sheet.name, row_index + 1, index + 1)))
+                    page.write_formula(row_index, index, self.stored(value.text, sheet.name, row_index + 1),
+                                       cell_format, _cached(self.value_of(sheet.name, row_index + 1, index + 1)))
                 elif isinstance(value, bool):
                     page.write_boolean(row_index, index, value, cell_format)
                 elif isinstance(value, (int, float)):
@@ -453,7 +520,7 @@ class _Writer:
         self.validation(page, sheet, data_bottom)
         labels = columns[0].format in ("text", "date")   # The column that names each row.
         page.freeze_panes(1, 1 if labels and len(columns) > 5 else 0)
-        if filtered:
+        if filtered and not sheet.records:   # A table's own filter stands in for the sheet's.
             page.autofilter(0, 0, data_bottom - 1, len(columns) - 1)
         if sheet.description:
             page.write_comment(0, 0, sheet.description, {"author": "Kalillac AI", "x_scale": 2.2, "y_scale": 1.6})
@@ -505,9 +572,9 @@ class _Writer:
                     "format": self.formats.get(bold=True, bg_color="#EAF3FF", font_color=BLUE_DEEP)})
 
     def validation(self, page, sheet, data_bottom):
-        bottom = max(data_bottom, 1) + 200  # Room for rows the customer adds below.
-        if sheet.total_row:
-            bottom = data_bottom
+        # Exactly the rows written: a drop-down below them would invite entries no calculation reads. A
+        # records table's validation grows with the table when Excel adds a row to it.
+        bottom = data_bottom
         for rule in sheet.validations:
             target = (1, rule.column, max(bottom - 1, 1), rule.column)
             if rule.options is not None:
@@ -578,11 +645,30 @@ class _Writer:
                 found.append(float(cell) if isinstance(cell, (int, float)) and not isinstance(cell, bool) else 0.0)
             return found
         largest = max([abs(value) for column in spec_chart.series for value in computed(column)] + [0.0])
+
+        def cached_points(column):
+            """The series' values as the chart's cache stores them: a typed number, or a formula's computed
+            value (a recorded 0 stays 0), as XlsxWriter would store it; None for an empty cell, so that a
+            period with nothing recorded is a missing point and never a 0 in the cache."""
+            found = []
+            for offset, row in enumerate(source.rows[:last]):
+                cell = row[column]
+                if isinstance(cell, Typed):
+                    cell = cell.value
+                if isinstance(cell, Formula):
+                    found.append(_cached(self.value_of(source.name, offset + 2, column + 1)))
+                elif cell is None:
+                    found.append(None)
+                elif isinstance(cell, (int, float)) and not isinstance(cell, bool):
+                    found.append(f"{cell:.16g}")
+                else:
+                    found.append(cell)
+            return found
         for position, column in enumerate(spec_chart.series):
             color = SERIES[position % len(SERIES)]
             series = {"name": [source.name, 0, column], "categories": [source.name, 1, spec_chart.category, last,
                                                                        spec_chart.category],
-                      "values": [source.name, 1, column, last, column]}
+                      "values": [source.name, 1, column, last, column], "values_data": cached_points(column)}
             if pie:
                 colors = [SLICES[i % len(SLICES)] for i in range(last)]
                 series["points"] = [{"fill": {"color": fill}, "border": {"color": "#FFFFFF"}} for fill in colors]
@@ -677,7 +763,7 @@ class _Writer:
                                                                       if metric.format in ("currency", "integer")
                                                                       else None), **edge)
             page.merge_range(value_row, column - 1, value_row, column, "", value_format)
-            page.write_formula(value_row, column - 1, metric.formula.text, value_format,
+            page.write_formula(value_row, column - 1, self.stored(metric.formula.text, sheet.name), value_format,
                                _cached(self.value_of(sheet.name, row, column)))
         top = 4 + 4 * ((len(sheet.metrics) + 3) // 4) if sheet.metrics else 4
         # Charts stand on the tile grid: one under the first two tiles, one under the last two, or a

@@ -541,6 +541,7 @@ class Column:
     role: str | None = None
     symbol: str = "$"
     decimals: int | None = None
+    formula: str | None = None   # A records sheet's calculated column (records.py).
 
 
 @dataclass(frozen=True)
@@ -589,6 +590,7 @@ class Sheet:
     charts: tuple = ()
     metrics: tuple = ()       # dashboard only
     title: str | None = None  # dashboard only
+    records: bool = False     # an expandable Excel table (records.py)
 
 
 @dataclass(frozen=True)
@@ -600,7 +602,7 @@ class Workbook:
 
 
 def _column(value):
-    _keys(value, ("header", "format"), ("width", "role", "symbol", "decimals"))
+    _keys(value, ("header", "format"), ("width", "role", "symbol", "decimals", "formula"))
     if type(value["format"]) is not str or value["format"] not in COLUMN_FORMATS:
         raise SpecError("invalid_column")
     width = value.get("width")
@@ -615,8 +617,11 @@ def _column(value):
     decimals = value.get("decimals")
     if decimals is not None and (type(decimals) is not int or not 0 <= decimals <= 6):
         raise SpecError("invalid_column")
+    formula = value.get("formula")
+    if formula is not None and not is_safe_formula(formula):
+        raise SpecError("invalid_formula")
     return Column(_text(value["header"], 200, "invalid_column", single_line=True), value["format"], width, role,
-                  symbol, decimals)
+                  symbol, decimals, formula)
 
 
 def _cell_format(value):
@@ -705,7 +710,7 @@ def _chart_spec(value, columns_by_sheet, own):
 
 def _table_sheet(value, columns_by_sheet):
     _keys(value, ("name", "columns", "rows"), ("kind", "description", "total_row", "conditional", "validation",
-                                               "charts"))
+                                               "charts", "records"))
     name = _sheet_name(value["name"])
     columns = columns_by_sheet[name.lower()]
     rows = _list(value["rows"], MAX_SHEET_ROWS, "invalid_rows")
@@ -716,6 +721,8 @@ def _table_sheet(value, columns_by_sheet):
     total_row = _flag(value, "total_row", "invalid_rows")
     if total_row and not rows:
         raise SpecError("invalid_rows")
+    records = _flag(value, "records", "invalid_records")
+    _check_records_sheet(name, columns, rows, records, total_row, value)
 
     def checked(cell, r, index, last):
         try:
@@ -768,7 +775,31 @@ def _table_sheet(value, columns_by_sheet):
     if any(chart.sheet is not None and chart.sheet.lower() != name.lower() for chart in charts):
         raise SpecError("invalid_sheet_chart")  # A table sheet charts its own data; dashboards chart any sheet.
     return Sheet(name, columns, cells, "table", _optional(value, "description", 500, "invalid_rows", False),
-                 total_row, tuple(rules), tuple(validations), charts)
+                 total_row, tuple(rules), tuple(validations), charts, records=records)
+
+
+def _check_records_sheet(name, columns, rows, records, total_row, value):
+    """A records sheet (records.py) is an Excel table customers add rows to: its name is the table's name,
+    its column names are plain, it holds at least one row of data and no total row, a column formula is
+    its calculated column (and that column's cells are empty), and it is never charted directly. A column
+    formula belongs to a records sheet only."""
+    from .records import valid_column_name, valid_table_name
+    if not records:
+        if any(column.formula is not None for column in columns):
+            raise SpecError("invalid_records")
+        return
+    if not valid_table_name(name) or total_row or not rows or value.get("charts"):
+        raise SpecError("invalid_records")
+    if len({column.header.lower() for column in columns}) != len(columns) \
+            or not all(valid_column_name(column.header) for column in columns):
+        raise SpecError("invalid_records")
+    for index, column in enumerate(columns):
+        if column.formula is not None and column.role == "input":
+            raise SpecError("invalid_records")
+        for r, row in enumerate(rows):
+            cell = row[index]
+            if (column.formula is not None and cell is not None) or (type(cell) is dict and "formula" in cell):
+                raise SpecError("invalid_records", at=("cell", r + 2, index))
 
 
 def _dashboard(value, columns_by_sheet):
@@ -828,5 +859,40 @@ def validate_workbook(value):
                    else _table_sheet(item, columns_by_sheet), "sheets")
     if all(sheet.kind == "dashboard" for sheet in sheets):
         raise SpecError("invalid_sheets")
-    return Workbook(title, sheets, _optional(value, "author", 120, "invalid_options"),
-                    _optional(value, "summary", 1_500, "invalid_options", single_line=False))
+    workbook = Workbook(title, sheets, _optional(value, "author", 120, "invalid_options"),
+                        _optional(value, "summary", 1_500, "invalid_options", single_line=False))
+    _check_records_references(workbook)
+    return workbook
+
+
+def _check_records_references(workbook):
+    """Every formula reads a records sheet through structured references only, naming tables and columns
+    that exist ([@Column] only in that table's own calculated columns), and no chart is drawn from one."""
+    from .records import RecordsError, a1_sheets, references, tables_of, to_a1
+    tables = tables_of(workbook)
+    records_sheets = {table.sheet.lower() for table in tables.values()}
+
+    def check(formula, own_sheet, row, this_row_allowed, at):
+        try:
+            if a1_sheets(formula, own_sheet) & records_sheets:
+                raise RecordsError("fixed_range")
+            if not this_row_allowed and any(kind == "row" for kind, _t, _c in references(formula)):
+                raise RecordsError("row_outside_table")
+            to_a1(formula, tables, own_sheet, row)
+        except RecordsError:
+            raise SpecError("invalid_records_reference", at=at) from None
+    for index, sheet in enumerate(workbook.sheets):
+        if sheet.kind == "dashboard":
+            for chart in sheet.charts:
+                if chart.sheet is not None and chart.sheet.lower() in records_sheets:
+                    raise SpecError("invalid_records", at=("sheets", index))
+            for metric in sheet.metrics:
+                check(metric.formula.text, sheet.name, None, False, ("sheets", index))
+            continue
+        for c, column in enumerate(sheet.columns):
+            if column.formula is not None:   # Checked as it stands in the table's first row.
+                check(column.formula, sheet.name, 2, True, ("sheets", index, "cell", 2, c))
+        for r, row in enumerate(sheet.rows, start=2):
+            for c, cell in enumerate(row):
+                if isinstance(cell, Formula):
+                    check(cell.text, sheet.name, r, False, ("sheets", index, "cell", r, c))

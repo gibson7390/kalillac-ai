@@ -382,8 +382,11 @@ def test_the_instructions_state_the_options_and_limits_the_engine_enforces():
     # drift, not a limit of the model or the request. It was 9,000 until the deck grammar was made exact (section
     # slides take no points; a comparison's aspect is on every row or none), which needed some 70 characters
     # that no other rule could give up without becoming ambiguous; 9,250 leaves room for that and little more,
-    # so any further growth is a deliberate decision.
-    assert len(FILE_INSTRUCTIONS) < 9_250
+    # so any further growth is a deliberate decision. Integrating the decks with expandable records (2026-11-21)
+    # was one: the records grammar (records sheets, [@Column], Name[Column]) and the unreported-periods rule
+    # came with the workbooks, the exact deck grammar with the decks, and each is a rule its validator
+    # enforces. Together they are some 9,470 characters; 9,750 holds them and little more.
+    assert len(FILE_INSTRUCTIONS) < 9_750
 
 
 def test_the_deck_layouts_the_instructions_state_are_the_ones_the_validator_accepts_at_their_limits():

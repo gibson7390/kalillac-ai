@@ -89,10 +89,11 @@ Plan before you call a tool:
 - Use the right block for the content: tables for comparisons of several attributes, charts for trends
   and shares, metrics for three or four headline figures, steps for a sequence, callouts sparingly.
 - Workbooks: inputs on their own sheet; every derived number a formula referring to the inputs, never a
-  typed result; one dashboard when it helps. Decks: one message per slide, stated by its title; the
-  layout shows it (diagram: a process or connected parts; compare: two sides point by point; statement:
-  a conclusion; title points: the talk's parts; closing points: its actions); vary layouts; at most six
-  short points; speaker notes for what is said aloud.
+  typed result; totals as formulas; unreported periods' actuals empty, not 0; one dashboard when it
+  helps. Decks: one message per slide, stated by its title; the layout shows it (diagram: a process or
+  connected parts; compare: two sides point by point; statement: a conclusion; title points: the talk's
+  parts; closing points: its actions); vary layouts; at most six short points; speaker notes for what is
+  said aloud.
 
 Accuracy, which matters more than looks:
 - Use only facts and figures the customer gave, that come from this conversation, or that are common
@@ -139,7 +140,10 @@ Workbook (xlsx, csv): {"title","sheets":[sheet...],"author"?,"summary"?}
   dates as "YYYY-MM-DD". Row 1 is the header; data starts in row 2. Formulas use ordinary functions (SUM,
   IF, XLOOKUP, PMT, ...) and refer only to this workbook ('Sheet name'!B2).
   A numeric column holds numbers and formulas only; with total_row the last row may carry its label
-  ("Total") there. Sheet names: 31 characters, unique. A chart may add "y_title"; at most 4 charts a sheet,
+  ("Total") there. A list people keep adding to (deals, invoices, expenses) is a records sheet:
+  "records":true, its name is its table's (letters, digits, _), it holds data only, a column may have
+  "formula" (its cells null) using [@Column] for its row; formulas elsewhere read it only as Name[Column];
+  no total_row or chart on it (chart a summary of it). Sheet names: 31 characters, unique. A chart may add "y_title"; at most 4 charts a sheet,
   8 metrics a dashboard; a pie or doughnut takes one series and reads well with up to 6 slices.
 Deck (pptx): {"title","slides":[slide...],"subtitle"?,"author"?,"organization"?,"date"?,"language"?}
   slides: {"layout":"title"|"closing","title","subtitle"?,"points"?:[str] (2-4)} {"layout":"section",
@@ -253,9 +257,16 @@ HINTS = {
     "pdf_unsupported_characters": "the text contains characters (such as emoji) no bundled font draws; remove "
                                   "them or use docx",
     "slide_text_too_long": "a slide holds more text than its layout fits; shorten it or split it over slides",
-    "formula_reference_error": "a formula refers to a sheet or cell that does not exist",
+    "formula_reference_error": "a formula refers to a sheet, cell, table or table column that does not exist",
     "formula_circular": "formulas refer to each other in a circle",
     "invalid_formula": "a formula uses a function or syntax outside the allowed set",
+    "invalid_records": "records sheet: its name is its table name (letters, digits and _, not a cell "
+                       "address or function name); column headers unique, of letters, digits and spaces; at least one row; no "
+                       "total_row and no chart on it or from it (chart a summary); a column \"formula\" only on "
+                       "a records sheet, with that column's cells null; no other formula in its rows",
+    "invalid_records_reference": "a formula reads a records sheet only as Name[Column] (or [@Column] within its "
+                                 "own column formula), naming a table and column that exist; never as an A1 "
+                                 "range such as Sheet!B2:B30",
     "edit_no_match": "the text to replace was not found; read_file shows the exact text",
     "edit_match_count": "the text matched a different number of times than expect",
     "edit_address_not_found": "an address does not exist; take addresses from read_file",
