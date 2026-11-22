@@ -53,6 +53,9 @@ ENTRIES = [
      benchmark.MULTILINGUAL_DOCUMENT, ("pdf", "docx")),
     ("08-arabic-report", "A right-to-left report.", ARABIC, ("pdf", "docx")),
     ("09-arabic-presentation", "A right-to-left deck.", ARABIC_DECK, ("pptx",)),
+    ("10-explainer-presentation", "Six-slide explainer: a flow diagram, a training loop, an editorial "
+     "comparison and a statement grounded in practice, all native and editable.", benchmark.UNDERSTANDING_AI_DECK,
+     ("pptx",)),
 ]
 
 

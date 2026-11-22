@@ -150,11 +150,15 @@ formula:
 `deck.py` validates a deck and `pptx_design.py` writes it as a 16:9 PowerPoint file in the same
 design system (dark title, section and closing slides with the brand artwork; light content slides
 with a running section label, a fitted title, an accent rule and a numbered footer). There is no free
-positioning: each slide uses one of eleven layouts, which carry the design.
+positioning: each slide uses one of thirteen layouts, which carry the design. A layout is chosen for
+what the slide must show: a process as a diagram, two positions as a comparison read row by row, a
+conclusion as a statement, a number trend as a chart.
 
 | Layout | Holds |
 |---|---|
 | `title`, `closing` | Title and subtitle beside the artwork; the title slide adds organization, author and date |
+| `title` with `points` | Opt-in: two to four parts of the talk as a route (numbered outlined circles joined top to bottom, each part named beside its circle) on a panel where the artwork would be |
+| `closing` with `points` | Opt-in: the closing line large on a light field and, under it on a navy band, two to four actions as numbered filled circles joined in reading order |
 | `section` | Numbered section divider; its title becomes the running label of the slides after it |
 | `points` | Up to six points, with an optional lead sentence |
 | `two_columns` | Two cards, each a heading and up to five points |
@@ -162,9 +166,23 @@ positioning: each slide uses one of eleven layouts, which carry the design.
 | `chart` | A native chart (column, bar, stacked, line, area, donut) with an optional key takeaway |
 | `table` | Up to six columns and eight rows, numbers right-aligned, optional total row |
 | `quote`, `statement`, `timeline` | A pull quote; one large sentence; three to six numbered steps |
+| `statement` with `support` | The sentence on the reading side; two or three items that make it concrete on a full-height navy panel |
+| `diagram`, `flow` | One or two rows of two to four boxes, each row read in order, with arrows between them; the rows share one grid, so a box lines up with the box of the other row it answers |
+| `diagram`, `cycle` | Three to five steps that repeat, on a shaded panel with a return path, in the accent colour, from the last step to the first and an optional label under it (never across it); a box may lead into the loop and one follow it |
+| `compare` | Two named sides set against each other row by row (two to four rows), each row optionally naming the aspect it compares, and an optional conclusion on a navy band |
 
 Every slide may carry speaker notes. Everything is a native, editable PowerPoint object: text boxes,
-shapes, tables, and charts with their data embedded as a workbook (Edit Data works).
+shapes, tables, and charts with their data embedded as a workbook (Edit Data works). A diagram box
+holds its own label and detail, so box and words move together; every arrow is a connector glued to
+the boxes it joins (it follows them when they are moved). The loop's return path is a connector too,
+glued from the last step's bottom to the first step's: a U-turn, which DrawingML draws as an elbow
+connector (`bentConnector3`) turned a quarter, 0.1 pt wide, whose unclamped `adj1` carries the path
+down under the steps; each end lies within 0.05 pt of its connection point, and a test computes the
+drawn path from the file and checks it. A diagram box may be marked `emphasis` (navy with white text) for the step that
+matters most. The circles of an opening's route and a closing's actions are joined by plain lines glued
+to the circles' own connection sites (an ellipse has eight; python-pptx places only a rectangle's four,
+so the ends are placed by the writer). Without `points`, title and closing slides are drawn exactly as
+before (a deck without them is the same file, byte for byte; a test holds the board deck's digest).
 
 * **Text never overflows.** Each piece of text is wrapped and measured with Carlito, which has
   Calibri's metrics (the deck uses Calibri, present wherever Office or Google Slides is), and set at
@@ -175,18 +193,40 @@ shapes, tables, and charts with their data embedded as a workbook (Edit Data wor
   0.03 in more than text and margins there (measured).
 * **Limits that fit.** The text limits in `deck.py` are set so that every layout, with every field at
   its limit in ordinary prose, fits; the tests prove it layout by layout. Only a table dense in
-  every cell is refused (`slide_text_too_long`), so the author shortens it.
-* **Even lines.** Titles, subtitles, statements, quotes, leads and takeaways are balanced: set at
+  every cell is refused (`slide_text_too_long`), so the author shortens it. This is why a flow has
+  single boxes (a stage cannot stack several) and a comparison at most four rows: denser forms did not
+  fit at a legible size with every field full.
+* **Even lines.** Titles, subtitles, statements, quotes, leads, takeaways, comparison rows, diagram
+  captions, an opening's route and a closing's actions are balanced: set at
   the narrowest width that keeps their line count, so no line ends with a stray word.
 * **Charts** have no repeated title (the slide title names them), axis ticks as precise as their
   step (`$6M`, not `$6.0M`), value labels on single-series bars instead of an axis, and the deck
   palette.
 * **Right-to-left decks** (Arabic, Hebrew, ...) are mirrored: the title column, cards, metric
-  order, table columns, timeline, chart and takeaway, footer and the artwork itself.
+  order, table columns, timeline, chart and takeaway, footer and the artwork itself; diagrams read
+  from the right with arrows glued from each box's left side to the next box's right side, a
+  comparison puts its aspect column and first side on the right, a statement's panel moves left, an
+  opening's route moves to the left of its title and a closing's actions read from the right.
+* **Contrast.** Text on the diagram, comparison and statement layouts and on an opening and closing
+  with points is at least 4.5:1 against what it stands on (3:1 for large text), and lines at least 3:1
+  against what they cross (white, the loop's panel, the route's panel, the navy band); a test reads
+  every run's colour and its background from the file.
 * **Chinese, Japanese and Korean** text wraps between characters and names the language's own
   East Asian face (Yu Gothic, Microsoft YaHei, Microsoft JhengHei, Malgun Gothic).
 * **Rendered and inspected in Microsoft PowerPoint**: the benchmark deck, the at-the-limits deck
-  and an Arabic deck, exported to PDF and reviewed slide by slide (development check, not CI).
+  and an Arabic deck, exported to PDF and reviewed slide by slide (development check, not CI). The
+  six-slide explainer with the diagram, comparison and supported-statement layouts was opened in
+  PowerPoint by the product owner (2026-11-21). The refinement after that review (the loop's label
+  under its path, the opt-in opening and closing with points) was accepted by the product owner in
+  PowerPoint. The corrections after the engineering review (the return path as a glued connector;
+  the explainer's supervised-learning label and generalization caption) have not been opened in
+  PowerPoint: their structure is checked from the file and with an approximate drawing of it, and
+  whether PowerPoint keeps the U-turn on the steps when one is moved is still to be seen there.
+* **Not yet accessible: slides have no title placeholders.** Each slide's title is a text box, not a
+  title placeholder, so PowerPoint's Outline view, slide-title navigation and screen readers find no
+  slide titles. This predates the visual layouts and is a separate follow-up; giving the existing title
+  objects title semantics may be possible without changing how they look. Until it is done, the deck
+  engine must not be described as producing fully accessible presentations.
 
 ## Package hygiene
 
@@ -424,7 +464,12 @@ connect the cores to customers. The shape:
    rule. The position is built from indices and the grammar's own type names only: nothing a
    specification says is ever repeated in a refusal.
    The model's instructions state the options the engine accepts (table alignment, typed cells,
-   chart axis titles) and the text limits that refuse a slide or a metric.
+   chart axis titles) and the text limits that refuse a slide or a metric. For decks, a test reads the
+   grammar out of the instructions and runs every stated layout through the validator: each listed
+   key is accepted, each unlisted one refused, and the cross-row rules (a comparison's aspect on every
+   row or none) are stated beside it. The instructions are sent whole with every file request; a test
+   keeps them under 9,250 characters as a guard against drift (raised from 9,000 when the deck grammar
+   was made exact).
 4. **Storing.** `FileStore` keeps each file under a random 128-bit identifier in a directory named
    by a hash of the owning account; quotas (250 MB and 300 files per account by default) are
    checked before writing; files expire after 30 days and are purged at startup; writes are

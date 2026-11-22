@@ -10,7 +10,8 @@ cell can still be refused, with slide_text_too_long, so the author shortens it.
 Deck:   {"title": str, "subtitle"?: str, "author"?: str, "organization"?: str, "date"?: str,
          "language"?: BCP 47, "slides": [slide, ...]}
 slide:  every slide may carry "notes": speaker notes (plain text).
-        {"layout": "title", "title": str (100), "subtitle"?: str (160)}
+        {"layout": "title", "title": str (100), "subtitle"?: str (160), "points"?: [str (48), ...] (2-4)}
+            points: the parts of the talk, drawn as a numbered route beside the title.
         {"layout": "section", "title": str (100), "subtitle"?: str (160)}
         {"layout": "points", "title": str (110), "points": [str (160), ...] (1-6), "lead"?: str (180)}
         {"layout": "two_columns", "title": str,
@@ -22,8 +23,20 @@ slide:  every slide may carry "notes": speaker notes (plain text).
          "total_row"?: bool}
         {"layout": "quote", "quote": str, "attribution"?: str}
         {"layout": "timeline", "title": str, "steps": [{"title": str (30), "text"?: str (120)}] (3-6)}
-        {"layout": "statement", "text": str, "eyebrow"?: str}
-        {"layout": "closing", "title": str (100), "subtitle"?: str (160)}
+        {"layout": "statement", "text": str, "eyebrow"?: str,
+         "support"?: [{"title": str (30), "text"?: str (100)}] (2-3)}
+        {"layout": "closing", "title": str (100), "subtitle"?: str (160), "points"?: [str (48), ...] (2-4)}
+            points: the actions the talk ends on, drawn as numbered steps under the closing line.
+            Without points, title and closing slides are drawn exactly as before.
+        {"layout": "diagram", "title": str, "flow" | "cycle", "caption"?: str (160)}
+            flow:  [{"label"?: str (40), "steps": [node] (2-4)}] (1-2 rows); each row reads in order,
+                   with an arrow from every box to the next.
+            cycle: {"steps": [node] (3-5), "before"?: node, "after"?: node, "repeat"?: str (40)};
+                   the steps repeat as a loop; before leads into it, after follows it; six boxes at most.
+            node:  {"label": str (28), "detail"?: str (44), "emphasis"?: bool}
+        {"layout": "compare", "title": str, "left": str (32), "right": str (32),
+         "rows": [{"aspect"?: str (24), "left": str (80), "right": str (80)}] (2-4), "conclusion"?: str (160)}
+            Every row names its aspect, or none does.
 
 Charts use the document chart grammar (spec.Chart), so the same data
 validation applies; they become native, editable PowerPoint charts.
@@ -35,7 +48,8 @@ from .spec import (_LANGUAGE, CHART_KINDS, TRENDS, Chart, SpecError, _auto_align
 
 MAX_SLIDES = 60
 LAYOUTS = ("title", "section", "points", "two_columns", "metrics", "chart", "table", "quote", "timeline",
-           "statement", "closing")
+           "statement", "closing", "diagram", "compare")
+MAX_CYCLE = 6        # Boxes in a cycle with what leads into it and what follows it.
 
 
 @dataclass(frozen=True)
@@ -56,6 +70,34 @@ class Metric:
 class Step:
     title: str
     text: str | None = None
+
+
+@dataclass(frozen=True)
+class Node:
+    label: str
+    detail: str | None = None
+    emphasis: bool = False
+
+
+@dataclass(frozen=True)
+class FlowRow:
+    steps: tuple
+    label: str | None = None
+
+
+@dataclass(frozen=True)
+class Cycle:
+    steps: tuple
+    before: Node | None = None
+    after: Node | None = None
+    repeat: str | None = None
+
+
+@dataclass(frozen=True)
+class Pair:
+    left: str
+    right: str
+    aspect: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +123,13 @@ class Slide:
     text: str | None = None
     eyebrow: str | None = None
     notes: str | None = None
+    support: tuple = ()          # statement: Steps that ground the statement.
+    flow: tuple = ()             # diagram: FlowRows.
+    cycle: Cycle | None = None   # diagram: a loop.
+    caption: str | None = None   # diagram
+    headings: tuple = ()         # compare: (left, right)
+    pairs: tuple = ()            # compare: Pairs
+    conclusion: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +148,39 @@ def _points(value, maximum_items, maximum_length, code):
                  for item in _list(value, maximum_items, code, minimum=1))
 
 
+def _node(value, code):
+    if type(value) is not dict:
+        raise SpecError(code)
+    _keys(value, ("label",), ("detail", "emphasis"))
+    emphasis = value.get("emphasis", False)
+    if type(emphasis) is not bool:
+        raise SpecError(code)
+    return Node(_text(value["label"], 28, code, single_line=True), _optional(value, "detail", 44, code), emphasis)
+
+
+def _flow(value, code):
+    rows = []
+    for raw in _list(value, 2, code, minimum=1):
+        if type(raw) is not dict:
+            raise SpecError(code)
+        _keys(raw, ("steps",), ("label",))
+        steps = tuple(_node(item, code) for item in _list(raw["steps"], 4, code, minimum=2))
+        rows.append(FlowRow(steps, _optional(raw, "label", 40, code)))
+    return tuple(rows)
+
+
+def _cycle(value, code):
+    if type(value) is not dict:
+        raise SpecError(code)
+    _keys(value, ("steps",), ("before", "after", "repeat"))
+    steps = tuple(_node(item, code) for item in _list(value["steps"], 5, code, minimum=3))
+    before = _node(value["before"], code) if "before" in value else None
+    after = _node(value["after"], code) if "after" in value else None
+    if len(steps) + (before is not None) + (after is not None) > MAX_CYCLE:
+        raise SpecError(code)
+    return Cycle(steps, before, after, _optional(value, "repeat", 40, code))
+
+
 def _slide(value):
     if type(value) is not dict or type(value.get("layout")) is not str or value["layout"] not in LAYOUTS:
         raise SpecError("invalid_slide")
@@ -110,8 +192,13 @@ def _slide(value):
         return _text(value["title"], limit, code, single_line=True)
 
     if layout in ("title", "section", "closing"):
-        _keys(value, ("layout", "title"), ("subtitle", "notes"))
-        return Slide(layout, title(100), _optional(value, "subtitle", 160, code), notes=notes)
+        allowed = ("subtitle", "notes") if layout == "section" else ("subtitle", "points", "notes")
+        _keys(value, ("layout", "title"), allowed)
+        points = ()
+        if "points" in value:   # Opt-in: the opening's route or the closing's actions.
+            points = tuple(_text(item, 48, code, single_line=True)
+                           for item in _list(value["points"], 4, code, minimum=2))
+        return Slide(layout, title(100), _optional(value, "subtitle", 160, code), points=points, notes=notes)
     if layout == "points":
         _keys(value, ("layout", "title", "points"), ("lead", "notes"))
         return Slide(layout, title(), points=_points(value["points"], 6, 160, code),
@@ -171,9 +258,39 @@ def _slide(value):
             _keys(item, ("title",), ("text",))
             steps.append(Step(_text(item["title"], 30, code, single_line=True), _optional(item, "text", 120, code)))
         return Slide(layout, title(), steps=tuple(steps), notes=notes)
-    _keys(value, ("layout", "text"), ("eyebrow", "notes"))
+    if layout == "diagram":
+        _keys(value, ("layout", "title"), ("flow", "cycle", "caption", "notes"))
+        if ("flow" in value) == ("cycle" in value):  # Exactly one of the two.
+            raise SpecError(code)
+        flow = _flow(value["flow"], code) if "flow" in value else ()
+        cycle = _cycle(value["cycle"], code) if "cycle" in value else None
+        return Slide(layout, title(), flow=flow, cycle=cycle, caption=_optional(value, "caption", 160, code),
+                     notes=notes)
+    if layout == "compare":
+        _keys(value, ("layout", "title", "left", "right", "rows"), ("conclusion", "notes"))
+        headings = tuple(_text(value[side], 32, code, single_line=True) for side in ("left", "right"))
+        pairs = []
+        for item in _list(value["rows"], 4, code, minimum=2):
+            if type(item) is not dict:
+                raise SpecError(code)
+            _keys(item, ("left", "right"), ("aspect",))
+            pairs.append(Pair(_text(item["left"], 80, code, single_line=True),
+                              _text(item["right"], 80, code, single_line=True),
+                              _optional(item, "aspect", 24, code)))
+        if len({pair.aspect is None for pair in pairs}) > 1:  # Every row names its aspect, or none does.
+            raise SpecError(code)
+        return Slide(layout, title(), headings=headings, pairs=tuple(pairs),
+                     conclusion=_optional(value, "conclusion", 160, code), notes=notes)
+    _keys(value, ("layout", "text"), ("eyebrow", "support", "notes"))
+    support = ()
+    if "support" in value:
+        support = []
+        for item in _list(value["support"], 3, code, minimum=2):
+            _keys(item, ("title",), ("text",))
+            support.append(Step(_text(item["title"], 30, code, single_line=True), _optional(item, "text", 100, code)))
+        support = tuple(support)
     return Slide(layout, text=_text(value["text"], 160, code, single_line=True),
-                 eyebrow=_optional(value, "eyebrow", 60, code), notes=notes)
+                 eyebrow=_optional(value, "eyebrow", 60, code), support=support, notes=notes)
 
 
 def validate_deck(value):

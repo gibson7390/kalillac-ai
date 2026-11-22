@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import re
 
 import pytest
 
@@ -376,5 +377,141 @@ def test_the_instructions_state_the_options_and_limits_the_engine_enforces():
         item = {"label": "L", "value": "V", "detail": "D", field: "x" * (limit + 1)}
         with pytest.raises(SpecError):
             generate({"title": "T", "blocks": [{"type": "metrics", "items": [item, item]}]}, "md")
-    # The guidance is kept compact: it is sent with every file request.
-    assert len(FILE_INSTRUCTIONS) < 9_000
+    # The guidance is kept compact: it is sent with every file request, whole (app_fastapi_candidate.py joins it
+    # to the safety policy as the request's instructions; nothing truncates it). This bound is a guard against
+    # drift, not a limit of the model or the request. It was 9,000 until the deck grammar was made exact (section
+    # slides take no points; a comparison's aspect is on every row or none), which needed some 70 characters
+    # that no other rule could give up without becoming ambiguous; 9,250 leaves room for that and little more,
+    # so any further growth is a deliberate decision.
+    assert len(FILE_INSTRUCTIONS) < 9_250
+
+
+def test_the_deck_layouts_the_instructions_state_are_the_ones_the_validator_accepts_at_their_limits():
+    from kalillac_files.deck import LAYOUTS
+    for layout in LAYOUTS:
+        assert f'"layout":"{layout}"' in FILE_INSTRUCTIONS or f'"{layout}"' in FILE_INSTRUCTIONS, layout
+    for stated in ("support title 30, text 100", "box label 28, detail 44", "flow label, repeat 40", "caption 160",
+                   "compare side 32, aspect 24, row 80, conclusion 160", "(6 boxes)", "(2-4)",
+                   '"subtitle"?,"points"?:[str] (2-4)}', "point 160 (title, closing 48)"):
+        assert stated in FILE_INSTRUCTIONS, stated
+    box = {"label": "x" * 28, "detail": "x" * 44, "emphasis": True}
+    slides = [{"layout": "statement", "text": "S", "support": [{"title": "x" * 30, "text": "x" * 100}] * 3},
+              {"layout": "diagram", "title": "T", "caption": "x" * 160,
+               "flow": [{"label": "x" * 40, "steps": [box] * 4}] * 2},
+              {"layout": "diagram", "title": "T", "cycle": {"steps": [box] * 4, "before": box, "after": box,
+                                                           "repeat": "x" * 40}},
+              {"layout": "compare", "title": "T", "left": "x" * 32, "right": "x" * 32, "conclusion": "x" * 160,
+               "rows": [{"aspect": "x" * 24, "left": "x" * 80, "right": "x" * 80}] * 4},
+              {"layout": "title", "title": "T", "points": ["x" * 48] * 4},
+              {"layout": "closing", "title": "T", "points": ["x" * 48] * 4}]
+    from kalillac_files.deck import validate_deck
+    assert len(validate_deck({"title": "T", "slides": slides}).slides) == 6
+
+
+# --- the deck grammar the model is given is the one the validator applies -------------------------------------
+# Read from the instructions themselves, slide by slide: every key a layout lists is accepted (a required one is
+# needed, an optional one may be added, one of two alternatives must be chosen), and every key it does not list
+# is refused, by the real validator.
+
+def _deck_grammar():
+    text = FILE_INSTRUCTIONS[FILE_INSTRUCTIONS.index("Deck (pptx):"):FILE_INSTRUCTIONS.index("  Slide text limits")]
+    entries, start = [], 0
+    while (start := text.find('{"layout":', start)) != -1:
+        depth, end = 0, start
+        while True:
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            if depth == 0:
+                break
+            end += 1
+        parts, depth, current = [], 0, ""
+        for char in text[start + 1:end]:
+            depth += {"{": 1, "[": 1, "}": -1, "]": -1}.get(char, 0)
+            if char == "," and depth == 0:
+                parts.append(current.strip())
+                current = ""
+            else:
+                current += char
+        parts.append(current.strip())
+        layouts = re.findall(r'"([a-z_]+)"', parts[0].split(":", 1)[1])
+        keys = []
+        for part in parts[1:]:
+            names = [re.match(r'"([a-z_]+)"(\?)?', option.strip()).groups() for option in part.split(" | ")]
+            keys.append([(name, bool(optional)) for name, optional in names])
+        entries.append((layouts, keys))
+        start = end + 1
+    return entries
+
+
+VALUE = {"title": "T", "subtitle": "S", "lead": "L", "note": "N", "takeaway": "K", "quote": "Q", "attribution": "A",
+         "text": "S", "eyebrow": "E", "caption": "C", "conclusion": "C", "total_row": False,
+         "points": ["a", "b"], "left": "L", "right": "R", "rows": [{"left": "a", "right": "b"}] * 2,
+         "metrics": [{"label": "A", "value": "1"}] * 2, "header": ["A", "B"], "steps": [{"title": "a"}] * 3,
+         "support": [{"title": "a"}] * 2, "flow": [{"steps": [{"label": "a"}] * 2}],
+         "cycle": {"steps": [{"label": "a"}] * 3},
+         "chart": {"kind": "column", "categories": ["a"], "series": [{"name": "s", "values": [1]}]}}
+VALUE_FOR = {("points", "points"): ["a"], ("table", "rows"): [["1", "2"]],
+             ("two_columns", "left"): {"heading": "H", "points": ["a"]},
+             ("two_columns", "right"): {"heading": "H", "points": ["a"]}}
+
+
+def _deck_refusal(*slides):
+    from kalillac_files.deck import validate_deck
+    try:
+        validate_deck(copy.deepcopy({"title": "T", "slides": list(slides)}))
+    except SpecError as error:
+        return error.code
+    return None
+
+
+def test_every_deck_layout_the_instructions_state_is_validated_exactly_as_stated():
+    from kalillac_files.deck import LAYOUTS
+    grammar = _deck_grammar()
+    assert sorted(layout for layouts, _ in grammar for layout in layouts) == sorted(LAYOUTS)   # Each once.
+    every_key = {name for _, keys in grammar for options in keys for name, _ in options}
+    for layouts, keys in grammar:
+        for layout in layouts:
+            def value(key):
+                return copy.deepcopy(VALUE_FOR.get((layout, key), VALUE[key]))
+            required = [options[0][0] for options in keys if len(options) == 1 and not options[0][1]]
+            alternatives = [[name for name, _ in options] for options in keys if len(options) > 1]
+            optional = [options[0][0] for options in keys if len(options) == 1 and options[0][1]]
+            base = {"layout": layout, **{key: value(key) for key in required}}
+            for choice in alternatives:
+                base[choice[0]] = value(choice[0])
+            assert _deck_refusal(base) is None, (layout, base)
+            assert _deck_refusal({**base, "notes": "Said aloud."}) is None, layout         # Any slide: notes.
+            for key in optional:
+                assert _deck_refusal({**base, key: value(key)}) is None, (layout, key)
+            for key in required:
+                assert _deck_refusal({k: v for k, v in base.items() if k != key}) is not None, (layout, key)
+            for choice in alternatives:                     # Exactly one of the alternatives.
+                bare = {k: v for k, v in base.items() if k not in choice}
+                for name in choice:
+                    assert _deck_refusal({**bare, name: value(name)}) is None, (layout, name)
+                assert _deck_refusal(bare) is not None, (layout, choice)
+                assert _deck_refusal({**bare, **{name: value(name) for name in choice}}) is not None, (layout, choice)
+            stated = {name for options in keys for name, _ in options}
+            for key in sorted(every_key - stated):          # A key the layout does not list is refused.
+                assert _deck_refusal({**base, key: value(key)}) == "invalid_structure", (layout, key)
+
+
+def test_section_slides_take_a_title_and_subtitle_only_as_the_instructions_say():
+    section = {"layout": "section", "title": "Results", "subtitle": "The year in numbers", "notes": "Pause."}
+    assert _deck_refusal(section) is None
+    assert _deck_refusal({**section, "points": ["One", "Two"]}) == "invalid_structure"
+    (entry,) = [keys for layouts, keys in _deck_grammar() if "section" in layouts]
+    assert entry == [[("title", False)], [("subtitle", True)]]         # No points stated for a section.
+    for layout in ("title", "closing"):                                # Where points are stated, they work.
+        assert _deck_refusal({"layout": layout, "title": "T", "points": ["One", "Two"]}) is None
+
+
+def test_a_comparisons_aspects_are_on_every_row_or_none_as_the_instructions_say():
+    def compare(rows):
+        return {"layout": "compare", "title": "T", "left": "A", "right": "B", "rows": rows}
+    labelled = [{"aspect": "Cost", "left": "a", "right": "b"}, {"aspect": "Speed", "left": "c", "right": "d"}]
+    unlabelled = [{"left": "a", "right": "b"}, {"left": "c", "right": "d"}]
+    assert _deck_refusal(compare(labelled)) is None
+    assert _deck_refusal(compare(unlabelled)) is None
+    assert _deck_refusal(compare([labelled[0], unlabelled[1]])) == "invalid_slide"
+    assert _deck_refusal(compare([unlabelled[0], labelled[1]])) == "invalid_slide"
+    assert '"aspect" on every row\n  or on none' in FILE_INSTRUCTIONS            # Stated beside the grammar.
