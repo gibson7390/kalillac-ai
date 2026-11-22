@@ -13,10 +13,14 @@ closed set is accepted:
     beyond the sheet) and every function called with an argument count it
     accepts. A well-formed formula whose result is an error (#DIV/0!) is valid.
 
+Structured references to a records table are the one bracketed syntax accepted,
+in the few forms records.py lists (Name[Column], [@Column] and the forms Excel
+stores); the workbook check then requires the table and column to exist.
+
 That excludes everything that reaches outside the workbook or runs something:
-external workbook references ("[book.xlsx]"), DDE ("=cmd|..."), structured or
-array syntax, and functions such as WEBSERVICE, HYPERLINK, RTD, CALL, INDIRECT
-and FILTERXML.
+external workbook references ("[book.xlsx]"), DDE ("=cmd|..."), any other
+structured or array syntax, and functions such as WEBSERVICE, HYPERLINK, RTD,
+CALL, INDIRECT and FILTERXML.
 """
 import re
 
@@ -54,6 +58,9 @@ def is_safe_formula(text):
     """Whether text is a formula from the closed set described above."""
     if type(text) is not str or not 2 <= len(text) <= MAX_FORMULA or not text.startswith("="):
         return False
+    if "[" in text:
+        from .records import placeholders
+        text = placeholders(text)   # Each supported structured reference reads as a cell for the checks below.
     body = text[1:]
     if body.count('"') % 2:
         return False

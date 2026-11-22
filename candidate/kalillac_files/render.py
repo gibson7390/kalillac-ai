@@ -78,8 +78,18 @@ def render_csv(workbook):
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer, lineterminator="\r\n", quoting=csv.QUOTE_MINIMAL)
     writer.writerow([_csv_value(column.header) for column in sheet.columns])
-    for row in sheet.rows:
-        writer.writerow([_csv_value(value) for value in row])
+    from .records import tables_of, to_a1
+    tables = tables_of(workbook)
+    for r, row in enumerate(sheet.rows, start=2):
+        cells = []
+        for value, column in zip(row, sheet.columns):
+            # CSV has no tables: a records table's calculated column, and any structured reference, is
+            # written as the A1 formula it means for this row.
+            text = column.formula or (value.text if type(value) is Formula else None)
+            if text is not None:
+                value = Formula(to_a1(text, tables, sheet.name, r))
+            cells.append(_csv_value(value))
+        writer.writerow(cells)
     return b"\xef\xbb\xbf" + buffer.getvalue().encode("utf-8")
 
 
@@ -232,5 +242,8 @@ def render_json(workbook):
         headers = [column.header for column in sheet.columns]
         if len(set(headers)) != len(headers):
             raise SpecError("json_requires_unique_headers")
-        sheets.append({"name": sheet.name, "rows": [dict(zip(headers, (plain(v) for v in row))) for row in sheet.rows]})
+        # A records table's calculated column carries its formula in every row.
+        sheets.append({"name": sheet.name, "rows": [
+            dict(zip(headers, ({"formula": c.formula} if c.formula else plain(v) for v, c in zip(row, sheet.columns))))
+            for row in sheet.rows]})
     return json.dumps({"title": workbook.title, "sheets": sheets}, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"

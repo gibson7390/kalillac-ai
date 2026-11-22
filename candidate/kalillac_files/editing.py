@@ -1182,6 +1182,33 @@ class _Book:
         right = max(_column_number(corners[-1].group(1)), column)
         dimension.set("ref", f"{_column_letters(left)}{top}:{_column_letters(right)}{bottom}")
 
+    def tables(self):
+        """The workbook's Excel tables, by lower-case name, as records.Table: what structured references read.
+        A table's data rows are its range less its header and total rows."""
+        from .records import Table
+        found = {}
+        for name, part in self.sheets.values():
+            rels = self.relations(part)
+            for element in self.root(part).iter(S + "tablePart"):
+                table_part = rels.get(element.get(R + "id"))
+                if table_part not in self.names:
+                    continue
+                table = self.root(table_part)
+                corners = (table.get("ref") or "").split(":")
+                first = _CELL.fullmatch(corners[0]) if len(corners) == 2 else None
+                last = _CELL.fullmatch(corners[1]) if first else None
+                title = table.get("displayName") or table.get("name")
+                if not first or not last or not title:
+                    continue
+                try:
+                    header, totals = int(table.get("headerRowCount", "1")), int(table.get("totalsRowCount", "0"))
+                except ValueError:
+                    continue
+                columns = [column.get("name") or "" for column in table.iter(S + "tableColumn")]
+                found[title.lower()] = Table(title, name, columns, int(first.group(2)) + header,
+                                             int(last.group(2)) - totals, _column_number(first.group(1)))
+        return found
+
     def header_names(self, part, row, column, text):
         """A cell in the header row of an Excel table names a table column; keep the two identical,
         or Excel repairs the file."""
@@ -1280,7 +1307,7 @@ class _Book:
         date1904 = properties is not None and (properties.get("date1904") or "").lower() in ("1", "true")
         engine = fe.Workbook(date1904=date1904)
         self.engine, self.formula_keys = engine, set()
-        formula_cells, computable = [], True
+        formula_cells, computable, tables = [], True, None
         for _key, (name, part) in self.sheets.items():
             engine.add_sheet(name)
             for (row, column), cell in self.index(part).items():
@@ -1289,6 +1316,18 @@ class _Book:
                     text = re.sub(r"_xl(fn|ws)\.", "", "=" + (formula.text or ""))
                     if formula.get("t") in ("array", "dataTable") or not is_safe_formula(text):
                         computable = False
+                    elif "[" in text:
+                        # A structured reference reads an Excel table: the engine evaluates the A1 range or
+                        # cell it means for the rows the table holds (records.py).
+                        from .records import RecordsError, to_a1
+                        if tables is None:
+                            tables = self.tables()
+                        try:
+                            text = to_a1(text, tables, name, row)
+                        except RecordsError:
+                            if (name.lower(), row, column) in changed_formula_cells:
+                                _refuse("formula_reference_error")
+                            computable = False
                     engine.set_formula(name, row, column, text)
                     self.formula_keys.add((name.lower(), row, column))
                     formula_cells.append((name, part, row, column, cell))
@@ -1536,8 +1575,16 @@ def _edit_xlsx(data, operations):
                     cell.remove(child)
                 cell.attrib.pop("t", None)
                 _check_header_formula(book, part, row, column)
+                formula = operation["formula"]
+                if "[" in formula:
+                    # Structured references in the form Excel stores, naming tables and columns that exist.
+                    from .records import RecordsError, to_file
+                    try:
+                        formula = to_file(formula, book.tables(), name, row)
+                    except RecordsError:
+                        _refuse("formula_reference_error")
                 node = cell.makeelement(S + "f", {})
-                node.text = _stored_formula(operation["formula"])
+                node.text = _stored_formula(formula)
                 cell.append(node)
                 changed_formulas.append((name.lower(), row, column))
                 book.dirty.add(part)

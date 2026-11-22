@@ -144,6 +144,29 @@ formula:
   charts, and an optional About sheet with links to each sheet and a colour legend.
 * **Future functions** (IFS, XLOOKUP, CONCAT, DAYS, ...) are stored with the `_xlfn.` prefix Excel
   requires; without it Excel shows `#NAME?`. Found by the Excel comparison, fixed and tested.
+* **Fixed models and expandable records** (`records.py`). A table sheet is fixed by default: its
+  formulas read exactly the rows written, which suits a forecast, a loan schedule or a reporting period,
+  and its drop-downs and range checks cover exactly those rows, so nothing invites an entry no
+  calculation reads (they used to reach 200 rows further down). A list people keep adding to (deals,
+  invoices, expenses) is a records sheet, `"records": true`: it is written as a native Excel table,
+  named after the sheet and without a table style, so it keeps the workbook's look. Its rows hold data
+  only; a column may carry a `"formula"`, the table's calculated column, written in every row and
+  copied by Excel into each row added. Every formula reads it through structured references,
+  `Name[Column]` (the column's rows, however many the table holds) and `[@Column]` (this row, in the
+  table's own column formulas only), stored in the form Excel stores them (`Name[[#This Row],[Column]]`).
+  A fixed range on a records sheet, a chart drawn from one (a chart's series are fixed ranges) and a
+  total row on one are refused: totals and charts read a summary built with structured references.
+  Kalillac evaluates every such formula by translating each reference to the exact A1 range or cell it
+  means for the rows written; the formula engine itself is unchanged and only ever sees A1 references.
+  Proved without Excel (`tests/test_workbook_records.py`): a row added the way Excel adds one (the
+  table's range grows by a row and its calculated columns are filled in), recalculated by Kalillac's
+  edit engine, is taken in by every dependent total, summary and dashboard tile, where the same row
+  typed under a fixed range is not. Not proved here: Excel's own growth of the table when a row is
+  typed directly under it (a row typed after an empty row is not part of the table), and its extension
+  of the column's validation and conditional formatting to the new row. No row limit is written into
+  the file; Excel's own limits apply. The edit tool reads Excel tables too (an uploaded workbook's
+  supported structured references are recalculated, other forms leave the values to Excel), but a
+  value it sets under a table does not enlarge the table.
 
 ## Presentations
 
