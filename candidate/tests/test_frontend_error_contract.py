@@ -158,7 +158,9 @@ DAILY_LIMIT_SCENARIOS = (
 # Files: download links in a reply, and the attach control of a files deployment.
 FILE_SCENARIOS = ("files_in_reply", "files_offered", "files_offered_no_access", "images_attach_send",
                   "images_refused", "files_edit_confirm", "files_summarize")
-REASONING_SCENARIOS = ("reasoning_offered", "reasoning_free_account")
+REASONING_SCENARIOS = ("reasoning_offered", "reasoning_free_account", "reasoning_modes_failed",
+                       "reasoning_modes_malformed", "reasoning_modes_recovers", "reasoning_modes_delayed",
+                       "reasoning_server_default", "reasoning_anonymous")
 
 # Syntax highlighting of rendered fenced code (frontend presentation only).
 CODE_SCENARIOS = ("syntax_highlighting", "syntax_highlighting_360x640")
@@ -1922,6 +1924,71 @@ def test_a_free_account_sees_deep_as_premium_and_can_never_select_or_send_it(bro
     (body,) = bodies(result)
     assert body["reasoning_mode"] == "balanced"
 
+
+# Availability the server has not confirmed: nothing selected, nothing selectable, nothing sent, no Premium.
+UNKNOWN = "Reasoning options couldn’t be loaded. Your message will use Kalillac’s default reasoning."
+PENDING = "Reasoning options are still loading. Your message will use Kalillac’s default reasoning."
+HELD = {"checked": [], "unavailable": ["quick", "balanced", "deep"], "busy": "true", "locks": 0, "note": None,
+        "quietNote": None, "learn": None}
+
+
+def held(snap):
+    return {key: snap[key] for key in HELD}
+
+
+@pytest.mark.parametrize("name", ["reasoning_modes_failed", "reasoning_modes_malformed"])
+def test_without_the_servers_answer_no_mode_is_selected_selectable_or_sent(browser_results, name):
+    result = scenario(browser_results, name)
+    for label in ("start", "deep-clicked", "arrow-right", "after-retries"):
+        snap = step(result, label)
+        assert held(snap) == HELD, label                          # The page's own "Balanced" is not shown.
+        assert snap["status"] == [UNKNOWN, "status"], label        # Said beside the picker; no word of Premium.
+        assert all(title == [mode, "", 0, None] for title, mode in zip(snap["titles"], ("quick", "balanced", "deep")))
+    (body,) = bodies(result)
+    assert "reasoning_mode" not in body                            # The server's default runs: every plan has it.
+    # Asked on load and three more times, then not again.
+    assert len(result["modeRequests"]) == 4 and step(result, "after-retries")["modeRequests"] == 4
+
+
+def test_a_passing_failure_recovers_and_only_the_answer_enables_a_mode(browser_results):
+    result = scenario(browser_results, "reasoning_modes_recovers")
+    for label in ("failed", "failed-again"):
+        assert held(step(result, label)) == HELD and step(result, label)["status"] == [UNKNOWN, "status"], label
+    recovered = step(result, "recovered")
+    assert recovered["checked"] == ["balanced"] and recovered["unavailable"] == ["deep"] and recovered["locks"] == 1
+    assert recovered["status"] is None and recovered["busy"] is None
+    first, second = bodies(result)
+    assert "reasoning_mode" not in first and second["reasoning_mode"] == "balanced"
+    assert step(result, "settled")["modeRequests"] == 3 == len(result["modeRequests"])
+
+
+def test_until_a_late_answer_arrives_nothing_is_selected_or_sent(browser_results):
+    result = scenario(browser_results, "reasoning_modes_delayed")
+    pending = step(result, "pending")
+    assert held(pending) == HELD and pending["status"] is None      # A late answer is not yet a failure.
+    clicked = step(result, "pending-clicked")
+    assert held(clicked) == HELD and clicked["status"] == [PENDING, "status"]
+    answered = step(result, "answered")
+    assert answered["checked"] == ["balanced"] and answered["unavailable"] == ["deep"] and answered["status"] is None
+    first, second = bodies(result)
+    assert "reasoning_mode" not in first and second["reasoning_mode"] == "balanced"
+
+
+def test_the_servers_default_is_the_mode_selected_and_sent(browser_results):
+    result = scenario(browser_results, "reasoning_server_default")
+    assert step(result, "start")["checked"] == ["quick"]
+    (body,) = bodies(result)
+    assert body["reasoning_mode"] == "quick"
+
+
+def test_an_anonymous_visitor_sees_deep_locked_and_never_sends_it(browser_results):
+    result = scenario(browser_results, "reasoning_anonymous")
+    start = step(result, "start")
+    assert start["checked"] == ["balanced"] and start["unavailable"] == ["deep"] and start["locks"] == 1
+    assert step(result, "deep-clicked")["checked"] == ["balanced"]
+    assert step(result, "keys")["checked"] == ["balanced"]          # The keys skip Deep both ways.
+    (body,) = bodies(result)
+    assert body["reasoning_mode"] == "balanced"
 
 
 # --- the refinement pass: save status, Spaces search and layout, more conversations, Learn more ---------------

@@ -1543,7 +1543,13 @@
   /* Which modes this browser may use, from GET /api/chat/reasoning-modes: the server applies exactly the
      rule it uses for every request (paid modes only with a verified Premium plan). A mode outside the
      answer is shown, marked unavailable, and cannot be chosen; the selection is always a mode the next
-     request will run with. Without an answer every mode stays offered and the server still decides.
+     request will run with, and the server's default is selected first.
+
+     Until that answer arrives, and whenever it cannot be had (a failed or malformed answer, a lost
+     connection), nothing is guessed: no mode is selected or selectable, every mode is shown disabled, and
+     no mode is sent, so the request runs the server's own default, which every plan may use. A failure says
+     so beside the picker (never mentioning Premium) and the question is asked again a few times; only a
+     real answer ever enables a mode. The server still decides every request.
 
      Why a mode is unavailable is said only as the server's answer establishes it: "premium" lists the modes
      a Premium plan adds on this deployment. A mode in neither list is not offered here to anyone, and is
@@ -1555,7 +1561,46 @@
   var modeNote = null;
 
   function modeAvailable(option) {
-    return option.getAttribute("aria-disabled") !== "true";
+    return modesKnown && option.getAttribute("aria-disabled") !== "true";
+  }
+
+  var modesKnown = false;       // Whether the server has said which modes this browser may use.
+  var modeStatus = null;        // Beside the picker while that is not known: why no mode can be chosen.
+  var MODES_PENDING = "Reasoning options are still loading. Your message will use Kalillac’s default reasoning.";
+  var MODES_UNKNOWN = "Reasoning options couldn’t be loaded. Your message will use Kalillac’s default reasoning.";
+  var MODE_RETRY_DELAYS = [2000, 6000, 15000];     // A passing failure (a restart, a dropped connection).
+
+  function showModeStatus(text) {
+    if (!modeStatus) {
+      modeStatus = document.createElement("p");
+      modeStatus.className = "mode-note";
+      modeStatus.id = "mode-status";
+      modeStatus.setAttribute("role", "status");
+      modePicker.parentNode.insertBefore(modeStatus, modePicker.nextSibling);
+    }
+    modeStatus.textContent = text || "";
+    modeStatus.hidden = !text;
+  }
+
+  // No selection and nothing selectable: the page's own markup marks one mode checked, which the server has
+  // not confirmed. The first mode stays in the tab order, so the disabled group can still be read.
+  function holdModes() {
+    reasoningMode = null;
+    modePicker.setAttribute("aria-busy", "true");
+    modeOptions().forEach(function (option, index) {
+      option.setAttribute("aria-checked", "false");
+      option.setAttribute("aria-disabled", "true");
+      option.classList.add("is-unavailable");
+      option.tabIndex = index === 0 ? 0 : -1;
+    });
+  }
+
+  function releaseModes() {
+    modePicker.removeAttribute("aria-busy");
+    modeOptions().forEach(function (option) {
+      option.removeAttribute("aria-disabled");
+      option.classList.remove("is-unavailable");
+    });
   }
 
   var modeNoteText = null;
@@ -1651,11 +1696,16 @@
     modeNote.classList.toggle("is-quiet", !!noteMode && !!quiet);
   }
 
+  // True when the answer was usable and applied; false (nothing changed) otherwise.
   function applyAllowedModes(data) {
-    if (!data || !Array.isArray(data.modes) || !data.modes.length) return;
+    if (modesKnown) return true;
+    if (!data || !Array.isArray(data.modes) || !data.modes.length) return false;
     var known = function (m) { return Object.prototype.hasOwnProperty.call(MODE_NAMES, m); };
     var allowed = data.modes.filter(known);
-    if (!allowed.length) return;
+    if (!allowed.length) return false;
+    modesKnown = true;
+    releaseModes();
+    showModeStatus("");
     premiumModes = Array.isArray(data.premium) ? data.premium.filter(known) : [];
     modeOptions().forEach(function (option) {
       var mode = option.getAttribute("data-mode");
@@ -1681,13 +1731,30 @@
       selectMode(fallback, false);
     }
     if (unavailableModes.length) showModeNote(unavailableModes[0], true);
+    return true;
+  }
+
+  function askAllowedModes(attempt) {
+    fetch("/api/chat/reasoning-modes", { method: "GET" }).then(function (res) {
+      return res.status === 200 ? res.json() : null;
+    }).then(applyAllowedModes, function () { return false; }).then(function (applied) {
+      if (applied) return;
+      showModeStatus(MODES_UNKNOWN);
+      if (attempt < MODE_RETRY_DELAYS.length) {
+        setTimeout(function () { askAllowedModes(attempt + 1); }, MODE_RETRY_DELAYS[attempt]);
+      }
+    });
   }
 
   if (REASONING_OFFERED && modePicker) {
     modePicker.hidden = false;
-    selectMode("balanced", false);
+    holdModes();
     modeOptions().forEach(function (option, index, all) {
       option.addEventListener("click", function () {
+        if (!modesKnown) {
+          if (!modeStatus || modeStatus.hidden) showModeStatus(MODES_PENDING);
+          return;
+        }
         if (!modeAvailable(option)) {
           showModeNote(option.getAttribute("data-mode"), false);
           return;
@@ -1710,9 +1777,7 @@
         }
       });
     });
-    fetch("/api/chat/reasoning-modes", { method: "GET" }).then(function (res) {
-      return res.status === 200 ? res.json() : null;
-    }).then(applyAllowedModes, function () { /* the server still decides each request */ });
+    askAllowedModes(0);
   }
 
   function uploadFile(file) {
