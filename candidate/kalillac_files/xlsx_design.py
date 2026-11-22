@@ -418,13 +418,7 @@ class _Writer:
         page.set_row(0, 30)
         # A records table always carries its own filter buttons; other tables from five rows.
         filtered = count >= 5 or sheet.records
-        if sheet.records:
-            # The table first: XlsxWriter writes its headers and calculated column without the workbook's
-            # formats or cached values, and every cell is written again below with both.
-            page.add_table(0, 0, count, len(columns) - 1, {
-                "name": sheet.name, "style": None, "autofilter": True,
-                "columns": [{"header": column.header, **({"formula": self.stored(column.formula, sheet.name, 2)}
-                                                         if column.formula else {})} for column in columns]})
+
         def plain(cell, r, i):
             if isinstance(cell, Formula):
                 return None if cell.format else self.value_of(sheet.name, r, i + 1)
@@ -445,6 +439,46 @@ class _Writer:
                         for r, row in enumerate(rows, start=2)]
             if _is_year_column(column, computed):
                 number_formats[i] = "0"
+
+        def formatted(value, index, row_index, is_total=False):
+            """A cell's value as written and its format: the column's number format (or the cell's own),
+            input fill, the colour of a typed number or of a formula, the total row's rules."""
+            column = columns[index]
+            properties = {"num_format": number_formats[index], "bottom": 1, "bottom_color": HAIR}
+            override = value.format if isinstance(value, (Formula, Typed)) else None
+            if override:
+                shown = value.value if isinstance(value, Typed) else self.value_of(sheet.name, row_index + 1,
+                                                                                   index + 1)
+                properties["num_format"] = _number_format(override, value.symbol or column.symbol,
+                                                          _cell_decimals(override, shown))
+            if isinstance(value, Typed):
+                value = value.value
+            if column.format == "text":
+                # Indented like its heading, so text never touches the figures of the column before it.
+                properties.update(text_wrap=True, valign="top", indent=1)
+            if column.role == "input" and not is_total:
+                properties.update(bg_color=INPUT_FILL)
+            if isinstance(value, Formula):
+                properties["font_color"] = LINK_FONT if self.reads_another_sheet(value.text, sheet.name) else INK
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                properties["font_color"] = INPUT_FONT
+            if is_total:
+                properties.update(bold=True, top=1, top_color=NAVY, bottom=6, bottom_color=NAVY, bg_color=PAPER)
+            return value, self.formats.get(**properties)
+        if sheet.records:
+            # The table first: XlsxWriter writes its headers and calculated column without the workbook's
+            # formats or cached values, and every cell is written again below with both. Each table column
+            # carries its cells' format (its dataDxfId), which Excel gives a row added to the table: the
+            # number format (a date, not a serial number), the input fill, the colour of a typed number or
+            # of the calculated column's formula.
+            def typical(column):
+                return Formula(column.formula) if column.formula else 0 if column.format in (
+                    "number", "integer", "currency", "percent") else None
+            page.add_table(0, 0, count, len(columns) - 1, {
+                "name": sheet.name, "style": None, "autofilter": True,
+                "columns": [{"header": column.header, "format": formatted(typical(column), index, 1)[1],
+                             **({"formula": self.stored(column.formula, sheet.name, 2)} if column.formula else {})}
+                            for index, column in enumerate(columns)]})
         widths = []
         for index, column in enumerate(columns):
             right = column.format != "text"
@@ -467,28 +501,7 @@ class _Writer:
             row_index = offset + 1
             is_total = sheet.total_row and offset == count - 1
             for index, value in enumerate(row):
-                column = columns[index]
-                properties = {"num_format": number_formats[index], "bottom": 1, "bottom_color": HAIR}
-                override = value.format if isinstance(value, (Formula, Typed)) else None
-                if override:
-                    shown = value.value if isinstance(value, Typed) else self.value_of(sheet.name, row_index + 1,
-                                                                                       index + 1)
-                    properties["num_format"] = _number_format(override, value.symbol or column.symbol,
-                                                              _cell_decimals(override, shown))
-                if isinstance(value, Typed):
-                    value = value.value
-                if column.format == "text":
-                    # Indented like its heading, so text never touches the figures of the column before it.
-                    properties.update(text_wrap=True, valign="top", indent=1)
-                if column.role == "input" and not is_total:
-                    properties.update(bg_color=INPUT_FILL)
-                if isinstance(value, Formula):
-                    properties["font_color"] = LINK_FONT if self.reads_another_sheet(value.text, sheet.name) else INK
-                elif isinstance(value, (int, float)) and not isinstance(value, bool):
-                    properties["font_color"] = INPUT_FONT
-                if is_total:
-                    properties.update(bold=True, top=1, top_color=NAVY, bottom=6, bottom_color=NAVY, bg_color=PAPER)
-                cell_format = self.formats.get(**properties)
+                value, cell_format = formatted(value, index, row_index, is_total)
                 if value is None:
                     page.write_blank(row_index, index, None, cell_format)
                 elif isinstance(value, Formula):
@@ -632,11 +645,30 @@ class _Writer:
                 found.append(float(cell) if isinstance(cell, (int, float)) and not isinstance(cell, bool) else 0.0)
             return found
         largest = max([abs(value) for column in spec_chart.series for value in computed(column)] + [0.0])
+
+        def cached_points(column):
+            """The series' values as the chart's cache stores them: a typed number, or a formula's computed
+            value (a recorded 0 stays 0), as XlsxWriter would store it; None for an empty cell, so that a
+            period with nothing recorded is a missing point and never a 0 in the cache."""
+            found = []
+            for offset, row in enumerate(source.rows[:last]):
+                cell = row[column]
+                if isinstance(cell, Typed):
+                    cell = cell.value
+                if isinstance(cell, Formula):
+                    found.append(_cached(self.value_of(source.name, offset + 2, column + 1)))
+                elif cell is None:
+                    found.append(None)
+                elif isinstance(cell, (int, float)) and not isinstance(cell, bool):
+                    found.append(f"{cell:.16g}")
+                else:
+                    found.append(cell)
+            return found
         for position, column in enumerate(spec_chart.series):
             color = SERIES[position % len(SERIES)]
             series = {"name": [source.name, 0, column], "categories": [source.name, 1, spec_chart.category, last,
                                                                        spec_chart.category],
-                      "values": [source.name, 1, column, last, column]}
+                      "values": [source.name, 1, column, last, column], "values_data": cached_points(column)}
             if pie:
                 colors = [SLICES[i % len(SLICES)] for i in range(last)]
                 series["points"] = [{"fill": {"color": fill}, "border": {"color": "#FFFFFF"}} for fill in colors]

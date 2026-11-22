@@ -1230,11 +1230,46 @@ class _Book:
             columns = table.find(S + "tableColumns")
             names = [] if columns is None else columns.findall(S + "tableColumn")
             if 0 <= index < len(names):
-                if any(other.get("name") == text for i, other in enumerate(names) if i != index):
-                    _refuse("edit_not_allowed")  # Table column names are unique.
-                if names[index].get("name") != text:
+                if any((other.get("name") or "").lower() == text.lower()
+                       for i, other in enumerate(names) if i != index):
+                    _refuse("edit_not_allowed")  # Table column names are unique, ignoring case, as in Excel.
+                old = names[index].get("name") or ""
+                if old.lower() != text.lower() and self.column_referenced(table, old):
+                    # Formulas name the column: renaming it would leave them reading a column that no longer
+                    # exists. Refused until references are renamed with it.
+                    _refuse("edit_not_allowed")
+                if old != text:
                     names[index].set("name", text)
                     self.dirty.add(table_part)
+
+    def column_referenced(self, table, column):
+        """Whether any formula of the workbook (a cell, a table's calculated column or total, a defined name)
+        names this table column. A bracketed formula whose references cannot be read counts as naming it when
+        it names the table, so the answer errs on the side of keeping the column."""
+        from .records import RecordsError, references
+        name = (table.get("displayName") or table.get("name") or "").lower()
+        texts = [node.text for node in self.workbook.iter(S + "definedName") if node.text]
+        for _sheet, part in self.sheets.values():
+            texts += [node.text for node in self.root(part).iter(S + "f") if node.text]
+            rels = self.relations(part)
+            for element in self.root(part).iter(S + "tablePart"):
+                table_part = rels.get(element.get(R + "id"))
+                if table_part in self.names:
+                    texts += [node.text for node in self.root(table_part).iter()
+                              if node.tag in (S + "calculatedColumnFormula", S + "totalsRowFormula") and node.text]
+        for text in texts:
+            if "[" not in text:
+                continue
+            try:
+                found = references("=" + text)
+            except RecordsError:
+                if re.search(re.escape(name) + r"\s*\[", text, re.IGNORECASE):
+                    return True
+                continue
+            if any((table_name is None or table_name.lower() == name) and found_column.lower() == column.lower()
+                   for _kind, table_name, found_column in found):
+                return True
+        return False
 
     def write_value(self, cell, value):
         for child in [child for child in cell if child.tag in (S + "f", S + "v", S + "is")]:

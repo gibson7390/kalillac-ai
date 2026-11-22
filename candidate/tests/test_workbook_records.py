@@ -350,3 +350,102 @@ def test_a_large_records_table_is_evaluated_and_written():
             for i in range(2000)]
     values = openpyxl.load_workbook(io.BytesIO(generate(deals_workbook(rows), "xlsx").data), data_only=True)
     assert values["Dashboard"]["E6"].value == 2000 and values["Dashboard"]["B6"].value == 10 * 667
+
+
+# --- the corrections after the engineering review (2026-11-22) -------------------------------------------------
+# A records header renamed by an edit, a chart cache that held 0 for an empty cell, and a row added in Excel
+# that took no number format (its date showed as 46569).
+
+
+@pytest.mark.parametrize("operation", [
+    {"op": "set_cell", "at": "Deals!D1", "value": "Amount"},                 # Value: read by formulas.
+    {"op": "replace_text", "find": "Value", "replace": "Amount", "in": "Deals!A1:G1"},
+    {"op": "set_cell", "at": "Deals!E1", "value": "Closing"},                # Close: read by a calculated column.
+    {"op": "set_cell", "at": "Deals!G1", "value": "owner"},                  # Owner already, ignoring case.
+    {"op": "replace_text", "find": "Close month", "replace": "STAGE", "in": "Deals!G1"},
+], ids=["set_cell_referenced", "replace_text_referenced", "calculated_reference", "set_cell_duplicate",
+        "replace_text_duplicate"])
+def test_a_header_edit_that_would_break_a_reference_or_a_name_is_refused(operation):
+    data = generate(deals_workbook(), "xlsx").data
+    original = bytes(data)
+    with pytest.raises(SpecError) as error:
+        editing.edit(data, "deals.xlsx", [operation])
+    assert error.value.code == "edit_not_allowed" and data == original
+    # Refused whole, before any output: a valid operation before it is not applied either.
+    with pytest.raises(SpecError):
+        editing.edit(data, "deals.xlsx", [{"op": "set_cell", "at": "Deals!D2", "value": 999}, operation])
+
+
+def test_header_edits_that_keep_every_reference_and_ordinary_edits_are_applied():
+    data = generate(deals_workbook(), "xlsx").data
+    result = editing.edit(data, "deals.xlsx", [
+        {"op": "set_cell", "at": "Deals!G1", "value": "Month of close"},     # Read by no formula.
+        {"op": "set_cell", "at": "Deals!D1", "value": "VALUE"},              # Case only: references still hold.
+        {"op": "set_cell", "at": "Deals!D3", "value": 500},                  # An ordinary record.
+        {"op": "set_cell", "at": "Settings!B2", "value": 0.6}])              # Another sheet.
+    archive = zipfile.ZipFile(io.BytesIO(result.data))
+    (table,) = [archive.read(n).decode() for n in archive.namelist() if n.startswith("xl/tables/")]
+    assert 'name="Month of close"' in table and 'name="VALUE"' in table
+    book = openpyxl.load_workbook(io.BytesIO(result.data))
+    values = openpyxl.load_workbook(io.BytesIO(result.data), data_only=True)
+    assert book["Owners"]["B3"].value == "=SUMIF(Deals[Owner],A3,Deals[Value])"            # Formulas intact,
+    assert (values["Owners"]["B3"].value, values["Deals"]["F3"].value, values["Dashboard"]["B6"].value) == \
+        (500, 300, 100)                                                                     # values recomputed.
+
+
+def chart_cache(data, number):
+    xml = zipfile.ZipFile(io.BytesIO(data)).read(f"xl/charts/chart{number}.xml").decode()
+    series = []
+    for ser in re.findall(r"<c:ser>.*?</c:ser>", xml, re.S):
+        values = re.search(r"<c:val>.*?</c:val>", ser, re.S).group(0)
+        series.append((re.search(r"<c:f>([^<]+)</c:f>", values).group(1),
+                       int(re.search(r'<c:ptCount val="(\d+)"', values).group(1)),
+                       {int(i): v for i, v in re.findall(r'<c:pt idx="(\d+)"><c:v>([^<]*)</c:v>', values)}))
+    return series
+
+
+def test_a_chart_cache_keeps_recorded_zeros_and_leaves_unrecorded_periods_out():
+    raw = {"title": "Spend", "sheets": [
+        {"name": "Dashboard", "kind": "dashboard", "title": "Spend",
+         "charts": [{"kind": "line", "sheet": "Monthly", "category": "Month", "series": ["Planned", "Actual"]}]},
+        {"name": "Monthly", "columns": [{"header": "Month", "format": "date"},
+                                        {"header": "Planned", "format": "currency", "role": "input"},
+                                        {"header": "Actual", "format": "currency"}],
+         "rows": [["2027-03-01", 100, {"formula": "=40+60"}], ["2027-04-01", 100, 0],     # A recorded zero.
+                  ["2027-05-01", 100, {"formula": "=B4*0"}],                              # A computed zero.
+                  ["2027-06-01", 100, None], ["2027-07-01", 100, None]]}]}                # Not yet reported.
+    data = generate(raw, "xlsx").data
+    planned, actual = chart_cache(data, 1)
+    assert planned == ("Monthly!$B$2:$B$6", 5, {0: "100", 1: "100", 2: "100", 3: "100", 4: "100"})
+    assert actual[0] == "Monthly!$C$2:$C$6" and actual[1] == 5                   # The same range, five periods,
+    assert actual[2] == {0: "100.0", 1: "0", 2: "0.0"}                           # and points only where recorded.
+
+
+def test_the_forecast_charts_still_cache_every_point_they_did():
+    from quality_benchmark import FORECAST_WORKBOOK
+    data = generate(copy.deepcopy(FORECAST_WORKBOOK), "xlsx").data
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    for name in (n for n in archive.namelist() if n.startswith("xl/charts/chart")):
+        number = int(re.search(r"chart(\d+)", name).group(1))
+        for _f, count, points in chart_cache(data, number):
+            assert count and sorted(points) == list(range(count)), name          # No point lost anywhere.
+    assert not any("externalLink" in n for n in archive.namelist())
+
+
+def test_each_table_column_carries_its_cells_format_for_rows_excel_adds():
+    data = generate(deals_workbook(), "xlsx").data
+    archive = zipfile.ZipFile(io.BytesIO(data))
+    (table_name,) = [n for n in archive.namelist() if n.startswith("xl/tables/")]
+    table = archive.read(table_name).decode()
+    styles = archive.read("xl/styles.xml").decode()
+    dxfs = re.findall(r"<dxf>(.*?)</dxf>", re.search(r"<dxfs[^>]*>(.*?)</dxfs>", styles, re.S).group(1), re.S)
+    columns = dict(re.findall(r'<tableColumn id="\d+" name="([^"]+)" dataDxfId="(\d+)"', table))
+    assert list(columns) == ["Deal", "Owner", "Stage", "Value", "Close", "Weighted", "Close month"]
+
+    def dxf(column):
+        return dxfs[int(columns[column])]
+    for column in ("Close", "Close month"):                                    # A date, never a serial number.
+        assert 'formatCode="d mmm yyyy"' in dxf(column), column
+    assert "FFF7DB" in dxf("Value") and "0047B3" in dxf("Value")             # Input fill, typed-number blue.
+    assert "FFF7DB" in dxf("Owner")                                            # A text input keeps the fill.
+    assert "0B7A44" in dxf("Weighted") and "FFF7DB" not in dxf("Weighted")   # Reads Settings: green.

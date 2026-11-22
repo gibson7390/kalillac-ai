@@ -150,8 +150,9 @@ jobs:
       # 4 workbook (5 print tests where the pass had 1) and 1 assistant (refusal positions). Expandable
       # records (Phase 2C-1) added 56 records tests (tests/test_workbook_records.py: the grammar and its
       # refusals, the structured forms, the Excel table, the values, a row added as Excel adds one, edits,
-      # CSV and JSON, the instructions). The worker's memory-limit test runs only on POSIX, so it must
-      # run here.
+      # CSV and JSON, the instructions); the corrections after its review added 9 (header edits that
+      # would break references or names, chart caches over empty cells, table column formats). The
+      # worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         run: |
           python - "$RUNNER_TEMP/file-generation.xml" <<'PY'
@@ -161,6 +162,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1188, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1197, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the file verification did not run completely")
           PY

@@ -166,7 +166,15 @@ formula:
   of the column's validation and conditional formatting to the new row. No row limit is written into
   the file; Excel's own limits apply. The edit tool reads Excel tables too (an uploaded workbook's
   supported structured references are recalculated, other forms leave the values to Excel), but a
-  value it sets under a table does not enlarge the table.
+  value it sets under a table does not enlarge the table. It refuses (`edit_not_allowed`) a header edit
+  that would rename a column any formula names (a cell, a calculated column or total, a defined name)
+  or give two columns one name ignoring case; a case-only change and a column no formula names may be
+  renamed. Each table column carries its cells' format (`dataDxfId`: number format, input fill, the
+  colour of a typed number or of the formula), which Excel gives a row added to the table, so a date
+  there is not shown as a serial number.
+* **Chart caches** hold what the cells hold: a recorded or computed 0 is a point of 0, an empty cell is
+  no point at all, so a period not yet reported never reads as zero in a preview or before Excel
+  recalculates.
 
 ## Presentations
 
