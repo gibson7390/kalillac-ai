@@ -152,7 +152,10 @@ jobs:
       # earlier messages (S1b); one with a mode on Space sends (R1); one with conversation editing; one with the Spaces
       # dialog on a phone (U2); one with the account processing limit (F3): 646; six with reasoning modes
       # whose availability is not known: failed, malformed, recovering, late, the server's default, and
-      # an anonymous visitor: 652).
+      # an anonymous visitor: 652). That count missed the error-contract tests the development preview's
+      # navigation and Free/Premium work added (PR #41: 136 -> 163 in test_frontend_error_contract.py, while this
+      # pin stayed at 646): every one of them runs here, so the focused set is 55 + 135 + 67 + 169 + 253 = 679
+      # (counted on the integration of 2026-11-22; release/staging-v1's 646 is exactly its own five files).
       - name: Require every focused test to have run
         run: |
           python - "$RUNNER_TEMP/anonymous-allowance-offline.xml" <<'PY'
@@ -162,6 +165,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 652, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 679, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the focused anonymous allowance verification did not run completely")
           PY

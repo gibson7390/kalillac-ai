@@ -536,6 +536,7 @@ jobs:
           tests/test_local_staging.py
           tests/test_dev_preview_isolation.py
           tests/test_dev_preview_process_isolation.py
+          tests/test_preview_supervisor.py
           tests/test_local_reset.py
           tests/test_independent_final_f1.py
           tests/test_spaces_v1_postgres.py
@@ -558,7 +559,8 @@ jobs:
           print(totals)
           # 747, plus the development preview's isolation (32: every preview process in every lifecycle, and libpq
           # services; mock services only).
-          assert totals == {"tests": 779, "skipped": 0, "failures": 0, "errors": 0}
+          # 779, and 13 for the acceptance preview's restart supervision (tests/test_preview_supervisor.py).
+          assert totals == {"tests": 792, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an
