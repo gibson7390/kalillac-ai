@@ -74,11 +74,30 @@ _ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
 
 class SpecError(ValueError):
     """A refused specification or an unrenderable document. `code` is stable;
-    the message is fixed text and never contains the offending content."""
+    the message is fixed text and never contains the offending content.
 
-    def __init__(self, code):
+    `at` is where a validator stopped, when the refusal belongs to one item of a list: a tuple of the
+    list's name and positions only, such as ("blocks", 4), ("sheets", 1, "row", 3) or
+    ("sheets", 1, "cell", 7, 2) (sheet, sheet row as Excel numbers it, column index). It is None for a
+    refusal that belongs to no single item. Like the code it never contains anything a specification
+    says."""
+
+    def __init__(self, code, at=None):
         super().__init__(code)
         self.code = code
+        self.at = at
+
+
+def _each(items, check, name):
+    """check(item) for every item in order. A refusal records which item the validator stopped at."""
+    checked = []
+    for index, item in enumerate(items):
+        try:
+            checked.append(check(item))
+        except SpecError as error:
+            error.at = (name, index) + (error.at or ())
+            raise
+    return tuple(checked)
 
 
 def _text(value, maximum, code, allow_empty=False, single_line=False):
@@ -462,7 +481,7 @@ def validate_document(value):
     _keys(value, ("title", "blocks"), ("subtitle", "summary", "author", "organization", "date", "language", "theme",
                                        "page", "cover", "contents"))
     title = _text(value["title"], MAX_TITLE, "invalid_title", single_line=True)
-    blocks = tuple(_block(item) for item in _list(value["blocks"], MAX_BLOCKS, "invalid_blocks", minimum=1))
+    blocks = _each(_list(value["blocks"], MAX_BLOCKS, "invalid_blocks", minimum=1), _block, "blocks")
     if _document_size(blocks) > MAX_DOCUMENT_TEXT:
         raise SpecError("document_too_large")
     if sum(len(block.header) * (len(block.rows) + 1) for block in blocks if type(block) is Table) \
@@ -691,18 +710,23 @@ def _table_sheet(value, columns_by_sheet):
     columns = columns_by_sheet[name.lower()]
     rows = _list(value["rows"], MAX_SHEET_ROWS, "invalid_rows")
     width = len(columns)
-    if any(type(row) is not list or len(row) != width for row in rows):
-        raise SpecError("invalid_rows")
+    for r, row in enumerate(rows):
+        if type(row) is not list or len(row) != width:
+            raise SpecError("invalid_rows", at=("row", r + 2))    # Row 1 of the sheet is the headers.
     total_row = _flag(value, "total_row", "invalid_rows")
     if total_row and not rows:
         raise SpecError("invalid_rows")
 
-    def checked(cell, index, last):
-        # A total row may carry its label ("Total") in a numeric column; no other row may hold text there.
-        if last and total_row and type(cell) is str and columns[index].format != "date":
-            return _text(cell, 60, "invalid_cell", single_line=True)
-        return _cell(cell, columns[index])
-    cells = tuple(tuple(checked(cell, i, r == len(rows) - 1) for i, cell in enumerate(row))
+    def checked(cell, r, index, last):
+        try:
+            # A total row may carry its label ("Total") in a numeric column; no other row may hold text there.
+            if last and total_row and type(cell) is str and columns[index].format != "date":
+                return _text(cell, 60, "invalid_cell", single_line=True)
+            return _cell(cell, columns[index])
+        except SpecError as error:
+            error.at = ("cell", r + 2, index)
+            raise
+    cells = tuple(tuple(checked(cell, r, i, r == len(rows) - 1) for i, cell in enumerate(row))
                   for r, row in enumerate(rows))
     rules = []
     for item in _list(value.get("conditional", []), MAX_RULES, "invalid_conditional"):
@@ -783,7 +807,8 @@ def validate_workbook(value):
     if cells > MAX_WORKBOOK_CELLS:
         raise SpecError("workbook_too_large")
     columns_by_sheet = {}
-    for item in raw:
+
+    def named(item):
         if type(item) is not dict or type(item.get("name")) is not str:
             raise SpecError("invalid_structure")
         name = _sheet_name(item["name"])
@@ -798,8 +823,9 @@ def validate_workbook(value):
                 _column(column) for column in _list(item["columns"], MAX_SHEET_COLUMNS, "invalid_column", minimum=1))
         else:
             raise SpecError("invalid_structure")
-    sheets = tuple(_dashboard(item, columns_by_sheet) if item.get("kind") == "dashboard"
-                   else _table_sheet(item, columns_by_sheet) for item in raw)
+    _each(raw, named, "sheets")       # Every sheet's name and columns first: a chart may read any sheet.
+    sheets = _each(raw, lambda item: _dashboard(item, columns_by_sheet) if item.get("kind") == "dashboard"
+                   else _table_sheet(item, columns_by_sheet), "sheets")
     if all(sheet.kind == "dashboard" for sheet in sheets):
         raise SpecError("invalid_sheets")
     return Workbook(title, sheets, _optional(value, "author", 120, "invalid_options"),
