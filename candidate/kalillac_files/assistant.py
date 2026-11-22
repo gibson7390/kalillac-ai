@@ -142,8 +142,8 @@ Workbook (xlsx, csv): {"title","sheets":[sheet...],"author"?,"summary"?}
   ("Total") there. Sheet names: 31 characters, unique. A chart may add "y_title"; at most 4 charts a sheet,
   8 metrics a dashboard; a pie or doughnut takes one series and reads well with up to 6 slices.
 Deck (pptx): {"title","slides":[slide...],"subtitle"?,"author"?,"organization"?,"date"?,"language"?}
-  slides: {"layout":"title"|"section"|"closing","title","subtitle"?,"points"?:[str] (2-4)}
-  {"layout":"points","title","points":[str] (1-6),"lead"?}
+  slides: {"layout":"title"|"closing","title","subtitle"?,"points"?:[str] (2-4)} {"layout":"section",
+  "title","subtitle"?} {"layout":"points","title","points":[str] (1-6),"lead"?}
   {"layout":"two_columns","title","left":{"heading","points"},"right":{...}}
   {"layout":"metrics","title","metrics":[{"label","value","detail"?,"trend"?}] (2-4),"note"?}
   {"layout":"chart","title","chart":{"kind","categories","series","prefix"?,"suffix"?},"takeaway"?}
@@ -152,7 +152,8 @@ Deck (pptx): {"title","slides":[slide...],"subtitle"?,"author"?,"organization"?,
   {"layout":"statement","text","eyebrow"?,"support"?:[{"title","text"?}] (2-3)} {"layout":"diagram",
   "title","caption"?,"flow":[{"label"?,"steps":[box] (2-4)}] (1-2) | "cycle":{"steps":[box] (3-5),
   "before"?,"after"?,"repeat"?} (6 boxes)}; box {"label","detail"?,"emphasis"?} {"layout":"compare",
-  "title","left","right","rows":[{"aspect"?,"left","right"}] (2-4),"conclusion"?}; any slide: "notes".
+  "title","left","right","rows":[{"aspect"?,"left","right"}] (2-4),"conclusion"?}, "aspect" on every row
+  or on none; any slide: "notes".
   Slide text limits (characters, single lines): title 110 (100 on title, section, closing), subtitle 160,
   point 160 (title, closing 48), lead 180, column heading 48, point 110 (1-5 points), metric label 40,
   value 14, detail 60, note 240, takeaway 220, table header 32, cell 60, quote 280, timeline step

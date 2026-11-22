@@ -174,8 +174,11 @@ conclusion as a statement, a number trend as a chart.
 Every slide may carry speaker notes. Everything is a native, editable PowerPoint object: text boxes,
 shapes, tables, and charts with their data embedded as a workbook (Edit Data works). A diagram box
 holds its own label and detail, so box and words move together; every arrow is a connector glued to
-the boxes it joins (it follows them when they are moved); the loop's return path is an open freeform
-with an arrowhead. A diagram box may be marked `emphasis` (navy with white text) for the step that
+the boxes it joins (it follows them when they are moved). The loop's return path is a connector too,
+glued from the last step's bottom to the first step's: a U-turn, which DrawingML draws as an elbow
+connector (`bentConnector3`) turned a quarter, 0.1 pt wide, whose unclamped `adj1` carries the path
+down under the steps; each end lies within 0.05 pt of its connection point, and a test computes the
+drawn path from the file and checks it. A diagram box may be marked `emphasis` (navy with white text) for the step that
 matters most. The circles of an opening's route and a closing's actions are joined by plain lines glued
 to the circles' own connection sites (an ellipse has eight; python-pptx places only a rectangle's four,
 so the ends are placed by the writer). Without `points`, title and closing slides are drawn exactly as
@@ -214,8 +217,16 @@ before (a deck without them is the same file, byte for byte; a test holds the bo
   and an Arabic deck, exported to PDF and reviewed slide by slide (development check, not CI). The
   six-slide explainer with the diagram, comparison and supported-statement layouts was opened in
   PowerPoint by the product owner (2026-11-21). The refinement after that review (the loop's label
-  under its path, the opt-in opening and closing with points) has not yet been opened in PowerPoint:
-  its geometry is checked from the file and with an approximate drawing of it.
+  under its path, the opt-in opening and closing with points) was accepted by the product owner in
+  PowerPoint. The corrections after the engineering review (the return path as a glued connector;
+  the explainer's supervised-learning label and generalization caption) have not been opened in
+  PowerPoint: their structure is checked from the file and with an approximate drawing of it, and
+  whether PowerPoint keeps the U-turn on the steps when one is moved is still to be seen there.
+* **Not yet accessible: slides have no title placeholders.** Each slide's title is a text box, not a
+  title placeholder, so PowerPoint's Outline view, slide-title navigation and screen readers find no
+  slide titles. This predates the visual layouts and is a separate follow-up; giving the existing title
+  objects title semantics may be possible without changing how they look. Until it is done, the deck
+  engine must not be described as producing fully accessible presentations.
 
 ## Package hygiene
 
@@ -453,7 +464,12 @@ connect the cores to customers. The shape:
    rule. The position is built from indices and the grammar's own type names only: nothing a
    specification says is ever repeated in a refusal.
    The model's instructions state the options the engine accepts (table alignment, typed cells,
-   chart axis titles) and the text limits that refuse a slide or a metric.
+   chart axis titles) and the text limits that refuse a slide or a metric. For decks, a test reads the
+   grammar out of the instructions and runs every stated layout through the validator: each listed
+   key is accepted, each unlisted one refused, and the cross-row rules (a comparison's aspect on every
+   row or none) are stated beside it. The instructions are sent whole with every file request; a test
+   keeps them under 9,250 characters as a guard against drift (raised from 9,000 when the deck grammar
+   was made exact).
 4. **Storing.** `FileStore` keeps each file under a random 128-bit identifier in a directory named
    by a hash of the owning account; quotas (250 MB and 300 files per account by default) are
    checked before writing; files expire after 30 days and are purged at startup; writes are

@@ -294,11 +294,45 @@ def box(shape):
     return left, top, left + inches(shape.width), top + inches(shape.height)
 
 
+def drawn(connector):
+    """A connector's path as drawn, in EMU: its preset's points (a straight line, or an elbow's four with
+    x1 = w * adj1 / 100000), flipped and turned about the centre of its box as its transform says."""
+    import math
+    sp_pr = connector._element.find(qn("p:spPr"))
+    xfrm = sp_pr.find(qn("a:xfrm"))
+    off, ext = xfrm.find(qn("a:off")), xfrm.find(qn("a:ext"))
+    x, y, w, h = int(off.get("x")), int(off.get("y")), int(ext.get("cx")), int(ext.get("cy"))
+    geometry = sp_pr.find(qn("a:prstGeom"))
+    if geometry.get("prst") == "bentConnector3":
+        guide = [g for g in geometry.iter(qn("a:gd")) if g.get("name") == "adj1"]
+        x1 = w * (int(guide[0].get("fmla").split()[1]) if guide else 50000) / 100000
+        points = [(0, 0), (x1, 0), (x1, h), (w, h)]
+    else:
+        assert geometry.get("prst") in ("line", "straightConnector1")    # One straight segment.
+        points = [(0, 0), (w, h)]
+    if xfrm.get("flipH") == "1":
+        points = [(w - px, py) for px, py in points]
+    if xfrm.get("flipV") == "1":
+        points = [(px, h - py) for px, py in points]
+    angle = math.radians(int(xfrm.get("rot", "0")) / 60000)     # Clockwise, about the centre of the box.
+    cos, sin = round(math.cos(angle), 12), round(math.sin(angle), 12)
+    return [(x + w / 2 + (px - w / 2) * cos - (py - h / 2) * sin, y + h / 2 + (px - w / 2) * sin + (py - h / 2) * cos)
+            for px, py in points]
+
+
+def extent(shape):
+    """Where a shape is drawn, in inches: a connector's path (a turned elbow reaches outside its own box)."""
+    if shape._element.tag != qn("p:cxnSp"):
+        return box(shape)
+    xs, ys = zip(*drawn(shape))
+    return inches(min(xs)), inches(min(ys)), inches(max(xs)), inches(max(ys))
+
+
 def check_geometry(deck):
     """Everything on the slide; text measured to fit its box; no two text boxes overlap; content above the footer."""
     for number, slide in enumerate(deck.slides, start=1):
         for shape in slide.shapes:
-            left, top, right, bottom = box(shape)
+            left, top, right, bottom = extent(shape)
             assert left >= -0.001 and top >= -0.001 and right <= design.WIDTH + 0.001 and \
                 bottom <= design.HEIGHT + 0.001, (number, shape.name)
         texts = text_shapes(slide)
@@ -324,7 +358,7 @@ def check_geometry(deck):
         if any(shape.name == "Footer rule" for shape in slide.shapes):
             for shape in slide.shapes:
                 if shape.name not in FOOTER:
-                    assert box(shape)[3] <= 6.92 + 0.001, (number, shape.name)
+                    assert extent(shape)[3] <= 6.92 + 0.001, (number, shape.name)
         for shape in slide.shapes:
             if shape.has_table:
                 check_table(number, shape)
@@ -571,7 +605,7 @@ FLOW = {"layout": "diagram", "title": "Traditional software follows written rule
                      {"label": "Rules + input data", "detail": "Written rules, and the case at hand"},
                      {"label": "Program", "detail": "Applies the rules as written", "emphasis": True},
                      {"label": "Output"}]},
-                 {"label": "Machine learning: training", "steps": [
+                 {"label": "Supervised machine learning: training", "steps": [
                      {"label": "Examples + expected outputs"}, {"label": "Training algorithm", "emphasis": True},
                      {"label": "Trained model", "detail": "Used later to predict new cases"}]}],
         "caption": "Training produces a model.", "notes": "Spam filters."}
@@ -655,17 +689,17 @@ def test_a_cycle_loops_back_from_its_last_step_to_its_first_inside_its_panel():
         assert p[0] < b[0] and b[2] < p[2] and p[1] < b[1] and b[3] < p[3]
     assert box(outside[0])[2] < p[0] and p[2] < box(outside[1])[0]   # what leads in and follows is outside it.
     order = [outside[0]] + steps + [outside[1]]
-    assert [(begin, end) for begin, _, end, _, _, _ in connectors(slide)] == \
-        [(a.shape_id, b.shape_id) for a, b in zip(order, order[1:])]
-    path = named(slide, "Return path")[0]
-    geometry = path._element.find(qn("p:spPr")).find(qn("a:custGeom"))
-    commands = [child.tag.split("}")[1] for child in geometry.find(qn("a:pathLst")).find(qn("a:path"))]
-    assert commands == ["moveTo", "lnTo", "lnTo", "lnTo"]                # Open: down, back, up; never closed.
-    assert path._element.find(qn("p:spPr")).find(qn("a:ln")).find(qn("a:tailEnd")) is not None
-    left, top, right, bottom = box(path)
-    first, last = box(steps[0]), box(steps[-1])
-    assert abs(left - (first[0] + first[2]) / 2) < 0.01 and abs(right - (last[0] + last[2]) / 2) < 0.01
-    assert abs(top - first[3]) < 0.01 and bottom < p[3]
+    found = connectors(slide)
+    # Every arrow in reading order, then the way back: glued from the last step to the first.
+    assert [(begin, end) for begin, _, end, _, _, _ in found] == \
+        [(a.shape_id, b.shape_id) for a, b in zip(order, order[1:])] + [(steps[-1].shape_id, steps[0].shape_id)]
+    *_, (_, begin_site, _, end_site, arrowhead, path) = found
+    assert path.name == "Return path" and (begin_site, end_site) == (2, 2) and arrowhead  # Bottom to bottom.
+    assert path._element.find(qn("p:spPr")).find(qn("a:prstGeom")).get("prst") == "bentConnector3"
+    assert named(slide, "Return path") == [path]                         # One connector: no freeform beside it.
+    check_return_path(path, steps, rtl=False)
+    left, top, right, bottom = extent(path)
+    assert bottom < p[3]
     assert str(path.line.color.rgb) == design.BLUE_DEEP                 # The way back stands out from the steps.
     label = named(slide, "Repeat label")[0]
     assert label.text_frame.text == "Repeat with more training examples"
@@ -675,8 +709,27 @@ def test_a_cycle_loops_back_from_its_last_step_to_its_first_inside_its_panel():
     assert str(label.text_frame.paragraphs[0].runs[0].font.color.rgb) == design.BLUE_DEEP
     plain = presentation(deck_of({**CYCLE, "cycle": {k: v for k, v in CYCLE["cycle"].items() if k != "repeat"}}))
     assert not named(plain.slides[0], "Repeat label")
-    assert box(named(plain.slides[0], "Loop panel")[0])[3] - box(named(plain.slides[0], "Return path")[0])[3] < \
+    assert box(named(plain.slides[0], "Loop panel")[0])[3] - extent(named(plain.slides[0], "Return path")[0])[3] < \
         p[3] - bottom                                                     # Without a label, no room kept for one.
+
+
+def check_return_path(path, steps, rtl):
+    """The way back is drawn exactly between the two connection points it is glued to: it leaves the last step's
+    bottom centre, goes down 0.5 in, runs back under the steps and rises into the first step's bottom centre."""
+    first, last = steps[0], steps[-1]
+    start, down, across, end = drawn(path)
+
+    def bottom_centre(shape):                     # A rounded rectangle's connection site 2.
+        return shape.left + shape.width / 2, shape.top + shape.height
+
+    for point, shape in ((start, last), (end, first)):
+        site = bottom_centre(shape)
+        assert abs(point[0] - site[0]) <= 1 and abs(point[1] - site[1]) <= design.U_TURN_WIDTH / 2 + 1, \
+            (point, site)                         # On the point, within 0.05 pt.
+    assert abs(down[0] - start[0]) <= 1 and abs(across[0] - end[0]) <= 1       # Straight down, straight up,
+    assert abs(down[1] - across[1]) <= 1                                       # level along the floor,
+    assert abs(inches(down[1]) - (inches(last.top + last.height) + 0.5)) < 0.001
+    assert (across[0] > down[0]) if rtl else (across[0] < down[0])            # towards the first step.
 
 
 def test_diagrams_read_from_the_right_in_a_right_to_left_deck():
@@ -694,8 +747,11 @@ def test_diagrams_read_from_the_right_in_a_right_to_left_deck():
     assert {(s, e) for _, s, _, e, _, _ in connectors(deck.slides[0])} == {(1, 3)}          # Left side to right.
     steps = named(deck.slides[1], "Step box")
     assert box(steps[0])[0] > box(steps[-1])[0] and box(named(deck.slides[1], "Box")[0])[2] < box(steps[-1])[0]
-    path = box(named(deck.slides[1], "Return path")[0])
-    assert abs(path[2] - (box(steps[0])[0] + box(steps[0])[2]) / 2) < 0.01       # Back up into the first step.
+    path = named(deck.slides[1], "Return path")[0]
+    *_, (begin, begin_site, end, end_site, _, last) = connectors(deck.slides[1])
+    assert last.shape_id == path.shape_id and (begin_site, end_site) == (2, 2)
+    assert (begin, end) == (steps[-1].shape_id, steps[0].shape_id)
+    check_return_path(path, steps, rtl=True)                                  # Back up into the first step.
 
 
 def test_a_comparison_sets_each_rows_two_sides_level_with_each_other():

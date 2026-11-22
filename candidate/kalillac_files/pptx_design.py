@@ -40,6 +40,7 @@ NODE_PAD_X, NODE_PAD_Y = 0.16, 0.1  # A diagram box's inner margins, in inches.
 MARKER = 0.6          # The numbered circles of an opening's route and a closing's actions, in inches.
 ROUTE_PANEL = "13234F"  # The opening's route stands on a panel a step lighter than the navy beside it.
 DETAIL_GAP = 3.0      # Points between a box's label and its detail.
+U_TURN_WIDTH = 1270   # EMU (0.1 pt): the depth-wise extent of a loop's return connector (see return_connector).
 TRENDS = {"up": ("▲ ", "0B7A44"), "down": ("▼ ", "A1221A"), "flat": ("– ", MUTED)}
 FONT = "Calibri"
 LINE = 1.22  # Calibri's line height as a multiple of its size.
@@ -971,6 +972,48 @@ class _Writer:
                       inches_of(connector.height))
         return connector
 
+    def return_connector(self, slide, start, end, depth, name="Return path"):
+        """A connector glued from start's bottom (connection site 2 of a rounded rectangle) to end's bottom,
+        routed down by depth, across, and back up into end, with the arrowhead at end: a loop's way back.
+
+        Both ends are on one level, so the route is a U-turn, which DrawingML draws as an elbow connector
+        (bentConnector3) turned a quarter clockwise. Its preset path runs (l,t) -> (x1,t) -> (x1,b) -> (r,b)
+        with x1 = w * adj1 / 100000 and adj1 unclamped (ECMA-376 presetShapeDefinitions); turned, its width
+        runs downwards and its height across. The width is kept to 0.1 pt, so each end lies within 0.05 pt of
+        its connection point, and adj1 carries the path down to the floor. A vertical flip makes it run to the
+        right, for a right-to-left deck. Both ends are glued (stCxn, endCxn), which is what lets PowerPoint
+        keep them on the steps when one is moved; that has not yet been seen in PowerPoint itself."""
+        from pptx.enum.shapes import MSO_CONNECTOR
+        from pptx.oxml.ns import qn
+        from pptx.util import Inches, Pt
+        level = start.top + start.height                     # The steps share one top and one height.
+        begin_x, end_x = start.left + start.width // 2, end.left + end.width // 2
+        span = abs(begin_x - end_x)
+        connector = slide.shapes.add_connector(MSO_CONNECTOR.ELBOW, begin_x, level, end_x, level)
+        connector._connect_begin_to(start, 2)
+        connector._connect_end_to(end, 2)
+        xfrm = connector._element.spPr.find(qn("a:xfrm"))
+        for flip in ("flipH", "flipV"):
+            xfrm.attrib.pop(flip, None)
+        xfrm.set("rot", "5400000")                           # A quarter turn clockwise.
+        if end_x > begin_x:
+            xfrm.set("flipV", "1")                           # Across to the right instead of the left.
+        connector.left = (begin_x + end_x) // 2 - U_TURN_WIDTH // 2      # Turned about its centre, which is
+        connector.top = level - span // 2                                # midway between the two ends.
+        connector.width, connector.height = U_TURN_WIDTH, span
+        geometry = connector._element.spPr.find(qn("a:prstGeom"))
+        guides = geometry.find(qn("a:avLst"))
+        if guides is None:
+            guides = geometry.makeelement(qn("a:avLst"), {})
+            geometry.append(guides)
+        guides.append(guides.makeelement(qn("a:gd"), {
+            "name": "adj1", "fmla": f"val {round((Inches(depth) + U_TURN_WIDTH / 2) * 100000 / U_TURN_WIDTH)}"}))
+        connector.name = name
+        connector.line.color.rgb = self._color(BLUE_DEEP)    # The way back, in the accent: what the loop is about.
+        connector.line.width = Pt(2.25)
+        self.arrowhead(connector.line)
+        return connector
+
     def caption(self, slide, text, bottom):
         """A diagram's one-sentence reading, under it, marked by a short accent bar. Returns its top."""
         cap_fit = fit(text, CONTENT - 0.3, 1.0, 20, 14, max_lines=2)
@@ -1022,7 +1065,6 @@ class _Writer:
     def cycle(self, slide, cycle, top, bottom):
         """Steps that repeat, on a shaded panel with a return path under them, with what leads into the loop
         before it and what follows it after."""
-        from pptx.util import Inches, Pt
         steps = list(cycle.steps)
         outside = [node for node in (cycle.before, cycle.after) if node is not None]
         pad, step_gap, outer_gap = 0.3, 0.6, 0.55
@@ -1058,20 +1100,11 @@ class _Writer:
             self.arrow(slide, earlier, later)
         if after is not None:
             self.arrow(slide, boxes[-1], after, name="Out of the loop")
-        # The return path: down from the last step, back under the steps, up into the first.
+        # The return path: down from the last step, back under the steps, up into the first, glued to both.
         floor = box_top + box_height + path_depth
         last_x = inches_of(boxes[-1].left + boxes[-1].width / 2)
         first_x = inches_of(boxes[0].left + boxes[0].width / 2)
-        points = [(last_x, box_top + box_height), (last_x, floor), (first_x, floor), (first_x, box_top + box_height)]
-        builder = slide.shapes.build_freeform(Inches(points[0][0]), Inches(points[0][1]), scale=1.0)
-        builder.add_line_segments([(Inches(x), Inches(y)) for x, y in points[1:]], close=False)
-        path = builder.convert_to_shape()
-        path.name = "Return path"
-        path.shadow.inherit = False
-        path.fill.background()
-        path.line.color.rgb = self._color(BLUE_DEEP)  # The way back, in the accent: what the loop is about.
-        path.line.width = Pt(2.25)
-        self.arrowhead(path.line)
+        self.return_connector(slide, boxes[-1], boxes[0], path_depth)
         self.note_box("Return path", min(first_x, last_x), box_top + box_height, abs(last_x - first_x), path_depth)
         if cycle.repeat:  # Under the path, in its colour, so it names the way back without breaking it.
             label_width = min(abs(last_x - first_x), width(cycle.repeat, 14, True) + 0.3)

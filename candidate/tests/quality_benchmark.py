@@ -442,7 +442,9 @@ WORKBOOK_EDIT = [{"op": "set_cell", "at": "Inputs!B2", "value": 1500},
 # --- An explainer presentation: diagrams, an editorial comparison and a grounded statement -----------
 # The six-slide proof of the visual layouts (2026-11-21), refined after the product owner's review in
 # PowerPoint: training ends in a trained model (not rules), the loop predicts with the model as last
-# adjusted, and the opening and closing carry the talk's route and its actions. Its facts are those of the
+# adjusted, and the opening and closing carry the talk's route and its actions. Corrected after the
+# engineering review: the training row is named as supervised learning, and the loop's caption says that
+# good training performance alone does not demonstrate generalization. Its facts are those of the
 # earlier sixteen-slide "Understanding Artificial Intelligence" sample; nothing was added to make a slide
 # look fuller.
 
@@ -469,7 +471,7 @@ UNDERSTANDING_AI_DECK = {'title': 'Understanding Artificial Intelligence',
                                   'detail': 'Applies the rules as written',
                                   'emphasis': True},
                                  {'label': 'Output', 'detail': 'Same input, same result'}]},
-                      {'label': 'Machine learning: training',
+                      {'label': 'Supervised machine learning: training',
                        'steps': [{'label': 'Examples + expected outputs',
                                   'detail': 'Past cases, each with its right result'},
                                  {'label': 'Training algorithm',
@@ -482,7 +484,9 @@ UNDERSTANDING_AI_DECK = {'title': 'Understanding Artificial Intelligence',
              'notes': 'The spam filter is a useful example. Nobody can write down every rule for '
                       'spam, but we can show a system thousands of messages labelled spam or not '
                       'spam. Training produces a model that predicts whether a new message is '
-                      'spam; that prediction happens later, each time a message arrives.'},
+                      'spam; that prediction happens later, each time a message arrives. This row '
+                      'shows supervised learning, where each training example comes with its '
+                      'expected output; not every kind of machine learning needs such labels.'},
             {'layout': 'diagram',
              'title': 'Training is a loop of predicting and correcting',
              'cycle': {'before': {'label': 'Collect examples',
@@ -497,11 +501,11 @@ UNDERSTANDING_AI_DECK = {'title': 'Understanding Artificial Intelligence',
                        'after': {'label': 'Test on new data',
                                  'detail': 'Check it on examples it has never seen',
                                  'emphasis': True}},
-             'caption': 'A model that only does well on the examples it studied has memorised, not '
-                        'learned.',
+             'caption': 'Good training performance alone does not demonstrate generalization.',
              'notes': 'The three steps in the panel repeat, example after example: each adjustment '
-                      'changes the next prediction. The final step matters most: a model that only '
-                      'performs well on the examples it studied has memorised, not learned.'},
+                      'changes the next prediction. The final step matters most: good training '
+                      'performance alone does not demonstrate generalization, so the model is '
+                      'tested on examples it has never seen.'},
             {'layout': 'compare',
              'title': 'AI is strong at patterns and weak at judgment',
              'left': 'Where it helps',

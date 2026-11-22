@@ -152,6 +152,8 @@ jobs:
       # validator). The refinement after the product owner's PowerPoint review (2026-11-21) added 15
       # deck-design: 7 refusals of the opt-in title and closing points, 5 layouts at their limits, and
       # tests of the opening's route, the closing's actions and title and closing slides without points.
+      # The corrections after the engineering review added 3 assistant: the deck grammar in the
+      # instructions validated layout by layout, section slides, and a comparison's aspects.
       # The worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         run: |
@@ -162,6 +164,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1195, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1198, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the file verification did not run completely")
           PY
