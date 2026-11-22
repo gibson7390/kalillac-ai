@@ -1451,3 +1451,46 @@ def test_pdf_tints_risk_ratings_and_nothing_else():
     assert not any(rgb(level[1]) in plain for level in severity.COLORS.values())
     text = text_pages(pdf_of({"title": "Risk assessment", "blocks": [RISK_TABLE]}))[0]
     assert all(word in text for word in ("Critical", "High", "Medium", "Low"))
+
+
+def test_stacked_chart_of_risk_ratings_keeps_rating_colours_in_svg_pdf_and_word():
+    """Independent review of 1906bca (P2): a one-series stacked chart of ratings was recognised as ratings
+    but drawn in the series blue, in PDF and in Word. Its columns now take their ratings' colours; an
+    ordinary stacked chart and a stacked chart of several series keep the series palette."""
+    import pypdfium2 as pdfium
+    from PIL import Image
+    from kalillac_files import severity
+    stacked = {**RISK_DONUT, "kind": "stacked"}                        # Codex's case: Risks by rating, 2/3/6/1.
+    ordinary = {**stacked, "title": "Orders by size"}
+    several = {**stacked, "series": [{"name": "2026", "values": [2, 3, 6, 1]}, {"name": "2027", "values": [1, 2, 5, 2]}]}
+    document = spec.validate_document({"title": "Risk", "blocks": [stacked, ordinary, several]})
+    chart, plain_chart, two_series = document.blocks
+    marks = [severity.COLORS[level][0] for level in ("critical", "high", "medium", "low")]
+
+    def column_fills(svg):
+        return re.findall(r'<rect x="[^"]+" y="[^"]+" width="[^"]+" height="[^"]+" fill="(#[0-9a-f]{6})"/>', svg)
+    assert column_fills(charts.chart_svg(chart)) == marks
+    assert column_fills(charts.chart_svg(plain_chart)) == [charts.PALETTE[0]] * 4
+    assert column_fills(charts.chart_svg(two_series)) == [charts.PALETTE[0], charts.PALETTE[1]] * 4
+    # Nothing else about the chart changes: with its colours put back, it is the ordinary chart's SVG
+    # (the title is set by the document, not drawn in the SVG), and its alternative text is unchanged.
+    recoloured = charts.chart_svg(chart)
+    for colour in marks:
+        recoloured = recoloured.replace(f'fill="{colour}"/>', f'fill="{charts.PALETTE[0]}"/>')
+    assert recoloured == charts.chart_svg(plain_chart)
+    assert charts.describe(chart) == charts.describe(plain_chart).replace("Orders by size", "Risks by rating")
+
+    def rgb(colour):
+        return tuple(int(colour.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+
+    def has_all(image):
+        present = set(image.convert("RGB").getdata())
+        return all(rgb(colour) in present for colour in marks)
+    # The PDF path: the page as PDFium draws it.
+    pdf = pdf_of({"title": "Risk assessment", "blocks": [stacked]})
+    assert has_all(pdfium.PdfDocument(pdf)[0].render(scale=1.0).to_pil())
+    assert not has_all(pdfium.PdfDocument(pdf_of({"title": "Orders", "blocks": [ordinary]}))[0].render(scale=1.0).to_pil())
+    # The Word path: the chart picture embedded in the document.
+    _data, archive, _xml = docx_parts({"title": "Risk assessment", "blocks": [stacked]})
+    pictures = [Image.open(io.BytesIO(archive.read(n))) for n in archive.namelist() if n.startswith("word/media/")]
+    assert any(has_all(picture) for picture in pictures)

@@ -312,6 +312,10 @@ def _columns(chart, stacked):
     centers = [left + slot * (i + 0.5) for i in range(count)]
     labelled = count * groups <= 14
     by_category = _category_colors(chart)
+
+    def color(i, index):
+        """Column i of series index: its rating's colour on a one-series chart of ratings, else its series'."""
+        return by_category[i] if by_category else PALETTE[index % len(PALETTE)]
     for i, center in enumerate(centers):
         if stacked:
             base = 0.0
@@ -320,7 +324,7 @@ def _columns(chart, stacked):
                 if value > 0:
                     y0, y1 = y_of(base + value), y_of(base)
                     canvas.add(f'<rect x="{center - bar / 2:.2f}" y="{y0:.2f}" width="{bar:.2f}" '
-                               f'height="{max(0.0, y1 - y0 - 1):.2f}" fill="{PALETTE[index % len(PALETTE)]}"/>',
+                               f'height="{max(0.0, y1 - y0 - 1):.2f}" fill="{color(i, index)}"/>',
                                (center - bar / 2, y0, center + bar / 2, y1))
                 base += value
             if labelled and base > 0:
@@ -334,9 +338,8 @@ def _columns(chart, stacked):
                 continue
             x = start + index * bar
             y0, y1 = sorted((y_of(value), y_of(0.0)))
-            color = by_category[i] if by_category else PALETTE[index % len(PALETTE)]
             canvas.add(f'<rect x="{x + 1:.2f}" y="{y0:.2f}" width="{bar - 2:.2f}" height="{max(1.0, y1 - y0):.2f}" '
-                       f'rx="2" fill="{color}"/>', (x + 1, y0, x + bar - 1, y1))
+                       f'rx="2" fill="{color(i, index)}"/>', (x + 1, y0, x + bar - 1, y1))
             if labelled:
                 label_y = y0 - 6 if value >= 0 else y1 + SMALL + 3
                 canvas.text(x + bar / 2, label_y, format_value(value, chart.prefix, chart.suffix), SMALL,
