@@ -1183,3 +1183,314 @@ def test_word_never_binds_rows_into_a_piece_that_cannot_fit_a_page():
                 chain += 26.0                         # and only its first line must stay with what precedes it.
             longest = max(longest, chain)
         assert longest <= 0.6 * 694.5, (case, counts, kept)
+
+
+# --- Word release corrections (2026-11-21): the page total, a footer on one line, risk ratings by meaning ---
+
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _footer_fields(archive):
+    """The footer that numbers pages, read two ways. `shown`: the footer as a program shows it that
+    calculates no field (text outside fields, and the stored results of the outermost fields). `fields`:
+    every field, as (instruction with nested fields written {CODE}, stored result, depth)."""
+    from xml.etree import ElementTree
+    numbered = [name for name in archive.namelist()
+                if name.startswith("word/footer") and b"instrText" in archive.read(name)]
+    assert len(numbered) == 1                                # Only the body's footer holds fields.
+    root = ElementTree.fromstring(archive.read(numbered[0]))
+    assert len(root.findall(_W + "p")) == 1                  # One paragraph: the text and the number.
+    stops = {id(tab) for tabs in root.iter(_W + "tabs") for tab in tabs}   # Tab stops, not typed tabs.
+    shown, stack, fields = [], [], []
+    for node in root.iter():
+        if node.tag == _W + "fldChar":
+            kind = node.get(_W + "fldCharType")
+            if kind == "begin":
+                stack.append({"code": "", "phase": "code", "result": ""})
+            elif kind == "separate":
+                stack[-1]["phase"] = "result"
+            else:
+                done = stack.pop()
+                fields.append((done["code"], done["result"], len(stack)))
+                if stack and stack[-1]["phase"] == "code":
+                    stack[-1]["code"] += "{" + done["code"].strip() + "}"
+                elif not stack:
+                    shown.append(done["result"])
+        elif node.tag == _W + "instrText":
+            assert stack and stack[-1]["phase"] == "code"
+            stack[-1]["code"] += node.text
+        elif node.tag == _W + "t":
+            if not stack:
+                shown.append(node.text)
+            elif stack[-1]["phase"] == "result":
+                stack[-1]["result"] += node.text
+            else:
+                raise AssertionError("text inside a field instruction")
+        elif node.tag == _W + "tab" and not stack and id(node) not in stops:
+            shown.append("\t")
+    assert not stack                                         # Every field is closed.
+    return "".join(shown), fields
+
+
+_TOTAL = re.compile(r' IF \{SECTIONPAGES\} >= \{PAGE\} "(.*)\{SECTIONPAGES\}" "" ')
+
+
+def _total(code, page, pages):
+    """What the total's IF field yields where the page is `page` and the section's total is `pages`."""
+    match = _TOTAL.fullmatch(code)
+    assert match, code
+    return (match.group(1) + str(pages)).replace('\\"', '"').replace("\\\\", "\\") if pages >= page else ""
+
+
+def test_word_never_shows_a_page_total_that_was_not_calculated():
+    """The footer used to store "1" as the total, and Word showed "Page 4 of 1" (product owner, Phase 2A).
+    The total is now one IF field with no stored result, shown only when the total it calculates is at
+    least the page's own number."""
+    for cover in (True, False):
+        for contents in (True, False):
+            for extra in (0, 40, 400):                       # One page of body, a few, and many.
+                raw = {**REPORT, "cover": cover, "contents": contents,
+                       "blocks": REPORT["blocks"] + [{"type": "paragraph", "text": "More. " * 60}] * extra}
+                _data, archive, xml = docx_parts(raw)
+                shown, fields = _footer_fields(archive)
+                # A program that calculates nothing: the page number's stored result and no total at all.
+                assert shown.endswith("\tPage 1"), shown
+                top = [(code, result) for code, result, depth in fields if depth == 0]
+                assert [code for code, _ in top][0] == " PAGE " and len(top) == 2
+                code, stored = top[1]
+                assert stored == ""                          # The total's field stores nothing,
+                nested = [(c, r) for c, r, depth in fields if depth == 1]
+                assert nested == [(" SECTIONPAGES ", ""), (" PAGE ", ""), (" SECTIONPAGES ", "")]
+                footer = next(archive.read(n).decode() for n in archive.namelist()
+                              if n.startswith("word/footer") and b"instrText" in archive.read(n))
+                assert footer.count('w:fldCharType="separate"') == 2     # and nor do the fields inside it,
+                # so a program that reads every stored text, as python-docx does, finds no stray number.
+                assert docx.Document(io.BytesIO(_data)).sections[-1].footer.paragraphs[0].text.endswith("\tPage 1")
+                # A program that calculates fields: the body's pages, the body being one section from 1.
+                assert _total(code, 4, 6) == " of 6" and _total(code, 6, 6) == " of 6"
+                assert _total(code, 1, 1) == " of 1"
+                # A total below the page's own number, as Word showed with a stored "1", is never shown.
+                assert _total(code, 4, 1) == "" and _total(code, 2, 1) == ""
+                assert all("NUMPAGES" not in c for c, _r, _d in fields)   # That would count cover and contents.
+                sections = re.findall(r"<w:sectPr\b.*?</w:sectPr>", xml, flags=re.S)
+                assert len(sections) == 1 + cover + contents
+                assert ["<w:pgNumType" in section for section in sections] == [False] * (cover + contents) + [True]
+                assert '<w:pgNumType w:start="1"/>' in sections[-1]
+                # Nothing asks Word to recalculate every field on opening.
+                assert "updateFields" not in archive.read("word/settings.xml").decode()
+                assert xml.count('w:dirty="true"') == int(contents)      # Only the table of contents.
+                headers = "".join(archive.read(n).decode() for n in archive.namelist() if n.startswith("word/header"))
+                assert 'STYLEREF "Heading 1"' in headers                # The running header is unchanged.
+    # Every language's words, in its own script, with the word for "of" inside the field.
+    for language, labels in typeset.LABELS.items():
+        _data, archive, _xml = docx_parts({**REPORT, "language": language})
+        shown, fields = _footer_fields(archive)
+        assert shown.endswith("\t" + labels[1] + " 1"), language
+        code = [c for c, _r, depth in fields if depth == 0][1]
+        assert _total(code, 3, 12) == f" {labels[2]} 12", language
+
+
+def test_word_footer_text_and_page_number_share_one_line():
+    """The footer's text (organization, author, date) and its page number are one line: the number sits at
+    a right tab at the text's edge, and text that would reach it is shortened with an ellipsis, never
+    wrapped. Text that fits is left whole."""
+    from kalillac_files.docx_design import MARGIN_X, PAGES, _line_width
+    long_parts = {"organization": "Northwind Coffee Roasters and Allied Specialty Beverage Holdings Ltd",
+                  "author": "Finance, Strategy, Investor Relations and Corporate Development",
+                  "date": "Wednesday, 18 November 2026"}
+    cases = [(REPORT, True), ({**REPORT, "page": "letter"}, True), ({**REPORT, **long_parts}, False),
+             ({**REPORT, **long_parts, "page": "letter"}, False), ({**REPORT, **long_parts, "language": "de"}, False),
+             ({**REPORT, "organization": "株式会社ノースウィンド・コーヒー・ロースターズ・アンド・ホールディングス",
+               "author": "財務・経営戦略本部 投資家向け広報室", "language": "ja"}, False),
+             ({**REPORT, "organization": "شركة نورثويند لتحميص القهوة والمشروبات المتخصصة القابضة",
+               "language": "ar"}, None)]
+    for raw, whole in cases:
+        _data, archive, _xml = docx_parts(raw)
+        shown, _fields = _footer_fields(archive)
+        meta, number = shown.split("\t")
+        labels = typeset.LABELS.get(raw.get("language", "en"), typeset.LABELS["en"])
+        full = " · ".join(v for v in (raw.get("organization"), raw.get("author"), raw.get("date")) if v)
+        if whole is True:
+            assert meta == full
+        elif whole is False:
+            assert meta != full and "…" in meta
+        width = (PAGES[raw.get("page", "a4")][0] - 2 * MARGIN_X) * 72 / 25.4
+        widest = labels[1] + " 9999 " + labels[2] + " 9999"
+        assert _line_width(meta, 7.6) + _line_width(widest, 7.6) + 12.0 <= width + 0.01, raw.get("language")
+        footer = next(archive.read(n).decode() for n in archive.namelist()
+                      if n.startswith("word/footer") and b"instrText" in archive.read(n))
+        twips = round((PAGES[raw.get("page", "a4")][0] - 2 * MARGIN_X) / 25.4 * 1440)
+        stops = [int(pos) for pos in re.findall(r'<w:tab w:pos="(\d+)" w:val="right"/>', footer)]
+        assert len(stops) == 1 and abs(stops[0] - twips) <= 1, stops      # The number's right edge: the text's.
+
+
+def test_word_contents_is_a_well_formed_field_that_word_rebuilds():
+    """The contents page is a real TOC field: on the contents page, marked to be rebuilt when Word opens the
+    file, over the built-in heading styles it collects (Heading 1 and 2, outline levels 1 and 2). Its stored
+    result lists the headings without page numbers, because none is known before Word lays the pages out."""
+    from xml.etree import ElementTree
+    data, archive, xml = docx_parts(REPORT)
+    body = ElementTree.fromstring(xml).find(_W + "body")
+    paragraphs = list(body.iter(_W + "p"))
+    begins = [p for p in paragraphs if p.find(f".//{_W}instrText") is not None
+              and "TOC" in "".join(t.text for t in p.iter(_W + "instrText"))]
+    assert len(begins) == 1
+    toc = begins[0]
+    kinds = [node.get(_W + "fldCharType") for node in toc.iter(_W + "fldChar")]
+    assert kinds == ["begin", "separate", "end"]                      # Begins and ends in its own paragraph.
+    assert toc.find(f".//{_W}fldChar").get(_W + "dirty") == "true"
+    assert "".join(t.text for t in toc.iter(_W + "instrText")).strip() == 'TOC \\o "1-2" \\h \\z \\u'
+    # It is on the contents page: the section that ends after it is the second (cover, contents, body).
+    position = paragraphs.index(toc)
+    breaks = [i for i, p in enumerate(paragraphs) if p.find(f"{_W}pPr/{_W}sectPr") is not None]
+    assert len(breaks) == 2 and breaks[0] < position <= breaks[1]
+    stored = [line.strip() for line in "\n".join(
+        (t.text or "") if t.tag == _W + "t" else "\n" for t in toc.iter() if t.tag in (_W + "t", _W + "br")
+    ).split("\n") if line.strip()]
+    document = docx.Document(io.BytesIO(data))
+    headings = [p.text for p in document.paragraphs if p.style.name in ("Heading 1", "Heading 2")]
+    assert [line for line in stored if line != "Contents"] == headings
+    assert not any(re.search(r"\d+$", line) for line in stored if line not in headings)
+    styles = archive.read("word/styles.xml").decode()
+    for style, level in (("Heading1", "0"), ("Heading2", "1")):
+        definition = re.search(rf'<w:style [^>]*w:styleId="{style}".*?</w:style>', styles, flags=re.S).group(0)
+        assert f'<w:outlineLvl w:val="{level}"/>' in definition
+
+
+RISK_TABLE = {"type": "table", "caption": "Risk register",
+              "header": ["#", "Risk", "Likelihood", "Score", "Rating"],
+              "rows": [["1", "Email accounts are protected by passwords alone", "High", "20", "Critical"],
+                       ["2", "Backups have never been test-restored", "High", "16", "High"],
+                       ["3", "Guest Wi-Fi shares the clinical network", "Medium", "9", "Medium"],
+                       ["4", "The server cupboard is left unlocked", "Low", "4", "Low"]]}
+SURVEY_TABLE = {"type": "table", "caption": "Customer survey", "header": ["Question", "Rating"],
+                "rows": [["Speed of service", "High"], ["Choice of products", "Medium"], ["Parking", "Low"]]}
+RISK_DONUT = {"type": "chart", "kind": "donut", "title": "Risks by rating",
+              "categories": ["Critical", "High", "Medium", "Low"], "series": [{"name": "Risks", "values": [2, 3, 6, 1]}]}
+
+
+def test_severity_is_read_only_from_risk_ratings():
+    from kalillac_files import severity
+    document = spec.validate_document({"title": "Risk", "blocks": [
+        RISK_TABLE, SURVEY_TABLE, RISK_DONUT,
+        {**RISK_DONUT, "title": "Survey answers"},                                   # Not about risk.
+        {**RISK_DONUT, "categories": ["Critical", "High", "Medium", "Other"]},       # Not all ratings.
+        {**RISK_DONUT, "categories": ["Low", "High", "Medium", "Critical"]},         # Any order.
+        {**RISK_DONUT, "kind": "column", "series": [{"name": "2026", "values": [1, 2, 3, 4]},
+                                                     {"name": "2027", "values": [2, 2, 2, 2]}]},  # Two series.
+        {"type": "table", "caption": "Risk register", "header": ["Risk", "Rating"], "total_row": True,
+         "rows": [["Email", "High"], ["Backups", "Moderate"], ["Total", "2"]]},
+        {"type": "table", "caption": "Risk register", "header": ["Risk", "Rating"],
+         "rows": [["Email", "High"], ["Backups", "Not rated"]]},
+    ]})
+    risk, survey, donut, unrelated, mixed, reordered, two_series, totalled, partial = document.blocks
+    assert severity.table_columns(risk) == {4: ["critical", "high", "medium", "low"]}  # "Likelihood" is not a rating.
+    assert severity.table_columns(survey) == {}
+    assert severity.chart_levels(donut) == ["critical", "high", "medium", "low"]
+    assert severity.chart_levels(unrelated) is None and severity.chart_levels(mixed) is None
+    assert severity.chart_levels(reordered) == ["low", "high", "medium", "critical"]
+    assert severity.chart_levels(two_series) is None
+    assert severity.table_columns(totalled) == {1: ["high", "medium", None]}        # The total row is not rated.
+    assert severity.table_columns(partial) == {}
+    marks = [severity.COLORS[level][0] for level in ("critical", "high", "medium", "low")]
+    svg = charts.chart_svg(donut)
+    assert [colour for colour in re.findall(r'<path [^>]*fill="(#[0-9a-f]{6})"', svg)] == marks
+    assert [colour for colour in re.findall(r'<rect [^>]*rx="2.5" fill="(#[0-9a-f]{6})"', svg)] == marks  # Legend.
+    reordered_svg = charts.chart_svg(reordered)
+    assert re.findall(r'<path [^>]*fill="(#[0-9a-f]{6})"', reordered_svg) == [marks[3], marks[1], marks[2], marks[0]]
+    assert re.findall(r'<path [^>]*fill="(#[0-9a-f]{6})"', charts.chart_svg(unrelated)) == list(charts.PALETTE[:4])
+    for level in severity.COLORS.values():                     # Contrast: marks on white, words on their tint.
+        mark, soft, deep = (c.lstrip("#") for c in level)
+        assert _contrast(mark, "ffffff") >= 3.0 and _contrast(deep, soft) >= 4.5
+
+
+def _luminance(colour):
+    channels = [int(colour[index:index + 2], 16) / 255 for index in (0, 2, 4)]
+    red, green, blue = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * red + 0.7152 * green + 0.0722 * blue
+
+
+def _contrast(one, other):
+    light, dark = sorted((_luminance(one), _luminance(other)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def test_word_tints_risk_ratings_and_nothing_else():
+    from kalillac_files import severity
+    data, _archive, _xml = docx_parts({"title": "Risk assessment", "blocks": [RISK_TABLE, SURVEY_TABLE]})
+    document = docx.Document(io.BytesIO(data))
+    risk, survey = document.tables[-2:]
+
+    def fill(cell):
+        shading = cell._tc.tcPr.find(_W + "shd")
+        return shading.get(_W + "fill") if shading is not None else None
+    for row, level in zip(risk.rows[1:], ("critical", "high", "medium", "low")):
+        _mark, soft, deep = (c.lstrip("#").upper() for c in severity.COLORS[level])
+        rating = row.cells[4]
+        assert rating.text == level.capitalize()                          # The word stays.
+        assert fill(rating) == soft
+        assert {str(run.font.color.rgb) for run in rating.paragraphs[0].runs if run.text} == {deep}
+        assert all(fill(cell) is None for cell in row.cells[:4])          # "Likelihood: High" is not tinted.
+    assert all(fill(cell) is None for row in survey.rows for cell in row.cells)
+
+
+def test_pdf_tints_risk_ratings_and_nothing_else():
+    import pypdfium2 as pdfium
+    from kalillac_files import severity
+
+    def colours(raw):
+        page = pdfium.PdfDocument(pdf_of(raw))[0].render(scale=1.0).to_pil().convert("RGB")
+        return set(page.getdata())
+
+    def rgb(hex_colour):
+        return tuple(int(hex_colour.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+    rated = colours({"title": "Risk assessment", "blocks": [RISK_TABLE]})
+    for level in severity.COLORS.values():
+        assert rgb(level[1]) in rated                                     # Each rating's tint is on the page.
+    plain = colours({"title": "Survey", "blocks": [SURVEY_TABLE]})
+    assert not any(rgb(level[1]) in plain for level in severity.COLORS.values())
+    text = text_pages(pdf_of({"title": "Risk assessment", "blocks": [RISK_TABLE]}))[0]
+    assert all(word in text for word in ("Critical", "High", "Medium", "Low"))
+
+
+def test_stacked_chart_of_risk_ratings_keeps_rating_colours_in_svg_pdf_and_word():
+    """Independent review of 1906bca (P2): a one-series stacked chart of ratings was recognised as ratings
+    but drawn in the series blue, in PDF and in Word. Its columns now take their ratings' colours; an
+    ordinary stacked chart and a stacked chart of several series keep the series palette."""
+    import pypdfium2 as pdfium
+    from PIL import Image
+    from kalillac_files import severity
+    stacked = {**RISK_DONUT, "kind": "stacked"}                        # Codex's case: Risks by rating, 2/3/6/1.
+    ordinary = {**stacked, "title": "Orders by size"}
+    several = {**stacked, "series": [{"name": "2026", "values": [2, 3, 6, 1]}, {"name": "2027", "values": [1, 2, 5, 2]}]}
+    document = spec.validate_document({"title": "Risk", "blocks": [stacked, ordinary, several]})
+    chart, plain_chart, two_series = document.blocks
+    marks = [severity.COLORS[level][0] for level in ("critical", "high", "medium", "low")]
+
+    def column_fills(svg):
+        return re.findall(r'<rect x="[^"]+" y="[^"]+" width="[^"]+" height="[^"]+" fill="(#[0-9a-f]{6})"/>', svg)
+    assert column_fills(charts.chart_svg(chart)) == marks
+    assert column_fills(charts.chart_svg(plain_chart)) == [charts.PALETTE[0]] * 4
+    assert column_fills(charts.chart_svg(two_series)) == [charts.PALETTE[0], charts.PALETTE[1]] * 4
+    # Nothing else about the chart changes: with its colours put back, it is the ordinary chart's SVG
+    # (the title is set by the document, not drawn in the SVG), and its alternative text is unchanged.
+    recoloured = charts.chart_svg(chart)
+    for colour in marks:
+        recoloured = recoloured.replace(f'fill="{colour}"/>', f'fill="{charts.PALETTE[0]}"/>')
+    assert recoloured == charts.chart_svg(plain_chart)
+    assert charts.describe(chart) == charts.describe(plain_chart).replace("Orders by size", "Risks by rating")
+
+    def rgb(colour):
+        return tuple(int(colour.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4))
+
+    def has_all(image):
+        present = set(image.convert("RGB").getdata())
+        return all(rgb(colour) in present for colour in marks)
+    # The PDF path: the page as PDFium draws it.
+    pdf = pdf_of({"title": "Risk assessment", "blocks": [stacked]})
+    assert has_all(pdfium.PdfDocument(pdf)[0].render(scale=1.0).to_pil())
+    assert not has_all(pdfium.PdfDocument(pdf_of({"title": "Orders", "blocks": [ordinary]}))[0].render(scale=1.0).to_pil())
+    # The Word path: the chart picture embedded in the document.
+    _data, archive, _xml = docx_parts({"title": "Risk assessment", "blocks": [stacked]})
+    pictures = [Image.open(io.BytesIO(archive.read(n))) for n in archive.namelist() if n.startswith("word/media/")]
+    assert any(has_all(picture) for picture in pictures)

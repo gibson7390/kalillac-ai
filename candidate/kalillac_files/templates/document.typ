@@ -170,6 +170,9 @@
   // structure has the specified columns and nothing else.
   let solid = opt(b, "solid")
   let whole(i) = solid != none and solid.at(i)
+  // A risk rating's cell: tinted, with the rating word in the tint's deep shade (typeset.py decides which).
+  let tints = opt(b, "tints")
+  let tint(i, j) = if tints == none { none } else { tints.at(i).at(j) }
   block(width: 100%, above: 1.4em, below: 1.4em, breakable: not b.at("keep", default: false), {
     if opt(b, "caption") != none {
       block(below: 0.75em, sticky: true, text(size: 8.5pt, fill: muted, weight: "medium", b.caption))
@@ -182,7 +185,8 @@
       columns: b.widths.map(w => if w == "auto" { auto } else { w * 1fr }),
       inset: (x: if b.header.len() > 8 { 4.5pt } else { 8pt }, y: 6.6pt),
       align: (x, y) => aligns.at(x) + top,
-      fill: (x, y) => if total and y == count { paper } else { none },
+      fill: (x, y) => if total and y == count { paper }
+        else if y > 0 and tint(y - 1, x) != none { rgb(tint(y - 1, x).fill) } else { none },
       stroke: (x, y) => if y == 0 { (bottom: 1pt + navy) }
         else if total and y == count { (top: 0.9pt + navy, bottom: 0.9pt + navy) }
         else if y == count { (bottom: 0.9pt + rule) }
@@ -192,6 +196,7 @@
       ..b.rows.enumerate().map(((i, row)) => row.enumerate().map(((j, cell)) => {
         let body = directed(cell-dir(i, j),
           figures(j, if total and i == count - 1 { text(weight: "semibold", fill: ink, cell) }
+            else if tint(i, j) != none { text(weight: "semibold", fill: rgb(tint(i, j).ink), cell) }
             else if j == 0 { text(fill: ink, cell) } else { cell }))
         if whole(i) { table.cell(breakable: false, body) } else { body }
       })).flatten(),

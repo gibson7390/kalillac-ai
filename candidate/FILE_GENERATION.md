@@ -45,6 +45,29 @@ and numbered captions, and the
 Inter faces embedded in the file so it looks the same on any machine. Right-to-left documents are
 mirrored and carry their own complex-script font, also embedded.
 
+Word page numbers: the cover and the contents page carry no number, and the body is one section
+numbered from 1, so the footer, the contents page and the PDF agree ("Page 4 of 6" counts the body's
+pages). Only a program that lays the pages out knows the total, so the file stores none: the words
+"of N" are the result of one field, `IF SECTIONPAGES >= PAGE " of SECTIONPAGES" ""`, which stores
+no result, and neither do the fields inside it. A program that calculates fields shows "Page 4 of 6";
+one that shows stored results (or reads every stored text) shows "Page 4"; and a total below the
+page's own number (a stored "1" used to read "Page 4 of 1") is never shown. The
+footer's text and its number share one line: text that would reach the number is shortened with an
+ellipsis, measured with Inter's own widths, and text that fits is left whole.
+
+The contents field is marked to be rebuilt when Word opens the file, because page numbers are known
+only once Word lays the document out. Until it is rebuilt, its stored result lists the headings
+without page numbers; Word may ask before it rebuilds it. The file holds no link, no external
+relationship and no field that reads another file.
+
+**Risk ratings** keep their colour by meaning in PDF and Word (`severity.py`): Critical, High, Medium
+(or Moderate) and Low each have one colour, on a one-series chart of ratings and in a table column of
+ratings. Only data that says it is about risk is read this way: the chart's title or caption, or the
+table's caption or the column's header, names risk, severity, threat or vulnerability, and a table
+column's header is itself a rating ("Rating", "Risk", "Severity", "Level", "Priority",
+"Criticality"). Every value must be a rating word, which stays printed: colour is never the only
+signal. The words are English; other data keeps the ordinary palette.
+
 **Charts** (`charts.py`) are drawn deterministically: round axis steps that include zero for bars
 and areas (a line whose values sit in a narrow band far from zero gets an axis fitted to the band,
 so its changes show; PowerPoint charts follow the same rule), compact values ("$4.2M"), labels measured

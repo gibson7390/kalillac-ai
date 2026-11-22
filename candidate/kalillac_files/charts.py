@@ -13,6 +13,10 @@ get exactly the room they need, a long category name wraps onto a second line
 of colliding, and nothing is placed outside the canvas. check_bounds()
 re-verifies that for every produced chart.
 
+Colours follow the series, except on a one-series chart of risk ratings (Critical, High,
+Medium, Low), where each rating keeps its own colour by meaning (severity.chart_levels decides,
+and says when a chart counts as one).
+
 Text in the SVG is escaped data. There is no script, link, external
 reference or embedded image.
 """
@@ -21,6 +25,8 @@ from functools import lru_cache
 import math
 from pathlib import Path
 from xml.sax.saxutils import escape
+
+from . import severity
 
 FONTS = Path(__file__).resolve().parent / "fonts"
 PALETTE = ("#0069ff", "#0b1737", "#12a15c", "#f59f00", "#7c5cff", "#e8590c")
@@ -210,6 +216,12 @@ class _Canvas:
                 + "".join(self.parts) + "</svg>")
 
 
+def _category_colors(chart):
+    """Each category's colour on a one-series chart of risk ratings, or None for the series palette."""
+    levels = severity.chart_levels(chart)
+    return None if levels is None else [severity.COLORS[level][0] for level in levels]
+
+
 def _legend(canvas, names, y, colors=PALETTE, left=0.0):
     """A wrapping row of swatches and names; returns the y below it."""
     x = left
@@ -299,6 +311,11 @@ def _columns(chart, stacked):
     bar = min(46.0, slot * 0.72 / groups)
     centers = [left + slot * (i + 0.5) for i in range(count)]
     labelled = count * groups <= 14
+    by_category = _category_colors(chart)
+
+    def color(i, index):
+        """Column i of series index: its rating's colour on a one-series chart of ratings, else its series'."""
+        return by_category[i] if by_category else PALETTE[index % len(PALETTE)]
     for i, center in enumerate(centers):
         if stacked:
             base = 0.0
@@ -307,7 +324,7 @@ def _columns(chart, stacked):
                 if value > 0:
                     y0, y1 = y_of(base + value), y_of(base)
                     canvas.add(f'<rect x="{center - bar / 2:.2f}" y="{y0:.2f}" width="{bar:.2f}" '
-                               f'height="{max(0.0, y1 - y0 - 1):.2f}" fill="{PALETTE[index % len(PALETTE)]}"/>',
+                               f'height="{max(0.0, y1 - y0 - 1):.2f}" fill="{color(i, index)}"/>',
                                (center - bar / 2, y0, center + bar / 2, y1))
                 base += value
             if labelled and base > 0:
@@ -322,7 +339,7 @@ def _columns(chart, stacked):
             x = start + index * bar
             y0, y1 = sorted((y_of(value), y_of(0.0)))
             canvas.add(f'<rect x="{x + 1:.2f}" y="{y0:.2f}" width="{bar - 2:.2f}" height="{max(1.0, y1 - y0):.2f}" '
-                       f'rx="2" fill="{PALETTE[index % len(PALETTE)]}"/>', (x + 1, y0, x + bar - 1, y1))
+                       f'rx="2" fill="{color(i, index)}"/>', (x + 1, y0, x + bar - 1, y1))
             if labelled:
                 label_y = y0 - 6 if value >= 0 else y1 + SMALL + 3
                 canvas.text(x + bar / 2, label_y, format_value(value, chart.prefix, chart.suffix), SMALL,
@@ -351,6 +368,7 @@ def _bars(chart):
     left = max(text_width(line) for lines in labels for line in lines) + 14
     value_room = max(text_width(format_value(v, chart.prefix, chart.suffix), SMALL, "medium") for v in known) + 10
     right = WIDTH - value_room
+    by_category = _category_colors(chart)
 
     def x_of(value):
         return left + (value - low) / (high - low) * (right - left)
@@ -374,7 +392,7 @@ def _bars(chart):
         x0, x1 = sorted((x_of(0.0), x_of(value)))
         thickness = row * 0.56
         canvas.add(f'<rect x="{x0:.2f}" y="{y + (row - thickness) / 2 - 3:.2f}" width="{max(1.0, x1 - x0):.2f}" '
-                   f'height="{thickness:.2f}" rx="2.5" fill="{PALETTE[0]}"/>',
+                   f'height="{thickness:.2f}" rx="2.5" fill="{by_category[index] if by_category else PALETTE[0]}"/>',
                    (x0, y, x1, y + row))
         canvas.text(x1 + 7 if value >= 0 else x0 - 7, y + row * 0.5 + 1,
                     format_value(value, chart.prefix, chart.suffix), SMALL,
@@ -438,11 +456,12 @@ def _donut(chart):
     canvas = _Canvas(WIDTH, height)
     cx, cy, outer, inner = 150.0, height / 2, 104.0, 64.0
     angle = -math.pi / 2
+    colors = _category_colors(chart) or [PALETTE[index % len(PALETTE)] for index in range(len(values))]
     for index, value in enumerate(values):
         if value <= 0:
             continue
         sweep = value / total * 2 * math.pi
-        color = PALETTE[index % len(PALETTE)]
+        color = colors[index]
         if sweep >= 2 * math.pi - 1e-9:
             canvas.add(f'<circle cx="{cx}" cy="{cy}" r="{(outer + inner) / 2}" fill="none" stroke="{color}" '
                        f'stroke-width="{outer - inner}"/>')
@@ -465,7 +484,7 @@ def _donut(chart):
     number_x, percent_x = WIDTH - 62, WIDTH - 4
     for index, (name, value) in enumerate(zip(chart.categories, values)):
         canvas.add(f'<rect x="{x:.2f}" y="{y - 9:.2f}" width="10" height="10" rx="2.5" '
-                   f'fill="{PALETTE[index % len(PALETTE)]}"/>', (x, y - 9, x + 10, y + 1))
+                   f'fill="{colors[index]}"/>', (x, y - 9, x + 10, y + 1))
         amount = part_labels[index]
         canvas.text(x + 18, y, fit(name, number_x - text_width(amount, LABEL, "medium") - x - 34), fill=INK)
         canvas.text(number_x, y, amount, anchor="end", fill=INK, weight="medium", tabular=True)
