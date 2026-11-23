@@ -191,6 +191,11 @@ def _sample_spec(fmt, request):
     title = " ".join(request.split()[:10])[:80] or "Local staging sample"
     if fmt in ("xlsx", "csv"):
         spec = copy.deepcopy(qb.FORECAST_WORKBOOK)
+        if fmt == "csv":
+            # A CSV has one sheet: the benchmark's Inputs sheet, the one that stands on its own (its other sheets
+            # chart or reference each other, which the CSV renderer rightly refuses).
+            spec["sheets"] = [sheet for sheet in spec["sheets"] if sheet.get("name") == "Inputs"]
+            spec.pop("charts", None)
     elif fmt == "pptx":
         spec = copy.deepcopy(qb.EXECUTIVE_DECK)
     else:

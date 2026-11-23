@@ -82,9 +82,10 @@ function SiteHeader() {
             <Link href={ACCOUNT_PATHS.overview} className="nav-link" data-testid="link-account-nav" aria-current={location === ACCOUNT_PATHS.overview ? 'page' : undefined}>Account</Link>
             <button type="button" className="nav-link nav-sign-out" onClick={() => void customer.leave()} aria-disabled={customer.signingOut || undefined} data-testid="button-sign-out-nav">{customer.signingOut ? 'Signing out…' : 'Sign out'}</button>
           </> : <>
-          <a href="/#product" className="nav-link" data-testid="link-product-nav">Product</a>
+          <a href="/#product" className="nav-link" data-testid="link-product-nav">Features</a>
           <Link href="/privacy" className="nav-link" data-testid="link-privacy-nav">Privacy</Link>
           <a href="/#how-it-works" className="nav-link" data-testid="link-how-nav">How it works</a>
+          <a href={CHAT_PATH} className="nav-chat nav-open-chat" data-testid="link-open-chat-nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 0 1-11.6 7.1L4 20l1-4.2A8 8 0 1 1 20 12z"/></svg>Open chat</a>
           </>}
           {ACCOUNTS_OFFERED && <>
             {!customer.signedIn && <Link href={ACCOUNT_PATHS.signIn} className="nav-link nav-sign-in" data-testid="link-sign-in-nav">Sign in</Link>}
@@ -103,7 +104,8 @@ function SiteHeader() {
             <Link href={ACCOUNT_PATHS.overview} onClick={close} data-testid="link-mobile-account">Account</Link>
             <button type="button" className="mobile-menu-account" onClick={() => void customer.leave()} aria-disabled={customer.signingOut || undefined} data-testid="button-mobile-sign-out">{customer.signingOut ? 'Signing out…' : 'Sign out'}</button>
           </> : <>
-          <a href="/#product" onClick={close} data-testid="link-mobile-product">Product</a>
+          <a href={CHAT_PATH} onClick={close} className="mobile-menu-chat" data-testid="link-mobile-open-chat">Open chat</a>
+          <a href="/#product" onClick={close} data-testid="link-mobile-product">Features</a>
           <Link href="/privacy" onClick={close} data-testid="link-mobile-privacy">Privacy</Link>
           <a href="/#how-it-works" onClick={close} data-testid="link-mobile-how">How it works</a>
           </>}
@@ -123,7 +125,8 @@ function SiteFooter() {
       <div className="container-wide footer-inner">
         <div className="footer-brand"><Link href="/" className="brand" data-testid="link-footer-home"><img className="brand-logo" src={brandLogoUrl} alt="Kalillac AI" /></Link><p>A more private, helpful internet.</p></div>
         <nav className="footer-links" aria-label="Footer navigation">
-          <a href="/#product" data-testid="link-footer-product">Product</a>
+          <a href={CHAT_PATH} data-testid="link-footer-chat">Open chat</a>
+          <a href="/#product" data-testid="link-footer-product">Features</a>
           <Link href="/privacy" data-testid="link-footer-privacy">Privacy</Link>
           <a href="/#how-it-works" data-testid="link-footer-how">How it works</a>
           <Link href="/terms" data-testid="link-footer-terms">Terms</Link>

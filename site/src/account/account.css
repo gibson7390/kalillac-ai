@@ -280,3 +280,48 @@
 .acct-premium-more .acct-button svg { width: 15px; height: 15px; flex: none; }
 
 .acct-identity + .acct-premium { margin-top: 18px; }
+
+/* --- Kalillac Premium (/account/premium) ------------------------------------------------------------------- */
+.premium { display: grid; gap: 22px; }
+.premium-status {
+  display: grid;
+  gap: 12px;
+  padding: 16px 18px;
+  border: 1px solid var(--k-line, #e2e9f4);
+  border-radius: 14px;
+  background: #f7faff;
+}
+.premium-status-paid { border-color: #b9d3ff; background: #eef5ff; }
+.premium-status-title { margin: 0; font-size: 16px; font-weight: 650; color: var(--k-ink, #0e1526); }
+.premium-status .acct-actions { margin: 0; align-items: center; }
+.premium-features { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.premium-feature {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  padding: 16px 18px;
+  border: 1px solid var(--k-line, #e2e9f4);
+  border-radius: 14px;
+  background: #fff;
+}
+.premium-feature strong { display: block; margin-bottom: 3px; font-size: 15.5px; color: var(--k-ink, #0e1526); }
+.premium-feature-text { display: block; font-size: 14.5px; line-height: 1.55; color: var(--k-ink-2, #33405a); }
+.premium-table-wrap { overflow-x: auto; }
+.premium-table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+.premium-table th, .premium-table td { padding: 11px 12px; border-bottom: 1px solid var(--k-line, #e2e9f4); text-align: left; vertical-align: top; }
+.premium-table thead th { font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: #5c677e; }
+.premium-table thead th:last-child { color: #0053cf; }
+.premium-table tbody th { width: 34%; font-weight: 600; color: var(--k-ink, #0e1526); }
+.premium-table td:last-child { background: #f7faff; font-weight: 600; color: #123063; }
+.premium-no { color: #6b7891; font-weight: 400; }
+.premium-footnote { margin-top: 10px; font-size: 13.5px; }
+@media (max-width: 560px) {
+  .premium-table thead { display: none; }
+  .premium-table, .premium-table tbody, .premium-table tr, .premium-table th, .premium-table td { display: block; width: 100%; }
+  .premium-table tr { padding: 10px 0; border-bottom: 1px solid var(--k-line, #e2e9f4); }
+  .premium-table th, .premium-table td { padding: 3px 0; border: 0; }
+  .premium-table td::before { display: inline-block; min-width: 76px; color: #5c677e; font-weight: 600; }
+  .premium-table td:nth-of-type(1)::before { content: 'Free'; }
+  .premium-table td:nth-of-type(2)::before { content: 'Premium'; }
+  .premium-table td:last-child { background: none; }
+}

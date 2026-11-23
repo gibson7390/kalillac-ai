@@ -635,12 +635,14 @@ def test_homepage_copy_and_navigation():
             and "Clear provider disclosure</Link>" in home)
     # Restrained navigation: no second filled button in the header.
     header = app[app.index("function SiteHeader()"):app.index("function SiteFooter()")]
-    # Product and How it works are native homepage section anchors; Privacy
-    # opens its full page through an in-app link.
-    for item in ('<a href="/#product" className="nav-link" data-testid="link-product-nav">Product</a>',
+    # Features and How it works are native homepage section anchors; Privacy
+    # opens its full page through an in-app link; Open chat (outlined, not filled) opens the chat itself.
+    for item in ('<a href="/#product" className="nav-link" data-testid="link-product-nav">Features</a>',
                  '<Link href="/privacy" className="nav-link" data-testid="link-privacy-nav">Privacy</Link>',
                  '<a href="/#how-it-works" className="nav-link" data-testid="link-how-nav">How it works</a>',
-                 '<a href="/#product" onClick={close} data-testid="link-mobile-product">Product</a>',
+                 '<a href="/#product" onClick={close} data-testid="link-mobile-product">Features</a>',
+                 'className="nav-chat nav-open-chat" data-testid="link-open-chat-nav"',
+                 '<a href={CHAT_PATH} onClick={close} className="mobile-menu-chat" data-testid="link-mobile-open-chat">Open chat</a>',
                  '<Link href="/privacy" onClick={close} data-testid="link-mobile-privacy">Privacy</Link>',
                  '<a href="/#how-it-works" onClick={close} data-testid="link-mobile-how">How it works</a>'):
         assert item in header, item

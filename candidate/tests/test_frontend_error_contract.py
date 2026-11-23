@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261121-spaces7"
-CSS_CACHE_KEY = "20261121-spaces7"
+CACHE_KEY = "20261122-files1"
+CSS_CACHE_KEY = "20261122-files1"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -157,7 +157,8 @@ DAILY_LIMIT_SCENARIOS = (
 
 # Files: download links in a reply, and the attach control of a files deployment.
 FILE_SCENARIOS = ("files_in_reply", "files_offered", "files_offered_no_access", "images_attach_send",
-                  "images_refused", "files_edit_confirm", "files_summarize")
+                  "images_refused", "files_edit_confirm", "files_summarize", "files_offered_menu",
+                  "files_offered_menu_free", "files_offered_menu_signed_out")
 REASONING_SCENARIOS = ("reasoning_offered", "reasoning_free_account", "reasoning_modes_failed",
                        "reasoning_modes_malformed", "reasoning_modes_recovers", "reasoning_modes_delayed",
                        "reasoning_server_default", "reasoning_anonymous")
@@ -1245,7 +1246,8 @@ def test_a_retried_space_message_keeps_its_key_and_the_next_message_gets_a_new_o
 def test_creating_a_space_and_a_conversation_opens_it_without_loading(browser_results):
     result = scenario(browser_results, "spaces_create")
     empty = step(result, "empty")
-    assert empty["items"] == [] and empty["status"] == "No Spaces yet. Create one below."
+    assert empty["items"] == [] and empty["status"] == ("You don’t have any Spaces yet. Name your first one "
+                                                        "below to get started.")
     created = step(result, "created-space")
     assert created["title"] == "Trip" and created["status"] == "No conversations in this Space yet. Start one below."
     opened = step(result, "created-conversation")
@@ -1873,10 +1875,85 @@ def test_without_the_images_mark_the_chooser_offers_no_image_type(browser_result
     assert ".png" not in step(scenario(browser_results, "files_offered"), "offered")["accept"]
 
 
-def test_a_files_deployment_offers_nothing_to_an_account_without_access(browser_results):
+def test_a_files_deployment_shows_an_account_without_access_why_and_uploads_nothing(browser_results):
     result = scenario(browser_results, "files_offered_no_access")
-    assert step(result, "not-offered")["attachShown"] is False
+    # The + is shown, so the customer can find out that files are part of Premium; nothing is uploaded.
+    assert step(result, "not-offered")["attachShown"] is True
     assert [(r["url"], r["method"]) for r in result["requests"]] == [("/api/files", "GET")]
+
+
+MENU_ITEMS = [
+    ["Upload files", "PDF, Word, Excel, PowerPoint or text · up to 10 MB"],
+    ["Document", "Word (.docx): reports, letters, guides"],
+    ["Spreadsheet", "Excel (.xlsx): tables, budgets, formulas"],
+    ["Presentation", "PowerPoint (.pptx) slides"],
+    ["PDF", "A print-ready document (.pdf)"],
+    ["Markdown", "Formatted plain text (.md)"],
+    ["CSV", "Data for any spreadsheet app (.csv)"],
+]
+
+
+def test_a_premium_account_finds_the_file_menu_and_a_chosen_format_goes_with_the_next_message(browser_results):
+    result = scenario(browser_results, "files_offered_menu")
+    closed = step(result, "closed")
+    assert closed["plusShown"] and closed["access"] == "ready" and closed["expanded"] == "false"
+    assert closed["plusLabel"] == "Files: upload or create" and closed["menuOpen"] is False
+    opened = step(result, "open")
+    assert opened["menuOpen"] and opened["expanded"] == "true" and opened["note"] is None
+    assert [item[:2] for item in opened["items"]] == MENU_ITEMS
+    assert all(item[2] is False and item[3] is True for item in opened["items"])     # Open, each with its icon.
+    assert opened["focused"] == "upload"                                              # Focus moves into the menu.
+    assert step(result, "arrow-down")["focused"] == "docx"
+    escaped = step(result, "escaped")
+    assert escaped["menuOpen"] is False and escaped["focused"] == "attach-btn"        # Escape returns to the +.
+    chosen = step(result, "chosen")
+    assert chosen["menuOpen"] is False and chosen["chip"] == "Word document" and chosen["focused"] == "composer-input"
+    assert chosen["placeholder"] == "Describe the Word document you want…"
+    assert chosen["requestCount"] == 1                                                # Choosing sends nothing.
+    probe, made, plain = result["requests"]
+    assert (probe["url"], probe["method"]) == ("/api/files", "GET")
+    assert made["url"] == "/api/chat" and made["body"]["file_format"] == "docx"
+    assert made["body"]["message"] == "A short guide to caring for houseplants" and "file_ids" not in made["body"]
+    sent = step(result, "sent")
+    assert sent["chip"] is None and sent["placeholder"] == "Message Kalillac AI…"      # Used once, then cleared.
+    assert sent["formats"] == ["Create a Word document"]
+    assert "file_format" not in plain["body"]                                          # The next message is ordinary.
+    assert step(result, "upload") == {"label": "upload", "chooser": 1, "menuOpen": False}
+
+
+def test_a_free_account_sees_that_files_are_premium_and_cannot_choose_or_upload(browser_results):
+    result = scenario(browser_results, "files_offered_menu_free")
+    opened = step(result, "open")
+    assert opened["plusShown"] and opened["access"] == "premium" and opened["menuOpen"]
+    assert opened["note"] == "Uploading and creating files is part of Kalillac Premium."
+    assert opened["noteLinks"] == [["See what Premium includes", "/account/premium", "_blank"]]
+    assert all(item[2] is True for item in opened["items"])                            # Every action is closed.
+    assert opened["focused"] == "See what Premium includes"
+    locked = step(result, "locked-click")
+    assert locked["chooser"] == 0 and locked["chip"] is None and locked["menuOpen"]
+    noticed = step(result, "noticed")
+    # The server's fixed code becomes fixed copy under that answer; an unknown code shows nothing.
+    assert noticed["notices"] == [["files_require_premium",
+                                   "Downloadable files, like Word, Excel, PowerPoint and PDF, are part of Kalillac "
+                                   "Premium. See what Premium includes",
+                                   [["See what Premium includes", "/account/premium", "_blank"]]]]
+    assert [(r["url"], r["method"]) for r in result["requests"]] == [("/api/files", "GET"), ("/api/chat", "POST"),
+                                                                    ("/api/chat", "POST")]
+    assert all("file_format" not in r["body"] for r in result["requests"][1:])
+
+
+def test_without_an_account_the_menu_and_notice_lead_to_sign_in_and_premium(browser_results):
+    result = scenario(browser_results, "files_offered_menu_signed_out")
+    opened = step(result, "open")
+    assert opened["plusShown"] and opened["access"] == "sign-in"
+    assert opened["note"] == "Uploading and creating files needs a Kalillac Premium account."
+    assert opened["noteLinks"] == [["Sign in", "/account/sign-in?next=%2Fapp%2F", "_blank"],
+                                   ["About Premium", "/account/premium", "_blank"]]
+    assert all(item[2] is True for item in opened["items"])
+    assert step(result, "noticed")["notices"] == [[
+        "files_require_sign_in",
+        "Downloadable files, like Word, Excel, PowerPoint and PDF, need a Kalillac Premium account. Sign in · About Premium",
+        [["Sign in", "/account/sign-in?next=%2Fapp%2F", "_blank"], ["About Premium", "/account/premium", "_blank"]]]]
 
 
 # --- reasoning modes -----------------------------------------------------------------------------
@@ -2133,7 +2210,7 @@ def test_learn_more_explains_the_modes_without_changing_anything(browser_results
     assert opened["focused"] == "modes-close" and opened["inView"] and opened["overflow"] <= 0
     assert opened["small"] == []                                    # Close and the link are 44 px targets.
     # The way to the plan is offered only where there are accounts, and in a new tab (the chat stays).
-    expected = (["Explore Kalillac Premium", "/account?show=billing", "_blank", "noopener"]
+    expected = (["Explore Kalillac Premium", "/account/premium", "_blank", "noopener"]
                 if name == "reasoning_learn_more_accounts" else None)
     assert opened["explore"] == expected
     # Escape and Close both close it, and focus returns to Learn more.

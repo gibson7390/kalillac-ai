@@ -380,3 +380,62 @@ export async function deleteFile(id: string): Promise<ApiResult<null>> {
 export function fileDownloadPath(id: string): string | null {
   return FILE_ID.test(id) ? `/api/files/${id}` : null;
 }
+
+/* What this deployment's plans include, as the server enforces them (GET /api/plan): daily response
+   allowances, the reasoning modes only Premium may use, and the file capabilities. Public and read-only.
+   Every value is checked; anything missing or malformed is null, so the page never states an allowance the
+   server did not give. There is no price: none is configured in the application. */
+export type PlanFacts = {
+  daily: { anonymous: number | null; free: number | null; premium: number | null };
+  reasoning: { modes: string[]; premiumOnly: string[] } | null;
+  files: {
+    tier: 'paid' | 'any'; inSpaces: boolean; createFormats: string[]; uploadTypes: string[];
+    uploadMaxMb: number; storageMb: number; maxStoredFiles: number; keptDays: number;
+  } | null;
+};
+
+const MODE_NAMES = ['quick', 'balanced', 'deep'];
+const FORMAT_NAME = /^[a-z]{2,5}$/;
+
+function count(value: unknown, max = 1_000_000): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= max ? value : null;
+}
+
+function names(value: unknown, allowed?: string[]): string[] | null {
+  if (!Array.isArray(value) || value.length > 20) return null;
+  const found = value.filter((item): item is string => typeof item === 'string'
+    && (allowed ? allowed.includes(item) : FORMAT_NAME.test(item)));
+  return found.length === value.length ? found : null;
+}
+
+export async function getPlanFacts(): Promise<PlanFacts | null> {
+  const result = await request('GET', '/api/plan');
+  if ('ok' in result || result.response.status !== 200 || !isRecord(result.json)) return null;
+  const json = result.json;
+  const daily = isRecord(json.daily_responses) ? json.daily_responses : {};
+  const facts: PlanFacts = {
+    daily: { anonymous: count(daily.anonymous), free: count(daily.free), premium: count(daily.premium) },
+    reasoning: null,
+    files: null,
+  };
+  if (isRecord(json.reasoning)) {
+    const modes = names(json.reasoning.modes, MODE_NAMES);
+    const premiumOnly = names(json.reasoning.premium_only, MODE_NAMES);
+    if (modes && premiumOnly) facts.reasoning = { modes, premiumOnly };
+  }
+  if (isRecord(json.files)) {
+    const f = json.files;
+    const createFormats = names(f.create_formats);
+    const uploadTypes = names(f.upload_types);
+    const uploadMaxMb = count(f.upload_max_mb, 1024);
+    const storageMb = count(f.storage_mb, 1_000_000);
+    const maxStoredFiles = count(f.max_stored_files);
+    const keptDays = count(f.kept_days, 3650);
+    if ((f.tier === 'paid' || f.tier === 'any') && typeof f.in_spaces === 'boolean' && createFormats && uploadTypes
+        && uploadMaxMb && storageMb && maxStoredFiles && keptDays) {
+      facts.files = { tier: f.tier, inSpaces: f.in_spaces, createFormats, uploadTypes, uploadMaxMb, storageMb,
+                      maxStoredFiles, keptDays };
+    }
+  }
+  return facts;
+}

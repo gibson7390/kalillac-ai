@@ -398,3 +398,7 @@ h1,h2,h3,p { overflow-wrap: break-word; }
 /* Native keyboard focus must become visible immediately, including at 200% zoom.
    Explicit CTA scrollTo behavior still follows the user motion preference. */
 html:focus-within { scroll-behavior: auto; }
+
+/* Using Kalillac (Open chat, the outlined Chat button signed-in customers see) is told apart from reading about it
+   (Features, Privacy, How it works). The header keeps no second filled button. */
+.mobile-site-menu a.mobile-menu-chat { background: #eef5ff; color: #0b3fa8; }

@@ -34,6 +34,7 @@ on:
       - "candidate/tests/test_files_retention_access.py"
       - "candidate/tests/test_files_physical_quota.py"
       - "candidate/tests/test_files_detached_worker.py"
+      - "candidate/tests/test_files_menu_and_notices.py"
       - "candidate/kalillac_routing/reasoning_modes.py"
       - "candidate/tools/data_lifecycle.py"
       - "candidate/kalillac_finance/**"
@@ -70,6 +71,7 @@ on:
       - "candidate/tests/test_files_retention_access.py"
       - "candidate/tests/test_files_physical_quota.py"
       - "candidate/tests/test_files_detached_worker.py"
+      - "candidate/tests/test_files_menu_and_notices.py"
       - "candidate/kalillac_routing/reasoning_modes.py"
       - "candidate/tools/data_lifecycle.py"
       - "candidate/kalillac_finance/**"
@@ -130,7 +132,7 @@ jobs:
           tests/test_document_design.py tests/test_workbook_design.py tests/test_workbook_records.py
           tests/test_deck_design.py
           tests/test_file_editing.py tests/test_file_store.py tests/test_file_assistant.py tests/test_files_router.py
-          tests/test_file_intent.py tests/test_files_chat_handoff.py tests/test_file_images.py tests/test_file_allowance.py tests/test_file_retention.py tests/test_files_session_and_modes.py tests/test_files_retention_access.py tests/test_files_physical_quota.py tests/test_files_detached_worker.py -v -rA -p no:cacheprovider
+          tests/test_file_intent.py tests/test_files_chat_handoff.py tests/test_file_images.py tests/test_file_allowance.py tests/test_file_retention.py tests/test_files_session_and_modes.py tests/test_files_retention_access.py tests/test_files_physical_quota.py tests/test_files_detached_worker.py tests/test_files_menu_and_notices.py -v -rA -p no:cacheprovider
           --junitxml="$RUNNER_TEMP/file-generation.xml"
 
       # The test modules skip themselves when a document library is missing,
@@ -165,6 +167,10 @@ jobs:
       # never stored or shown below the page, the footer on one line, the contents field, which data is
       # read as risk ratings, and rating colours in Word and in PDF. Its review added 1: a one-series
       # stacked chart of ratings in the ratings' colours, in PDF and in Word.
+      # The chat's file menu and file notices (Phase 3D, 2026-11-23) added 7 (tests/test_files_menu_and_notices.py:
+      # a chosen format reaches the file assistant, only known formats and only with file access, the fixed
+      # notices for Free, signed-out and Space requests, the plan facts and the files deployment's document
+      # statement): 1277.
       # The worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         run: |
@@ -175,6 +181,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1270, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1277, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the file verification did not run completely")
           PY

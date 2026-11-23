@@ -81,7 +81,7 @@ def test_a_file_request_calls_create_file_with_a_complete_specification(words, f
     assert isinstance(arguments["spec"], dict) and "(simulated sample)" in json.dumps(arguments["spec"])
 
 
-@pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "pptx"])
+@pytest.mark.parametrize("fmt", ["pdf", "docx", "xlsx", "pptx", "csv", "md"])
 def test_the_sample_specifications_really_generate(fmt):
     pytest.importorskip("typst")
     pytest.importorskip("docx")
@@ -90,7 +90,7 @@ def test_the_sample_specifications_really_generate(fmt):
     from kalillac_files import generate
     reply = sim.simulated_openai({**_chat_payload(f"Make a {fmt} file"), "tools": FILE_TOOLS})
     spec = json.loads(reply["output"][0]["arguments"])["spec"]
-    assert len(generate(spec, fmt).data) > 1000
+    assert len(generate(spec, fmt).data) > (200 if fmt == "csv" else 1000)    # Every format of the file menu.
 
 
 def test_an_edit_request_reads_the_attached_file_then_edits_it():

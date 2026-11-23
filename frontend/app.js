@@ -1304,6 +1304,19 @@
       (IMAGES_OFFERED ? ",.png,.jpg,.jpeg,.webp,.gif" : "");
     attachBtn.parentNode.insertBefore(attachInput, attachBtn.nextSibling);
   }
+  // The file menu and the chip for a format chosen in it: from their template, on a files deployment only.
+  var fileMenu = null;
+  var fileFormatChip = null;
+  var fileMenuTemplate = document.getElementById("file-menu-template");
+  if (attachBtn && fileMenuTemplate && fileMenuTemplate.content && attachmentList) {
+    var fileMenuParts = fileMenuTemplate.content.cloneNode(true);
+    fileMenu = fileMenuParts.querySelector("#file-menu");
+    fileFormatChip = fileMenuParts.querySelector("#file-format");
+    // The menu opens above the composer (positioned by CSS); in the page it follows the composer's box, so a
+    // click in it is never taken for a click in the message box.
+    attachmentList.parentNode.appendChild(fileMenu);
+    attachmentList.parentNode.insertBefore(fileFormatChip, attachmentList);
+  }
   var ATTACHED = [];   // [{id, filename, thumb}] for the next message; thumb: a blob URL or null
 
   function clearAttached() {
@@ -1818,19 +1831,269 @@
   // A deployment with files enabled marks the page (<html data-kalillac-files="on">). Without the mark
   // nothing here runs and no request is made, so every other visitor's page behaves exactly as before.
   var FILES_OFFERED = document.documentElement.getAttribute("data-kalillac-files") === "on";
+
+  /* --- The file menu (the + in the composer) --------------------------------------------------------------
+     One place to upload a file or choose a file to create. What it allows follows the server's answer for
+     this browser, read once (GET /api/files): "ready" (can_add exactly true: a Premium account), "premium" (a
+     signed-in account that may not add files), "sign-in" (no account). Without a clear answer the + stays
+     hidden, as before. In a Space it explains that files are not available there yet. Choosing a format sends
+     nothing: the next message goes with file_format, and the server routes it to the same file assistant a
+     typed request for that file would reach. Every word is fixed copy. */
+  var FILE_ACCESS = "unknown";
+  var FILE_FORMAT = null;      // The format chosen in the menu for the next message, or null.
+  var FILE_FORMATS = {
+    docx: { name: "Word document", placeholder: "Describe the Word document you want…" },
+    xlsx: { name: "Excel spreadsheet", placeholder: "Describe the spreadsheet you want…" },
+    pptx: { name: "PowerPoint presentation", placeholder: "Describe the presentation you want…" },
+    pdf: { name: "PDF", placeholder: "Describe the PDF you want…" },
+    md: { name: "Markdown file", placeholder: "Describe the Markdown file you want…" },
+    csv: { name: "CSV file", placeholder: "Describe the CSV data you want…" }
+  };
+  var PREMIUM_HREF = "/account/premium";
+  var SIGN_IN_HREF = "/account/sign-in?next=%2Fapp%2F";
+  var FILE_MENU_NOTES = {
+    premium: "Uploading and creating files is part of Kalillac Premium.",
+    "sign-in": "Uploading and creating files needs a Kalillac Premium account.",
+    space: "Files aren’t available inside Spaces yet. To upload or create a file, exit the Space and use the " +
+      "temporary chat. This Space conversation stays saved."
+  };
+  var DEFAULT_PLACEHOLDER = input.getAttribute("placeholder") || "";
+  var fileMenuItems = fileMenu ? Array.prototype.slice.call(fileMenu.querySelectorAll(".file-menu-item")) : [];
+
+  function fileMenuState() {
+    return SPACE ? "space" : FILE_ACCESS;
+  }
+
+  // A link for the menu's note or a reply's notice. Opens in a new tab: leaving this page would end the
+  // temporary conversation on it.
+  function noticeLink(text, href) {
+    var link = document.createElement("a");
+    link.className = "file-notice-link";
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = text;
+    return link;
+  }
+
+  function renderFileMenu() {
+    if (!fileMenu) return;
+    var state = fileMenuState();
+    var note = document.getElementById("file-menu-note");
+    var noteText = document.getElementById("file-menu-note-text");
+    var noteActions = document.getElementById("file-menu-note-actions");
+    while (noteActions.firstChild) noteActions.removeChild(noteActions.firstChild);
+    note.hidden = state === "ready";
+    noteText.textContent = FILE_MENU_NOTES[state] || "";
+    if (state === "premium") {
+      noteActions.appendChild(noticeLink("See what Premium includes", PREMIUM_HREF));
+    } else if (state === "sign-in") {
+      noteActions.appendChild(noticeLink("Sign in", SIGN_IN_HREF));
+      noteActions.appendChild(noticeLink("About Premium", PREMIUM_HREF));
+    } else if (state === "space") {
+      var exit = document.createElement("button");
+      exit.type = "button";
+      exit.className = "file-notice-link file-menu-exit";
+      exit.textContent = "Exit Space";
+      exit.addEventListener("click", function () {
+        closeFileMenu(false);
+        leaveSpace();
+        if (!SPACE) input.focus();
+      });
+      noteActions.appendChild(exit);
+    }
+    note.setAttribute("data-state", state);
+    fileMenu.setAttribute("data-state", state);
+    var uploadDesc = document.getElementById("file-menu-upload-desc");
+    if (uploadDesc) {
+      uploadDesc.textContent = (IMAGES_OFFERED ? "PDF, Office, text or images" : "PDF, Word, Excel, PowerPoint or text")
+        + " · up to 10 MB";
+    }
+    fileMenuItems.forEach(function (item) {
+      var locked = state !== "ready" || (item.getAttribute("data-action") === "upload" && ATTACHED.length >= 5);
+      if (locked) item.setAttribute("aria-disabled", "true");
+      else item.removeAttribute("aria-disabled");
+      var format = item.getAttribute("data-format");
+      item.setAttribute("aria-pressed", format && format === FILE_FORMAT ? "true" : "false");
+    });
+  }
+
+  function fileMenuFocusables() {
+    return Array.prototype.slice.call(fileMenu.querySelectorAll("a, button")).filter(function (el) {
+      return !el.closest("[hidden]");
+    });
+  }
+
+  function onFileMenuOutside(event) {
+    if (!fileMenu || fileMenu.hidden) return;
+    if (fileMenu.contains(event.target) || attachBtn.contains(event.target)) return;
+    closeFileMenu(false);
+  }
+
+  function openFileMenu() {
+    if (!fileMenu || !fileMenu.hidden) return;
+    renderFileMenu();
+    fileMenu.hidden = false;
+    // Just above the composer's box, starting at the +, and always inside the composer's column.
+    var form = fileMenu.parentNode.getBoundingClientRect();
+    var box = document.getElementById("composer-shell").getBoundingClientRect();
+    var plus = attachBtn.getBoundingClientRect();
+    var width = fileMenu.offsetWidth;
+    var left = Math.max(box.left - form.left, Math.min(plus.left - form.left - 8, box.right - form.left - width));
+    fileMenu.style.left = Math.round(left) + "px";
+    fileMenu.style.bottom = Math.round(form.bottom - box.top + 8) + "px";
+    // Never taller than the room above the composer: the menu scrolls instead, and its top (the note that says
+    // why its actions are closed, when there is one) is always in view.
+    fileMenu.style.maxHeight = Math.round(Math.max(160, Math.min(520, box.top - 16))) + "px";
+    fileMenu.scrollTop = 0;
+    attachBtn.setAttribute("aria-expanded", "true");
+    document.addEventListener("mousedown", onFileMenuOutside, true);
+    document.addEventListener("touchstart", onFileMenuOutside, true);
+    // The first thing to act on: the note's first action when the menu explains, else the first item.
+    var first = fileMenuState() === "ready" ? fileMenuItems[0] : fileMenu.querySelector("#file-menu-note-actions a, " +
+      "#file-menu-note-actions button");
+    if (first) first.focus();
+  }
+
+  function closeFileMenu(returnFocus) {
+    if (!fileMenu || fileMenu.hidden) return;
+    fileMenu.hidden = true;
+    attachBtn.setAttribute("aria-expanded", "false");
+    document.removeEventListener("mousedown", onFileMenuOutside, true);
+    document.removeEventListener("touchstart", onFileMenuOutside, true);
+    if (returnFocus) attachBtn.focus();
+  }
+
+  function setFileFormat(format) {
+    FILE_FORMAT = format && Object.prototype.hasOwnProperty.call(FILE_FORMATS, format) ? format : null;
+    if (!fileFormatChip) return;
+    var icon = document.getElementById("file-format-icon");
+    while (icon.firstChild) icon.removeChild(icon.firstChild);
+    if (FILE_FORMAT) {
+      var source = fileMenu.querySelector('.file-menu-item[data-format="' + FILE_FORMAT + '"] .file-menu-icon');
+      if (source) {
+        icon.className = source.className.replace("file-menu-icon", "file-format-icon");
+        icon.appendChild(source.firstElementChild.cloneNode(true));
+      }
+      document.getElementById("file-format-name").textContent = FILE_FORMATS[FILE_FORMAT].name;
+      input.setAttribute("placeholder", FILE_FORMATS[FILE_FORMAT].placeholder);
+    } else {
+      document.getElementById("file-format-name").textContent = "";
+      input.setAttribute("placeholder", DEFAULT_PLACEHOLDER);
+    }
+    fileFormatChip.hidden = !FILE_FORMAT;
+  }
+
+  /* Why a request for a file got an ordinary answer, beneath that answer: one fixed line for the code the
+     server sent (X-Kalillac-File-Notice), with the way forward. Any other value shows nothing. */
+  var FILE_NOTICES = {
+    files_require_premium: "Downloadable files, like Word, Excel, PowerPoint and PDF, are part of Kalillac Premium.",
+    files_require_sign_in: "Downloadable files, like Word, Excel, PowerPoint and PDF, need a Kalillac Premium account.",
+    files_not_in_spaces: "Files aren’t available inside Spaces yet. To get this as a downloadable file, exit the " +
+      "Space and ask in the temporary chat with Kalillac Premium."
+  };
+
+  function renderFileNotice(shell, code) {
+    if (!code || !Object.prototype.hasOwnProperty.call(FILE_NOTICES, code)) return;
+    var notice = document.createElement("p");
+    notice.className = "file-notice";
+    notice.setAttribute("data-notice", code);
+    var text = document.createElement("span");
+    text.textContent = FILE_NOTICES[code] + " ";
+    notice.appendChild(text);
+    if (code === "files_require_sign_in") {
+      notice.appendChild(noticeLink("Sign in", SIGN_IN_HREF));
+      notice.appendChild(document.createTextNode(" · "));
+    }
+    notice.appendChild(noticeLink(code === "files_require_premium" ? "See what Premium includes" : "About Premium",
+                                  PREMIUM_HREF));
+    shell.bubble.appendChild(notice);
+  }
+
+  function fileNoticeFrom(res) {
+    try { return res && res.headers ? res.headers.get("X-Kalillac-File-Notice") : null; } catch (e) { return null; }
+  }
+
+  // Under the customer's message: the file they asked to be created (from the menu), as fixed text.
+  function markFileFormat(userRow, format) {
+    if (!userRow || !format || !Object.prototype.hasOwnProperty.call(FILE_FORMATS, format)) return;
+    var tag = document.createElement("p");
+    tag.className = "msg-format";
+    tag.textContent = "Create a " + FILE_FORMATS[format].name;
+    userRow.appendChild(tag);
+  }
+
   if (FILES_OFFERED && attachBtn && attachInput && attachmentList) {
-    attachBtn.addEventListener("click", function () { attachInput.click(); });
+    attachBtn.addEventListener("click", function () {
+      if (fileMenu && fileMenu.hidden) openFileMenu();
+      else closeFileMenu(true);
+    });
     attachInput.addEventListener("change", function () {
       if (attachInput.files && attachInput.files[0]) uploadFile(attachInput.files[0]);
       attachInput.value = "";
     });
-    // Files are offered only to an account the server says may add them: any signed-in account may
-    // list its own files, so a 200 alone is not enough; can_add must be exactly true.
+    if (fileMenu) {
+      fileMenuItems.forEach(function (item) {
+        item.addEventListener("click", function () {
+          if (item.getAttribute("aria-disabled") === "true") {
+            // Not available here: the note above says why and what to do; its first action takes focus.
+            var action = fileMenu.querySelector("#file-menu-note-actions a, #file-menu-note-actions button");
+            if (action) action.focus();
+            return;
+          }
+          var format = item.getAttribute("data-format");
+          closeFileMenu(false);
+          if (format) {
+            setFileFormat(format);
+            input.focus();
+          } else {
+            attachInput.click();
+          }
+        });
+      });
+      fileMenu.addEventListener("keydown", function (event) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          closeFileMenu(true);
+          return;
+        }
+        var step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+        if (!step && event.key !== "Home" && event.key !== "End") return;
+        var all = fileMenuFocusables();
+        if (!all.length) return;
+        event.preventDefault();
+        var at = all.indexOf(document.activeElement);
+        var next = event.key === "Home" ? 0 : event.key === "End" ? all.length - 1
+          : (at + step + all.length) % all.length;
+        all[next].focus();
+      });
+      fileMenu.addEventListener("focusout", function (event) {
+        var to = event.relatedTarget;
+        if (to && (fileMenu.contains(to) || to === attachBtn)) return;
+        if (to) closeFileMenu(false);
+      });
+      var removeFormat = document.getElementById("file-format-remove");
+      if (removeFormat) removeFormat.addEventListener("click", function () {
+        setFileFormat(null);
+        input.focus();
+      });
+    }
+    // What the menu offers follows the server: a Premium account (can_add exactly true) may use files; any
+    // other signed-in account sees that files are part of Premium; a browser with no account is told it
+    // needs one. Anything else (a failure, an unexpected answer) keeps the + hidden, as before.
     fetch("/api/files", { method: "GET" }).then(function (res) {
+      if (res.status === 401) return { signedOut: true };
       if (res.status !== 200) return null;
       return res.json();
     }).then(function (body) {
-      if (body && body.can_add === true) attachBtn.hidden = false;
+      if (!body) return;
+      if (body.signedOut === true) FILE_ACCESS = "sign-in";
+      else if (body.can_add === true) FILE_ACCESS = "ready";
+      else if (body.can_add === false) FILE_ACCESS = "premium";
+      else return;
+      attachBtn.hidden = false;
+      attachBtn.setAttribute("data-access", FILE_ACCESS);
     }, function () {});
   }
 
@@ -1884,6 +2147,8 @@
       if (exchange.fileIds && exchange.fileIds.length) {
         clearAttached();
       }
+      // The format chosen for this message has been used: the next message is an ordinary one again.
+      if (exchange.fileFormat && FILE_FORMAT === exchange.fileFormat) setFileFormat(null);
       clearActions(exchange.shell);
       addActions(exchange.shell, index);
     } catch (e) {
@@ -1897,7 +2162,8 @@
       user: exchange.text,
       assistant: reply,
       userRow: exchange.userRow,
-      row: exchange.shell.row
+      row: exchange.shell.row,
+      fileFormat: exchange.fileFormat || null
     });
 
     if (failedExchange === exchange) failedExchange = null;
@@ -1929,6 +2195,7 @@
 
       completeExchange(exchange, reply, data.session_id, sourceListMeta(data), filesFrom(data),
                        FILES_OFFERED ? confirmationsFrom(data) : []);
+      if (FILES_OFFERED && exchange.outcome === null) renderFileNotice(exchange.shell, fileNoticeFrom(res));
     }, function (err) {
       if (exchange.epoch !== conversationEpoch) return;   // erased meanwhile
       // The response arrived but its body could not be read.
@@ -1965,6 +2232,8 @@
       payload.file_confirmations = [exchange.confirmation.id];
     }
     if (exchange.fileIds.length) payload.file_ids = exchange.fileIds;
+    // A format chosen in the file menu goes with the message it was chosen for (and its retries).
+    if (exchange.fileFormat) payload.file_format = exchange.fileFormat;
     if (reasoningMode) payload.reasoning_mode = reasoningMode;
 
     // Same-origin: the frontend is served at /app/ and the API at /api/, so no
@@ -2052,10 +2321,16 @@
       autoGrow();
       syncSendEnabled();
     }
+    // A format chosen in the file menu belongs to the customer's own next message (not a fixed one), and
+    // never to a Space message (a Space offers no files).
+    var fileFormat = !fixed && !SPACE ? FILE_FORMAT : null;
+    markFileFormat(userRow, fileFormat);
 
     stickToBottom = true;
     var shell = addAssistantShell();
-    requestReply(newExchange(text, history, userRow, shell)).then(focusComposer);
+    var exchange = newExchange(text, history, userRow, shell);
+    exchange.fileFormat = fileFormat;
+    requestReply(exchange).then(focusComposer);
   }
 
   /* Retry a failed or stopped exchange: the same text, the same pre-send
@@ -2101,7 +2376,9 @@
     var history = buildHistory();
     stickToBottom = true;
     var shell = addAssistantShell();
-    requestReply(newExchange(turn.user, history, turn.userRow, shell)).then(focusComposer);
+    var exchange = newExchange(turn.user, history, turn.userRow, shell);
+    exchange.fileFormat = turn.fileFormat || null;     // Regenerated as the same kind of file it asked for.
+    requestReply(exchange).then(focusComposer);
   }
 
   /* Start a new conversation in place: forget every completed turn and the
@@ -2142,7 +2419,8 @@
      A conversation opened from a Space is saved to the account. While one is open: the bar above the
      thread says so and the "Temporary session" status is hidden (it would be untrue); End & erase,
      which is for the temporary session, is hidden; files are not offered (a Space message carries
-     none); a reasoning mode, when offered, goes with the message. Each message is sent to that
+     none): the file menu stays, and says so, and an answer to a request for a file carries the server's
+     files_not_in_spaces notice; a reasoning mode, when offered, goes with the message. Each message is sent to that
      conversation with an idempotency key; a
      retry of a failed or stopped send reuses it, so the server can never save the same message
      twice. Leaving returns to a new temporary conversation. Names and messages from the server are
@@ -2157,7 +2435,7 @@
   var SPACE_MESSAGES_MAX = 100;
   var COPY_SPACES_FAILED = "Kalillac couldn't load your Spaces. Please try again.";
   var COPY_SPACES_CREATE_FAILED = "Kalillac couldn't create that. Please check the name and try again.";
-  var COPY_SPACES_EMPTY = "No Spaces yet. Create one below.";
+  var COPY_SPACES_EMPTY = "You don’t have any Spaces yet. Name your first one below to get started.";
   var COPY_CONVERSATIONS_EMPTY = "No conversations in this Space yet. Start one below.";
   var spacesBtn = null;
   var spacesTemplate = document.getElementById("spaces-button-template");
@@ -2340,7 +2618,10 @@
      "space-edit" (renaming the Space, its instructions, or confirming its deletion: the conversation list and
      the new-conversation field step aside) and "conversations-edit" (renaming or deleting conversations). */
   function setSpacesMode(mode) {
-    if (spacesPanel) spacesPanel.setAttribute("data-mode", mode);
+    if (spacesPanel) {
+      spacesPanel.setAttribute("data-mode", mode);
+      spacesPanel.setAttribute("data-empty", "false");     // Set again by the list once it knows.
+    }
     holdSpacesHeight(false);
   }
 
@@ -2399,6 +2680,8 @@
         function () { showSpace({ id: space.id, name: space.name }); });
       if (SPACE && SPACE.space.id === space.id) markOpen(item);
     });
+    // No Spaces yet: the create field is the one thing to do, so the dialog marks it (CSS) as the main action.
+    if (spacesPanel) spacesPanel.setAttribute("data-empty", view.spaces.length ? "false" : "true");
     if (!view.spaces.length) setSpacesStatus(COPY_SPACES_EMPTY);
     else if (!shown) setSpacesStatus("No Spaces match “" + query + "”. Clear the search to see all your Spaces.");
     else setSpacesStatus("");
@@ -2909,6 +3192,11 @@
   function openSpacesDialog(space) {
     if (inFlight) return;
     if (spacesSearchInput) spacesSearchInput.value = "";     // Each opening starts with every Space listed.
+    // While a temporary conversation is on screen, the dialog says plainly that opening a Space conversation
+    // replaces it (and does not save it): nothing on this screen is moved into a Space.
+    var switchNote = document.getElementById("spaces-switch-note");
+    if (switchNote) switchNote.hidden = !!SPACE || TURNS.length === 0;
+    closeFileMenu(false);
     if (typeof spacesDialog.showModal === "function") spacesDialog.showModal();
     else spacesDialog.setAttribute("open", "");
     if (space && space.id) showSpace(space);
@@ -3184,8 +3472,7 @@
 
   function enterSpace(space, conversation, messages, earlier) {
     var restore = SPACE ? SPACE.restore : {
-      picker: modePicker ? modePicker.hidden : null,
-      attach: attachBtn ? attachBtn.hidden : null
+      picker: modePicker ? modePicker.hidden : null
     };
     SPACE = null;
     startNewConversation();          // The temporary conversation leaves the screen (as New conversation).
@@ -3196,7 +3483,9 @@
     spaceBar.hidden = false;
     if (sessionStatus) sessionStatus.hidden = true;
     if (eraseBtn) eraseBtn.hidden = true;
-    if (attachBtn) attachBtn.hidden = true;
+    // A Space message carries no files: the + stays, and its menu says files aren't available here yet.
+    closeFileMenu(false);
+    setFileFormat(null);
     clearAttached();
     showAttachStatus("");
 
@@ -3223,7 +3512,7 @@
     if (sessionStatus) sessionStatus.hidden = false;
     if (eraseBtn) eraseBtn.hidden = false;
     if (modePicker && restore.picker !== null) modePicker.hidden = restore.picker;
-    if (attachBtn && restore.attach !== null) attachBtn.hidden = restore.attach;
+    closeFileMenu(false);
     startNewConversation();
     syncAccountLinks();
   }
@@ -3275,6 +3564,7 @@
             return;
           }
           completeExchange(exchange, reply, null, null, []);
+          if (FILES_OFFERED && exchange.outcome === null) renderFileNotice(exchange.shell, fileNoticeFrom(res));
           // Saved only as the server confirmed it: both stored rows came back, and the answer is on screen.
           if (exchangeStored(data) && failedExchange !== exchange) {
             exchange.saveUnknown = false;

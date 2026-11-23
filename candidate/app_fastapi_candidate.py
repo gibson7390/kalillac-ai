@@ -3053,6 +3053,20 @@ HOW TO RESPOND:
 - Writing requests that do not ask for a file need no file remark.
 - Mention planned capabilities only when the user asks about files, documents, or plans."""
 
+# The same block for a deployment with files on (KALILLAC_FILES_ENABLED): Kalillac Premium makes and reads files
+# in the ordinary chat through the file assistant, a separate path. An answer that reaches this block is not that
+# path (the account has no file access, or the request is in a Space), so it still cannot make or read a file.
+FILES_DOCUMENT_CAPABILITY_CONTEXT = """KALILLAC DOCUMENT CAPABILITIES - AUTHORITATIVE:
+- Kalillac Premium accounts can have Kalillac create downloadable files (Word .docx, Excel .xlsx, PowerPoint .pptx, PDF, Markdown and CSV) and attach supported files, in the ordinary chat (not inside a Space). That work is done by Kalillac's file assistant, not by this reply.
+- This reply cannot create, attach, send, or export a file, cannot give a download link, and cannot open an uploaded file. Files are not available inside Spaces yet. Free accounts and visitors without an account cannot create or attach files.
+- No price, limit, or storage term is established here.
+
+HOW TO RESPOND:
+- Asked whether Kalillac can produce documents or files: say that Kalillac Premium can create downloadable files in the ordinary chat, outside Spaces, and that you can also write the content here.
+- Asked for a file, attachment, export, or download: state in one sentence that a downloadable file needs Kalillac Premium in the ordinary chat, outside Spaces, then deliver the complete document in the chat with the structure its type calls for, not a placeholder or a description of what you could write. Ask only for details that materially change the document.
+- Writing requests that do not ask for a file need no file remark.
+- Never claim or imply that a file, attachment, export, download, link, upload, or saved path exists or was created in this reply, or that an uploaded file was read."""
+
 DOCUMENT_TOPIC_RE = re.compile(
     r"\b(?:pdfs?|docx|xlsx|csv files?"
     r"|(?:word|excel) (?:documents?|docs?|files?|format|exports?|sheets?"
@@ -14734,6 +14748,10 @@ class ChatRequest(BaseModel):
     # Exact-edit confirmations the customer gave in the interface (ids the file service issued). Untyped
     # for the same reason; validated by the file handoff.
     file_confirmations: object = Field(default=None)
+    # The file format the customer chose in the chat's file menu ("docx", "xlsx", "pptx", "pdf", "md" or
+    # "csv"). Untyped for the same reason; validated by the file handoff, which then sends the message to
+    # the file assistant with that format, exactly as a typed request for it would go.
+    file_format: object = Field(default=None)
 
     @field_validator("message")
     @classmethod
@@ -15204,9 +15222,16 @@ async def _counted_file_response(request, account, request_chars, produce):
     return await _run_chat_request(request, admitted, anonymous_allowed=False)
 
 
-def _build_file_chat_handoff(service, wants_file, valid_assist_request, valid_confirmations):
+def _build_file_chat_handoff(service, wants_file, valid_assist_request, valid_confirmations,
+                             valid_menu_format=None, with_menu_format=None):
     """The /api/chat file handoff for a FileService and the file package's request checks (passed in,
     so the application names nothing of that package outside its block)."""
+    if valid_menu_format is None:
+        def valid_menu_format(value):
+            return value is None
+    if with_menu_format is None:
+        def with_menu_format(message, _file_format):
+            return message
     async def _file_chat_handoff(request, req, history, session):
         """/api/chat: a message that asks for a file, or carries attachments, from an account with file
         access goes to the file assistant. Anything else returns None and the ordinary chat answers.
@@ -15222,12 +15247,22 @@ def _build_file_chat_handoff(service, wants_file, valid_assist_request, valid_co
         attached = req.file_ids if req.file_ids is not None else []
         if type(attached) is not list:
             return JSONResponse(status_code=422, content={"error": "invalid_request"})
-        if not wants_file(req.message, attached):
+        # A format chosen in the chat's file menu is an explicit file request, like an attachment.
+        file_format = getattr(req, "file_format", None)
+        if not valid_menu_format(file_format):
+            return JSONResponse(status_code=422, content={"error": "invalid_request"})
+        if file_format is None and not wants_file(req.message, attached):
             return None
         account, refusal = await service.account(request)
         if refusal is not None:
-            # Without access, attachments cannot be honoured; a plain request goes to the ordinary chat.
-            return refusal if attached else None
+            # Without access, attachments and a chosen format cannot be honoured; a plain request goes to the
+            # ordinary chat, and the response says (one fixed notice code, never a reason) that making the
+            # file needs Premium, or an account, so the page can explain it beside the answer.
+            if attached or file_format is not None:
+                return refusal
+            session.file_notice = ("files_require_premium" if refusal.status_code == 403
+                                   else "files_require_sign_in")
+            return None
         # The chat's own limits allow longer turns than the assistant reads; it sees the recent ones, clipped.
         turns = [{"role": turn["role"], "content": str(turn["content"])[:20_000]} for turn in history[-20:]
                  if turn.get("role") in ("user", "assistant")]
@@ -15263,7 +15298,8 @@ def _build_file_chat_handoff(service, wants_file, valid_assist_request, valid_co
             """The worker outlives a cancelled request: it keeps its own claim on the session until it ends."""
             _hold_session_work(work)
             return lambda: _release_session_work(work)
-        content, refusal = await service.assist(account, req.message, turns, attached, confirmations,
+        content, refusal = await service.assist(account, with_menu_format(req.message, file_format), turns,
+                                                attached, confirmations,
                                                 scope=scope, stopped=lambda: work.ended, hold=hold)
         if refusal is not None:
             return refusal
@@ -15275,6 +15311,9 @@ def _build_file_chat_handoff(service, wants_file, valid_assist_request, valid_co
 
 
 _file_chat_handoff = None   # Set below only when files are enabled; /api/chat is unchanged while it is None.
+# Set with it: whether a message asks for a file (kalillac_files.intent.wants_file). A Space answer to such a
+# message carries the files_not_in_spaces notice, since a Space send offers no file tools.
+_file_request_intent = None
 if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
     if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
         raise RuntimeError("KALILLAC_FILES_ENABLED requires KALILLAC_ACCOUNTS_ENABLED and KALILLAC_DB_ENABLED.")
@@ -15325,7 +15364,8 @@ if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes
         })
 
     from kalillac_files.assistant import MAX_TOOL_ROUNDS as _FILE_MAX_TOOL_ROUNDS
-    from kalillac_files.intent import wants_file as _wants_file
+    from kalillac_files.intent import (valid_menu_format as _valid_menu_format, wants_file as _wants_file,
+                                       with_menu_format as _with_menu_format)
     from kalillac_files.router import (FileService, RequestRefused as _FileRequestRefused,
                                        valid_assist_request as _valid_assist_request,
                                        valid_confirmations as _valid_confirmations)
@@ -15365,7 +15405,10 @@ if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes
     api.include_router(build_files_router(service=_file_service))
 
     _file_chat_handoff = _build_file_chat_handoff(_file_service, _wants_file, _valid_assist_request,
-                                                  _valid_confirmations)
+                                                  _valid_confirmations, _valid_menu_format, _with_menu_format)
+    _file_request_intent = _wants_file
+    # What the ordinary chat says about documents now matches this deployment (Premium makes files).
+    DOCUMENT_CAPABILITY_CONTEXT = FILES_DOCUMENT_CAPABILITY_CONTEXT
 
     # Expired files leave storage on a schedule, not only at a restart (Codex F2): at startup and every
     # retention.CLEANUP_INTERVAL, once expired for KALILLAC_FILES_DELETE_AFTER_EXPIRY_DAYS (D-9, the
@@ -16113,6 +16156,51 @@ async def api_chat_reasoning_modes(request: _FastAPIRequest):
     )
 
 
+@api.get("/api/plan")
+async def api_plan():
+    """What this deployment's plans actually include, read from the settings the application enforces: the
+    daily response allowances, the reasoning modes only Premium may use, and the file capabilities. Public and
+    read-only; it names no account and reads no cookie. Anything not configured here is null or absent, so a
+    page never states an allowance that is not enforced. No price: no price is configured in the application
+    (Stripe's checkout shows it before any payment)."""
+    limits = _usage_limits
+    anonymous = globals().get("_anonymous_daily_limit")
+    facts = {
+        "daily_responses": {
+            "anonymous": anonymous if isinstance(anonymous, int) else None,
+            "free": limits.free_daily_chats if limits is not None else None,
+            "premium": limits.paid_daily_chats if limits is not None else None,
+        },
+        "reasoning": None,
+        "files": None,
+    }
+    config = reasoning_modes.CONFIG
+    if config is not None:
+        free = config.allowed(False)
+        facts["reasoning"] = {
+            "modes": [mode for mode in reasoning_modes.MODES if mode in free or mode in config.paid],
+            "premium_only": [mode for mode in reasoning_modes.MODES if mode in config.paid and mode not in free],
+        }
+    if _file_chat_handoff is not None:
+        from kalillac_files.assistant import CREATE_FORMATS
+        from kalillac_files.intake import EXTENSIONS as _UPLOAD_EXTENSIONS, MAX_UPLOAD_BYTES as _MAX_UPLOAD
+        uploads = list(_UPLOAD_EXTENSIONS)
+        if _files_images:
+            from kalillac_files.images import EXTENSIONS as _IMAGE_EXTENSIONS
+            uploads += [extension for extension in _IMAGE_EXTENSIONS if extension not in uploads]
+        facts["files"] = {
+            "tier": _files_tier,
+            "in_spaces": False,
+            "create_formats": list(CREATE_FORMATS),
+            "upload_types": uploads,
+            "upload_max_mb": _MAX_UPLOAD // (1024 * 1024),
+            "storage_mb": _file_store.max_owner_bytes // (1024 * 1024),
+            "max_stored_files": _file_store.max_owner_files,
+            "kept_days": _file_store.retention.days,
+        }
+    return JSONResponse(content=facts, headers={"Cache-Control": "no-store"})
+
+
 @api.post("/api/chat")
 async def api_chat(request: _FastAPIRequest):
     """Typed/no-store boundary; optional account or anonymous leases wrap the
@@ -16273,7 +16361,7 @@ async def _api_chat_response(request):
         _verified_account_context.reset(_verified_token)
         return JSONResponse(status_code=refused.status, content={"error": refused.code})
 
-    session = SimpleNamespace(work=None)
+    session = SimpleNamespace(work=None, file_notice=None)
     try:
         # Files (default off): a file request from an account with file access goes to the file
         # assistant, after the mode check above and in the same session lifecycle as any chat.
@@ -16294,7 +16382,16 @@ async def _api_chat_response(request):
     if session.work is not None and session.work.ended:
         response = _session_ended_response()
 
+    # A file request this account could not make: the ordinary answer, with the fixed notice code.
+    if session.file_notice is not None and response.status_code == 200:
+        response.headers[FILE_NOTICE_HEADER] = session.file_notice
+
     return response
+
+
+# The one header a chat or Space answer may carry about files: a fixed code, never text, telling the page why
+# a request for a file got an ordinary answer (files_require_premium, files_require_sign_in, files_not_in_spaces).
+FILE_NOTICE_HEADER = "X-Kalillac-File-Notice"
 
 
 def _session_ended_response():
@@ -16801,8 +16898,12 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
         return JSONResponse(status_code=refused.status, content={"error": refused.code})
     verified_token = _verified_account_context.set(verified)
     try:
-        return await _space_generate_within(request, user_id, lock_key, message, history, workspace, budget,
-                                            finalize, limits)
+        response = await _space_generate_within(request, user_id, lock_key, message, history, workspace, budget,
+                                                finalize, limits)
+        # Files are not offered in a Space: an answer to a file request says so with the fixed notice code.
+        if _file_request_intent is not None and response.status_code == 200 and _file_request_intent(message):
+            response.headers[FILE_NOTICE_HEADER] = "files_not_in_spaces"
+        return response
     finally:
         _verified_account_context.reset(verified_token)
         reasoning_modes.end(mode)

@@ -41,3 +41,28 @@ def wants_file(message, attached=()):
     if _PROGRAMMING.search(text) or _HOW_TO.match(text):
         return False
     return bool(_PRODUCE.search(text) and _DELIVERABLE.search(text))
+
+
+# The formats the chat's file menu offers (the file assistant's create formats), and how each is named to it.
+MENU_FORMATS = {
+    "docx": "a Word document (.docx)",
+    "xlsx": "an Excel spreadsheet (.xlsx)",
+    "pptx": "a PowerPoint presentation (.pptx)",
+    "pdf": "a PDF document (.pdf)",
+    "md": "a Markdown file (.md)",
+    "csv": "a CSV file (.csv)",
+}
+
+
+def valid_menu_format(value):
+    """Whether value is a format the chat's file menu may send (None, no format chosen, is valid)."""
+    return value is None or (type(value) is str and value in MENU_FORMATS)
+
+
+def with_menu_format(message, file_format):
+    """The customer's message with the format they chose in the file menu, stated for the file assistant.
+    The customer's own words are unchanged; the note only records the choice they made in the menu."""
+    if file_format is None:
+        return message
+    return (f"{message}\n\n(Chosen in Kalillac's file menu: create {MENU_FORMATS[file_format]}. "
+            "Create the file in that format.)")

@@ -147,7 +147,10 @@ jobs:
       # (two), Space search, the long list at two sizes, more conversations, Learn more (three), the reasoning
       # dialog's copy and the compact sign-in notice; the review corrections nine: ambiguous save outcomes
       # (two), a reused conversation read from the server (two), a mode no plan offers (three), and the
-      # keyboard's route to the reasoning explanation (two, one with real key presses)), exactly 1962 passed
+      # keyboard's route to the reasoning explanation (two, one with real key presses)); the customer-experience
+      # corrections (Phase 3D) fourteen: the chat's file menu for a Premium account, a Free account and no account
+      # (three error-contract tests), and eleven account-UI tests: where sign-in leads (two, and five refused
+      # destinations) and the Premium page (four)), exactly 1962 passed
       # and exactly 19 skipped --
       # each skip one of the homepage tests' own per-viewport skips -- and none
       # failed or errored.
@@ -188,7 +191,7 @@ jobs:
           for line in unexpected:
               print("unexpected skip:", line)
           # +6 error-contract tests: reasoning modes whose availability is not known (1981 -> 1987).
-          expected = {"tests": 1987, "passed": 1968, "skipped": 19, "failures": 0, "errors": 0}
+          expected = {"tests": 2001, "passed": 1982, "skipped": 19, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

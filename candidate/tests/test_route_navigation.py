@@ -333,7 +333,7 @@ def test_scroll_reset_is_centralized_in_the_router():
 def test_mobile_menu_keyboard_escape_returns_focus(navigation):
     if navigation["viewport"] != "mobile":
         return  # The desktop menu toggle is intentionally absent.
-    assert navigation["keyboardMenu"] == {"closed": True, "focus": "button-mobile-menu", "expanded": "false", "firstLink": "link-mobile-product"}
+    assert navigation["keyboardMenu"] == {"closed": True, "focus": "button-mobile-menu", "expanded": "false", "firstLink": "link-mobile-open-chat"}
     assert navigation["apiRequests"] == []
 
 

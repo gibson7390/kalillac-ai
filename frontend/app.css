@@ -2279,3 +2279,221 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
   .spaces-group-head { min-height: 44px; }
   .mode-learn { margin: -12px -6px; padding: 12px 6px; }
 }
+
+/* --- The file menu (the + in the composer) ---------------------------------------------------------------
+   A compact panel just above the composer's box (app.js places it at the +). Each action has an icon, a name
+   and one short line; a format's icon keeps a quiet colour of its own so the kinds are easy to tell apart. */
+.composer { position: relative; }
+.attach-btn[aria-expanded="true"] { border-color: var(--blue); background: var(--blue-soft); color: var(--blue-deep); }
+.attach-btn svg path { transition: transform var(--ease); transform-origin: 12px 12px; }
+.attach-btn[aria-expanded="true"] svg path { transform: rotate(45deg); }
+.file-menu {
+  position: absolute;
+  z-index: 30;
+  width: min(340px, calc(100% - 2 * var(--rail)));
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.file-menu[hidden] { display: none; }
+.file-menu-label {
+  margin: 6px 10px 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.file-menu-group { display: flex; flex-direction: column; }
+.file-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.file-menu-item:hover:not([aria-disabled="true"]),
+.file-menu-item:focus-visible { background: var(--panel-2); }
+.file-menu-item:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+.file-menu-item[aria-pressed="true"] { background: var(--blue-soft); }
+.file-menu-item[aria-disabled="true"] { cursor: default; }
+.file-menu-item[aria-disabled="true"] .file-menu-icon,
+.file-menu-item[aria-disabled="true"] .file-menu-copy { opacity: 0.5; }
+.file-menu-icon, .file-format-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: #46526a;
+}
+.file-menu-icon svg { width: 18px; height: 18px; }
+.file-icon-upload { background: var(--blue-soft); color: var(--blue-deep); }
+.file-icon-docx { background: #e8f0fe; color: #1d4fb8; }
+.file-icon-xlsx { background: #e3f5ea; color: #137a43; }
+.file-icon-pptx { background: #fdeee4; color: #b4501b; }
+.file-icon-pdf { background: #fdeceb; color: #b42318; }
+.file-icon-md { background: #eef0f4; color: #3c4658; }
+.file-icon-csv { background: #e2f4f4; color: #0f6f73; }
+.file-menu-copy { display: flex; flex-direction: column; min-width: 0; }
+.file-menu-title { font-size: 14px; font-weight: 600; line-height: 1.3; }
+.file-menu-desc { font-size: 12.5px; line-height: 1.35; color: var(--muted); }
+/* Why the actions are not open here, and what to do: above them, in the menu's own words. */
+.file-menu-note {
+  margin: 2px 2px 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--blue-soft);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+.file-menu-note[hidden] { display: none; }
+.file-menu-note[data-state="space"] { background: #fff6e5; }
+.file-menu-note-text { margin: 0; }
+.file-menu-note-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0 0; }
+.file-notice-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--blue-deep);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.file-notice-link:hover { color: var(--blue); }
+.file-notice-link:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; border-radius: 3px; }
+
+/* The file being created: one chip above the composer while a format is chosen. */
+.file-format {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  margin: 0 0 6px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 11px;
+  background: var(--panel);
+  font-size: 13px;
+  color: var(--ink);
+}
+.file-format[hidden] { display: none; }
+.file-format-icon { width: 26px; height: 26px; border-radius: 7px; }
+.file-format-icon svg { width: 15px; height: 15px; }
+.file-format-lead { color: var(--muted); }
+.file-format-text strong { font-weight: 650; }
+.file-format-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.file-format-remove svg { width: 14px; height: 14px; }
+.file-format-remove:hover { background: var(--panel-2); color: var(--ink); }
+.file-format-remove:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+
+/* Under the customer's message: the file it asked for. Under an answer: why no file was made. */
+.msg-format {
+  margin: 4px 2px 0 auto;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: right;
+}
+.file-notice {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #cfe0ff;
+  border-radius: 10px;
+  background: var(--blue-soft);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.file-notice[data-notice="files_not_in_spaces"] { border-color: #f3dfb5; background: #fff6e5; }
+
+/* Spaces: the introduction, the difference from the temporary chat, and the note about switching. */
+.spaces-intro-lead { margin: 0 0 8px; color: var(--ink); font-size: 14px; }
+.spaces-intro-examples { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; }
+.spaces-intro-examples-label { font-size: 12.5px; color: var(--muted); }
+.spaces-example {
+  padding: 3px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel-2);
+  font-size: 12.5px;
+  color: #3c4658;
+}
+.spaces-compare {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.spaces-compare li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.spaces-compare li:last-child { border-color: #cfe0ff; background: var(--blue-soft); }
+.spaces-compare strong { color: var(--ink); font-size: 13px; }
+@media (max-width: 420px) { .spaces-compare { grid-template-columns: 1fr; } }
+.spaces-switch-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  border: 1px solid #f3dfb5;
+  border-radius: 10px;
+  background: #fff6e5;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #5b4300;
+}
+.spaces-switch-note[hidden] { display: none; }
+.spaces-switch-note svg { flex: none; width: 16px; height: 16px; margin-top: 1px; }
+/* No Spaces yet: the field for the first one is the main action. */
+.spaces-dialog-panel[data-empty="true"] .spaces-new {
+  padding: 10px;
+  border: 1px solid #cfe0ff;
+  border-radius: 12px;
+  background: var(--blue-soft);
+}
+.spaces-dialog-panel[data-empty="true"] .spaces-status { color: var(--ink); font-weight: 600; }
+
+@media (prefers-reduced-motion: reduce) {
+  .attach-btn svg path { transition: none; }
+}

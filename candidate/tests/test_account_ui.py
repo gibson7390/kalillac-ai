@@ -523,6 +523,8 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
         "/api/account/password", "/api/account/deletion-request",
         # The account's stored files (a files deployment): listed here, each deleted at /api/files/<id>.
         "/api/files",
+        # What this deployment's plans include (the Premium page): public and read-only.
+        "/api/plan",
     }
     assert "'checkout.stripe.com'" in api and "'billing.stripe.com'" in api
     for name, source in account_sources().items():
@@ -659,7 +661,8 @@ def test_the_phone_menu_offers_sign_in_and_create_account(page, size):
         page.eval("await Promise.all(document.querySelector('#mobile-site-menu').getAnimations().map(a => a.finished));")
         items = page.eval("return [...document.querySelectorAll('#mobile-site-menu a')].map(a => [a.textContent.trim(),"
                           " Math.round(a.getBoundingClientRect().height), a.getBoundingClientRect().right]);")
-        assert [label for label, _, _ in items] == ["Product", "Privacy", "How it works", "Sign in", "Create account"]
+        assert [label for label, _, _ in items] == ["Open chat", "Features", "Privacy", "How it works", "Sign in",
+                                                    "Create account"]
         assert all(height >= 44 and right <= size[0] for _, height, right in items), items
         follow(page, testid, path, ready)
         assert page.eval("return document.querySelector('#mobile-site-menu');") is None    # The menu closed.
@@ -746,7 +749,8 @@ def sign_in_form(page):
 
 
 def test_sign_in_sends_exact_json_with_safe_fetch_options_and_reaches_the_account(page):
-    sign_in_form(page)
+    page.open("/account/sign-in?next=%2Faccount")         # As the account page sends a signed-out visitor.
+    page.wait_for("document.querySelector('#email')")
     page.type_into("#email", "  Member@Example.com ")
     page.type_into("#password", PASSWORD)
     page.key("Enter", "Enter", 13, "\r")
@@ -879,7 +883,36 @@ def test_pending_submission_is_marked_and_blocks_repeat_activation(page):
 def test_signed_in_visitors_skip_the_sign_in_form(page):
     page.site.api.reset(signed_in=True)
     page.open("/account/sign-in")
+    page.wait_for("location.pathname === '/app/'")                   # The chat, by default.
+    page.site.api.reset(signed_in=True)
+    page.open("/account/sign-in?next=%2Faccount")
     page.wait_for("location.pathname === '/account' && document.querySelector('[data-testid=\"account-email\"]')")
+
+
+def test_an_ordinary_sign_in_opens_the_chat_and_a_requested_page_is_kept(page):
+    sign_in_form(page)
+    page.type_into("#email", EMAIL)
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("location.pathname === '/app/'")
+    # A signed-out visit to the account page is sent to sign in with that page kept, and comes back to it.
+    page.site.api.reset()
+    page.open("/account?show=billing")
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    assert page.eval("return location.search;") == "?next=%2Faccount%3Fshow%3Dbilling"
+    page.type_into("#email", EMAIL)
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("location.pathname === '/account' && document.querySelector('[data-testid=\"account-email\"]')")
+
+
+@pytest.mark.parametrize("next_value", ["https%3A%2F%2Fevil.example%2F", "%2F%2Fevil.example", "%2Faccount%2Fsign-in",
+                                        "javascript%3Aalert(1)", "%2Fprivacy"])
+def test_sign_in_never_follows_a_destination_outside_the_chat_and_account_pages(page, next_value):
+    page.site.api.reset(signed_in=True)
+    page.open(f"/account/sign-in?next={next_value}")
+    page.wait_for("location.pathname === '/app/'")
+    assert page.eval("return location.origin;") == page.site.origin
 
 
 def test_password_reveal_toggle_is_accessible_and_keeps_the_value_out_of_attributes(page):
@@ -1957,28 +1990,15 @@ def test_a_free_account_sees_what_premium_adds_only_as_this_deployment_offers_it
     assert deep.startswith("Deep reasoning") and all(
         phrase in deep for phrase in ("complex programming", "mathematical reasoning", "multi-step analysis"))
     assert files.startswith("Files") and "supported documents" in files and "download" in files
-    # One quiet way on: it is not a purchase, it only brings Plan and billing (below) into view and focus.
+    # One quiet way on: not a purchase, a link to the Premium page.
     controls = page.eval("return [...document.querySelectorAll('[data-testid=\"premium-discovery\"] button, "
-                         "[data-testid=\"premium-discovery\"] a')].map(e => [e.tagName, e.type, "
+                         "[data-testid=\"premium-discovery\"] a')].map(e => [e.tagName, e.getAttribute('href'), "
                          "e.innerText.trim(), e.className]);")
-    assert controls == [["BUTTON", "button", "Explore Kalillac Premium",
+    assert controls == [["A", "/account/premium", "Explore Kalillac Premium",
                          "acct-button acct-button-secondary acct-button-compact"]]
     order = page.eval("return [...document.querySelectorAll('main section')].map(s => s.dataset.testid || '');")
     assert order.index("premium-discovery") < order.index("billing-section")
     assert page.text("[data-testid='button-upgrade']") == "Upgrade to Kalillac Premium"
-    page.resize((1280, 420), False)                    # A short window: Plan and billing starts off screen.
-    page.eval("window.scrollTo(0, 0);")
-    before = (len(page.site.api.calls), page.eval("return location.href;"))
-    assert page.eval("return document.getElementById('acct-billing-heading').getBoundingClientRect().top "
-                     "> window.innerHeight;")
-    page.click_selector("[data-testid='button-explore-premium']")
-    page.wait_for("document.activeElement && document.activeElement.id === 'acct-billing-heading'")
-    # In view, and clear of the fixed header (not scrolled underneath it).
-    page.wait_for("(() => { const r = document.getElementById('acct-billing-heading').getBoundingClientRect(); "
-                  "const h = document.querySelector('header').getBoundingClientRect(); "
-                  "return r.top >= h.bottom && r.bottom <= window.innerHeight; })()")
-    # Nothing was requested, bought or navigated to; the address is untouched.
-    assert (len(page.site.api.calls), page.eval("return location.href;")) == before
     # Where the cost is found is said plainly, and no amount is invented anywhere on the page.
     assert page.text("[data-testid='billing-upgrade-note']") == (
         "Upgrading opens Stripe’s secure checkout, where you can review what Kalillac Premium costs before you "
@@ -2015,3 +2035,88 @@ def test_a_premium_account_sees_its_plan_and_no_discovery(page):
     assert page.eval("return !!document.querySelector('[data-testid=\"premium-discovery\"]');") is False
     assert api_calls(page, "/api/chat/reasoning-modes") == []
 
+
+
+
+# --- the Kalillac Premium page (/account/premium) ---------------------------------------------------------------------
+
+PLAN_FACTS = {
+    "daily_responses": {"anonymous": 10, "free": 20, "premium": 200},
+    "reasoning": {"modes": ["quick", "balanced", "deep"], "premium_only": ["deep"]},
+    "files": {"tier": "paid", "in_spaces": False, "create_formats": ["pdf", "docx", "xlsx", "pptx", "csv", "md"],
+              "upload_types": ["pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "json", "png", "jpg", "jpeg",
+                               "webp", "gif"],
+              "upload_max_mb": 10, "storage_mb": 250, "max_stored_files": 300, "kept_days": 30},
+}
+PREMIUM_READY = "document.querySelector('[data-testid=\"premium-table\"]') && document.querySelector('[data-testid=\"premium-status\"]')"
+
+
+def premium_rows(page):
+    return page.eval("return [...document.querySelectorAll('[data-testid=\"premium-table\"] tbody tr')]"
+                     ".map(r => [...r.children].map(c => c.innerText.trim()));")
+
+
+def test_explore_premium_opens_the_premium_page_with_the_deployments_own_facts(page):
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, tier="free", verification=True, billing=dict(FREE_BILLING), files=[])
+    page.site.api.override("GET", "/api/chat/reasoning-modes", 200, MODES_WITH_PREMIUM)
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    page.open("/account", ready="document.querySelector('[data-testid=\"premium-discovery\"]')")
+    page.click_selector("[data-testid='button-explore-premium']")
+    page.wait_for("location.pathname === '/account/premium' && " + PREMIUM_READY)
+    assert page.eval("return document.title;") == "Kalillac Premium — Kalillac AI"
+    assert page.text("[data-testid='premium-status']").startswith("You’re on the Free plan.")
+    assert page.eval("return document.querySelector('[data-testid=\"link-premium-upgrade\"]').getAttribute('href');") \
+        == "/account?show=billing"
+    features = page.eval("return [...document.querySelectorAll('[data-testid=\"premium-features\"] li')]"
+                         ".map(li => li.dataset.testid);")
+    assert features == ["premium-feature-deep", "premium-feature-create", "premium-feature-files"]
+    assert "PDF, Word, Excel, PowerPoint, CSV and Markdown" in page.text("[data-testid='premium-feature-create']")
+    assert "up to 10 MB each" in page.text("[data-testid='premium-feature-files']")
+    assert premium_rows(page) == [
+        ["Responses per day", "20", "200"],
+        ["Reasoning modes", "Quick and Balanced", "Quick, Balanced and Deep"],
+        ["Create downloadable files", "Not included", "PDF, Word, Excel, PowerPoint, CSV and Markdown"],
+        ["Upload files", "Not included", "PDF, Word, Excel, PowerPoint, text, Markdown, CSV, JSON and images, up to 10 MB each"],
+        ["File storage", "Not included", "250 MB; each file kept 30 days"],
+    ]
+    text = page.text("main")
+    assert "Without an account: 10 responses a day" in text and "aren’t available inside Spaces yet" in text
+    # No amount anywhere: the price is on Stripe's checkout, as the page says.
+    assert not re.search(r"[$€£]\s?\d|\d\s?(usd|eur|gbp)|per month|/month|/mo\b", text.lower())
+    assert "shows the price before you pay" in text
+
+
+def test_the_premium_page_leads_a_visitor_without_an_account_to_create_one_or_sign_in(page):
+    page.site.api.reset()
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    page.open("/account/premium", ready=PREMIUM_READY)
+    assert page.text("[data-testid='premium-status']").startswith("Premium is part of a Kalillac account.")
+    links = page.eval("return [...document.querySelectorAll('[data-testid=\"premium-status\"] a')]"
+                      ".map(a => [a.innerText.trim(), a.getAttribute('href')]);")
+    assert links == [["Create an account", "/account/create"], ["Sign in", "/account/sign-in?next=%2Faccount%2Fpremium"]]
+
+
+def test_a_premium_account_sees_it_has_premium_and_the_way_back_to_the_chat(page):
+    page.site.api.reset(signed_in=True, tier="paid", verification=True, billing=dict(PAID_ACTIVE))
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    page.open("/account/premium", ready=PREMIUM_READY)
+    assert page.text("[data-testid='premium-status']").startswith("You have Kalillac Premium.")
+    assert page.eval("return document.querySelector('[data-testid=\"link-premium-open-chat\"]').getAttribute('href');") == "/app/"
+
+
+@pytest.mark.parametrize("facts", [None, {"daily_responses": {"free": "20", "premium": -1}, "reasoning": {"modes": ["deep", "turbo"],
+                                                                                                      "premium_only": []},
+                                          "files": {"tier": "paid"}}])
+def test_the_premium_page_states_nothing_the_server_did_not_give(page, facts):
+    page.site.api.reset()
+    if facts is not None:
+        page.site.api.override("GET", "/api/plan", 200, facts)
+    page.open("/account/premium", ready="document.querySelector('[data-testid=\"premium-page\"]') && "
+                                        "!document.querySelector('.acct-quiet')")
+    page.wait_for("document.querySelector('[data-testid=\"premium-status\"]')")
+    time.sleep(0.3)
+    assert page.eval("return !!document.querySelector('[data-testid=\"premium-table\"]');") is False
+    assert page.eval("return document.querySelectorAll('[data-testid=\"premium-features\"] li').length;") == 0
+    if facts is None:
+        assert page.text("[data-testid='premium-facts-error']").startswith("What Premium includes couldn’t be loaded")

@@ -135,11 +135,15 @@
     queue.push({ status: 200, json: { files: [], can_add: true } });
   }
   if (scenarioName === "files_offered" || scenarioName === "files_offered_no_access"
-      || scenarioName === "files_edit_confirm" || scenarioName === "files_summarize") {
+      || scenarioName === "files_edit_confirm" || scenarioName === "files_summarize"
+      || scenarioName.indexOf("files_offered_menu") === 0) {
     document.documentElement.setAttribute("data-kalillac-files", "on");
     // Any signed-in account may list its own files (F6): an account that may not add any (Free, or
-    // after Premium ends) is answered 200 with can_add false, and its own files listed.
-    queue.push(scenarioName !== "files_offered_no_access" ? { status: 200, json: { files: [], can_add: true } }
+    // after Premium ends) is answered 200 with can_add false, and its own files listed. Without an account
+    // the answer is 401.
+    var noAccess = scenarioName === "files_offered_no_access" || scenarioName === "files_offered_menu_free";
+    queue.push(scenarioName === "files_offered_menu_signed_out" ? { status: 401, json: { error: "not_authenticated" } }
+      : !noAccess ? { status: 200, json: { files: [], can_add: true } }
       : { status: 200, json: { can_add: false, files: [{ id: "EeEeEeEeEeEeEeEeEeEeEe", filename: "kept.pdf",
                                                           available: true }] } });
   }
@@ -236,6 +240,7 @@
     }
 
     var headers = { "Content-Type": spec.contentType || "application/json" };
+    if (spec.headers) Object.keys(spec.headers).forEach(function (name) { headers[name] = spec.headers[name]; });
     var response;
 
     if (spec.bodyError) {
@@ -1638,7 +1643,118 @@
                                                     function (b) { return b.disabled; }) });
   };
 
-  // A files deployment, but this account has no access: nothing is offered.
+  // The file menu: what it shows, for whom, and what choosing in it does.
+  function fileMenuSnap(label) {
+    var plus = $("attach-btn"), menu = $("file-menu"), chip = $("file-format"), note = $("file-menu-note");
+    var focused = document.activeElement;
+    return {
+      label: label,
+      plusShown: !!plus && !plus.hidden,
+      plusLabel: plus ? plus.getAttribute("aria-label") : null,
+      expanded: plus ? plus.getAttribute("aria-expanded") : null,
+      access: plus ? plus.getAttribute("data-access") : null,
+      menuOpen: !!menu && !menu.hidden,
+      note: note && !note.hidden ? text($("file-menu-note-text")) : null,
+      noteLinks: note && !note.hidden ? Array.prototype.map.call(note.querySelectorAll("a, button"), function (l) {
+        return [text(l), l.getAttribute("href"), l.getAttribute("target")];
+      }) : null,
+      items: menu ? Array.prototype.map.call(menu.querySelectorAll(".file-menu-item"), function (item) {
+        return [text(item.querySelector(".file-menu-title")), text(item.querySelector(".file-menu-desc")),
+                item.getAttribute("aria-disabled") === "true", !!item.querySelector(".file-menu-icon svg")];
+      }) : null,
+      chip: chip && !chip.hidden ? text($("file-format-name")) : null,
+      placeholder: $("composer-input").getAttribute("placeholder"),
+      focused: focused ? (focused.id || focused.getAttribute("data-format") || focused.getAttribute("data-action")
+                          || text(focused)) : null,
+      formats: Array.prototype.map.call(document.querySelectorAll("#thread .msg-format"), text),
+      notices: Array.prototype.map.call(document.querySelectorAll("#thread .file-notice"), function (n) {
+        return [n.getAttribute("data-notice"), text(n), Array.prototype.map.call(n.querySelectorAll("a"), function (l) {
+          return [text(l), l.getAttribute("href"), l.getAttribute("target")];
+        })];
+      }),
+      requestCount: requests.length
+    };
+  }
+  function pressKey(target, key) {
+    target.dispatchEvent(new KeyboardEvent("keydown", { key: key, bubbles: true, cancelable: true }));
+  }
+
+  // A Premium account: open the menu, move with the keys, close with Escape, choose Word, send, and upload.
+  SCENARIOS.files_offered_menu = async function (a) {
+    await a.wait(60);
+    a.push(fileMenuSnap("closed"));
+    $("attach-btn").click();
+    await a.wait(20);
+    a.push(fileMenuSnap("open"));
+    pressKey(document.activeElement, "ArrowDown");
+    a.push(fileMenuSnap("arrow-down"));
+    pressKey(document.activeElement, "Escape");
+    await a.wait(20);
+    a.push(fileMenuSnap("escaped"));
+    $("attach-btn").click();
+    await a.wait(20);
+    document.querySelector('.file-menu-item[data-format="docx"]').click();
+    await a.wait(20);
+    a.push(fileMenuSnap("chosen"));
+    a.respondWith({ status: 200, json: { reply: "Here is your guide.", session_id: "s-1", files: [GOOD_FILE] } },
+                  ok("An ordinary answer.", "s-1"));
+    await a.send("A short guide to caring for houseplants");
+    a.push(fileMenuSnap("sent"));
+    a.snap("sent-page");
+    await a.send("Thanks");                       // The next message is an ordinary one again.
+    a.push(fileMenuSnap("next"));
+    var chooser = 0;
+    $("attach-input").click = function () { chooser += 1; };
+    $("attach-btn").click();
+    await a.wait(20);
+    document.querySelector('.file-menu-item[data-action="upload"]').click();
+    await a.wait(20);
+    a.push({ label: "upload", chooser: chooser, menuOpen: !$("file-menu").hidden });
+  };
+
+  // A signed-in Free account: the + explains that files are part of Premium, and nothing can be chosen or uploaded.
+  // A typed request for a file gets the ordinary answer and the server's fixed notice.
+  SCENARIOS.files_offered_menu_free = async function (a) {
+    await a.wait(60);
+    var chooser = 0;
+    $("attach-input").click = function () { chooser += 1; };
+    $("attach-btn").click();
+    await a.wait(20);
+    a.push(fileMenuSnap("open"));
+    document.querySelector('.file-menu-item[data-format="docx"]').click();
+    document.querySelector('.file-menu-item[data-action="upload"]').click();
+    await a.wait(20);
+    var locked = fileMenuSnap("locked-click");
+    locked.chooser = chooser;
+    a.push(locked);
+    pressKey(document.activeElement, "Escape");
+    await a.wait(20);
+    a.respondWith({ status: 200, json: { reply: "Here is the plan as text.", session_id: "s-1" },
+                    headers: { "X-Kalillac-File-Notice": "files_require_premium" } },
+                  { status: 200, json: { reply: "Lima.", session_id: "s-1" },
+                    headers: { "X-Kalillac-File-Notice": "<b>unknown</b>" } });
+    await a.send("Make me a PDF of my study plan");
+    await a.send("Capital of Peru?");
+    a.push(fileMenuSnap("noticed"));
+    a.snap("noticed-page");
+  };
+
+  // No account: the + says files need a Premium account, with Sign in (back to the chat) and About Premium.
+  SCENARIOS.files_offered_menu_signed_out = async function (a) {
+    await a.wait(60);
+    $("attach-btn").click();
+    await a.wait(20);
+    a.push(fileMenuSnap("open"));
+    pressKey(document.activeElement, "Escape");
+    await a.wait(20);
+    a.respondWith({ status: 200, json: { reply: "Here it is as text.", session_id: "s-1" },
+                    headers: { "X-Kalillac-File-Notice": "files_require_sign_in" } });
+    await a.send("Create a Word document about volcanoes");
+    a.push(fileMenuSnap("noticed"));
+    a.snap("noticed-page");
+  };
+
+  // A files deployment, but this account has no access: the + explains Premium; nothing is uploaded.
   SCENARIOS.files_offered_no_access = async function (a) {
     await a.wait(60);
     a.snap("not-offered-page");

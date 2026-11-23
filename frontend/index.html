@@ -9,7 +9,7 @@
   <meta name="robots" content="noindex, follow">
   <title>Kalillac AI</title>
   <link rel="stylesheet" href="vendor/katex/katex.min.css?v=0.18.4">
-  <link rel="stylesheet" href="app.css?v=20261121-spaces7">
+  <link rel="stylesheet" href="app.css?v=20261122-files1">
 </head>
 <body>
   <!-- The chat workspace at /app/: reached directly, or from the homepage's
@@ -109,6 +109,53 @@
         <p class="limit-notice-text" id="handoff-notice-text"></p>
       </div>
       <form class="composer" id="composer" autocomplete="off">
+        <!-- The file menu and the file being created (a format chosen in it), cloned by app.js only on a files
+             deployment. Every word is fixed copy. Which actions are open follows the server's answer for this
+             account: a Premium account may use them; anyone else sees why not, and nothing is uploaded. -->
+        <template id="file-menu-template">
+          <div class="file-menu" id="file-menu" hidden>
+            <div class="file-menu-note" id="file-menu-note" hidden>
+              <p class="file-menu-note-text" id="file-menu-note-text"></p>
+              <p class="file-menu-note-actions" id="file-menu-note-actions"></p>
+            </div>
+            <button type="button" class="file-menu-item" data-action="upload">
+              <span class="file-menu-icon file-icon-upload"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg></span>
+              <span class="file-menu-copy"><span class="file-menu-title">Upload files</span><span class="file-menu-desc" id="file-menu-upload-desc">PDF, Word, Excel, PowerPoint or text · up to 10 MB</span></span>
+            </button>
+            <p class="file-menu-label" id="file-menu-create-label">Create a file</p>
+            <div class="file-menu-group" role="group" aria-labelledby="file-menu-create-label">
+              <button type="button" class="file-menu-item" data-format="docx">
+                <span class="file-menu-icon file-icon-docx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6"/><path d="M9 17h4"/></svg></span>
+                <span class="file-menu-copy"><span class="file-menu-title">Document</span><span class="file-menu-desc">Word (.docx): reports, letters, guides</span></span>
+              </button>
+              <button type="button" class="file-menu-item" data-format="xlsx">
+                <span class="file-menu-icon file-icon-xlsx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16"/><path d="M4 15h16"/><path d="M10 4v16"/></svg></span>
+                <span class="file-menu-copy"><span class="file-menu-title">Spreadsheet</span><span class="file-menu-desc">Excel (.xlsx): tables, budgets, formulas</span></span>
+              </button>
+              <button type="button" class="file-menu-item" data-format="pptx">
+                <span class="file-menu-icon file-icon-pptx"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4"/><path d="M8 20h8"/><path d="M8 12l3-3 2 2 3-3"/></svg></span>
+                <span class="file-menu-copy"><span class="file-menu-title">Presentation</span><span class="file-menu-desc">PowerPoint (.pptx) slides</span></span>
+              </button>
+              <button type="button" class="file-menu-item" data-format="pdf">
+                <span class="file-menu-icon file-icon-pdf"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 17v-5h1.5a1.5 1.5 0 0 1 0 3H9"/><path d="M14 12v5"/><path d="M14 12h2.5"/><path d="M14 14.5h2"/></svg></span>
+                <span class="file-menu-copy"><span class="file-menu-title">PDF</span><span class="file-menu-desc">A print-ready document (.pdf)</span></span>
+              </button>
+              <button type="button" class="file-menu-item" data-format="md">
+                <span class="file-menu-icon file-icon-md"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 15V9l2.5 3L12 9v6"/><path d="M16 9v6"/><path d="m14 13 2 2 2-2"/></svg></span>
+                <span class="file-menu-copy"><span class="file-menu-title">Markdown</span><span class="file-menu-desc">Formatted plain text (.md)</span></span>
+              </button>
+              <button type="button" class="file-menu-item" data-format="csv">
+                <span class="file-menu-icon file-icon-csv"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/><path d="M9 4v16"/></svg></span>
+                <span class="file-menu-copy"><span class="file-menu-title">CSV</span><span class="file-menu-desc">Data for any spreadsheet app (.csv)</span></span>
+              </button>
+            </div>
+          </div>
+          <div class="file-format" id="file-format" hidden>
+            <span class="file-format-icon" id="file-format-icon"></span>
+            <span class="file-format-text"><span class="file-format-lead">Creating</span> <strong id="file-format-name"></strong></span>
+            <button type="button" class="file-format-remove" id="file-format-remove" aria-label="Don’t create a file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+          </div>
+        </template>
         <!-- Files attached to the next message. Shown only when the server offers files to this account. -->
         <ul class="attachments" id="attachments" aria-label="Attached files" hidden></ul>
         <!-- Why the last file could not be attached (fixed copy). -->
@@ -134,13 +181,15 @@
             <span class="erase-btn-label">End &amp; erase</span>
           </button>
           <!-- Inert until app.js clones it, only on a files deployment; a template's content is not part
-               of the page, so an ordinary visitor's page carries no attach control. -->
+               of the page, so an ordinary visitor's page carries no file control. The + opens the file menu
+               (#file-menu, from the template above the composer): upload a file, or choose a file to create. -->
           <template id="attach-template">
-            <button type="button" class="attach-btn" id="attach-btn" aria-label="Attach a file" title="Attach a file"
-                    hidden>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            <button type="button" class="attach-btn" id="attach-btn" aria-label="Files: upload or create"
+                    title="Upload a file or create a document" aria-haspopup="true" aria-expanded="false"
+                    aria-controls="file-menu" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
                    stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-                <path d="M21 12.5l-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.5-8.5"/>
+                <path d="M12 5v14"/><path d="M5 12h14"/>
               </svg>
             </button>
           </template>
@@ -218,7 +267,17 @@
       <!-- Always in view: the title, the search (once there are enough Spaces to need one) and the status. -->
       <div class="spaces-dialog-head">
         <h2 class="spaces-dialog-title" id="spaces-dialog-title" tabindex="-1" autofocus>Spaces</h2>
-        <p class="spaces-dialog-hint" id="spaces-dialog-hint">A Space groups related conversations and can have its own instructions. Its conversations are saved to your account automatically; opening one replaces the temporary conversation on this screen.</p>
+        <!-- What a Space is, in plain words, with the difference from the temporary chat. Fixed copy. -->
+        <div class="spaces-dialog-hint" id="spaces-dialog-hint">
+          <p class="spaces-intro-lead">Spaces keep a project’s conversations together and save them to your account. Each Space can have its own instructions.</p>
+          <p class="spaces-intro-examples"><span class="spaces-intro-examples-label">For example:</span> <span class="spaces-example">Job search</span> <span class="spaces-example">Home renovation</span> <span class="spaces-example">Thesis research</span> <span class="spaces-example">Small business</span></p>
+          <ul class="spaces-compare">
+            <li><strong>Temporary chat</strong><span>Not saved. Reloading the page or End &amp; erase starts over.</span></li>
+            <li><strong>Space conversation</strong><span>Saved after each answer. Come back to it any time.</span></li>
+          </ul>
+        </div>
+        <!-- Shown only while a temporary conversation is on screen: opening a Space conversation replaces it. -->
+        <p class="spaces-switch-note" id="spaces-switch-note" role="note" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16.5v.5"/></svg><span>Opening a Space conversation replaces the temporary conversation on this screen. The temporary conversation isn’t moved into the Space or saved.</span></p>
         <div class="spaces-search" id="spaces-search" hidden>
           <label class="sr-only" for="spaces-search-input">Search Spaces</label>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg>
@@ -276,7 +335,7 @@
       </dl>
       <p class="modes-dialog-note" id="modes-dialog-note"><span id="modes-dialog-plan"></span>Choosing a mode never changes your plan: your message always uses the mode shown as selected.</p>
       <div class="modes-dialog-actions">
-        <a class="modes-explore" id="modes-explore" href="/account?show=billing" target="_blank" rel="noopener" hidden>Explore Kalillac Premium</a>
+        <a class="modes-explore" id="modes-explore" href="/account/premium" target="_blank" rel="noopener" hidden>Explore Kalillac Premium</a>
         <button type="button" class="modes-close" id="modes-close" autofocus>Close</button>
       </div>
     </div>
@@ -287,6 +346,6 @@
   <script src="vendor/katex/katex.min.js?v=0.18.4"></script>
   <script src="vendor/katex/contrib/auto-render.min.js?v=0.18.4"></script>
   <script src="vendor/highlight/highlight.min.js?v=11.12.0"></script>
-  <script src="app.js?v=20261121-spaces7"></script>
+  <script src="app.js?v=20261122-files1"></script>
 </body>
 </html>

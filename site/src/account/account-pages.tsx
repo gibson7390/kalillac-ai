@@ -17,7 +17,7 @@ import { Link, Redirect, useLocation } from 'wouter';
 import NotFound from '@/pages/not-found';
 import * as api from './account-api';
 import * as registrationApi from './registration-api';
-import { ACCOUNT_PATHS } from './account-routes';
+import { ACCOUNT_PATHS, CHAT_PATH, signInDestination, signInFor } from './account-routes';
 import { chatHref, registerSignOut, setPresence, takeArrival, useCustomerSession } from '@/customer-session';
 import './account.css';
 
@@ -368,8 +368,20 @@ function focusFirstInvalid(entries: [string | null | undefined, RefObject<HTMLIn
 
 /* --- sign in ----------------------------------------------------------------------------------------- */
 
-function SignInPage() {
+/* After signing in: the page that asked for it (an account page, kept in ?next=), otherwise the chat. The chat is
+   its own page (/app/), so it is a full load; an account page stays in this app. */
+function useAfterSignIn() {
   const [, navigate] = useLocation();
+  const [destination] = useState(() => signInDestination(window.location.search));
+  return useCallback((replace: boolean) => {
+    if (destination.startsWith('/account')) { navigate(destination, { replace }); return; }
+    if (replace) window.location.replace(destination);
+    else window.location.assign(destination);
+  }, [destination, navigate]);
+}
+
+function SignInPage() {
+  const goOn = useAfterSignIn();
   const { session, reload, setSession } = useSession();
   const [notice, setNotice] = useState<NoticeData | null>(() => takeNotice());
   const [errors, setErrors] = useState<{ email?: string | null; password?: string | null }>({});
@@ -379,8 +391,8 @@ function SignInPage() {
   const { pending, run } = usePendingGuard();
 
   useEffect(() => {
-    if (session.state === 'signed-in') navigate(ACCOUNT_PATHS.overview, { replace: true });
-  }, [session, navigate]);
+    if (session.state === 'signed-in') goOn(true);
+  }, [session, goOn]);
   useEffect(() => {
     if (session.state === 'signed-out' && emailRef.current && memory.email && !emailRef.current.value) {
       emailRef.current.value = memory.email;
@@ -402,7 +414,8 @@ function SignInPage() {
       if (result.ok) {
         if (passwordRef.current) passwordRef.current.value = '';
         memory.email = '';
-        navigate(ACCOUNT_PATHS.overview);
+        setPresence('signed-in');
+        goOn(false);
         return;
       }
       if (result.status === 404) { setSession({ state: 'unavailable' }); return; }
@@ -893,7 +906,7 @@ function AccountOverviewPage() {
   const sessionEnded = useCallback(() => {
     setPresence('signed-out');
     carryNotice(SESSION_ENDED);
-    navigate(ACCOUNT_PATHS.signIn, { replace: true });
+    navigate(signInFor(ACCOUNT_PATHS.overview), { replace: true });
   }, [navigate]);
 
   const loadPlan = useCallback(async () => {
@@ -922,9 +935,11 @@ function AccountOverviewPage() {
   }, [sessionEnded]);
 
   useEffect(() => {
-    if (session.state === 'signed-out') navigate(ACCOUNT_PATHS.signIn, { replace: true });
+    if (session.state === 'signed-out') {
+      navigate(signInFor(ACCOUNT_PATHS.overview + (showBilling ? '?show=billing' : '')), { replace: true });
+    }
     if (session.state === 'signed-in') { void loadPlan(); void loadBilling(); void loadSecurity(); }
-  }, [session, navigate, loadPlan, loadBilling, loadSecurity]);
+  }, [session, navigate, loadPlan, loadBilling, loadSecurity, showBilling]);
 
   let body: ReactNode;
   let lede: ReactNode;
@@ -1078,8 +1093,8 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
 /* --- Kalillac Premium, for a Free account ------------------------------------------------------------------------
    What Premium adds here, as practical benefits, and nothing this deployment does not offer (account-api
    getPremiumCapabilities). No amount is stated (this page is not told one) and there is no urgency: Explore
-   Kalillac Premium only brings Plan and billing, just below, into view, where the upgrade and Stripe's checkout
-   (where the cost is shown before any payment) are. */
+   Kalillac Premium opens the Premium page (/account/premium), which sets out the plans and leads to the upgrade
+   in Plan and billing, where Stripe's checkout (which shows the cost before any payment) starts. */
 
 type PremiumItem = { key: string; title: string; text: string; icon: ReactNode };
 
@@ -1108,13 +1123,6 @@ function PremiumDiscovery() {
       icon: <svg {...PREMIUM_ICON_PROPS}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 14h6"/><path d="M9 17h4"/></svg> });
   }
   if (!items.length) return null;
-  // Plan and billing, brought into view and focused (its heading), as the header's Billing link does.
-  const explore = () => {
-    const heading = document.getElementById('acct-billing-heading');
-    if (!heading) return;
-    heading.scrollIntoView({ block: 'start' });
-    heading.focus({ preventScroll: true });
-  };
   return (
     <section className="acct-section acct-premium" aria-labelledby="acct-premium-heading" data-testid="premium-discovery">
       <h2 id="acct-premium-heading" className="acct-section-title acct-premium-title">
@@ -1129,12 +1137,12 @@ function PremiumDiscovery() {
         ))}
       </ul>
       <div className="acct-premium-more">
-        <button type="button" className="acct-button acct-button-secondary acct-button-compact" onClick={explore}
-                data-testid="button-explore-premium">
+        <Link href={ACCOUNT_PATHS.premium} className="acct-button acct-button-secondary acct-button-compact"
+              data-testid="button-explore-premium">
           Explore Kalillac Premium
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round"
-               strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M12 5v14"/><path d="m6 13 6 6 6-6"/></svg>
-        </button>
+               strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+        </Link>
       </div>
     </section>
   );
@@ -1554,6 +1562,7 @@ export default function AccountPages() {
     case ACCOUNT_PATHS.recovery: return <RecoveryRequestPage />;
     case ACCOUNT_PATHS.recoveryConfirm: return <RecoveryConfirmPage />;
     case ACCOUNT_PATHS.verify: return <VerifyEmailPage />;
+    case ACCOUNT_PATHS.premium: return <PremiumPage />;
     // Earlier staging documents named /account/billing as Stripe's return address; it is the overview.
     case ACCOUNT_PATHS.overview + '/billing':
       return <Redirect to={ACCOUNT_PATHS.overview + window.location.search} replace />;
@@ -1754,4 +1763,178 @@ function AuthoritativeRegistrationPage() {
   return authority.contract === 'legacy-v1'
     ? <CreateAccountPage verifyContract={authority.verify} />
     : <CreateEmailFirstPage verifyContract={authority.verify} />;
+}
+
+/* --- Kalillac Premium: what it includes -----------------------------------------------------------------------
+   Reached from Explore Kalillac Premium (the account page, the chat's reasoning-mode note and its file menu), by
+   anyone, signed in or not. Every capability and allowance comes from this deployment (GET /api/plan and the
+   account's plan); nothing is shown that the server did not state, and no price is shown: none is configured in
+   the application, and Stripe's checkout shows it before any payment. The upgrade itself stays in Plan and
+   billing on the account page, unchanged. */
+
+const NOTE_PREMIUM: Note = {
+  title: 'About the price',
+  body: 'Upgrading opens Stripe’s secure checkout, which shows the price before you pay. Paid access is added after Stripe confirms the payment.',
+};
+
+const FORMAT_LABELS: Record<string, string> = {
+  docx: 'Word', xlsx: 'Excel', pptx: 'PowerPoint', pdf: 'PDF', md: 'Markdown', csv: 'CSV',
+  txt: 'text', json: 'JSON', png: 'PNG', jpg: 'JPEG', jpeg: 'JPEG', webp: 'WebP', gif: 'GIF',
+};
+const IMAGE_TYPES = ['png', 'jpg', 'jpeg', 'webp', 'gif'];
+const MODE_LABELS: Record<string, string> = { quick: 'Quick', balanced: 'Balanced', deep: 'Deep' };
+
+function listed(items: string[]): string {
+  const unique = items.filter((item, index) => items.indexOf(item) === index);
+  if (unique.length < 2) return unique.join('');
+  return `${unique.slice(0, -1).join(', ')} and ${unique[unique.length - 1]}`;
+}
+
+function uploadKinds(types: string[]): string {
+  const documents = types.filter((type) => !IMAGE_TYPES.includes(type)).map((type) => FORMAT_LABELS[type] ?? type.toUpperCase());
+  const images = types.some((type) => IMAGE_TYPES.includes(type));
+  return listed(images ? [...documents, 'images'] : documents);
+}
+
+function PremiumPage() {
+  const { session } = useSession();
+  const [facts, setFacts] = useState<Loadable<api.PlanFacts>>({ state: 'loading' });
+  const [tier, setTier] = useState<'free' | 'paid' | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void api.getPlanFacts().then((found) => {
+      if (alive) setFacts(found ? { state: 'ready', value: found } : { state: 'error' });
+    });
+    return () => { alive = false; };
+  }, []);
+  useEffect(() => {
+    if (session.state !== 'signed-in') return;
+    let alive = true;
+    void api.getEntitlements().then((result) => { if (alive && result.ok) setTier(result.data.tier); });
+    return () => { alive = false; };
+  }, [session]);
+
+  const plan = facts.state === 'ready' ? facts.value : null;
+  const files = plan?.files ?? null;
+  const premiumFiles = files !== null && files.tier === 'paid';
+  const deep = plan?.reasoning?.premiumOnly.includes('deep') ?? false;
+  const freeModes = plan?.reasoning ? plan.reasoning.modes.filter((mode) => !plan.reasoning!.premiumOnly.includes(mode)) : [];
+  const createNames = files ? listed(files.createFormats.map((format) => FORMAT_LABELS[format] ?? format.toUpperCase())) : '';
+
+  let status: ReactNode;
+  if (session.state === 'loading' || (session.state === 'signed-in' && tier === null)) {
+    status = <p className="acct-quiet-inline">Checking your plan…</p>;
+  } else if (session.state === 'signed-in' && tier === 'paid') {
+    status = (
+      <div className="premium-status premium-status-paid" data-testid="premium-status">
+        <p className="premium-status-title">You have Kalillac Premium.</p>
+        <div className="acct-actions">
+          <a className="acct-button acct-button-primary" href={CHAT_PATH} data-testid="link-premium-open-chat">Open the chat</a>
+          <Link href={`${ACCOUNT_PATHS.overview}?show=billing`} className="acct-button acct-button-secondary" data-testid="link-premium-billing">Manage billing</Link>
+        </div>
+      </div>
+    );
+  } else if (session.state === 'signed-in') {
+    status = (
+      <div className="premium-status" data-testid="premium-status">
+        <p className="premium-status-title">You’re on the Free plan.</p>
+        <div className="acct-actions">
+          <Link href={`${ACCOUNT_PATHS.overview}?show=billing`} className="acct-button acct-button-primary" data-testid="link-premium-upgrade">Upgrade to Kalillac Premium</Link>
+          <a className="acct-link" href={CHAT_PATH} data-testid="link-premium-chat">Back to the chat</a>
+        </div>
+      </div>
+    );
+  } else if (session.state === 'signed-out') {
+    status = (
+      <div className="premium-status" data-testid="premium-status">
+        <p className="premium-status-title">Premium is part of a Kalillac account.</p>
+        <div className="acct-actions">
+          <Link href={ACCOUNT_PATHS.create} className="acct-button acct-button-primary" data-testid="link-premium-create">Create an account</Link>
+          <Link href={signInFor(ACCOUNT_PATHS.premium)} className="acct-button acct-button-secondary" data-testid="link-premium-sign-in">Sign in</Link>
+        </div>
+      </div>
+    );
+  } else {
+    status = null;   // Accounts unavailable or unreachable: the plan facts below still stand on their own.
+  }
+
+  const features: { key: string; title: string; text: string; icon: ReactNode }[] = [];
+  if (deep) {
+    features.push({ key: 'deep', title: 'Deep reasoning',
+      text: 'More reasoning effort for demanding work: complex programming, mathematical reasoning and multi-step analysis. Choose Deep in the chat when a question calls for it.',
+      icon: <svg {...PREMIUM_ICON_PROPS}><path d="M12 3l8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4"/><path d="M4 17l8 4 8-4"/></svg> });
+  }
+  if (premiumFiles && files) {
+    features.push({ key: 'create', title: 'Create documents',
+      text: `Ask for a file in the chat, or choose one from the + menu, and Kalillac creates it for you to download: ${createNames}.`,
+      icon: <svg {...PREMIUM_ICON_PROPS}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v6"/><path d="M9 14h6"/></svg> });
+    features.push({ key: 'files', title: 'Work with your files',
+      text: `Upload ${uploadKinds(files.uploadTypes)} (up to ${files.uploadMaxMb} MB each) and ask Kalillac to summarize, analyze or revise them.`,
+      icon: <svg {...PREMIUM_ICON_PROPS}><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/></svg> });
+  }
+
+  type Row = { key: string; label: string; free: ReactNode; premium: ReactNode };
+  const rows: Row[] = [];
+  const no = <span className="premium-no">Not included</span>;
+  if (plan && plan.daily.free !== null && plan.daily.premium !== null) {
+    rows.push({ key: 'daily', label: 'Responses per day', free: plan.daily.free.toLocaleString('en-US'),
+                premium: plan.daily.premium.toLocaleString('en-US') });
+  }
+  if (plan?.reasoning && plan.reasoning.premiumOnly.length) {
+    rows.push({ key: 'modes', label: 'Reasoning modes', free: listed(freeModes.map((mode) => MODE_LABELS[mode] ?? mode)),
+                premium: listed(plan.reasoning.modes.map((mode) => MODE_LABELS[mode] ?? mode)) });
+  }
+  if (premiumFiles && files) {
+    rows.push({ key: 'create', label: 'Create downloadable files', free: no, premium: createNames });
+    rows.push({ key: 'upload', label: 'Upload files', free: no,
+                premium: `${uploadKinds(files.uploadTypes)}, up to ${files.uploadMaxMb} MB each` });
+    rows.push({ key: 'storage', label: 'File storage', free: no,
+                premium: `${files.storageMb.toLocaleString('en-US')} MB; each file kept ${files.keptDays} days` });
+  }
+
+  return (
+    <AccountLayout title="Kalillac Premium" note={NOTE_PREMIUM}
+                   lede="More reasoning effort for hard problems, and real files: documents Kalillac creates for you, and files you bring to it.">
+      <div className="premium" data-testid="premium-page">
+        {status}
+        {facts.state === 'loading' && <Pending label="Loading what Premium includes…" />}
+        {facts.state === 'error' && (
+          <p className="acct-inline-problem" data-testid="premium-facts-error">What Premium includes couldn’t be loaded. Please reload the page.</p>
+        )}
+        {features.length > 0 && (
+          <ul className="premium-features" data-testid="premium-features">
+            {features.map((item) => (
+              <li key={item.key} className="premium-feature" data-testid={`premium-feature-${item.key}`}>
+                <span className="acct-premium-icon">{item.icon}</span>
+                <span><strong>{item.title}</strong><span className="premium-feature-text">{item.text}</span></span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {rows.length > 0 && (
+          <section className="acct-section premium-compare" aria-labelledby="premium-compare-heading">
+            <h2 id="premium-compare-heading" className="acct-section-title">Free and Premium</h2>
+            <div className="premium-table-wrap">
+              <table className="premium-table" data-testid="premium-table">
+                <thead><tr><th scope="col"><span className="sr-only">Feature</span></th><th scope="col">Free</th><th scope="col">Premium</th></tr></thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr key={row.key} data-testid={`premium-row-${row.key}`}>
+                      <th scope="row">{row.label}</th><td>{row.free}</td><td>{row.premium}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {plan && plan.daily.anonymous !== null && (
+              <p className="acct-section-text premium-footnote">Without an account: {plan.daily.anonymous.toLocaleString('en-US')} responses a day in a temporary chat. Daily allowances reset at midnight UTC.</p>
+            )}
+            {files && !files.inSpaces && (
+              <p className="acct-section-text premium-footnote">Files work in the ordinary chat. They aren’t available inside Spaces yet.</p>
+            )}
+          </section>
+        )}
+      </div>
+    </AccountLayout>
+  );
 }
