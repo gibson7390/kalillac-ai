@@ -641,11 +641,18 @@ def build_spaces_router(
             run_transaction(session_factory, lambda s: repo.release_lease(s, auth.user_id, sid, cid, attempt),
                             None, cleanup_seconds)
 
-        def check_attempt() -> None:
-            # Immediately before a file is stored (the worker's thread): this attempt still holds the lease and
-            # owns the operation. Raises otherwise, a database outage included, and then nothing is stored.
-            run_transaction(session_factory, lambda s: repo.check_attempt(
-                s, auth.user_id, sid, cid, attempt, request_id), None, STATEMENT_TIMEOUT_CAP_SECONDS)
+        def fence(action):
+            # The operation's fence (blocking: a worker thread). One short transaction: lock the conversation,
+            # prove this attempt still holds the lease and owns the operation (Busy otherwise), take the row's
+            # write lock, then run action() -- a file store or the recovery scan -- and commit. A takeover
+            # (begin_send) waits on the same lock, so ownership cannot change between the proof and the action,
+            # and a stale attempt's action never runs. No rendering happens inside: only the write or the scan.
+            # The file is on disk before the commit; a commit that fails afterwards raises, and the file, tagged,
+            # is found by the next attempt's scan. Lock order: the database's, then the file store's owner lock.
+            def work(s):
+                repo.fence_operation(s, auth.user_id, sid, cid, attempt, request_id, clock())
+                return action()
+            return run_transaction(session_factory, work, None, STATEMENT_TIMEOUT_CAP_SECONDS)
 
         def record(reply: str, files) -> bool:
             # pending -> recorded, from the worker's thread. True only when it was recorded. Not recording is
@@ -729,7 +736,7 @@ def build_spaces_router(
         # Passed only for a file send, so a generator without files is unchanged.
         files_arguments = {} if plan is None else {
             "file_plan": plan, "recorded": prepared.recorded, "record": record, "lease": handoff,
-            "operation": prepared.operation, "check_attempt": check_attempt, "mark_failed": mark_failed}
+            "operation": prepared.operation, "fence": fence, "mark_failed": mark_failed}
         try:
             response = await generate(
                 request,

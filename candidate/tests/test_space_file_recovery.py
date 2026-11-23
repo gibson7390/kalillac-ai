@@ -193,13 +193,13 @@ def test_a_crash_after_storage_is_recovered_by_the_operation_tag_once_the_lease_
 
 def test_a_database_outage_at_the_store_check_stores_nothing_and_fails_closed(files, api, monkeypatch):
     space_id, conversation_id = new_space(api)
-    real_check, failures = repo.check_attempt, [OperationalError("SELECT", {}, Exception("down"))]
+    real_fence, failures = repo.fence_operation, [OperationalError("SELECT", {}, Exception("down"))]
 
-    def check(*args, **kwargs):
+    def fence(*args, **kwargs):
         if failures:
             raise failures.pop()
-        return real_check(*args, **kwargs)
-    monkeypatch.setattr(repo, "check_attempt", check)
+        return real_fence(*args, **kwargs)
+    monkeypatch.setattr(repo, "fence_operation", fence)
     key = new_request_id()
     failed = send(api, space_id, conversation_id, "Plan", request_id=key, file_format="pdf")
     assert failed.status_code == 502 and failed.json() == {"error": "operation_unavailable"}

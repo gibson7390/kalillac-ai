@@ -306,10 +306,11 @@ class FileRequest:
     # A durable operation (a Space file send): every file this request stores carries it and the model's tool
     # invocation in its own record (FileStore.put), so it is recoverable by them from the moment it exists.
     operation: str | None = None
-    # before_store() runs immediately before each file is stored (the irreversible step) and raises to refuse:
-    # a Space file send proves there, in the database, that its attempt still owns the operation. Any failure,
-    # a database outage included, stores nothing.
-    before_store: Callable | None = None
+    # fence(action): the operation's fence (a Space file send). Each store runs as fence(store), so proving in
+    # the database that this attempt still owns the operation and writing the file happen under the same
+    # conversation lock: a lease taken over meanwhile waits for it, and a stale attempt is refused and stores
+    # nothing. It returns action()'s result or raises; any failure but a quota refusal stores nothing.
+    fence: Callable | None = None
 
     def __post_init__(self):
         from . import worker
@@ -456,22 +457,27 @@ def _invocation_tag(invocation):
 def _store_result(request, generated, origin, parent=None, invocation=None):
     if len(request.created) >= MAX_FILES_PER_REQUEST:
         return None, _refused("too_many_files", f"at most {MAX_FILES_PER_REQUEST} files per request")
-    if request.before_store is not None:
-        try:
-            request.before_store()
-        except AssistantError:
-            raise
-        except Exception as refused:   # A database outage or a lost lease: store nothing, stop the request.
-            print(f"WARN: FILE_STORE_REFUSED {type(refused).__name__}", flush=True)
-            raise AssistantError("operation_unavailable") from None
     tags = {} if request.operation is None else {"operation": request.operation,
                                                  "invocation": _invocation_tag(invocation)}
+
+    def store():
+        return request.store.put(request.owner, generated.data, generated.filename, generated.media_type,
+                                 origin, parent, **tags)
     try:
-        stored = request.store.put(request.owner, generated.data, generated.filename, generated.media_type,
-                                   origin, parent, **tags)
+        stored = store() if request.fence is None else request.fence(store)
     except QuotaExceeded as full:
         return None, _refused(full.code)
-    request.created.append(stored)
+    except AssistantError:
+        raise
+    except Exception as refused:
+        # A lost lease, a database outage, an operation whose files cannot be established, or a commit that
+        # failed after the write (the file then exists with its tags, and a retry finds it): stop the request.
+        if request.fence is None and request.operation is None:
+            raise
+        print(f"WARN: FILE_STORE_REFUSED {type(refused).__name__}", flush=True)
+        raise AssistantError("operation_unavailable") from None
+    if all(stored.file_id != made.file_id for made in request.created):
+        request.created.append(stored)              # put() returns an invocation's existing file, once.
     request.allowed.add(stored.file_id)
     return stored, None
 

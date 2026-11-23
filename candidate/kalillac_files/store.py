@@ -56,6 +56,26 @@ class FileNotFound(LookupError):
     """No such file for this owner (whether it does not exist or belongs to someone else)."""
 
 
+class OperationUncertain(RuntimeError):
+    """Whether an operation already has a file could not be established (a record could not be read, or is not
+    one this release understands). transient: a read error that may pass; otherwise the record itself is the
+    problem and needs an operator. Nothing may be generated or stored for the operation meanwhile."""
+
+    def __init__(self, transient):
+        super().__init__("transient" if transient else "unreadable")
+        self.transient = transient
+
+
+@dataclass(frozen=True)
+class OperationScan:
+    """Every record of an owner's folder examined for one operation. records: its files (expired ones included).
+    complete: every record was read and understood, so `records` is all there is; otherwise transient says
+    whether the failure was a read error (retry) or a malformed or incompatible record (an operator's)."""
+    records: tuple
+    complete: bool
+    transient: bool = False
+
+
 class QuotaExceeded(RuntimeError):
     def __init__(self, code):
         super().__init__(code)
@@ -197,8 +217,10 @@ class FileStore:
 
     def put(self, owner, data, filename, media_type, origin, parent_id=None, operation=None, invocation=None):
         """Store one file and its record together. operation/invocation, when given, are written into the
-        record in the same step, so a file made for a durable operation is findable by it (operation_files) from
-        the moment it exists: there is no window in which it exists without that evidence."""
+        record in the same step, so a file made for a durable operation is findable by it (operation_scan) from
+        the moment it exists: there is no window in which it exists without that evidence. Under the owner's
+        lock, a file this operation already stored for this invocation is returned instead of storing another,
+        and when that cannot be established (OperationUncertain) nothing is stored."""
         if type(data) is not bytes or not data or len(data) > MAX_FILE_BYTES:
             raise QuotaExceeded("file_too_large")
         if origin not in ORIGINS or type(filename) is not str or not filename or len(filename) > 255 \
@@ -213,6 +235,13 @@ class FileStore:
         folder = self._folder(owner)
         folder.mkdir(parents=True, exist_ok=True)
         with self._exclusive(owner, folder) as across_processes:
+            if operation is not None:
+                scan = self._scan(folder, operation)
+                if not scan.complete:
+                    raise OperationUncertain(scan.transient)
+                for existing in scan.records:
+                    if existing.invocation == invocation:
+                        return existing                             # Already stored: never a second copy.
             ids, size, leftover = self._usage(folder)               # Everything on disk counts.
             if leftover and across_processes:
                 # No other upload of this owner can be running: these were abandoned. Reclaim them.
@@ -260,12 +289,65 @@ class FileStore:
             raise FileNotFound(file_id)
         return record, data
 
-    def operation_files(self, owner, operation):
-        """The owner's available files made for this operation, oldest first (the order they were made)."""
+    def operation_scan(self, owner, operation):
+        """Every file the owner has for this operation, expired ones included, oldest first, under the owner's
+        lock, and whether that answer is complete. Unlike list(), a record that cannot be read or understood is
+        never passed over as absent: the scan is then incomplete, and recovery must not take it as "no file"."""
         if type(operation) is not str or _OPERATION.fullmatch(operation) is None:
             raise ValueError("invalid operation")
-        return sorted((r for r in self._records(self._folder(owner)) if r.operation == operation),
-                      key=lambda record: (record.created_at, record.file_id))
+        folder = self._folder(owner)
+        if not folder.is_dir():
+            return OperationScan((), True)
+        with self._exclusive(owner, folder):
+            return self._scan(folder, operation)
+
+    def operation_files(self, owner, operation):
+        """The owner's available files made for this operation, oldest first. Raises OperationUncertain when the
+        scan is incomplete."""
+        scan = self.operation_scan(owner, operation)
+        if not scan.complete:
+            raise OperationUncertain(scan.transient)
+        return [record for record in scan.records if self.available(record)]
+
+    def _scan(self, folder, operation):
+        found, transient, unreadable = [], False, False
+        try:
+            entries = list(os.scandir(folder))
+        except FileNotFoundError:
+            return OperationScan((), True)
+        except OSError:
+            return OperationScan((), False, True)
+        for entry in entries:
+            match = _ENTRY.fullmatch(entry.name)
+            if match is None or match.group(2) != "json" or match.group(3):
+                continue                                    # Data, temporaries and other names hold no record.
+            try:
+                raw = (folder / entry.name).read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue                                    # Deleted meanwhile (by its owner): not an output.
+            except (OSError, UnicodeDecodeError) as error:
+                if isinstance(error, UnicodeDecodeError):
+                    unreadable = True
+                else:
+                    transient = True
+                continue
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                unreadable = True                           # Cannot tell whose operation it was.
+                continue
+            if not isinstance(data, dict):
+                unreadable = True
+                continue
+            if data.get("operation") != operation:
+                continue                                    # Readable, and not this operation's.
+            try:
+                found.append(StoredFile(**data))
+            except TypeError:
+                unreadable = True                           # This operation's, but not a record this release reads.
+        complete = not transient and not unreadable
+        return OperationScan(tuple(sorted(found, key=lambda record: (record.created_at, record.file_id))), complete,
+                             transient and not unreadable)
 
     def list(self, owner, include_expired=False):
         return sorted(self._records(self._folder(owner), include_expired), key=lambda record: record.created_at,

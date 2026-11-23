@@ -16877,7 +16877,7 @@ class _SpaceBinding:
 
 async def _space_generate(request, *, user_id, lock_key, message, history, workspace, budget, finalize,
                           reasoning_mode=None, file_plan=None, recorded=None, record=None, lease=None,
-                          operation=None, check_attempt=None, mark_failed=None):
+                          operation=None, fence=None, mark_failed=None):
     """Generate a Space reply through the /api/chat lifecycle, under the
     send's own budget, and save it with finalize(reply, settlement).
     Returns the response to send.
@@ -16904,7 +16904,7 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
         if file_plan is not None:
             return await _space_file_generate_within(request, user_id, lock_key, message, history, workspace,
                                                      budget, finalize, file_plan, recorded, record, lease,
-                                                     operation, check_attempt, mark_failed)
+                                                     operation, fence, mark_failed)
         response = await _space_generate_within(request, user_id, lock_key, message, history, workspace, budget,
                                                 finalize, limits)
         # A typed request for a file from an account without file access (a file send would have had a plan):
@@ -17014,12 +17014,13 @@ def _space_file_refs(kind, records):
 
 
 async def _space_file_generate_within(request, user_id, lock_key, message, history, workspace, budget, finalize,
-                                      plan, recorded, record, lease, operation, check_attempt, mark_failed):
+                                      plan, recorded, record, lease, operation, fence, mark_failed):
     """A Space file send through the /api/chat request wrapper (one daily-allowance reservation, completed and
     charged exactly once, in the save transaction): admitted for exactly the account the send is for, then the
     earlier attempt's recorded output, or else the files tagged with this operation, or else the file assistant's
-    work (every file tagged, each store checked against the operation). The lease is handed to the file worker if
-    the request stops while it runs."""
+    work (every file tagged, each stored inside the operation's fence). Only a complete scan that finds no file of
+    the operation lets it generate; a scan that could not read every record fails closed (503). The lease is
+    handed to the file worker if the request stops while it runs."""
     service, with_menu_format = _space_file_service
     binding = _SpaceBinding(user_id, lock_key, workspace, budget, finalize, receive=request.receive)
     turns = [{"role": t["role"], "content": str(t["content"])[:20_000]} for t in history[-20:]
@@ -17050,7 +17051,33 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
         if operation.recover:
             # An earlier attempt with this key ran and its outcome was not recorded: what it made is found by the
             # operation's tag (written with each file), saved now, and never made again.
-            made = await run_in_threadpool(service.store.operation_files, plan.account.owner, operation.tag)
+            # The scan runs inside the operation's fence (this attempt's ownership proven under the conversation
+            # lock), so no earlier attempt can be storing meanwhile: it either stored before, and is found, or is
+            # refused by its own fence afterwards.
+            from kalillac_spaces import repository as _space_repo
+            try:
+                scan = await run_in_threadpool(
+                    fence, lambda: service.store.operation_scan(plan.account.owner, operation.tag))
+            except _space_repo.Busy:
+                return JSONResponse(status_code=409, content={"error": "conversation_busy"})
+            except Exception as error:
+                print(f"WARN: SPACE_FILE_SEND outcome=recovery_unavailable reason={type(error).__name__}",
+                      flush=True)
+                return JSONResponse(status_code=503, content={"error": "operation_recovery_unavailable"},
+                                    headers={"Retry-After": "5"})
+            unusable = [r for r in scan.records if not service.store.available(r)]
+            if not scan.complete or unusable:
+                # Whether the earlier attempt made a file is unknown (or it made one that can no longer be
+                # delivered): nothing is generated, and nothing on disk is touched. A read error may pass (retry);
+                # an unreadable or incompatible record, or an expired file, needs an operator.
+                transient = not scan.complete and scan.transient and not unusable
+                reason = "transient" if transient else ("unavailable" if unusable else "unreadable")
+                print(f"WARN: SPACE_FILE_SEND outcome=recovery_incomplete reason={reason}", flush=True)
+                if transient:
+                    return JSONResponse(status_code=503, content={"error": "operation_recovery_unavailable"},
+                                        headers={"Retry-After": "5"})
+                return JSONResponse(status_code=503, content={"error": "operation_recovery_blocked"})
+            made = list(scan.records)
             if made:
                 print(f"INFO: SPACE_FILE_SEND outcome=recovered_files files={len(made)}", flush=True)
                 reply = (_SPACE_RECOVERED_ONE if len(made) == 1 else _SPACE_RECOVERED_MANY)
@@ -17081,7 +17108,7 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
         content, refusal = await service.assist(
             plan.account, with_menu_format(message, plan.file_format), turns, plan.file_ids, (),
             scope=scope, stopped=None, hold=hold, on_result=on_result, origin="space",
-            operation=operation.tag, before_store=check_attempt, preferences=preferences)
+            operation=operation.tag, fence=fence, preferences=preferences)
         if refusal is not None:
             # Failed without storing a file (a request that stored one is delivered as a partial result instead).
             await mark_failed()

@@ -594,11 +594,8 @@ def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUI
         return Replay(message_json(stored, files.get(stored.id)), message_json(reply, files.get(reply.id)),
                       conversation_json(conversation))
 
-    if conversation.active_request_id is not None and as_utc(conversation.active_until) > now:
-        raise Busy()
-    if conversation.message_count + 2 > MAX_MESSAGES_PER_CONVERSATION:
-        raise Full()
-
+    # This key's operation, compared before the live lease: a key reused with other inputs is a conflict
+    # whether or not its first request is still running (a key reused with the same inputs then waits: busy).
     operation = session.scalar(select(SpaceFileOperation).where(
         SpaceFileOperation.conversation_id == conversation.id, SpaceFileOperation.user_id == user_id,
         SpaceFileOperation.client_request_id == request_id,
@@ -608,6 +605,11 @@ def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUI
     if operation is not None and not file_send:
         # The key began as a file send (its files may exist); it is not answered any other way.
         raise IdempotencyConflict()
+
+    if conversation.active_request_id is not None and as_utc(conversation.active_until) > now:
+        raise Busy()
+    if conversation.message_count + 2 > MAX_MESSAGES_PER_CONVERSATION:
+        raise Full()
 
     space = _owned_space(session, user_id, space_id)
     attempt = uuid.uuid4()
@@ -657,10 +659,16 @@ def _lease_operation(session, user_id, space_id, conversation_id, attempt, reque
     return operation
 
 
-def check_attempt(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID) -> None:
-    """Immediately before a file send stores a file: its attempt still holds the lease and owns the operation.
-    Raises (Busy, or a database error) otherwise, and then nothing is stored."""
-    _lease_operation(session, user_id, space_id, conversation_id, attempt, request_id)
+def fence_operation(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID,
+                    now: datetime) -> None:
+    """The operation's fence, opened in the caller's transaction: the conversation locked (FOR UPDATE), `attempt`
+    still holding its lease and owning this key's operation (Busy otherwise), and the operation row written, so
+    the transaction also holds the write lock on every database (SQLite ignores FOR UPDATE). Whatever the caller
+    then does before committing -- a file store, a recovery scan -- happens while no other attempt can take the
+    operation over: begin_send, record_output and finish_send take the same conversation lock first."""
+    operation = _lease_operation(session, user_id, space_id, conversation_id, attempt, request_id)
+    operation.updated_at = now
+    session.flush()
 
 
 def record_output(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID, reply: str, files,

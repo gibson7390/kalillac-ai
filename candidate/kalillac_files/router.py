@@ -248,7 +248,7 @@ class FileService:
         return found, None
 
     async def assist(self, account, message, history, file_ids, confirmations=(), *, scope=None, stopped=None,
-                     hold=None, on_result=None, origin="chat", operation=None, before_store=None,
+                     hold=None, on_result=None, origin="chat", operation=None, fence=None,
                      preferences=None):
         """Run the file assistant: ({"reply", "files"[, "confirmations"]}, None) or (None, the refusal
         response). confirmations: exact-edit confirmation ids the customer confirmed in the product.
@@ -268,9 +268,10 @@ class FileService:
         origin ("chat" or "space") only labels the diagnostic line each request ends with: fixed codes and
         counts, never content, names or ids.
 
-        operation and before_store (a Space file send): every file stored carries the operation and its tool
-        invocation in its own record, and before_store() runs (and may refuse, storing nothing) immediately
-        before each one is stored. preferences: a Space's instructions, kept whatever the history window drops.
+        operation and fence (a Space file send): every file stored carries the operation and its tool
+        invocation in its own record, and is stored inside fence() (the operation's ownership proven under the
+        conversation lock, which may refuse, storing nothing). preferences: a Space's instructions, kept
+        whatever the history window drops.
         A request that fails after storing files returns those files (fixed reply, "partial": True) instead of
         an error that would hide them and invite a second document. A detached worker's release (hold()'s
         cleanup) runs on a worker thread, not on the event loop."""
@@ -292,7 +293,7 @@ class FileService:
                                        run_edit=self.worker.run_edit,
                                        claim=self._claimer(account.owner, confirmations),
                                        offer=self._offer(account.owner), stopped=stopped,
-                                       operation=operation, before_store=before_store)
+                                       operation=operation, fence=fence)
             def run():
                 with self.request_scope(account), (scope or nullcontext)():
                     result = run_file_assistant(message, history, file_request, self.call_model,
