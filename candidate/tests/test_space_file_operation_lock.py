@@ -273,7 +273,7 @@ def test_threads_of_one_process_exclude_each_other(tmp_path):
     assert overlaps == [1] * 8
 
 
-def test_the_lock_is_released_after_an_error_and_its_file_removed(tmp_path):
+def test_the_lock_is_released_after_an_error_and_its_file_kept(tmp_path):
     store = FileStore(tmp_path)
     with pytest.raises(RuntimeError, match="storage failed"):
         with store.operation_lock("o", OPERATION):
@@ -282,7 +282,7 @@ def test_the_lock_is_released_after_an_error_and_its_file_removed(tmp_path):
         with pytest.raises(RuntimeError, match="not reentrant"):
             with store.operation_lock("o", OPERATION):
                 pass
-    assert list((tmp_path / OPERATION_LOCKS).iterdir()) == []
+    assert len(list((tmp_path / OPERATION_LOCKS).iterdir())) == 1     # The lock file stays, for the next holder.
 
 
 def test_no_file_of_an_operation_is_stored_or_scanned_without_its_lock(tmp_path):

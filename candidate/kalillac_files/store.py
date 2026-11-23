@@ -52,8 +52,8 @@ _INVOCATION = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _FLOCK = os.name == "posix" and hasattr(os, "O_NOFOLLOW")
 
-# The operation locks' directory under the root (not an owner folder: retention leaves it alone), and how long one
-# acquisition waits before failing closed.
+# The operation locks' directory under the root (not an owner folder: retention leaves it alone; its files persist
+# and are never removed while the application runs), and how long one acquisition waits before failing closed.
 OPERATION_LOCKS = ".operation-locks"
 OPERATION_LOCK_SECONDS = 30.0
 
@@ -179,11 +179,21 @@ class FileStore:
 
         The lock is an flock on root/.operation-locks/<sha256(owner, operation)>.lock: exclusive between
         separate open files, so between threads as well as processes, and released by the kernel when its
-        holder's process ends however it ends. The file is removed while still locked when the holder releases
-        it; a waiter that then gets the lock on the removed file sees that the path no longer names it and tries
-        again, so two holders never coexist. Acquisition polls without blocking and raises OperationLockTimeout
-        after `timeout` seconds (OPERATION_LOCK_SECONDS when not given). Not reentrant. Order: this lock, then
-        the database, then the owner's lock. Without flock (not POSIX) it is this process's lock only."""
+        holder's process ends however it ends.
+
+        Lifecycle. The lock file stays at its path for good: it is created once, never removed or replaced by the
+        application (retention leaves the folder alone), so every process and thread that locks the operation
+        locks the same inode. Release unlocks it (LOCK_UN, which also covers a copy of the descriptor inherited by
+        a forked child) and closes the descriptor in an unconditional finally: whatever fails -- the body, the
+        unlock, an acquisition that times out or is interrupted -- the descriptor is closed and the kernel lock
+        released. After locking, the holder checks that the path still names the inode it locked; if something
+        outside the application replaced the file (which must never happen while it runs: removal is a
+        maintenance step with every application process stopped), it starts again on the current file, so even
+        then two holders never coexist.
+
+        Acquisition polls without blocking and raises OperationLockTimeout after `timeout` seconds
+        (OPERATION_LOCK_SECONDS when not given). Not reentrant. Order: this lock, then the database, then the
+        owner's lock. Without flock (not POSIX) it is this process's lock only."""
         if type(operation) is not str or _OPERATION.fullmatch(operation) is None:
             raise ValueError("invalid operation")
         self._folder(owner)                                         # Validates the owner.
@@ -213,35 +223,42 @@ class FileStore:
         while True:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600)
             try:
-                while True:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise OperationLockTimeout(name) from None
-                        time.sleep(0.01)
-                try:
-                    current = os.stat(path, follow_symlinks=False)
-                except FileNotFoundError:
-                    current = None
-                mine = os.fstat(fd)
-                if current is not None and (current.st_dev, current.st_ino) == (mine.st_dev, mine.st_ino):
-                    break                                           # Locked, and still the operation's file.
+                if self._lock_current(fcntl, fd, path, deadline, name):
+                    break
             except BaseException:
-                os.close(fd)
+                os.close(fd)                                        # Not acquired: never left open.
                 raise
-            os.close(fd)                                            # Removed by its last holder: again.
-        held.add(key)
+            os.close(fd)                                            # Replaced from outside: lock the current one.
         try:
-            yield
-        finally:
-            held.discard(key)
+            held.add(key)
             try:
-                os.unlink(path)                                     # Still locked: no one can be inside.
-            except FileNotFoundError:
-                pass
-            os.close(fd)
+                yield
+            finally:
+                held.discard(key)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass                                            # The close below releases it all the same.
+        finally:
+            os.close(fd)                                            # Unconditional: releases the kernel lock.
+
+    @staticmethod
+    def _lock_current(fcntl, fd, path, deadline, name):
+        """Lock fd (polling until deadline, then OperationLockTimeout); then whether the path still names it."""
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise OperationLockTimeout(name) from None
+                time.sleep(0.01)
+        try:
+            current = os.stat(path, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        mine = os.fstat(fd)
+        return (current.st_dev, current.st_ino) == (mine.st_dev, mine.st_ino)
 
     @staticmethod
     def _write(path, data):

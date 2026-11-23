@@ -110,8 +110,16 @@ the upgrade is lost.
   instead of making a second one.
 - A worker that cannot get the lock within 30 seconds fails closed. A store is refused (`operation_unavailable`); a
   recovery returns 503 `operation_recovery_unavailable`.
-- The `.operation-locks` folder lives in the file store's root. Back it up with the rest of the root (step 4).
-  Never delete files in it while the application runs. Retention leaves it alone.
+- **Lock files persist.** Each operation has one empty lock file, `.operation-locks/<sha256>.lock`, in the file
+  store's root. It is created the first time the operation is locked. It stays at that path after every request,
+  successful or not, so every process locks the same file. A normal request never removes or replaces it.
+- **The lock is held by the kernel, not by the file.** A process holds the lock only while its descriptor is open.
+  Release unlocks the file and closes the descriptor in an unconditional `finally`, after an error, a timeout or an
+  interruption as well. When a process ends, however it ends, the kernel releases its locks.
+- **Never delete or replace lock files while any application process is running.** Two processes could then lock
+  different files for the same operation. Retention, request cleanup and the application never touch this folder.
+  If the folder is ever cleaned up, that must be a separately validated maintenance step, done with every
+  application process stopped. Back the folder up with the rest of the root (step 4).
 - Recovery generates only after a scan that read every file-store record of the account. If any record cannot be
   read (a read error), the answer is 503 `operation_recovery_unavailable` with `Retry-After`. If a record is
   malformed, incompatible, or expired, the answer is 503 `operation_recovery_blocked`, and an operator must look
