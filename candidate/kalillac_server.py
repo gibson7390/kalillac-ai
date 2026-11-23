@@ -31,7 +31,11 @@ class SingletonHeld(Exception):
 
 
 class SingletonLost(Exception):
-    pass
+    """Ownership of the singleton is gone. cause is a fixed code naming how that was seen (diagnostics only)."""
+
+    def __init__(self, cause="ownership_lost"):
+        super().__init__(cause)
+        self.cause = cause
 
 
 class _Parser(argparse.ArgumentParser):
@@ -105,8 +109,12 @@ class DatabaseSingleton:
 
     def check(self):
         from sqlalchemy import text
-        if self._connection is None or self._connection.closed or self._connection.invalidated:
-            raise SingletonLost()
+        if self._connection is None:
+            raise SingletonLost("connection_missing")
+        if self._connection.closed:
+            raise SingletonLost("connection_closed")
+        if self._connection.invalidated:
+            raise SingletonLost("connection_invalidated")
         # A reconnect is not continuity of the original session lock.
         key = self._key & ((1 << 64) - 1)
         from sqlalchemy.exc import DBAPIError
@@ -119,10 +127,12 @@ class DatabaseSingleton:
         except DBAPIError as error:
             if (error.connection_invalidated or self._connection.invalidated
                     or self._connection.closed):
-                raise SingletonLost() from None
+                raise SingletonLost("connection_lost_during_probe") from None
             raise
-        if pid != self._pid or not held:
-            raise SingletonLost()
+        if pid != self._pid:
+            raise SingletonLost("backend_changed")
+        if not held:
+            raise SingletonLost("advisory_lock_not_held")
 
     def close(self):
         connection, self._connection = self._connection, None
@@ -163,17 +173,17 @@ class HostSingleton:
 
     def check(self):
         if self._file is None or self._file.closed:
-            raise SingletonLost()
+            raise SingletonLost("lock_file_closed")
         try:
             own, current = os.fstat(self._file.fileno()), self._path.stat()
         except (OSError, ValueError) as error:
             import errno
             if (isinstance(error, (ValueError, FileNotFoundError, NotADirectoryError))
                     or error.errno == errno.EBADF):
-                raise SingletonLost() from None
+                raise SingletonLost("lock_file_missing") from None
             raise
         if (own.st_dev, own.st_ino) != (current.st_dev, current.st_ino):
-            raise SingletonLost()
+            raise SingletonLost("lock_file_replaced")
 
     def close(self):
         if self._file is not None:
@@ -245,8 +255,13 @@ class SingletonMonitor:
         self._stop = threading.Event()
         self._thread = None
         self._probe = None
+        # Diagnostics only (never decide anything): the last check that confirmed ownership, and how late the
+        # monitor's last wait returned compared with its interval (a starved or suspended process wakes late).
+        self._last_ok = time.monotonic()
+        self._loop_delay = 0.0
+        self._probe_started = None
 
-    def _lost(self, *, reason="ownership"):
+    def _lost(self, *, reason="ownership", cause="unknown"):
         with self._state_lock:
             if self.lost:
                 return
@@ -255,6 +270,7 @@ class SingletonMonitor:
             if self._phase == "draining" and reason == "infrastructure":
                 return
             self.lost = True
+            phase = self._phase
             # Confirmed ownership loss is fatal in running AND draining.
             # No thread allocation is needed to arm the prestarted supervisor.
             if self._on_failure is not None:
@@ -263,6 +279,17 @@ class SingletonMonitor:
                 except BaseException:
                     os._exit(1)
             self.server.should_exit = True
+        try:
+            # Why, as fixed codes and durations, on its own line before the unchanged marker (which supervisors
+            # match exactly): the cause, the category it was decided under, the phase, how long since ownership
+            # was last confirmed, how late the monitor's last wait returned, and how long the probe had run.
+            now = time.monotonic()
+            probe = "none" if self._probe_started is None else int((now - self._probe_started) * 1000)
+            print(f"SINGLETON_LOSS_REASON cause={cause} category={reason} phase={phase} "
+                  f"since_last_ok_ms={int((now - self._last_ok) * 1000)} "
+                  f"monitor_wake_delay_ms={int(self._loop_delay * 1000)} probe_ms={probe}", flush=True)
+        except Exception:
+            pass
         try:
             print("SINGLETON_LOCK_LOST", flush=True)
         except Exception:
@@ -274,10 +301,12 @@ class SingletonMonitor:
                 return
         try:
             self.lease.check()
-        except SingletonLost:
-            self._lost(reason="ownership")
-        except BaseException:
-            self._lost(reason="infrastructure")
+        except SingletonLost as lost:
+            self._lost(reason="ownership", cause=lost.cause)
+        except BaseException as error:
+            self._lost(reason="infrastructure", cause="check_error_" + type(error).__name__)
+        else:
+            self._last_ok = time.monotonic()
 
     def check_once(self):
         with self._check_lock:
@@ -299,7 +328,7 @@ class SingletonMonitor:
                 self.lease.close()
             except BaseException:
                 self._cleanup_failed = True
-                self._lost(reason="handoff")
+                self._lost(reason="handoff", cause="release_failed")
                 raise
             finally:
                 with self._state_lock:
@@ -315,24 +344,39 @@ class SingletonMonitor:
                         self._probe.join(timeout=HEALTH_INTERVAL_SECONDS)
                         if self.lost:
                             return
+                waited = time.monotonic()
                 if self._stop.wait(HEALTH_INTERVAL_SECONDS):
                     self._finish_release()
                     return
+                self._loop_delay = max(0.0, time.monotonic() - waited - HEALTH_INTERVAL_SECONDS)
                 done = threading.Event()
                 def probe():
+                    started = time.monotonic()
                     try:
                         self.check_once()
-                    except BaseException:
-                        self._lost(reason="infrastructure")
+                    except BaseException as error:
+                        self._lost(reason="infrastructure", cause="probe_error_" + type(error).__name__)
                     finally:
                         done.set()
+                        if self.lost and self._probe_started is not None:
+                            # A probe that finished after its loss was decided: whether ownership was in fact
+                            # still confirmed (a starved probe) or not. Diagnostics only.
+                            held = self._last_ok >= started
+                            try:
+                                print(f"SINGLETON_PROBE_FINISHED_LATE held={'yes' if held else 'no'} "
+                                      f"probe_ms={int((time.monotonic() - started) * 1000)}", flush=True)
+                            except Exception:
+                                pass
+                self._probe_started = time.monotonic()
                 self._probe = threading.Thread(target=probe, daemon=True,
                                                name="kalillac-singleton-probe")
                 self._probe.start()
                 if not done.wait(HEALTH_TIMEOUT_SECONDS):
-                    self._lost(reason="infrastructure")
-            except BaseException:
-                self._lost(reason="infrastructure")
+                    self._lost(reason="infrastructure", cause="probe_timeout")
+                else:
+                    self._probe_started = None
+            except BaseException as error:
+                self._lost(reason="infrastructure", cause="monitor_error_" + type(error).__name__)
             if self.lost:
                 return
             # A suppressed teardown infrastructure failure does not stop the
@@ -361,12 +405,12 @@ class SingletonMonitor:
             if self._thread is not None and self._thread.ident is not None:
                 self._thread.join(timeout=2 * HEALTH_TIMEOUT_SECONDS)
                 if self._thread.is_alive():
-                    self._lost(reason="handoff")
+                    self._lost(reason="handoff", cause="monitor_not_stopped")
                     return False
             if self._probe is not None and self._probe.ident is not None:
                 self._probe.join(timeout=HEALTH_TIMEOUT_SECONDS)
                 if self._probe.is_alive():
-                    self._lost(reason="handoff")
+                    self._lost(reason="handoff", cause="probe_not_stopped")
                     return False
             # Startup failure or an already-latched fatal decision can leave
             # no monitor thread. There is then no concurrent ownership probe.

@@ -5,7 +5,8 @@
   refused, and an account without file access is refused (never silently answered without the file).
 * A typed file request from an account without file access gets the ordinary answer plus one fixed notice code
   (X-Kalillac-File-Notice): files_require_premium for a signed-in Free account, files_require_sign_in without an
-  account. A Space answer to a file request carries files_not_in_spaces. Nothing else carries a notice.
+  account. A Space answer to a typed file request that is not a file send (the account has no file access)
+  carries files_require_premium (Phase 3E: with access, it is a file send). Nothing else carries a notice.
 * On a files deployment, the ordinary chat's document capability statement says Premium makes files in the
   ordinary chat (not inside Spaces), instead of "planned, not launched".
 * GET /api/plan states only what the deployment enforces, names no account and carries no price.
@@ -164,9 +165,9 @@ def test_a_typed_file_request_without_access_gets_the_ordinary_answer_and_a_fixe
     assert chat["free_plain_question"]["notice"] is None and chat["paid_plain_question"]["notice"] is None
 
 
-def test_a_space_answer_to_a_file_request_says_files_are_not_available_in_spaces(results):
+def test_a_space_answer_to_a_typed_file_request_without_file_access_says_files_need_premium(results):
     space = results[1]
-    assert space["space_file_request"] == [200, "files_not_in_spaces"]
+    assert space["space_file_request"] == [200, "files_require_premium"]
     assert space["space_question"] == [200, None]
     assert space["space_code"] == [200, None]          # Programming about files is not a file request.
 
@@ -189,7 +190,8 @@ def test_the_files_document_statement_is_accurate_and_keeps_the_no_fabrication_r
     import app_fastapi_candidate as app
     text = app.FILES_DOCUMENT_CAPABILITY_CONTEXT
     assert text.startswith("KALILLAC DOCUMENT CAPABILITIES - AUTHORITATIVE:")
-    assert "Kalillac Premium" in text and "not inside a Space" in text and "planned" not in text.lower()
+    assert "Kalillac Premium" in text and "in the chat and in Spaces" in text and "planned" not in text.lower()
+    assert "not available inside Spaces" not in text
     assert "cannot create, attach, send, or export a file" in text
     assert "Never claim or imply that a file" in text
     # Without files, the original statement is unchanged.

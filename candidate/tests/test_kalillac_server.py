@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -674,3 +675,71 @@ def test_host_closed_handle_is_distinct_from_unverifiable_permission_error(tmp_p
     lease._file = SimpleNamespace(closed=False, fileno=fileno)
     with pytest.raises(server.SingletonLost if closed_handle else PermissionError):
         lease.check()
+
+
+# --- why the singleton was lost (Phase 3E diagnostics) -------------------------------------------------------------
+# Every loss names its cause on its own line before the unchanged SINGLETON_LOCK_LOST marker; fixed codes and
+# durations only. Nothing about the decision itself changes.
+
+
+@pytest.mark.parametrize("fault,cause", [("held", "advisory_lock_not_held"), ("closed", "connection_closed"),
+                                         ("invalidated", "connection_invalidated"), ("pid", "backend_changed")])
+def test_a_database_lock_loss_names_its_cause(fault, cause, capsys):
+    connection = Connection()
+    lease = server.DatabaseSingleton(SimpleNamespace(connect=lambda: connection), "prod")
+    lease.acquire()
+    if fault == "pid":
+        connection.pid += 1
+    else:
+        setattr(connection, fault, False if fault == "held" else True)
+    instance = SimpleNamespace(should_exit=False)
+    monitor = server.SingletonMonitor(lease, instance)
+    monitor.check_once()
+    out = capsys.readouterr().out.splitlines()
+    assert monitor.lost and instance.should_exit
+    reason, marker = out[-2], out[-1]
+    assert marker == "SINGLETON_LOCK_LOST" and out.count("SINGLETON_LOCK_LOST") == 1
+    assert reason.startswith(f"SINGLETON_LOSS_REASON cause={cause} category=ownership phase=running since_last_ok_ms=")
+    assert "monitor_wake_delay_ms=" in reason and reason.endswith("probe_ms=none")
+    lease.close()
+
+
+def test_a_check_that_errors_is_named_by_its_class_only(capsys):
+    def check():
+        raise RuntimeError("secret detail never printed")
+    monitor = server.SingletonMonitor(SimpleNamespace(check=check, close=lambda: None),
+                                      SimpleNamespace(should_exit=False))
+    monitor.check_once()
+    out = capsys.readouterr().out
+    assert "cause=check_error_RuntimeError category=infrastructure" in out and "secret" not in out
+
+
+def test_the_probe_timeout_reason_line_precedes_the_unchanged_marker(monkeypatch, capsys):
+    release = threading.Event()
+    monkeypatch.setattr(server, "HEALTH_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(server, "HEALTH_TIMEOUT_SECONDS", 0.2)
+    monitor = server.SingletonMonitor(SimpleNamespace(check=lambda: release.wait(10), close=lambda: None),
+                                      SimpleNamespace(should_exit=False))
+    monitor.start()
+    monitor._thread.join(10)
+    release.set()
+    time.sleep(0.3)
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index("SINGLETON_LOCK_LOST")
+    assert lines[at - 1].startswith("SINGLETON_LOSS_REASON cause=probe_timeout category=infrastructure phase=running")
+    probe_ms = int(lines[at - 1].rsplit("probe_ms=", 1)[1])
+    assert probe_ms >= 200
+    late = [line for line in lines if line.startswith("SINGLETON_PROBE_FINISHED_LATE")]
+    assert late and late[0].startswith("SINGLETON_PROBE_FINISHED_LATE held=yes probe_ms=")
+
+
+def test_the_supervisor_records_the_cause_beside_the_marker(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import preview_supervisor as supervisor
+    log = tmp_path / "app.log"
+    log.write_text("SINGLETON_LOCK_ACQUIRED\nSINGLETON_LOSS_REASON cause=probe_timeout category=infrastructure "
+                   "phase=running since_last_ok_ms=4100 monitor_wake_delay_ms=2900 probe_ms=3001\n"
+                   "SINGLETON_LOCK_LOST\n")
+    assert supervisor.last_loss_reason(log, 0).startswith("cause=probe_timeout category=infrastructure")
+    assert supervisor.last_marker(log, 0) == "SINGLETON_LOCK_LOST"
+    assert supervisor.last_loss_reason(log, log.stat().st_size) is None   # Only this run's lines count.

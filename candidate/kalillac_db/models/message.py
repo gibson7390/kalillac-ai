@@ -14,6 +14,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     Text,
@@ -41,6 +42,8 @@ class Message(Base):
             ondelete="CASCADE",
         ),
         UniqueConstraint("conversation_id", "seq", name="uq_messages_conversation_id_seq"),
+        # The target of a Space file reference's composite (message_id, user_id) key (0027): a unique index.
+        Index("uq_messages_id_user_id", "id", "user_id", unique=True),
         UniqueConstraint(
             "conversation_id", "client_request_id", name="uq_messages_conversation_id_client_request_id"
         ),

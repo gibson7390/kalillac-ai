@@ -299,6 +299,10 @@ class FileRequest:
     # stopped() -> True once the request's temporary chat session has ended (End & erase): checked before
     # every model call and every tool, so nothing more runs for an ended session.
     stopped: Callable | None = None
+    # The worker failures of this request that were the system's, not the specification's (a timeout, a crashed
+    # or busy worker): codes only. A request that ends with no file and any of these failed; it is never a
+    # success (run_file_assistant raises file_generation_failed).
+    failures: list = field(default_factory=list)
 
     def __post_init__(self):
         from . import worker
@@ -443,17 +447,37 @@ def _store_result(request, generated, origin, parent=None):
     return stored, None
 
 
+# Worker failures that are the system's (the worker timed out, crashed, or no worker was free), not the
+# specification's: retrying the same specification may succeed, and no change by the model can fix them.
+SYSTEM_FAILURES = frozenset({"timeout", "worker_failed", "busy", "invalid_limits"})
+
+
+def _worker_failed(request: FileRequest, task: str, file_format: str, code: str, started: float) -> None:
+    """A fixed-code diagnostic line for a worker failure (no file name, content or account), and, for a system
+    failure, the request's record of it."""
+    import time
+    elapsed = int((time.monotonic() - started) * 1000)
+    kind = "system" if code in SYSTEM_FAILURES else "specification"
+    print(f"WARN: FILE_WORKER_FAILED task={task} format={file_format} code={code} kind={kind} elapsed_ms={elapsed}",
+          flush=True)
+    if code in SYSTEM_FAILURES:
+        request.failures.append(code)
+
+
 def execute(request: FileRequest, name: str, arguments: Mapping[str, Any]):
     """Run one requested tool for this request; returns the JSON-ready result for the model."""
+    import time
     from .worker import WorkerError
     request.calls += 1
     if name == "create_file":
         file_format, spec = arguments.get("format"), arguments.get("spec")
         if file_format not in CREATE_FORMATS or not isinstance(spec, dict):
             return _refused("invalid_request", "format must be one of " + ", ".join(CREATE_FORMATS))
+        started = time.monotonic()
         try:
             generated = request.run_generate(spec, file_format)
         except WorkerError as error:
+            _worker_failed(request, "generate", file_format, error.code, started)
             detail = _total_detail(spec, file_format) if error.code == "table_total_mismatch" else None
             return _refused(error.code, detail, where=_where(spec, file_format, error.code))
         stored, problem = _store_result(request, generated, "generated")
@@ -501,9 +525,11 @@ def execute(request: FileRequest, name: str, arguments: Mapping[str, Any]):
         # happens next (a worker or storage failure, a cancellation, a provider failure after the file is
         # stored, or a concurrent request presenting the same confirmation). A retry needs a fresh one.
         confirmed = bool(exact and request.claim is not None and request.claim(file_id, digest))
+        started = time.monotonic()
         try:
             edited = request.run_edit(data, record.filename, operations, track_changes=track, exact=confirmed)
         except WorkerError as error:
+            _worker_failed(request, "edit", record.media_type.rsplit(".", 1)[-1][:16], error.code, started)
             if error.code in ("table_total_mismatch", "dependent_figure_unchanged") and request.offer is not None:
                 offered = request.offer(file_id, digest)
                 request.offered.append({"id": offered, "file_id": file_id})
@@ -595,6 +621,10 @@ def run_file_assistant(message: str, history: Sequence[Mapping[str, str]], reque
             text = (extract_output_text(response) or "").strip()
             if not text:
                 raise AssistantError("model_output_unusable")
+            # A file the system failed to make is a failed request, whatever the model then said: never an
+            # answer that looks like success. Nothing was stored, so a retry makes the file once.
+            if request.failures and not request.created:
+                raise AssistantError("file_generation_failed")
             return AssistantResult(text, tuple(request.created), model_calls, calls, tuple(request.offered))
         if response_incomplete_reason(response) is not None:
             raise AssistantError("model_output_incomplete")   # Never run tools from a cut-off response.

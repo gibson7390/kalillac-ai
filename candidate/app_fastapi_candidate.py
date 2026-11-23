@@ -3053,17 +3053,17 @@ HOW TO RESPOND:
 - Writing requests that do not ask for a file need no file remark.
 - Mention planned capabilities only when the user asks about files, documents, or plans."""
 
-# The same block for a deployment with files on (KALILLAC_FILES_ENABLED): Kalillac Premium makes and reads files
-# in the ordinary chat through the file assistant, a separate path. An answer that reaches this block is not that
-# path (the account has no file access, or the request is in a Space), so it still cannot make or read a file.
+# The same block for a deployment with files on (KALILLAC_FILES_ENABLED): Kalillac Premium makes and reads files,
+# in the chat and in Spaces, through the file assistant, a separate path. An answer that reaches this block is not
+# that path (the account has no file access), so it still cannot make or read a file.
 FILES_DOCUMENT_CAPABILITY_CONTEXT = """KALILLAC DOCUMENT CAPABILITIES - AUTHORITATIVE:
-- Kalillac Premium accounts can have Kalillac create downloadable files (Word .docx, Excel .xlsx, PowerPoint .pptx, PDF, Markdown and CSV) and attach supported files, in the ordinary chat (not inside a Space). That work is done by Kalillac's file assistant, not by this reply.
-- This reply cannot create, attach, send, or export a file, cannot give a download link, and cannot open an uploaded file. Files are not available inside Spaces yet. Free accounts and visitors without an account cannot create or attach files.
+- Kalillac Premium accounts can have Kalillac create downloadable files (Word .docx, Excel .xlsx, PowerPoint .pptx, PDF, Markdown and CSV) and attach supported files, in the chat and in Spaces. That work is done by Kalillac's file assistant, not by this reply.
+- This reply cannot create, attach, send, or export a file, cannot give a download link, and cannot open an uploaded file. Free accounts and visitors without an account cannot create or attach files.
 - No price, limit, or storage term is established here.
 
 HOW TO RESPOND:
-- Asked whether Kalillac can produce documents or files: say that Kalillac Premium can create downloadable files in the ordinary chat, outside Spaces, and that you can also write the content here.
-- Asked for a file, attachment, export, or download: state in one sentence that a downloadable file needs Kalillac Premium in the ordinary chat, outside Spaces, then deliver the complete document in the chat with the structure its type calls for, not a placeholder or a description of what you could write. Ask only for details that materially change the document.
+- Asked whether Kalillac can produce documents or files: say that Kalillac Premium can create downloadable files, and that you can also write the content here.
+- Asked for a file, attachment, export, or download: state in one sentence that a downloadable file needs Kalillac Premium, then deliver the complete document in the chat with the structure its type calls for, not a placeholder or a description of what you could write. Ask only for details that materially change the document.
 - Writing requests that do not ask for a file need no file remark.
 - Never claim or imply that a file, attachment, export, download, link, upload, or saved path exists or was created in this reply, or that an uploaded file was read."""
 
@@ -15311,8 +15311,8 @@ def _build_file_chat_handoff(service, wants_file, valid_assist_request, valid_co
 
 
 _file_chat_handoff = None   # Set below only when files are enabled; /api/chat is unchanged while it is None.
-# Set with it: whether a message asks for a file (kalillac_files.intent.wants_file). A Space answer to such a
-# message carries the files_not_in_spaces notice, since a Space send offers no file tools.
+# Set with it: whether a message asks for a file (kalillac_files.intent.wants_file). In a Space, a typed request
+# for a file from an account without file access is answered with the files_require_premium notice.
 _file_request_intent = None
 if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
     if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
@@ -16190,7 +16190,7 @@ async def api_plan():
             uploads += [extension for extension in _IMAGE_EXTENSIONS if extension not in uploads]
         facts["files"] = {
             "tier": _files_tier,
-            "in_spaces": False,
+            "in_spaces": _space_file_service is not None,   # Files in Spaces (Phase 3E): with Spaces on.
             "create_formats": list(CREATE_FORMATS),
             "upload_types": uploads,
             "upload_max_mb": _MAX_UPLOAD // (1024 * 1024),
@@ -16390,7 +16390,7 @@ async def _api_chat_response(request):
 
 
 # The one header a chat or Space answer may carry about files: a fixed code, never text, telling the page why
-# a request for a file got an ordinary answer (files_require_premium, files_require_sign_in, files_not_in_spaces).
+# a request for a file got an ordinary answer (files_require_premium, files_require_sign_in).
 FILE_NOTICE_HEADER = "X-Kalillac-File-Notice"
 
 
@@ -16849,7 +16849,7 @@ class _SpaceBinding:
             budget.ensure_open()
         return reply, key
 
-    async def finalize(self, reply):
+    async def finalize(self, reply, files=()):
         self.reply_length = len(reply)
         quota = _usage_quota_context.get()
         if quota is None or quota.admission is None or quota.admission.reservation is None:
@@ -16863,6 +16863,8 @@ class _SpaceBinding:
         if self._receive is not None:
             watcher = asyncio.ensure_future(_watch_for_disconnect(self._receive, self.budget, asyncio.Event()))
         try:
+            if files:
+                return await self._finalize(reply, self.settlement, files=files)
             return await self._finalize(reply, self.settlement)
         finally:
             if watcher is not None:
@@ -16874,7 +16876,7 @@ class _SpaceBinding:
 
 
 async def _space_generate(request, *, user_id, lock_key, message, history, workspace, budget, finalize,
-                          reasoning_mode=None):
+                          reasoning_mode=None, file_plan=None, recorded=None, record=None, lease=None):
     """Generate a Space reply through the /api/chat lifecycle, under the
     send's own budget, and save it with finalize(reply, settlement).
     Returns the response to send.
@@ -16898,11 +16900,15 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
         return JSONResponse(status_code=refused.status, content={"error": refused.code})
     verified_token = _verified_account_context.set(verified)
     try:
+        if file_plan is not None:
+            return await _space_file_generate_within(request, user_id, lock_key, message, history, workspace,
+                                                     budget, finalize, file_plan, recorded, record, lease)
         response = await _space_generate_within(request, user_id, lock_key, message, history, workspace, budget,
                                                 finalize, limits)
-        # Files are not offered in a Space: an answer to a file request says so with the fixed notice code.
+        # A typed request for a file from an account without file access (a file send would have had a plan):
+        # the ordinary answer, saved, with the fixed notice that files are part of Premium.
         if _file_request_intent is not None and response.status_code == 200 and _file_request_intent(message):
-            response.headers[FILE_NOTICE_HEADER] = "files_not_in_spaces"
+            response.headers[FILE_NOTICE_HEADER] = "files_require_premium"
         return response
     finally:
         _verified_account_context.reset(verified_token)
@@ -16926,6 +16932,136 @@ async def _space_generate_within(request, user_id, lock_key, message, history, w
         request, produce, reply_chars=lambda _response: binding.reply_length, anonymous_allowed=False,
         settled=binding.settled_day,
     )
+
+
+# --- files in Spaces (Phase 3E) ---------------------------------------------------------------------------------
+# A Space send that asks for a file (attachments, a format chosen in the file menu, or a message the file assistant
+# takes) from an account with file access runs the same file assistant as /api/chat's file handoff, under the
+# same access check, provider controls and spending reservations, and is charged against the daily allowance
+# exactly once: in the save transaction, as every Space reply is (_SpaceSettlement), never through
+# _counted_file_response as well. Its output is recorded (kalillac_spaces record_output) before the save, so a
+# retry with the same idempotency key saves it instead of generating, and making, the document again.
+
+SPACE_FILE_SAVE_MARGIN_SECONDS = 30     # The save after a file send's generation, within its budget.
+
+
+class _SpaceFilePlan:
+    """A Space send that is a file send: the account the file service authorized, and what it carries."""
+
+    def __init__(self, account, file_ids, file_format):
+        self.account, self.file_ids, self.file_format = account, file_ids, file_format
+
+
+class _SpaceFileSends:
+    """The Spaces router's file_sends hook (kalillac_spaces.router): decides a send's kind before its lease."""
+
+    def __init__(self, service, wants_file, valid_menu_format):
+        self._service, self._wants_file, self._valid_menu_format = service, wants_file, valid_menu_format
+        self.lease_seconds = (FILE_REQUEST_DEADLINE_SECONDS + SPACE_FILE_SAVE_MARGIN_SECONDS
+                              + _space_lease_grace())
+
+    def new_budget(self):
+        return RequestBudget(duration_seconds=FILE_REQUEST_DEADLINE_SECONDS + SPACE_FILE_SAVE_MARGIN_SECONDS,
+                             max_model_attempts=FILE_REQUEST_MODEL_ATTEMPTS, max_search_attempts=1)
+
+    async def plan(self, request, auth, data):
+        """(plan, None) for a file send, (None, None) for an ordinary send, (None, refusal) to refuse it. Files
+        named explicitly (attachments, a chosen format) are never answered without them: without file access
+        the send is refused, as /api/chat refuses them. A typed request for a file without access is an
+        ordinary send (its answer carries the files_require_premium notice)."""
+        file_ids = data.file_ids or []
+        file_format = data.file_format
+        if not self._valid_menu_format(file_format):
+            return None, JSONResponse(status_code=422, content={"error": "invalid_request"})
+        explicit = bool(file_ids) or file_format is not None
+        if not explicit and not self._wants_file(data.message):
+            return None, None
+        account, refusal = await self._service.account(request)
+        if refusal is None and account.owner != str(auth.user_id):
+            refusal = JSONResponse(status_code=401, content={"error": "not_authenticated"})
+        if refusal is not None:
+            return None, (refusal if explicit else None)
+        return _SpaceFilePlan(account, list(dict.fromkeys(file_ids)), file_format), None
+
+
+def _space_lease_grace():
+    from kalillac_spaces.config import LEASE_GRACE_SECONDS
+    return LEASE_GRACE_SECONDS
+
+
+def _space_file_refs(kind, records):
+    """File references for the save, from the file service's public records."""
+    return [{"kind": kind, "id": r["id"], "filename": r["filename"], "media_type": r["media_type"],
+             "size": int(r["size"])} for r in records]
+
+
+async def _space_file_generate_within(request, user_id, lock_key, message, history, workspace, budget, finalize,
+                                      plan, recorded, record, lease):
+    """A Space file send through the /api/chat request wrapper (one daily-allowance reservation, completed and
+    charged exactly once, in the save transaction): admitted for exactly the account the send is for, then
+    either the recorded output of an earlier attempt with the same key, or the file assistant's work, recorded
+    before the save. The lease is handed to the file worker if the request stops while it runs."""
+    service, with_menu_format = _space_file_service
+    binding = _SpaceBinding(user_id, lock_key, workspace, budget, finalize, receive=request.receive)
+    turns = [{"role": t["role"], "content": str(t["content"])[:20_000]} for t in history[-20:]
+             if t.get("role") in ("user", "assistant")]
+    if workspace is not None and workspace.prompt_block:
+        # The Space's own instructions, with the customer's authority (as in a Space chat), first.
+        turns = [{"role": "user", "content": workspace.prompt_block[:20_000]}] + turns[-19:]
+
+    async def produce(_request):
+        chars = len(message) + sum(len(turn["content"]) for turn in turns)
+        refusal = await _admit_file_response(_request, plan.account, chars)
+        if refusal is not None:
+            return refusal
+        if recorded is not None:
+            # An earlier attempt with this key made these already: saved now, never made again.
+            print("INFO: SPACE_FILE_SEND recorded_output=reused", flush=True)
+            return await binding.finalize(recorded.reply, files=list(recorded.files))
+
+        attached = []
+        for file_id in plan.file_ids:
+            try:
+                found = await run_in_threadpool(service.store.record, plan.account.owner, file_id)
+            except Exception:
+                return JSONResponse(status_code=404, content={"error": "file_not_found"})
+            attached.append(found.public())
+        attached_refs = _space_file_refs("attached", attached)
+        selection = reasoning_modes.selected()
+        state = {"recorded": False}
+
+        @_contextlib.contextmanager
+        def scope():
+            with reasoning_modes.bound(selection):
+                yield
+
+        def on_result(result):
+            # In the worker's thread, as soon as the assistant finishes (even for a request that has gone).
+            created = _space_file_refs("created", [stored.public() for stored in result.files])
+            state["recorded"] = record(result.text[:24_000], attached_refs + created)
+
+        def hold():
+            return lease.hand_over()           # The worker releases the lease once it has recorded its output.
+
+        # No stopped(): once it has started, the file worker runs to its end within its own bounded file deadline
+        # (_file_request_scope) and records what it made, even if this request stops meanwhile -- so a retry with
+        # the same key saves that output rather than making the document again. A deleted conversation cannot be
+        # recorded to; whatever was made then stays in the account's files, like any file it made.
+        content, refusal = await service.assist(
+            plan.account, with_menu_format(message, plan.file_format), turns, plan.file_ids, (),
+            scope=scope, stopped=None, hold=hold, on_result=on_result, origin="space")
+        if refusal is not None:
+            return refusal
+        files = attached_refs + _space_file_refs("created", content["files"])
+        return await binding.finalize(content["reply"][:24_000], files=files)
+
+    return await _run_chat_request(
+        request, produce, reply_chars=lambda _response: binding.reply_length, anonymous_allowed=False,
+        settled=binding.settled_day,
+    )
+
+
+_space_file_service = None   # (FileService, with_menu_format) while files and Spaces are both on.
 
 
 if os.getenv("KALILLAC_SPACES_ENABLED", "").strip().lower() in {
@@ -16961,8 +17097,13 @@ if os.getenv("KALILLAC_SPACES_ENABLED", "").strip().lower() in {
                 max_model_attempts=_request_limits.max_model_attempts,
                 max_search_attempts=_request_limits.max_search_attempts,
             ),
+            # Files in Spaces: with files on, the same file service, checks and engines as /api/chat.
+            file_sends=(_SpaceFileSends(_file_service, _wants_file, _valid_menu_format)
+                        if _file_chat_handoff is not None else None),
         )
     )
+    if _file_chat_handoff is not None:
+        _space_file_service = (_file_service, _with_menu_format)
 
 
 # Query and raw Origin validation precede authentication and body reads on

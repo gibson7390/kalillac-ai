@@ -19,6 +19,18 @@ attempt token, separate from the client's idempotency key, which completion
 and cleanup must present. The quota charge is written in the same
 transaction as the saved exchange.
 
+Files (Phase 3E): with the application's file_sends hook, a send that asks for a
+file (file_ids, file_format, or a message the file assistant takes) from an
+account with file access is a file send: it runs under the longer file budget
+and holds a lease bounded by it. Its generation runs outside any transaction;
+its output is recorded (space_pending_outputs) in a short transaction while its
+attempt holds the lease, then saved with its file references and the quota
+charge in the one save transaction. A retry with the same key saves a recorded
+output instead of generating again. If the request stops while the file worker
+still runs, the lease stays with the worker, which records what it made and
+then releases the lease, so a retry meanwhile is refused as busy instead of
+making the document twice; a crashed process's lease expires.
+
 Logging: fixed codes only. No ids, names, emails, instructions or message
 text are ever printed.
 """
@@ -121,6 +133,20 @@ class _Failure(Exception):
 # settlement, when given, has lock(session) and charge(session): the quota
 # charge is written in the same transaction as the saved exchange.
 Generate = Callable[..., Awaitable[Response]]
+
+
+class LeaseHandoff:
+    """A file send's lease, which the generator may hand to a file worker that outlives the request: handed()
+    keeps the router from releasing it on the way out, and the worker calls release() (synchronously, from its
+    own thread) once it has recorded what it made."""
+
+    def __init__(self, release: Callable[[], None]):
+        self._release = release
+        self.handed = False
+
+    def hand_over(self) -> Callable[[], None]:
+        self.handed = True
+        return self._release
 
 
 class SendRefused(Exception):
@@ -239,11 +265,16 @@ def build_spaces_router(
     new_budget: Callable[[], RequestBudget] | None = None,
     cleanup_seconds: float = CLEANUP_SECONDS,
     v1_security: Any = None,
+    file_sends: Any = None,
 ) -> APIRouter:
     """With v1_security (V1 account-security mode), every Spaces request is authorized by V1-01's
     original-session authorization, as /api/account and /api/files are, and a send's save transaction
     rechecks it under the account's V1 lock, taken before any other lock of that transaction. Without
-    it, the legacy session lookup is used, unchanged."""
+    it, the legacy session lookup is used, unchanged.
+
+    file_sends (Phase 3E, files enabled): plan(request, auth, data) -> (plan, refusal) decides, before any
+    lease, whether a send is a file send (plan) or an ordinary one (None), or refuses it (a response); its
+    new_budget() and lease_seconds bound a file send. Without it, a send naming files is refused."""
     router = APIRouter(prefix="/api/spaces")
     inflight = _InFlight(threading.Lock(), {})
     if new_budget is None:
@@ -497,10 +528,11 @@ def build_spaces_router(
         before = None if q.get("before_seq") is None else bounded_int(q.get("before_seq"), 0, 1, 10**6)
 
         def work(s):
-            conversation, rows, next_before = repo.get_conversation_page(s, auth.user_id, sid, cid, before, limit)
+            conversation, messages, next_before = repo.get_conversation_page_json(
+                s, auth.user_id, sid, cid, before, limit)
             return {
                 "conversation": repo.conversation_json(conversation),
-                "messages": [repo.message_json(m) for m in rows],
+                "messages": messages,
                 "next_before_seq": next_before,
             }
 
@@ -543,11 +575,22 @@ def build_spaces_router(
         sid, cid = ids(space_id, conversation_id)
         request_id = uuid.UUID(data.client_request_id)
         message = data.message
+        # Files: decided before any lease. A file send gets the file budget and lease.
+        plan, send_lease = None, lease_seconds
+        if file_sends is not None:
+            plan, refusal = await file_sends.plan(request, auth, data)
+            if refusal is not None:
+                return _with_headers(refusal)
+            if plan is not None:
+                budget, send_lease = file_sends.new_budget(), file_sends.lease_seconds
+        elif data.file_ids is not None or data.file_format is not None:
+            return _error(422, "invalid_request")
         # Registered before any database work, so deleting the conversation
         # or Space cancels this send at any stage.
         inflight.add(sid, cid, budget)
         try:
-            return await send_within(auth, sid, cid, request_id, message, budget, request, data.reasoning_mode)
+            return await send_within(auth, sid, cid, request_id, message, budget, request, data.reasoning_mode,
+                                     plan=plan, send_lease=send_lease)
         except BaseException:
             # The handler stopped (cancelled, disconnected or failed): any
             # database work still running in a worker sees the cancelled
@@ -557,12 +600,14 @@ def build_spaces_router(
         finally:
             inflight.remove(sid, cid, budget)
 
-    async def send_within(auth, sid, cid, request_id, message, budget, request, reasoning_mode=None) -> Response:
+    async def send_within(auth, sid, cid, request_id, message, budget, request, reasoning_mode=None, *,
+                          plan=None, send_lease=None) -> Response:
         # Transaction A: replay, refuse, or take a lease under a fresh
         # server attempt token, and read the context. The budget is checked
         # again once the conversation row is locked.
+        lease_for = lease_seconds if send_lease is None else send_lease
         prepared = await run(lambda s: repo.begin_send(
-            s, auth.user_id, sid, cid, request_id, message, clock(), lease_seconds, check=budget.ensure_open), budget)
+            s, auth.user_id, sid, cid, request_id, message, clock(), lease_for, check=budget.ensure_open), budget)
         if isinstance(prepared, repo.Replay):
             return _replay(prepared)
         attempt = prepared.attempt
@@ -581,7 +626,32 @@ def build_spaces_router(
                 return None
             return None if exists else _error(404, "not_found")
 
-        async def finalize(reply: str, settlement: Any = None) -> Response:
+        def release_now() -> None:
+            # A handed-over lease, released by the file worker's own thread once it has finished. Bounded like
+            # any cleanup; a lease that cannot be cleared expires.
+            try:
+                run_transaction(session_factory, lambda s: repo.release_lease(s, auth.user_id, sid, cid, attempt),
+                                None, cleanup_seconds)
+            except Exception:
+                print("SPACES_CLEANUP_FAILED")
+
+        def record(reply: str, files) -> bool:
+            # A file send's output, recorded durably before its save; from the worker's thread. True when it
+            # was recorded (this attempt still held the lease).
+            try:
+                run_transaction(session_factory, lambda s: repo.record_output(
+                    s, auth.user_id, sid, cid, attempt, request_id, message, reply, files, clock()),
+                    None, STATEMENT_TIMEOUT_CAP_SECONDS)
+                return True
+            except repo.Busy:
+                print("SPACES_OUTPUT_NOT_RECORDED lease")
+            except Exception as error:
+                print(f"SPACES_OUTPUT_NOT_RECORDED {type(error).__name__}")
+            return False
+
+        handoff = LeaseHandoff(release_now)
+
+        async def finalize(reply: str, settlement: Any = None, files=()) -> Response:
             # Transaction B. Under the account and conversation locks:
             # this attempt must still hold the lease; the session, beta
             # access, verification and ownership are rechecked; the budget
@@ -600,6 +670,7 @@ def build_spaces_router(
                         s, auth.user_id, sid, cid, attempt, request_id, message, reply, clock(),
                         bound=phase_bound, lock_account=lock_account, verify=lambda: v1_recheck(s, auth),
                         settle=(lambda: settlement.charge(s)) if settlement is not None else repo._no_op,
+                        files=files,
                     )
 
                 def verify():
@@ -618,6 +689,7 @@ def build_spaces_router(
                     lock_account=(lambda: settlement.lock(s)) if settlement is not None else repo._no_op,
                     verify=verify,
                     settle=(lambda: settlement.charge(s)) if settlement is not None else repo._no_op,
+                    files=files,
                 )
 
             try:
@@ -632,6 +704,9 @@ def build_spaces_router(
             return _replay(outcome)
 
         workspace = WorkspaceContext(prompt_block=render_workspace_block(prepared.instructions))
+        # Passed only for a file send, so a generator without files is unchanged.
+        files_arguments = {} if plan is None else {
+            "file_plan": plan, "recorded": prepared.recorded, "record": record, "lease": handoff}
         try:
             response = await generate(
                 request,
@@ -644,13 +719,17 @@ def build_spaces_router(
                 finalize=finalize,
                 # Passed only when the send names a mode, so a generator without modes is unchanged.
                 **({} if reasoning_mode is None else {"reasoning_mode": reasoning_mode}),
+                **files_arguments,
             )
         except BaseException:
-            await release()
+            if not handoff.handed:               # A handed-over lease is released by its file worker.
+                await release()
             raise
 
         if response.status_code != 200:
             # Generation failed or was refused: nothing was saved.
+            if handoff.handed:                   # Its file worker releases the lease when it finishes.
+                return _with_headers(response)
             return (await release()) or _with_headers(response)
         return response
 

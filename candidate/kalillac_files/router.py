@@ -116,6 +116,15 @@ def valid_assist_request(message, history, file_ids):
             and all(type(file_id) is str for file_id in file_ids))
 
 
+def _outcome(origin, outcome, file_request, code, started):
+    """One fixed diagnostic line per file request: where it came from, how it ended, how long it took, how many
+    files it made, and the system failures it met. Codes and counts only, never content, names or ids."""
+    failures = ",".join(file_request.failures) if file_request is not None and file_request.failures else "none"
+    made = len(file_request.created) if file_request is not None else 0
+    print(f"INFO: FILE_REQUEST origin={origin} outcome={outcome} code={code or 'none'} files={made} "
+          f"worker_failures={failures} elapsed_ms={int((time.monotonic() - started) * 1000)}", flush=True)
+
+
 class FileService:
     """Access checks and the file assistant, shared by /api/files and the /api/chat handoff."""
 
@@ -208,7 +217,7 @@ class FileService:
         return found, None
 
     async def assist(self, account, message, history, file_ids, confirmations=(), *, scope=None, stopped=None,
-                     hold=None):
+                     hold=None, on_result=None, origin="chat"):
         """Run the file assistant: ({"reply", "files"[, "confirmations"]}, None) or (None, the refusal
         response). confirmations: exact-edit confirmation ids the customer confirmed in the product.
         scope(): a context manager entered in the worker thread inside request_scope (the request's
@@ -219,7 +228,13 @@ class FileService:
         runs: if the request is cancelled (the client went away) while it runs, this returns at once, but
         the assistant slot is released only when the thread finishes, and hold() (the caller's claim, such
         as the chat session's registration) is taken before returning and its release (what hold() returns)
-        called then too. End & erase therefore still finds, and stops, a worker whose request is gone."""
+        called then too. End & erase therefore still finds, and stops, a worker whose request is gone.
+
+        on_result(result), when given, runs in the worker thread as soon as the assistant has finished, before
+        anything is returned -- also for a worker whose request is gone -- so a caller can record what was made
+        (a Space send records its output for a retry). A failure there is logged and changes nothing else.
+        origin ("chat" or "space") only labels the diagnostic line each request ends with: fixed codes and
+        counts, never content, names or ids."""
         from .assistant import AssistantError, AssistantStopped, FileRequest, run_file_assistant
         for file_id in file_ids:
             try:
@@ -227,8 +242,11 @@ class FileService:
             except FileNotFound:
                 return None, _error(404, "file_not_found")
         if not self.assists.acquire(blocking=False):
+            print(f"INFO: FILE_REQUEST origin={origin} outcome=busy", flush=True)
             return None, _error(503, "busy")
         detached = False
+        started = time.monotonic()
+        file_request = None
         try:
             file_request = FileRequest(account.owner, self.store, tuple(dict.fromkeys(file_ids)),
                                        run_generate=self.worker.run_generate, run_outline=self.worker.run_outline,
@@ -237,7 +255,13 @@ class FileService:
                                        offer=self._offer(account.owner), stopped=stopped)
             def run():
                 with self.request_scope(account), (scope or nullcontext)():
-                    return run_file_assistant(message, history, file_request, self.call_model)
+                    result = run_file_assistant(message, history, file_request, self.call_model)
+                if on_result is not None:
+                    try:
+                        on_result(result)
+                    except Exception as error:   # A class name only.
+                        print(f"WARN: FILE_RESULT_NOT_RECORDED {type(error).__name__}", flush=True)
+                return result
             # In this request's context (its budget, its account), on a future that cancelling the
             # request cannot cancel: the thread runs to its end either way.
             worker = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, run)
@@ -258,16 +282,19 @@ class FileService:
         except AssistantStopped:
             return None, _error(499, "request_cancelled")
         except AssistantError as failed:
+            _outcome(origin, "failed", file_request, failed.code, started)
             return None, _error(502, failed.code)
         except Exception as failed:  # The model provider, a limit or a defect: a class name only, never content.
             mapped = self.failure_status(failed)
             if mapped is not None:
                 return None, _error(*mapped)
             print(f"WARN: FILE_ASSISTANT_FAILED {type(failed).__name__}")
+            _outcome(origin, "failed", file_request, "file_assistant_unavailable", started)
             return None, _error(502, "file_assistant_unavailable")
         finally:
             if not detached:
                 self.assists.release()
+        _outcome(origin, "created" if result.files else "answered", file_request, None, started)
         content = {"reply": result.text, "files": [record.public() for record in result.files]}
         if result.confirmations:
             content["confirmations"] = list(result.confirmations)

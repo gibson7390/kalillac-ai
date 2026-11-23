@@ -360,7 +360,12 @@ def test_a_failed_attempt_consumes_the_confirmation_and_a_retry_needs_a_new_one(
         def full(*args, **kwargs):
             raise QuotaExceeded("storage_quota_exceeded")
         monkeypatch.setattr(store, "put", full)
-    assert _assist(client, file_id, [confirmation]).json()["files"] == []
+    failed = _assist(client, file_id, [confirmation])
+    if failure == "cancelled":
+        # A system failure that leaves no file is a clear failure, never an answer that looks like success.
+        assert failed.status_code == 502 and failed.json() == {"error": "file_generation_failed"}
+    else:
+        assert failed.json()["files"] == []
     monkeypatch.undo()
     retry = _assist(client, file_id, [confirmation]).json()
     assert retry["files"] == [] and retry["confirmations"][0]["id"] != confirmation

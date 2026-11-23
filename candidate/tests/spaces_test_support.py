@@ -107,11 +107,13 @@ async def echo_generate(request, *, user_id, lock_key, message, history, workspa
 
 
 def build_app(world: World, generate=echo_generate, lease_seconds: int = 60, config: SpacesConfig | None = None,
-              new_budget=None, cleanup_seconds: float | None = None) -> FastAPI:
+              new_budget=None, cleanup_seconds: float | None = None, file_sends=None) -> FastAPI:
     """new_budget defaults to a real-clock send budget (needed when generate
     is the real chat lifecycle); pass world.budget for a controlled clock."""
     application = FastAPI()
     extra = {} if cleanup_seconds is None else {"cleanup_seconds": cleanup_seconds}
+    if file_sends is not None:
+        extra["file_sends"] = file_sends
     application.include_router(build_spaces_router(
         config=config or world.config(),
         cookie_name=COOKIE,

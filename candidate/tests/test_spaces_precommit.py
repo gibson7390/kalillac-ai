@@ -342,7 +342,7 @@ def test_a_real_save_on_the_postgresql_path_commits_once_and_charges_once(world,
     kinds = [sql.split(" =")[0] for sql in save_sets]
     assert kinds[:2] == ["SET LOCAL lock_timeout", "SET LOCAL statement_timeout"]
     assert kinds == ["SET LOCAL lock_timeout", "SET LOCAL statement_timeout"] * (len(kinds) // 2)
-    # finish_send's nine phase bounds (account, Space and conversation locks, authorization,
-    # settlement, after settlement, after the message flush, after the Space update, before
-    # commit) plus run_transaction's final bound: ten fresh pairs.
-    assert len(kinds) // 2 == 10
+    # finish_send's ten phase bounds (account, Space and conversation locks, authorization,
+    # settlement, after settlement, after the message flush, after the file references (Phase 3E),
+    # after the Space update, before commit) plus run_transaction's final bound: eleven fresh pairs.
+    assert len(kinds) // 2 == 11

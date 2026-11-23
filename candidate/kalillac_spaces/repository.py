@@ -18,8 +18,14 @@ than one of these takes them in this order and never the reverse:
   - delete_conversation: conversation -> its messages (cascade).
   - account deletion (cascade): account -> Spaces -> conversations -> messages.
   - create_space: account; create_conversation: Space.
-  - begin_send and release_lease: the conversation only (the Space and the
-    account are read, never locked).
+  - begin_send, record_output and release_lease: the conversation only (the
+    Space and the account are read, never locked).
+
+Files (Phase 3E): a saved message's file references (space_message_files) are
+inserted with the message and cascade-deleted with it; a file send's recorded
+output (space_pending_outputs) is written under the conversation lock while
+its attempt holds the lease, and deleted in the save. The files themselves live
+in the account's file store, never here.
 
 So no path holds a conversation while waiting for its Space or account, and
 no path holds a Space while waiting for an account.
@@ -30,6 +36,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from typing import Any
 import uuid
@@ -37,7 +44,7 @@ import uuid
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from kalillac_db.models import Conversation, Message, Space
+from kalillac_db.models import Conversation, Message, Space, SpaceMessageFile, SpacePendingOutput
 from kalillac_db.repositories.billing import lock_account
 
 from .config import (
@@ -257,14 +264,83 @@ def conversation_summary_json(conversation: Conversation) -> dict[str, Any]:
     }
 
 
-def message_json(message: Message) -> dict[str, Any]:
-    return {
+def message_json(message: Message, files: list[dict] | None = None) -> dict[str, Any]:
+    """A stored message; "files" only when it refers to any (a customer's attachments or a reply's files)."""
+    result = {
         "id": str(message.id),
         "seq": message.seq,
         "role": message.role,
         "content": message.content,
         "created_at": iso(message.created_at),
     }
+    if files:
+        result["files"] = files
+    return result
+
+
+# --- file references (Phase 3E) ------------------------------------------------------
+
+FILE_KINDS = ("attached", "created")
+
+
+def file_ref_json(ref: SpaceMessageFile) -> dict[str, Any]:
+    return {"id": ref.file_id, "filename": ref.filename, "media_type": ref.media_type, "size": ref.size,
+            "kind": ref.kind}
+
+
+def message_files(session, user_id, message_ids) -> dict:
+    """{message id: [file reference json, ...]} for these messages of this account, in their stored order."""
+    ids = [m for m in message_ids if m is not None]
+    if not ids:
+        return {}
+    found: dict = {}
+    rows = session.scalars(
+        select(SpaceMessageFile).where(SpaceMessageFile.user_id == user_id, SpaceMessageFile.message_id.in_(ids))
+        .order_by(SpaceMessageFile.message_id, SpaceMessageFile.position))
+    for ref in rows:
+        found.setdefault(ref.message_id, []).append(file_ref_json(ref))
+    return found
+
+
+def messages_json(session, user_id, rows) -> list[dict[str, Any]]:
+    files = message_files(session, user_id, [m.id for m in rows])
+    return [message_json(m, files.get(m.id)) for m in rows]
+
+
+def valid_file_refs(files) -> bool:
+    """A list of file references as a send records them: each a dict with exactly kind, id, filename, media_type
+    and size, of the stored lengths, at most 5 attached and 4 created."""
+    if type(files) not in (list, tuple):
+        return False
+    counts = {"attached": 0, "created": 0}
+    for ref in files:
+        if (type(ref) is not dict or set(ref) != {"kind", "id", "filename", "media_type", "size"}
+                or ref["kind"] not in FILE_KINDS
+                or type(ref["id"]) is not str or not 1 <= len(ref["id"]) <= 64
+                or type(ref["filename"]) is not str or not 1 <= len(ref["filename"]) <= 255
+                or type(ref["media_type"]) is not str or not 1 <= len(ref["media_type"]) <= 127
+                or type(ref["size"]) is not int or ref["size"] < 0):
+            return False
+        counts[ref["kind"]] += 1
+    return counts["attached"] <= 5 and counts["created"] <= 4
+
+
+def _insert_file_refs(session, user_id, user_row: Message, reply_row: Message, files) -> None:
+    by_message: dict = {}
+    for ref in files:
+        row = user_row if ref["kind"] == "attached" else reply_row
+        position = len(by_message.setdefault(row.id, []))
+        by_message[row.id].append(ref["id"])
+        if ref["id"] in by_message[row.id][:-1]:
+            continue                                   # The same file twice on one message is one reference.
+        session.add(SpaceMessageFile(
+            message_id=row.id, user_id=user_id, position=position, kind=ref["kind"], file_id=ref["id"],
+            filename=ref["filename"], media_type=ref["media_type"], size=ref["size"]))
+    session.flush()
+
+
+def message_digest(message: str) -> str:
+    return hashlib.sha256(message.encode("utf-8")).hexdigest()
 
 
 def _conversation_filters(user_id, space_id, conversation_id):
@@ -337,6 +413,13 @@ def get_conversation_page(session, user_id, space_id, conversation_id, before_se
     return conversation, rows, next_before
 
 
+def get_conversation_page_json(session, user_id, space_id, conversation_id, before_seq, limit):
+    """get_conversation_page, with each message's file references."""
+    conversation, rows, next_before = get_conversation_page(session, user_id, space_id, conversation_id,
+                                                            before_seq, limit)
+    return conversation, messages_json(session, user_id, rows), next_before
+
+
 def rename_conversation(session, user_id, space_id, conversation_id, title, expected_version, now) -> Conversation:
     filters = _conversation_filters(user_id, space_id, conversation_id)
     _versioned_update(session, Conversation, filters, expected_version, {"title": title, "updated_at": now})
@@ -361,15 +444,26 @@ class Replay:
 
 
 @dataclass(frozen=True)
+class Recorded:
+    """A file send's output, generated by an earlier attempt with the same idempotency key and recorded
+    (space_pending_outputs) but not yet saved: the reply and its file references."""
+    reply: str
+    files: tuple
+
+
+@dataclass(frozen=True)
 class Prepared:
     """A send that now holds the conversation's lease.
 
     attempt is the server-generated lease token. It is distinct from the
     client's idempotency key: a retry with the same key gets a new attempt,
-    so a stale attempt can neither complete nor release the new lease."""
+    so a stale attempt can neither complete nor release the new lease.
+    recorded, when present, is an earlier attempt's recorded output for this
+    key: the send saves it instead of generating again."""
     instructions: str
     history: list[dict[str, str]]
     attempt: uuid.UUID
+    recorded: Recorded | None = None
 
 
 def history_window(session, user_id, conversation_id) -> list[dict[str, str]]:
@@ -451,12 +545,31 @@ def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUI
             Message.conversation_id == conversation.id, Message.user_id == user_id,
             Message.seq == stored.seq + 1,
         ))
-        return Replay(message_json(stored), message_json(reply), conversation_json(conversation))
+        files = message_files(session, user_id, [stored.id, reply.id])
+        return Replay(message_json(stored, files.get(stored.id)), message_json(reply, files.get(reply.id)),
+                      conversation_json(conversation))
 
     if conversation.active_request_id is not None and as_utc(conversation.active_until) > now:
         raise Busy()
     if conversation.message_count + 2 > MAX_MESSAGES_PER_CONVERSATION:
         raise Full()
+
+    pending = session.scalar(select(SpacePendingOutput).where(
+        SpacePendingOutput.conversation_id == conversation.id, SpacePendingOutput.user_id == user_id,
+        SpacePendingOutput.client_request_id == request_id,
+    ))
+    recorded = None
+    if pending is not None:
+        if pending.message_sha256 != message_digest(message):
+            raise IdempotencyConflict()
+        try:
+            files = json.loads(pending.files)
+        except ValueError:
+            files = None
+        if not valid_file_refs(files):                # Never expected: a damaged record is generated again.
+            session.delete(pending)
+        else:
+            recorded = Recorded(reply=pending.reply, files=tuple(files))
 
     space = _owned_space(session, user_id, space_id)
     attempt = uuid.uuid4()
@@ -464,7 +577,29 @@ def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUI
     conversation.active_until = now + timedelta(seconds=lease_seconds)
     history = history_window(session, user_id, conversation.id)
     session.flush()
-    return Prepared(instructions=space.instructions, history=history, attempt=attempt)
+    return Prepared(instructions=space.instructions, history=history, attempt=attempt, recorded=recorded)
+
+
+def record_output(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID, message: str,
+                  reply: str, files, now: datetime) -> None:
+    """A file send's generated output, recorded durably before its save (a short transaction of its own):
+    only while `attempt` still holds the conversation's lease (Busy otherwise), so exactly one generation
+    per idempotency key is ever recorded, and a retry with that key saves it instead of generating again."""
+    if not valid_file_refs(files) or not 1 <= len(reply) <= 24000:
+        raise ValueError("invalid output")
+    conversation = lock_lease(session, user_id, space_id, conversation_id, attempt)
+    existing = session.scalar(select(SpacePendingOutput).where(
+        SpacePendingOutput.conversation_id == conversation.id, SpacePendingOutput.user_id == user_id,
+        SpacePendingOutput.client_request_id == request_id,
+    ))
+    if existing is not None:
+        session.delete(existing)
+        session.flush()
+    session.add(SpacePendingOutput(
+        conversation_id=conversation.id, user_id=user_id, client_request_id=request_id,
+        message_sha256=message_digest(message), reply=reply, files=json.dumps(list(files), separators=(",", ":")),
+        attempt=attempt, created_at=now))
+    session.flush()
 
 
 def lock_lease(session, user_id, space_id, conversation_id, attempt) -> Conversation:
@@ -539,7 +674,8 @@ def first_meaningful_title(session, conversation: Conversation, user_row: Messag
     return automatic_title(user_row.content)
 
 
-def complete_exchange(session, conversation: Conversation, space: Space, rows, now: datetime) -> Replay:
+def complete_exchange(session, conversation: Conversation, space: Space, rows, now: datetime,
+                      files=()) -> Replay:
     """Advance the conversation, clear its lease, touch the Space; flush.
 
     A conversation still carrying the default title it was created with (version 1: never renamed, and not
@@ -560,7 +696,10 @@ def complete_exchange(session, conversation: Conversation, space: Space, rows, n
     conversation.active_until = None
     space.updated_at = now
     session.flush()
-    return Replay(message_json(user_row), message_json(reply_row), conversation_json(conversation))
+    attached = [{k: v for k, v in ref.items()} for ref in files if ref["kind"] == "attached"]
+    created = [{k: v for k, v in ref.items()} for ref in files if ref["kind"] == "created"]
+    return Replay(message_json(user_row, attached or None), message_json(reply_row, created or None),
+                  conversation_json(conversation))
 
 
 def _no_op(*args):
@@ -569,7 +708,7 @@ def _no_op(*args):
 
 def finish_send(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID,
                 message: str, reply: str, now: datetime, *, bound=_no_op, lock_account=_no_op,
-                verify=_no_op, settle=_no_op) -> Replay:
+                verify=_no_op, settle=_no_op, files=()) -> Replay:
     """Transaction B, in the global lock order, one bounded phase at a time.
 
     bound(phase) runs before and after every blocking phase: the caller
@@ -594,7 +733,16 @@ def finish_send(session, user_id, space_id, conversation_id, attempt, request_id
     bound("after settlement")
     rows = insert_exchange(session, conversation, user_id, request_id, message, reply, now)
     bound("after message flush")
-    result = complete_exchange(session, conversation, space, rows, now)
+    if files:
+        if not valid_file_refs(files):
+            raise ValueError("invalid file references")
+        _insert_file_refs(session, user_id, rows[0], rows[1], files)
+    # The recorded output (a file send's) becomes the saved exchange: it is not saved twice.
+    session.execute(delete(SpacePendingOutput).where(
+        SpacePendingOutput.conversation_id == conversation.id, SpacePendingOutput.user_id == user_id,
+        SpacePendingOutput.client_request_id == request_id))
+    bound("after file references")
+    result = complete_exchange(session, conversation, space, rows, now, files)
     bound("after space update")
     verify()
     bound("before commit")

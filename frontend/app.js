@@ -1052,6 +1052,7 @@
       message: "An attached image is no longer available. Remove it and try again.", kind: "error", action: null
     },
     file_assistant_unavailable: OUTCOME_FILE_FAILED,
+    file_generation_failed: OUTCOME_FILE_FAILED,
     model_output_unusable: OUTCOME_FILE_FAILED,
     model_output_incomplete: OUTCOME_FILE_FAILED,
     model_refused: OUTCOME_FILE_FAILED,
@@ -1836,9 +1837,10 @@
      One place to upload a file or choose a file to create. What it allows follows the server's answer for
      this browser, read once (GET /api/files): "ready" (can_add exactly true: a Premium account), "premium" (a
      signed-in account that may not add files), "sign-in" (no account). Without a clear answer the + stays
-     hidden, as before. In a Space it explains that files are not available there yet. Choosing a format sends
-     nothing: the next message goes with file_format, and the server routes it to the same file assistant a
-     typed request for that file would reach. Every word is fixed copy. */
+     hidden, as before. It works the same in a Space: a Space message carries its attachments and chosen format,
+     and its answer's files are saved with the conversation. Choosing a format sends nothing: the next message
+     goes with file_format, and the server routes it to the same file assistant a typed request for that file
+     would reach. Every word is fixed copy. */
   var FILE_ACCESS = "unknown";
   var FILE_FORMAT = null;      // The format chosen in the menu for the next message, or null.
   var FILE_FORMATS = {
@@ -1853,15 +1855,13 @@
   var SIGN_IN_HREF = "/account/sign-in?next=%2Fapp%2F";
   var FILE_MENU_NOTES = {
     premium: "Uploading and creating files is part of Kalillac Premium.",
-    "sign-in": "Uploading and creating files needs a Kalillac Premium account.",
-    space: "Files aren’t available inside Spaces yet. To upload or create a file, exit the Space and use the " +
-      "temporary chat. This Space conversation stays saved."
+    "sign-in": "Uploading and creating files needs a Kalillac Premium account."
   };
   var DEFAULT_PLACEHOLDER = input.getAttribute("placeholder") || "";
   var fileMenuItems = fileMenu ? Array.prototype.slice.call(fileMenu.querySelectorAll(".file-menu-item")) : [];
 
   function fileMenuState() {
-    return SPACE ? "space" : FILE_ACCESS;
+    return FILE_ACCESS;
   }
 
   // A link for the menu's note or a reply's notice. Opens in a new tab: leaving this page would end the
@@ -1890,17 +1890,6 @@
     } else if (state === "sign-in") {
       noteActions.appendChild(noticeLink("Sign in", SIGN_IN_HREF));
       noteActions.appendChild(noticeLink("About Premium", PREMIUM_HREF));
-    } else if (state === "space") {
-      var exit = document.createElement("button");
-      exit.type = "button";
-      exit.className = "file-notice-link file-menu-exit";
-      exit.textContent = "Exit Space";
-      exit.addEventListener("click", function () {
-        closeFileMenu(false);
-        leaveSpace();
-        if (!SPACE) input.focus();
-      });
-      noteActions.appendChild(exit);
     }
     note.setAttribute("data-state", state);
     fileMenu.setAttribute("data-state", state);
@@ -1988,9 +1977,7 @@
      server sent (X-Kalillac-File-Notice), with the way forward. Any other value shows nothing. */
   var FILE_NOTICES = {
     files_require_premium: "Downloadable files, like Word, Excel, PowerPoint and PDF, are part of Kalillac Premium.",
-    files_require_sign_in: "Downloadable files, like Word, Excel, PowerPoint and PDF, need a Kalillac Premium account.",
-    files_not_in_spaces: "Files aren’t available inside Spaces yet. To get this as a downloadable file, exit the " +
-      "Space and ask in the temporary chat with Kalillac Premium."
+    files_require_sign_in: "Downloadable files, like Word, Excel, PowerPoint and PDF, need a Kalillac Premium account."
   };
 
   function renderFileNotice(shell, code) {
@@ -2012,6 +1999,16 @@
 
   function fileNoticeFrom(res) {
     try { return res && res.headers ? res.headers.get("X-Kalillac-File-Notice") : null; } catch (e) { return null; }
+  }
+
+  // Under the customer's message: the files it carried, by name only (as text, never markup).
+  function markAttached(userRow, files) {
+    if (!userRow || !files.length) return;
+    var tag = document.createElement("p");
+    tag.className = "msg-format";
+    tag.textContent = (files.length === 1 ? "Attached: " : "Attached files: ") +
+      files.map(function (f) { return f.filename; }).join(", ");
+    userRow.appendChild(tag);
   }
 
   // Under the customer's message: the file they asked to be created (from the menu), as fixed text.
@@ -2321,10 +2318,10 @@
       autoGrow();
       syncSendEnabled();
     }
-    // A format chosen in the file menu belongs to the customer's own next message (not a fixed one), and
-    // never to a Space message (a Space offers no files).
-    var fileFormat = !fixed && !SPACE ? FILE_FORMAT : null;
+    // A format chosen in the file menu belongs to the customer's own next message (not a fixed one).
+    var fileFormat = !fixed ? FILE_FORMAT : null;
     markFileFormat(userRow, fileFormat);
+    if (SPACE && ATTACHED.length) markAttached(userRow, ATTACHED);
 
     stickToBottom = true;
     var shell = addAssistantShell();
@@ -2418,9 +2415,9 @@
 
      A conversation opened from a Space is saved to the account. While one is open: the bar above the
      thread says so and the "Temporary session" status is hidden (it would be untrue); End & erase,
-     which is for the temporary session, is hidden; files are not offered (a Space message carries
-     none): the file menu stays, and says so, and an answer to a request for a file carries the server's
-     files_not_in_spaces notice; a reasoning mode, when offered, goes with the message. Each message is sent to that
+     which is for the temporary session, is hidden; files work as in the chat (a Space message carries its
+     attachments and chosen format; the files of its answer are saved with the conversation and shown again
+     when it is opened); a reasoning mode, when offered, goes with the message. Each message is sent to that
      conversation with an idempotency key; a
      retry of a failed or stopped send reuses it, so the server can never save the same message
      twice. Leaving returns to a new temporary conversation. Names and messages from the server are
@@ -3414,9 +3411,11 @@
       if (!m || typeof m.content !== "string") continue;
       if (m.role === "user") {
         pending = { text: m.content, row: addUserMessage(m.content) };
+        if (FILES_OFFERED) markAttached(pending.row, filesFrom(m));
       } else if (m.role === "assistant" && pending) {
         var shell = addAssistantShell();
         renderAssistantText(shell, m.content, null);
+        if (FILES_OFFERED) renderFiles(shell, filesFrom(m));
         addActions(shell, TURNS.length);
         TURNS.push({ user: pending.text, assistant: m.content, userRow: pending.row, row: shell.row });
         pending = null;
@@ -3483,7 +3482,7 @@
     spaceBar.hidden = false;
     if (sessionStatus) sessionStatus.hidden = true;
     if (eraseBtn) eraseBtn.hidden = true;
-    // A Space message carries no files: the + stays, and its menu says files aren't available here yet.
+    // Attachments and a chosen format belong to the conversation they were chosen in: none crosses over.
     closeFileMenu(false);
     setFileFormat(null);
     clearAttached();
@@ -3513,6 +3512,8 @@
     if (eraseBtn) eraseBtn.hidden = false;
     if (modePicker && restore.picker !== null) modePicker.hidden = restore.picker;
     closeFileMenu(false);
+    setFileFormat(null);
+    clearAttached();
     startNewConversation();
     syncAccountLinks();
   }
@@ -3526,6 +3527,10 @@
     if (exchange.mode === undefined) exchange.mode = reasoningMode;
     var spaceBody = { message: exchange.text, client_request_id: exchange.requestId };
     if (exchange.mode) spaceBody.reasoning_mode = exchange.mode;
+    // Attachments and a chosen format go with this message, and with every retry of it (same key, same files).
+    if (exchange.fileIds === undefined) exchange.fileIds = ATTACHED.map(function (f) { return f.id; });
+    if (exchange.fileIds.length) spaceBody.file_ids = exchange.fileIds;
+    if (exchange.fileFormat) spaceBody.file_format = exchange.fileFormat;
     setBusy(true);
     setSaveState("working");
     clearActions(exchange.shell);
@@ -3563,7 +3568,7 @@
             failExchange(exchange, OUTCOME_INCOMPLETE);
             return;
           }
-          completeExchange(exchange, reply, null, null, []);
+          completeExchange(exchange, reply, null, null, FILES_OFFERED ? filesFrom(saved) : []);
           if (FILES_OFFERED && exchange.outcome === null) renderFileNotice(exchange.shell, fileNoticeFrom(res));
           // Saved only as the server confirmed it: both stored rows came back, and the answer is on screen.
           if (exchangeStored(data) && failedExchange !== exchange) {

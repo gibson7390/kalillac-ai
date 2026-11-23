@@ -68,6 +68,23 @@ def last_marker(log_path: Path, offset: int):
     return found
 
 
+def last_loss_reason(log_path: Path, offset: int):
+    """The cause the launcher gave for its last singleton loss after byte offset (its SINGLETON_LOSS_REASON line:
+    fixed codes and durations), or None."""
+    try:
+        with open(log_path, "rb") as log:
+            log.seek(offset)
+            text = log.read().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return None
+    found = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("SINGLETON_LOSS_REASON ") and len(line) <= 400:
+            found = line[len("SINGLETON_LOSS_REASON "):]
+    return found
+
+
 class Supervised:
     """One process under supervision. spawn() starts it and returns a Popen-like object (poll, pid)."""
 
@@ -116,11 +133,17 @@ class Supervised:
         ran = now - self.started_at
         marker = last_marker(self.log_path, self.offset)
         self.last_exit = {"code": code, "marker": marker, "ran_seconds": round(ran, 1), "at": self.wall()}
+        cause = last_loss_reason(self.log_path, self.offset) if marker == "SINGLETON_LOCK_LOST" else None
+        if cause is not None:
+            self.last_exit["loss_reason"] = cause
+            marker_text = f"{marker}: {cause}"
+        else:
+            marker_text = marker
         if marker in REFUSING:
             self.state, self.reason = "refused", REFUSING[marker]
             self.record(f"{self.name}: exited {code} after {ran:.0f}s ({marker}); not restarted: {self.reason}")
             return
-        self._schedule(now, ran, code, f"exited {code} after {ran:.0f}s ({marker or 'no lock marker'})")
+        self._schedule(now, ran, code, f"exited {code} after {ran:.0f}s ({marker_text or 'no lock marker'})")
 
     def _schedule(self, now, ran, code, what):
         if code is None:

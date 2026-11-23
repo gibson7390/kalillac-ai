@@ -115,6 +115,26 @@ class SendMessage(_Body):
     # R1: the reasoning mode for this send, resolved and permitted by the application exactly as for
     # /api/chat (an unknown mode, or one the account's plan does not include, is refused there).
     reasoning_mode: StrictStr | None = None
+    # Files (Phase 3E): the account's uploaded files sent with this message, and a format chosen in the chat's
+    # file menu. Their shape is checked here; the application checks that files are on, that the account may
+    # use them, that every file is the account's own, and that the format is one the file assistant makes.
+    file_ids: list[StrictStr] | None = None
+    file_format: StrictStr | None = None
+
+    @field_validator("file_ids")
+    @classmethod
+    def _file_ids(cls, value):
+        if value is not None and (len(value) > 5 or any(not 1 <= len(item) <= 64 or not item.isascii()
+                                                         for item in value)):
+            raise ValueError("invalid_request")
+        return value
+
+    @field_validator("file_format")
+    @classmethod
+    def _file_format(cls, value):
+        if value is not None and not (1 <= len(value) <= 8 and value.isascii() and value.isalpha()):
+            raise ValueError("invalid_request")
+        return value
 
     @field_validator("reasoning_mode")
     @classmethod
