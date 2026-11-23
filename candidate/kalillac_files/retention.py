@@ -44,6 +44,7 @@ SAFETY_MARGIN = timedelta(hours=1)
 STALE_TEMPORARY = timedelta(hours=1)
 MAX_RECORD_BYTES = 64 * 1024
 LOCK_NAME = ".retention.lock"
+OPERATION_LOCKS = ".operation-locks"          # kalillac_files.store.OPERATION_LOCKS (its operation locks)
 CLEANUP_INTERVAL = timedelta(hours=1)   # How often a files deployment runs the cleanup itself.
 _PROCESS_LOCK = __import__("threading").Lock()
 
@@ -151,6 +152,8 @@ def clean(root, *, delete_after: timedelta, now: datetime | None = None, apply: 
     for entry in sorted(os.scandir(root), key=lambda e: e.name):
         if entry.name == LOCK_NAME and entry.is_file(follow_symlinks=False):
             continue
+        if entry.name == OPERATION_LOCKS and entry.is_dir(follow_symlinks=False):
+            continue                         # The file store's operation locks: never touched here.
         if not (_FOLDER.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)):
             report.skipped_entries += 1
             continue

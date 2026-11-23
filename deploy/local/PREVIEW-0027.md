@@ -99,16 +99,25 @@ the upgrade is lost.
 
 ## What the release guarantees, and what it does not
 
-- A Space document send stores each file inside an operation fence: one short database transaction that locks the
-  conversation, proves that this attempt still owns the operation, and writes the file. A takeover waits for that
-  lock.
+- Every store of a Space document, and every recovery scan, runs under the operation's own lock. The lock is an
+  `flock` on a file under the file store's `.operation-locks` folder, and it works across threads and processes.
+  It is taken **before** the database. Inside it, one short database transaction locks the conversation and proves
+  that this attempt still owns the operation. Only then is the file written, or the scan run.
+- If the database session is lost after that proof, the operation lock is still held. No other attempt can scan
+  for, or store, that operation's files until the write has finished or been abandoned. A process that dies
+  releases the lock automatically.
 - A stale worker is refused and stores nothing. A retry with the same request ID recovers an earlier attempt's file
   instead of making a second one.
+- A worker that cannot get the lock within 30 seconds fails closed. A store is refused (`operation_unavailable`); a
+  recovery returns 503 `operation_recovery_unavailable`.
+- The `.operation-locks` folder lives in the file store's root. Back it up with the rest of the root (step 4).
+  Never delete files in it while the application runs. Retention leaves it alone.
 - Recovery generates only after a scan that read every file-store record of the account. If any record cannot be
   read (a read error), the answer is 503 `operation_recovery_unavailable` with `Retry-After`. If a record is
   malformed, incompatible, or expired, the answer is 503 `operation_recovery_blocked`, and an operator must look
   at it. Nothing is deleted or rewritten.
 - The database and the filesystem are **not** committed atomically. The file is written before the database
   commit. If the commit then fails, the file stays on disk, tagged, and the next attempt finds it.
-- The fence relies on the database holding the conversation lock while the file is written. If the database ends
-  that session during the write, for example when an administrator terminates it, the fence no longer holds.
+- The operation lock is exclusive only among processes that share one file-store root on one machine's local
+  filesystem, which is how the preview runs. `flock` is not a reliable lock across machines on a network
+  filesystem.

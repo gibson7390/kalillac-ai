@@ -179,8 +179,9 @@ def test_a_crash_after_storage_is_recovered_by_the_operation_tag_once_the_lease_
     from kalillac_files.worker import run_generate
     import local_staging_sim as sim
     made = run_generate(sim._sample_spec("docx", "Plan"), "docx")
-    record = files.store.put(files.owner(), made.data, made.filename, made.media_type, "generated",
-                             operation=tag, invocation="call_crashed")
+    with files.store.operation_lock(files.owner(), tag):
+        record = files.store.put(files.owner(), made.data, made.filename, made.media_type, "generated",
+                                 operation=tag, invocation="call_crashed")
     # While the dead process's lease is live, nothing may run for this conversation.
     live = send(api, space_id, conversation_id, "Plan", request_id=str(key), file_format="docx")
     assert live.status_code == 409 and live.json() == {"error": "conversation_busy"}

@@ -39,6 +39,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 from contextlib import contextmanager
 
 ORIGINS = ("uploaded", "generated", "edited")
@@ -50,6 +51,11 @@ _OPERATION = re.compile(r"[a-z]{1,16}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 _INVOCATION = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _FLOCK = os.name == "posix" and hasattr(os, "O_NOFOLLOW")
+
+# The operation locks' directory under the root (not an owner folder: retention leaves it alone), and how long one
+# acquisition waits before failing closed.
+OPERATION_LOCKS = ".operation-locks"
+OPERATION_LOCK_SECONDS = 30.0
 
 
 class FileNotFound(LookupError):
@@ -74,6 +80,14 @@ class OperationScan:
     records: tuple
     complete: bool
     transient: bool = False
+
+
+class OperationLockTimeout(RuntimeError):
+    """The operation's lock was not acquired in time (another worker holds it): nothing was decided or stored."""
+
+
+class OperationLockRequired(RuntimeError):
+    """A store or scan for an operation was attempted without holding that operation's lock (operation_lock)."""
 
 
 class QuotaExceeded(RuntimeError):
@@ -112,6 +126,8 @@ class FileStore:
         self.retention = retention
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._locks, self._guard = {}, threading.Lock()
+        self._operation_locks = {}          # Without flock only: this process's lock per operation.
+        self._held = threading.local()      # The operations whose lock this thread holds.
         self.root.mkdir(parents=True, exist_ok=True)
 
     # --- paths ------------------------------------------------------------------------------
@@ -140,6 +156,92 @@ class FileStore:
                 yield True
             finally:
                 os.close(fd)
+
+    # --- the operation lock ---------------------------------------------------------------------------
+
+    def _holding(self):
+        held = getattr(self._held, "operations", None)
+        if held is None:
+            held = self._held.operations = set()
+        return held
+
+    def _require_operation_lock(self, owner, operation):
+        if (owner, operation) not in self._holding():
+            raise OperationLockRequired("the operation's lock is not held")
+
+    @contextmanager
+    def operation_lock(self, owner, operation, timeout=None):
+        """One operation's exclusive lock, independent of any database: held by at most one thread of one process
+        at a time, across every process using this root. Every store (put) and scan (operation_scan) for an
+        operation requires it, so a worker that proved its ownership under this lock and then lost its database
+        session still finishes -- or abandons -- its write before any other worker can scan for, or store, the
+        operation's files; and a worker that takes it afterwards meets the new owner in the database.
+
+        The lock is an flock on root/.operation-locks/<sha256(owner, operation)>.lock: exclusive between
+        separate open files, so between threads as well as processes, and released by the kernel when its
+        holder's process ends however it ends. The file is removed while still locked when the holder releases
+        it; a waiter that then gets the lock on the removed file sees that the path no longer names it and tries
+        again, so two holders never coexist. Acquisition polls without blocking and raises OperationLockTimeout
+        after `timeout` seconds (OPERATION_LOCK_SECONDS when not given). Not reentrant. Order: this lock, then
+        the database, then the owner's lock. Without flock (not POSIX) it is this process's lock only."""
+        if type(operation) is not str or _OPERATION.fullmatch(operation) is None:
+            raise ValueError("invalid operation")
+        self._folder(owner)                                         # Validates the owner.
+        key = (owner, operation)
+        held = self._holding()
+        if key in held:
+            raise RuntimeError("the operation lock is not reentrant")
+        name = hashlib.sha256(f"{owner}\x00{operation}".encode("utf-8")).hexdigest() + ".lock"
+        timeout = OPERATION_LOCK_SECONDS if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        if not _FLOCK:
+            with self._guard:
+                lock = self._operation_locks.setdefault(name, threading.Lock())
+            if not lock.acquire(timeout=max(0.0, timeout)):
+                raise OperationLockTimeout(name)
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+                lock.release()
+            return
+        import fcntl
+        folder = self.root / OPERATION_LOCKS
+        folder.mkdir(mode=0o700, exist_ok=True)
+        path = folder / name
+        while True:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600)
+            try:
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise OperationLockTimeout(name) from None
+                        time.sleep(0.01)
+                try:
+                    current = os.stat(path, follow_symlinks=False)
+                except FileNotFoundError:
+                    current = None
+                mine = os.fstat(fd)
+                if current is not None and (current.st_dev, current.st_ino) == (mine.st_dev, mine.st_ino):
+                    break                                           # Locked, and still the operation's file.
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)                                            # Removed by its last holder: again.
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            try:
+                os.unlink(path)                                     # Still locked: no one can be inside.
+            except FileNotFoundError:
+                pass
+            os.close(fd)
 
     @staticmethod
     def _write(path, data):
@@ -221,6 +323,8 @@ class FileStore:
         the moment it exists: there is no window in which it exists without that evidence. Under the owner's
         lock, a file this operation already stored for this invocation is returned instead of storing another,
         and when that cannot be established (OperationUncertain) nothing is stored."""
+        if operation is not None:
+            self._require_operation_lock(owner, operation)          # Before anything is read or written.
         if type(data) is not bytes or not data or len(data) > MAX_FILE_BYTES:
             raise QuotaExceeded("file_too_large")
         if origin not in ORIGINS or type(filename) is not str or not filename or len(filename) > 255 \
@@ -295,6 +399,7 @@ class FileStore:
         never passed over as absent: the scan is then incomplete, and recovery must not take it as "no file"."""
         if type(operation) is not str or _OPERATION.fullmatch(operation) is None:
             raise ValueError("invalid operation")
+        self._require_operation_lock(owner, operation)
         folder = self._folder(owner)
         if not folder.is_dir():
             return OperationScan((), True)

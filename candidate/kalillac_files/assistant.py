@@ -309,7 +309,9 @@ class FileRequest:
     # fence(action): the operation's fence (a Space file send). Each store runs as fence(store), so proving in
     # the database that this attempt still owns the operation and writing the file happen under the same
     # conversation lock: a lease taken over meanwhile waits for it, and a stale attempt is refused and stores
-    # nothing. It returns action()'s result or raises; any failure but a quota refusal stores nothing.
+    # nothing. It returns action()'s result or raises; any failure but a quota refusal stores nothing. It holds
+    # the operation's own lock (FileStore.operation_lock) throughout, and the store refuses an operation's file
+    # without it.
     fence: Callable | None = None
 
     def __post_init__(self):

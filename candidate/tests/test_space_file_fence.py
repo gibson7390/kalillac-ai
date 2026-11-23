@@ -158,8 +158,16 @@ def test_an_expired_file_of_this_operation_blocks_recovery_rather_than_making_it
     assert files.model.calls == calls and meta.exists()
 
 
-def test_the_store_scan_reports_what_it_could_not_read(tmp_path, monkeypatch):
+@pytest.fixture
+def locked_store(tmp_path):
+    """A store whose operation locks for OPERATION and OTHER this test's thread holds (as a worker would)."""
     store = FileStore(tmp_path)
+    with store.operation_lock("o", OPERATION), store.operation_lock("o", OTHER):
+        yield store
+
+
+def test_the_store_scan_reports_what_it_could_not_read(locked_store, monkeypatch):
+    store = locked_store
     assert store.operation_scan("o", OPERATION).complete                     # No folder yet: nothing exists.
     mine = store.put("o", b"%PDF-1", "a.pdf", "application/pdf", "generated", operation=OPERATION, invocation="c1")
     store.put("o", b"%PDF-2", "b.pdf", "application/pdf", "uploaded")
@@ -190,8 +198,8 @@ def test_the_store_scan_reports_what_it_could_not_read(tmp_path, monkeypatch):
     assert [r.file_id for r in scan.records] == [mine.file_id]              # What it could read, still reported.
 
 
-def test_put_reuses_an_invocations_file_and_stores_nothing_when_that_cannot_be_established(tmp_path):
-    store = FileStore(tmp_path)
+def test_put_reuses_an_invocations_file_and_stores_nothing_when_that_cannot_be_established(locked_store):
+    store = locked_store
     first = store.put("o", b"%PDF-1", "a.pdf", "application/pdf", "generated", operation=OPERATION, invocation="c1")
     again = store.put("o", b"%PDF-1 again", "a.pdf", "application/pdf", "generated", operation=OPERATION,
                       invocation="c1")

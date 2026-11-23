@@ -648,7 +648,9 @@ def build_spaces_router(
             # (begin_send) waits on the same lock, so ownership cannot change between the proof and the action,
             # and a stale attempt's action never runs. No rendering happens inside: only the write or the scan.
             # The file is on disk before the commit; a commit that fails afterwards raises, and the file, tagged,
-            # is found by the next attempt's scan. Lock order: the database's, then the file store's owner lock.
+            # is found by the next attempt's scan. The caller holds the operation's own lock around this
+            # (FileStore.operation_lock), which does not depend on the database session: the row lock alone ends
+            # with a lost session. Lock order: the operation lock, the database's, then the file store's owner lock.
             def work(s):
                 repo.fence_operation(s, auth.user_id, sid, cid, attempt, request_id, clock())
                 return action()

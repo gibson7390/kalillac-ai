@@ -17029,6 +17029,16 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
     # window so they apply to every request of the conversation however long it grows.
     preferences = workspace.prompt_block if workspace is not None and workspace.prompt_block else None
 
+    def guarded(action):
+        # Every decision about this operation's files -- the recovery scan and each store -- runs under the
+        # operation's own lock (the file store's, across threads and processes), taken before the database
+        # fence and held until the action and its transaction have ended. A worker that proved ownership and then
+        # lost its database session (and so its row lock) still holds this lock until its write is done or
+        # abandoned: no other attempt can scan meanwhile and conclude that nothing exists. Order: the operation
+        # lock, then the database (fence), then the owner's file lock (inside the store). Blocking: a worker thread.
+        with service.store.operation_lock(plan.account.owner, operation.tag):
+            return fence(action)
+
     async def produce(_request):
         chars = len(message) + sum(len(turn["content"]) for turn in turns) + len(preferences or "")
         refusal = await _admit_file_response(_request, plan.account, chars)
@@ -17051,13 +17061,13 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
         if operation.recover:
             # An earlier attempt with this key ran and its outcome was not recorded: what it made is found by the
             # operation's tag (written with each file), saved now, and never made again.
-            # The scan runs inside the operation's fence (this attempt's ownership proven under the conversation
-            # lock), so no earlier attempt can be storing meanwhile: it either stored before, and is found, or is
-            # refused by its own fence afterwards.
+            # The scan runs under the operation's lock and inside its database fence: an earlier attempt that
+            # proved its ownership before the takeover holds that lock until its store has ended (even if its
+            # database session was lost), so it either stored before, and is found, or is refused afterwards.
             from kalillac_spaces import repository as _space_repo
             try:
                 scan = await run_in_threadpool(
-                    fence, lambda: service.store.operation_scan(plan.account.owner, operation.tag))
+                    guarded, lambda: service.store.operation_scan(plan.account.owner, operation.tag))
             except _space_repo.Busy:
                 return JSONResponse(status_code=409, content={"error": "conversation_busy"})
             except Exception as error:
@@ -17108,7 +17118,7 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
         content, refusal = await service.assist(
             plan.account, with_menu_format(message, plan.file_format), turns, plan.file_ids, (),
             scope=scope, stopped=None, hold=hold, on_result=on_result, origin="space",
-            operation=operation.tag, fence=fence, preferences=preferences)
+            operation=operation.tag, fence=guarded, preferences=preferences)
         if refusal is not None:
             # Failed without storing a file (a request that stored one is delivered as a partial result instead).
             await mark_failed()
