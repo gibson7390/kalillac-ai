@@ -22,14 +22,19 @@ transaction as the saved exchange.
 Files (Phase 3E): with the application's file_sends hook, a send that asks for a
 file (file_ids, file_format, or a message the file assistant takes) from an
 account with file access is a file send: it runs under the longer file budget
-and holds a lease bounded by it. Its generation runs outside any transaction;
-its output is recorded (space_pending_outputs) in a short transaction while its
-attempt holds the lease, then saved with its file references and the quota
-charge in the one save transaction. A retry with the same key saves a recorded
-output instead of generating again. If the request stops while the file worker
-still runs, the lease stays with the worker, which records what it made and
-then releases the lease, so a retry meanwhile is refused as busy instead of
-making the document twice; a crashed process's lease expires.
+and holds a lease bounded by it. Its durable operation (space_file_operations)
+is created with the lease, before any generation; every file it stores carries
+the operation in its own file-store record, and each store first proves in the
+database that this attempt still owns the operation (no database, no file).
+Generation runs outside any transaction; its reply and files are recorded
+(state recorded) in a short transaction, then saved with the file references
+and the quota charge in the one save transaction. A retry with the same key
+saves a recorded output, or else the files tagged with the operation, and
+generates only when no file of it exists. If the request stops while the file
+worker still runs, the lease stays with the worker, which releases it (on a
+worker thread) when it ends, so a retry meanwhile is refused as busy; a crashed
+process's lease expires. Idempotency compares one request fingerprint (words,
+file format, attachments, reasoning mode) at every stage.
 
 Logging: fixed codes only. No ids, names, emails, instructions or message
 text are ever printed.
@@ -575,6 +580,8 @@ def build_spaces_router(
         sid, cid = ids(space_id, conversation_id)
         request_id = uuid.UUID(data.client_request_id)
         message = data.message
+        # The one fingerprint of this send's inputs, used at every stage (repository.request_fingerprint).
+        fingerprint = repo.request_fingerprint(message, data.file_format, data.file_ids, data.reasoning_mode)
         # Files: decided before any lease. A file send gets the file budget and lease.
         plan, send_lease = None, lease_seconds
         if file_sends is not None:
@@ -590,7 +597,7 @@ def build_spaces_router(
         inflight.add(sid, cid, budget)
         try:
             return await send_within(auth, sid, cid, request_id, message, budget, request, data.reasoning_mode,
-                                     plan=plan, send_lease=send_lease)
+                                     plan=plan, send_lease=send_lease, fingerprint=fingerprint)
         except BaseException:
             # The handler stopped (cancelled, disconnected or failed): any
             # database work still running in a worker sees the cancelled
@@ -601,13 +608,14 @@ def build_spaces_router(
             inflight.remove(sid, cid, budget)
 
     async def send_within(auth, sid, cid, request_id, message, budget, request, reasoning_mode=None, *,
-                          plan=None, send_lease=None) -> Response:
+                          plan=None, send_lease=None, fingerprint=None) -> Response:
         # Transaction A: replay, refuse, or take a lease under a fresh
         # server attempt token, and read the context. The budget is checked
         # again once the conversation row is locked.
         lease_for = lease_seconds if send_lease is None else send_lease
         prepared = await run(lambda s: repo.begin_send(
-            s, auth.user_id, sid, cid, request_id, message, clock(), lease_for, check=budget.ensure_open), budget)
+            s, auth.user_id, sid, cid, request_id, message, clock(), lease_for, check=budget.ensure_open,
+            fingerprint=fingerprint, file_send=plan is not None), budget)
         if isinstance(prepared, repo.Replay):
             return _replay(prepared)
         attempt = prepared.attempt
@@ -627,20 +635,25 @@ def build_spaces_router(
             return None if exists else _error(404, "not_found")
 
         def release_now() -> None:
-            # A handed-over lease, released by the file worker's own thread once it has finished. Bounded like
-            # any cleanup; a lease that cannot be cleared expires.
-            try:
-                run_transaction(session_factory, lambda s: repo.release_lease(s, auth.user_id, sid, cid, attempt),
-                                None, cleanup_seconds)
-            except Exception:
-                print("SPACES_CLEANUP_FAILED")
+            # A handed-over lease, released once the file worker has ended. Blocking: called on a worker thread
+            # (kalillac_files.router._run_cleanup), never on the event loop. Bounded like any cleanup; a lease
+            # that cannot be cleared expires. Raises on failure, so the caller logs it.
+            run_transaction(session_factory, lambda s: repo.release_lease(s, auth.user_id, sid, cid, attempt),
+                            None, cleanup_seconds)
+
+        def check_attempt() -> None:
+            # Immediately before a file is stored (the worker's thread): this attempt still holds the lease and
+            # owns the operation. Raises otherwise, a database outage included, and then nothing is stored.
+            run_transaction(session_factory, lambda s: repo.check_attempt(
+                s, auth.user_id, sid, cid, attempt, request_id), None, STATEMENT_TIMEOUT_CAP_SECONDS)
 
         def record(reply: str, files) -> bool:
-            # A file send's output, recorded durably before its save; from the worker's thread. True when it
-            # was recorded (this attempt still held the lease).
+            # pending -> recorded, from the worker's thread. True only when it was recorded. Not recording is
+            # safe (the files carry the operation's tag), never a success in itself: the send succeeds only when
+            # its exchange is saved.
             try:
                 run_transaction(session_factory, lambda s: repo.record_output(
-                    s, auth.user_id, sid, cid, attempt, request_id, message, reply, files, clock()),
+                    s, auth.user_id, sid, cid, attempt, request_id, reply, files, clock()),
                     None, STATEMENT_TIMEOUT_CAP_SECONDS)
                 return True
             except repo.Busy:
@@ -648,6 +661,15 @@ def build_spaces_router(
             except Exception as error:
                 print(f"SPACES_OUTPUT_NOT_RECORDED {type(error).__name__}")
             return False
+
+        async def mark_failed() -> None:
+            # pending -> failed (no file was stored); best effort: left pending, a retry looks for the
+            # operation's files first, finds none, and generates.
+            try:
+                await run(lambda s: repo.mark_failed(s, auth.user_id, sid, cid, attempt, request_id, clock()),
+                          None, cleanup_seconds)
+            except Exception as error:
+                print(f"SPACES_OPERATION_NOT_MARKED {type(error).__name__}")
 
         handoff = LeaseHandoff(release_now)
 
@@ -670,7 +692,7 @@ def build_spaces_router(
                         s, auth.user_id, sid, cid, attempt, request_id, message, reply, clock(),
                         bound=phase_bound, lock_account=lock_account, verify=lambda: v1_recheck(s, auth),
                         settle=(lambda: settlement.charge(s)) if settlement is not None else repo._no_op,
-                        files=files,
+                        files=files, fingerprint=fingerprint,
                     )
 
                 def verify():
@@ -689,7 +711,7 @@ def build_spaces_router(
                     lock_account=(lambda: settlement.lock(s)) if settlement is not None else repo._no_op,
                     verify=verify,
                     settle=(lambda: settlement.charge(s)) if settlement is not None else repo._no_op,
-                    files=files,
+                    files=files, fingerprint=fingerprint,
                 )
 
             try:
@@ -706,7 +728,8 @@ def build_spaces_router(
         workspace = WorkspaceContext(prompt_block=render_workspace_block(prepared.instructions))
         # Passed only for a file send, so a generator without files is unchanged.
         files_arguments = {} if plan is None else {
-            "file_plan": plan, "recorded": prepared.recorded, "record": record, "lease": handoff}
+            "file_plan": plan, "recorded": prepared.recorded, "record": record, "lease": handoff,
+            "operation": prepared.operation, "check_attempt": check_attempt, "mark_failed": mark_failed}
         try:
             response = await generate(
                 request,

@@ -44,6 +44,10 @@ from contextlib import contextmanager
 ORIGINS = ("uploaded", "generated", "edited")
 _ID = re.compile(r"[A-Za-z0-9_-]{22}")
 _ENTRY = re.compile(r"([A-Za-z0-9_-]{22})\.(bin|json)(\.[0-9a-f]{12}\.tmp)?")
+# A file made for a durable operation carries its identity in its own record, written with the file (Phase 3E
+# corrections): "space:<operation uuid>", and the model's tool invocation that made it.
+_OPERATION = re.compile(r"[a-z]{1,16}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_INVOCATION = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
 MAX_FILE_BYTES = 10 * 1024 * 1024
 _FLOCK = os.name == "posix" and hasattr(os, "O_NOFOLLOW")
 
@@ -68,6 +72,10 @@ class StoredFile:
     created_at: str          # ISO 8601, UTC
     expires_at: str
     parent_id: str | None = None
+    # The durable operation that made this file, and the tool invocation within it (None for every other file).
+    # Recovery evidence only: never shown to a client (public() leaves them out).
+    operation: str | None = None
+    invocation: str | None = None
 
     def public(self):
         """What a customer's client may see: never the owner or a path."""
@@ -187,7 +195,10 @@ class FileStore:
 
     # --- operations -------------------------------------------------------------------------
 
-    def put(self, owner, data, filename, media_type, origin, parent_id=None):
+    def put(self, owner, data, filename, media_type, origin, parent_id=None, operation=None, invocation=None):
+        """Store one file and its record together. operation/invocation, when given, are written into the
+        record in the same step, so a file made for a durable operation is findable by it (operation_files) from
+        the moment it exists: there is no window in which it exists without that evidence."""
         if type(data) is not bytes or not data or len(data) > MAX_FILE_BYTES:
             raise QuotaExceeded("file_too_large")
         if origin not in ORIGINS or type(filename) is not str or not filename or len(filename) > 255 \
@@ -195,6 +206,10 @@ class FileStore:
             raise ValueError("invalid file record")
         if parent_id is not None and _ID.fullmatch(parent_id) is None:
             raise ValueError("invalid parent")
+        if (operation is None) != (invocation is None) or (operation is not None and (
+                type(operation) is not str or _OPERATION.fullmatch(operation) is None
+                or type(invocation) is not str or _INVOCATION.fullmatch(invocation) is None)):
+            raise ValueError("invalid operation")
         folder = self._folder(owner)
         folder.mkdir(parents=True, exist_ok=True)
         with self._exclusive(owner, folder) as across_processes:
@@ -209,7 +224,7 @@ class FileStore:
                 raise QuotaExceeded("storage_quota_exceeded")
             now = self.clock()
             record = StoredFile(secrets.token_urlsafe(16), filename, media_type, len(data), origin,
-                                now.isoformat(), (now + self.retention).isoformat(), parent_id)
+                                now.isoformat(), (now + self.retention).isoformat(), parent_id, operation, invocation)
             blob = folder / (record.file_id + ".bin")
             self._write(blob, data)
             try:
@@ -244,6 +259,13 @@ class FileStore:
         if len(data) != record.size:
             raise FileNotFound(file_id)
         return record, data
+
+    def operation_files(self, owner, operation):
+        """The owner's available files made for this operation, oldest first (the order they were made)."""
+        if type(operation) is not str or _OPERATION.fullmatch(operation) is None:
+            raise ValueError("invalid operation")
+        return sorted((r for r in self._records(self._folder(owner)) if r.operation == operation),
+                      key=lambda record: (record.created_at, record.file_id))
 
     def list(self, owner, include_expired=False):
         return sorted(self._records(self._folder(owner), include_expired), key=lambda record: record.created_at,

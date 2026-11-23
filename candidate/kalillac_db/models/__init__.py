@@ -12,7 +12,7 @@ from .billing_case import BillingCase
 from .conversation import Conversation
 from .message import Message
 from .space import Space
-from .space_file import SpaceMessageFile, SpacePendingOutput
+from .space_file import SpaceFileOperation, SpaceMessageFile
 from .account_entitlement import AccountEntitlement
 from .account_session import AccountSession
 from .account_email_verification_token import AccountEmailVerificationToken
@@ -49,7 +49,7 @@ __all__ = [
     "Conversation",
     "Message",
     "SpaceMessageFile",
-    "SpacePendingOutput",
+    "SpaceFileOperation",
     "Space",
     "StripeWebhookEvent",
     "User",

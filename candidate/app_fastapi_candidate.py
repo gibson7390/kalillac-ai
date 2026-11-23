@@ -16876,7 +16876,8 @@ class _SpaceBinding:
 
 
 async def _space_generate(request, *, user_id, lock_key, message, history, workspace, budget, finalize,
-                          reasoning_mode=None, file_plan=None, recorded=None, record=None, lease=None):
+                          reasoning_mode=None, file_plan=None, recorded=None, record=None, lease=None,
+                          operation=None, check_attempt=None, mark_failed=None):
     """Generate a Space reply through the /api/chat lifecycle, under the
     send's own budget, and save it with finalize(reply, settlement).
     Returns the response to send.
@@ -16902,7 +16903,8 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
     try:
         if file_plan is not None:
             return await _space_file_generate_within(request, user_id, lock_key, message, history, workspace,
-                                                     budget, finalize, file_plan, recorded, record, lease)
+                                                     budget, finalize, file_plan, recorded, record, lease,
+                                                     operation, check_attempt, mark_failed)
         response = await _space_generate_within(request, user_id, lock_key, message, history, workspace, budget,
                                                 finalize, limits)
         # A typed request for a file from an account without file access (a file send would have had a plan):
@@ -16939,8 +16941,15 @@ async def _space_generate_within(request, user_id, lock_key, message, history, w
 # takes) from an account with file access runs the same file assistant as /api/chat's file handoff, under the
 # same access check, provider controls and spending reservations, and is charged against the daily allowance
 # exactly once: in the save transaction, as every Space reply is (_SpaceSettlement), never through
-# _counted_file_response as well. Its output is recorded (kalillac_spaces record_output) before the save, so a
-# retry with the same idempotency key saves it instead of generating, and making, the document again.
+# _counted_file_response as well.
+#
+# Recovery (Phase 3E corrections): the send's durable operation exists before any generation (begin_send). Every
+# file it stores carries the operation in its own file-store record, written with the file, and each store first
+# proves in the database that this attempt still owns the operation, so no file can exist without being findable
+# by it, and none is stored without the database. A retry with the same key saves, in this order: the recorded
+# reply and files; else the files tagged with the operation (under a fixed reply); and generates only when no file
+# of the operation exists. Provider calls are reserved and settled by the financial seam whatever happens to the
+# reply: a retry never releases or bypasses them, and a new generation reserves its own.
 
 SPACE_FILE_SAVE_MARGIN_SECONDS = 30     # The save after a file send's generation, within its budget.
 
@@ -16957,8 +16966,11 @@ class _SpaceFileSends:
 
     def __init__(self, service, wants_file, valid_menu_format):
         self._service, self._wants_file, self._valid_menu_format = service, wants_file, valid_menu_format
-        self.lease_seconds = (FILE_REQUEST_DEADLINE_SECONDS + SPACE_FILE_SAVE_MARGIN_SECONDS
-                              + _space_lease_grace())
+        # The lease outlasts the worker it may be handed to: the file deadline, one model call that began just
+        # before it (FILE_ASSISTANT_TIMEOUT_SECONDS), the save margin, and the Spaces grace. A newer attempt can
+        # therefore take the operation only once the earlier worker has ended, and each store re-checks it.
+        self.lease_seconds = (FILE_REQUEST_DEADLINE_SECONDS + FILE_ASSISTANT_TIMEOUT_SECONDS
+                              + SPACE_FILE_SAVE_MARGIN_SECONDS + _space_lease_grace())
 
     def new_budget(self):
         return RequestBudget(duration_seconds=FILE_REQUEST_DEADLINE_SECONDS + SPACE_FILE_SAVE_MARGIN_SECONDS,
@@ -16984,6 +16996,12 @@ class _SpaceFileSends:
         return _SpaceFilePlan(account, list(dict.fromkeys(file_ids)), file_format), None
 
 
+# A recovered file send's reply: the files an earlier attempt with the same key made, saved without its own closing
+# words (they were never recorded). Fixed copy.
+_SPACE_RECOVERED_ONE = "Here is the file Kalillac made for this request."
+_SPACE_RECOVERED_MANY = "Here are the files Kalillac made for this request."
+
+
 def _space_lease_grace():
     from kalillac_spaces.config import LEASE_GRACE_SECONDS
     return LEASE_GRACE_SECONDS
@@ -16996,27 +17014,28 @@ def _space_file_refs(kind, records):
 
 
 async def _space_file_generate_within(request, user_id, lock_key, message, history, workspace, budget, finalize,
-                                      plan, recorded, record, lease):
+                                      plan, recorded, record, lease, operation, check_attempt, mark_failed):
     """A Space file send through the /api/chat request wrapper (one daily-allowance reservation, completed and
-    charged exactly once, in the save transaction): admitted for exactly the account the send is for, then
-    either the recorded output of an earlier attempt with the same key, or the file assistant's work, recorded
-    before the save. The lease is handed to the file worker if the request stops while it runs."""
+    charged exactly once, in the save transaction): admitted for exactly the account the send is for, then the
+    earlier attempt's recorded output, or else the files tagged with this operation, or else the file assistant's
+    work (every file tagged, each store checked against the operation). The lease is handed to the file worker if
+    the request stops while it runs."""
     service, with_menu_format = _space_file_service
     binding = _SpaceBinding(user_id, lock_key, workspace, budget, finalize, receive=request.receive)
     turns = [{"role": t["role"], "content": str(t["content"])[:20_000]} for t in history[-20:]
              if t.get("role") in ("user", "assistant")]
-    if workspace is not None and workspace.prompt_block:
-        # The Space's own instructions, with the customer's authority (as in a Space chat), first.
-        turns = [{"role": "user", "content": workspace.prompt_block[:20_000]}] + turns[-19:]
+    # The Space's own instructions, with the customer's authority (as in a Space chat), kept apart from the history
+    # window so they apply to every request of the conversation however long it grows.
+    preferences = workspace.prompt_block if workspace is not None and workspace.prompt_block else None
 
     async def produce(_request):
-        chars = len(message) + sum(len(turn["content"]) for turn in turns)
+        chars = len(message) + sum(len(turn["content"]) for turn in turns) + len(preferences or "")
         refusal = await _admit_file_response(_request, plan.account, chars)
         if refusal is not None:
             return refusal
         if recorded is not None:
             # An earlier attempt with this key made these already: saved now, never made again.
-            print("INFO: SPACE_FILE_SEND recorded_output=reused", flush=True)
+            print("INFO: SPACE_FILE_SEND outcome=recorded_output_saved", flush=True)
             return await binding.finalize(recorded.reply, files=list(recorded.files))
 
         attached = []
@@ -17027,8 +17046,17 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
                 return JSONResponse(status_code=404, content={"error": "file_not_found"})
             attached.append(found.public())
         attached_refs = _space_file_refs("attached", attached)
+
+        if operation.recover:
+            # An earlier attempt with this key ran and its outcome was not recorded: what it made is found by the
+            # operation's tag (written with each file), saved now, and never made again.
+            made = await run_in_threadpool(service.store.operation_files, plan.account.owner, operation.tag)
+            if made:
+                print(f"INFO: SPACE_FILE_SEND outcome=recovered_files files={len(made)}", flush=True)
+                reply = (_SPACE_RECOVERED_ONE if len(made) == 1 else _SPACE_RECOVERED_MANY)
+                return await binding.finalize(
+                    reply, files=attached_refs + _space_file_refs("created", [r.public() for r in made]))
         selection = reasoning_modes.selected()
-        state = {"recorded": False}
 
         @_contextlib.contextmanager
         def scope():
@@ -17037,11 +17065,14 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
 
         def on_result(result):
             # In the worker's thread, as soon as the assistant finishes (even for a request that has gone).
+            # Whether it was recorded or not, the files are already findable by the operation's tag; the send is
+            # a success only when its exchange is saved (finalize).
             created = _space_file_refs("created", [stored.public() for stored in result.files])
-            state["recorded"] = record(result.text[:24_000], attached_refs + created)
+            if not record(result.text[:24_000], attached_refs + created):
+                print("WARN: SPACE_FILE_SEND outcome=not_recorded recovery=operation_tag", flush=True)
 
         def hold():
-            return lease.hand_over()           # The worker releases the lease once it has recorded its output.
+            return lease.hand_over()           # The worker releases the lease once it has ended.
 
         # No stopped(): once it has started, the file worker runs to its end within its own bounded file deadline
         # (_file_request_scope) and records what it made, even if this request stops meanwhile -- so a retry with
@@ -17049,8 +17080,11 @@ async def _space_file_generate_within(request, user_id, lock_key, message, histo
         # recorded to; whatever was made then stays in the account's files, like any file it made.
         content, refusal = await service.assist(
             plan.account, with_menu_format(message, plan.file_format), turns, plan.file_ids, (),
-            scope=scope, stopped=None, hold=hold, on_result=on_result, origin="space")
+            scope=scope, stopped=None, hold=hold, on_result=on_result, origin="space",
+            operation=operation.tag, before_store=check_attempt, preferences=preferences)
         if refusal is not None:
+            # Failed without storing a file (a request that stored one is delivered as a partial result instead).
+            await mark_failed()
             return refusal
         files = attached_refs + _space_file_refs("created", content["files"])
         return await binding.finalize(content["reply"][:24_000], files=files)

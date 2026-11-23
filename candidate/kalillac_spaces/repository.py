@@ -22,10 +22,18 @@ than one of these takes them in this order and never the reverse:
     Space and the account are read, never locked).
 
 Files (Phase 3E): a saved message's file references (space_message_files) are
-inserted with the message and cascade-deleted with it; a file send's recorded
-output (space_pending_outputs) is written under the conversation lock while
-its attempt holds the lease, and deleted in the save. The files themselves live
-in the account's file store, never here.
+inserted with the message and cascade-deleted with it. A file send's durable
+operation (space_file_operations) is created in begin_send, under the
+conversation lock, before any generation; its state changes (recorded, failed)
+only while its attempt holds the lease; it is deleted in the save. The files
+themselves live in the account's file store, never here; each one a file send
+makes carries its operation in its own file-store record.
+
+Idempotency: every send has one request fingerprint (request_fingerprint: its
+words, file format, attachments and reasoning mode), computed once by the
+router and used at every stage. A key reused with a different fingerprint is
+an IdempotencyConflict, whether its first use was completed (the customer
+message's request_sha256) or is still an operation.
 
 So no path holds a conversation while waiting for its Space or account, and
 no path holds a Space while waiting for an account.
@@ -44,7 +52,7 @@ import uuid
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from kalillac_db.models import Conversation, Message, Space, SpaceMessageFile, SpacePendingOutput
+from kalillac_db.models import Conversation, Message, Space, SpaceFileOperation, SpaceMessageFile
 from kalillac_db.repositories.billing import lock_account
 
 from .config import (
@@ -339,8 +347,23 @@ def _insert_file_refs(session, user_id, user_row: Message, reply_row: Message, f
     session.flush()
 
 
-def message_digest(message: str) -> str:
-    return hashlib.sha256(message.encode("utf-8")).hexdigest()
+def request_fingerprint(message: str, file_format: str | None, file_ids, reasoning_mode: str | None) -> str:
+    """The one canonical fingerprint of a send's inputs, used at every stage: SHA-256 of deterministic JSON.
+
+    Normalization: the message exactly as sent; file_format as sent, or null; file_ids as sent with repeats
+    removed (first occurrence kept, order kept), an absent list being the empty list; reasoning_mode as sent, or
+    null (an explicit mode and no mode are different requests). Version 1."""
+    ids = list(dict.fromkeys(file_ids or []))
+    canonical = json.dumps({"v": 1, "message": message, "file_format": file_format, "file_ids": ids,
+                            "reasoning_mode": reasoning_mode}, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def plain_fingerprint(message: str) -> str:
+    """The fingerprint of a send with no file inputs and no reasoning mode (what a message saved before request
+    fingerprints existed can be compared with)."""
+    return request_fingerprint(message, None, [], None)
 
 
 def _conversation_filters(user_id, space_id, conversation_id):
@@ -452,6 +475,19 @@ class Recorded:
 
 
 @dataclass(frozen=True)
+class Operation:
+    """A file send's durable operation: its id (the tag every file it makes carries, "space:<id>") and whether an
+    earlier attempt with this key may already have made files (recover: the files tagged with it are saved, and
+    nothing is generated, when there are any)."""
+    id: uuid.UUID
+    recover: bool
+
+    @property
+    def tag(self) -> str:
+        return f"space:{self.id}"
+
+
+@dataclass(frozen=True)
 class Prepared:
     """A send that now holds the conversation's lease.
 
@@ -464,6 +500,7 @@ class Prepared:
     history: list[dict[str, str]]
     attempt: uuid.UUID
     recorded: Recorded | None = None
+    operation: Operation | None = None
 
 
 def history_window(session, user_id, conversation_id) -> list[dict[str, str]]:
@@ -524,13 +561,18 @@ def _holds_lease(conversation: Conversation, attempt: uuid.UUID) -> bool:
 
 
 def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUID, message: str,
-               now: datetime, lease_seconds: int, check=lambda: None) -> Replay | Prepared:
+               now: datetime, lease_seconds: int, check=lambda: None, *, fingerprint: str | None = None,
+               file_send: bool = False) -> Replay | Prepared:
     """Transaction A: lock the conversation, replay a completed key, refuse a
     live lease or a full conversation, take the lease under a fresh server
-    attempt token, read the context.
+    attempt token, read the context. A file send's operation is created (or,
+    for a retry, taken over) here, before any generation.
 
     check() runs once the conversation is locked (the send's budget): a send
-    that waited past its deadline takes no lease."""
+    that waited past its deadline takes no lease. fingerprint is the send's
+    request_fingerprint (computed by the router; plain_fingerprint(message)
+    when not given)."""
+    fingerprint = fingerprint or plain_fingerprint(message)
     conversation = lock_conversation(session, user_id, space_id, conversation_id)
     check()
 
@@ -539,7 +581,10 @@ def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUI
         Message.client_request_id == request_id,
     ))
     if stored is not None:
-        if stored.content != message:
+        # The same inputs, or a conflict: every input when the fingerprint was stored; for a message saved
+        # before fingerprints, its words, and only a send with no file inputs and no reasoning mode matches.
+        expected = stored.request_sha256 if stored.request_sha256 is not None else plain_fingerprint(stored.content)
+        if expected != fingerprint:
             raise IdempotencyConflict()
         reply = session.scalar(select(Message).where(
             Message.conversation_id == conversation.id, Message.user_id == user_id,
@@ -554,52 +599,91 @@ def begin_send(session, user_id, space_id, conversation_id, request_id: uuid.UUI
     if conversation.message_count + 2 > MAX_MESSAGES_PER_CONVERSATION:
         raise Full()
 
-    pending = session.scalar(select(SpacePendingOutput).where(
-        SpacePendingOutput.conversation_id == conversation.id, SpacePendingOutput.user_id == user_id,
-        SpacePendingOutput.client_request_id == request_id,
+    operation = session.scalar(select(SpaceFileOperation).where(
+        SpaceFileOperation.conversation_id == conversation.id, SpaceFileOperation.user_id == user_id,
+        SpaceFileOperation.client_request_id == request_id,
     ))
-    recorded = None
-    if pending is not None:
-        if pending.message_sha256 != message_digest(message):
-            raise IdempotencyConflict()
-        try:
-            files = json.loads(pending.files)
-        except ValueError:
-            files = None
-        if not valid_file_refs(files):                # Never expected: a damaged record is generated again.
-            session.delete(pending)
-        else:
-            recorded = Recorded(reply=pending.reply, files=tuple(files))
+    if operation is not None and operation.request_sha256 != fingerprint:
+        raise IdempotencyConflict()
+    if operation is not None and not file_send:
+        # The key began as a file send (its files may exist); it is not answered any other way.
+        raise IdempotencyConflict()
 
     space = _owned_space(session, user_id, space_id)
     attempt = uuid.uuid4()
+    recorded, prepared_operation = None, None
+    if file_send:
+        if operation is None:
+            operation = SpaceFileOperation(
+                conversation_id=conversation.id, user_id=user_id, client_request_id=request_id,
+                request_sha256=fingerprint, state="pending", attempt=attempt, created_at=now, updated_at=now)
+            session.add(operation)
+            session.flush()
+            prepared_operation = Operation(id=operation.id, recover=False)
+        else:
+            if operation.state == "recorded":
+                try:
+                    files = json.loads(operation.files)
+                except (TypeError, ValueError):
+                    files = None
+                if valid_file_refs(files):
+                    recorded = Recorded(reply=operation.reply, files=tuple(files))
+            if recorded is None and operation.state == "recorded":
+                # Never expected: a damaged record. Its files, if any, are still found by their tag.
+                operation.reply, operation.files = None, None
+            # An earlier attempt with this key ran: whatever it made is found by the operation's tag first.
+            operation.state = "recorded" if recorded is not None else "pending"
+            operation.attempt = attempt
+            operation.updated_at = now
+            prepared_operation = Operation(id=operation.id, recover=recorded is None)
     conversation.active_request_id = attempt
     conversation.active_until = now + timedelta(seconds=lease_seconds)
     history = history_window(session, user_id, conversation.id)
     session.flush()
-    return Prepared(instructions=space.instructions, history=history, attempt=attempt, recorded=recorded)
+    return Prepared(instructions=space.instructions, history=history, attempt=attempt, recorded=recorded,
+                    operation=prepared_operation)
 
 
-def record_output(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID, message: str,
-                  reply: str, files, now: datetime) -> None:
-    """A file send's generated output, recorded durably before its save (a short transaction of its own):
-    only while `attempt` still holds the conversation's lease (Busy otherwise), so exactly one generation
-    per idempotency key is ever recorded, and a retry with that key saves it instead of generating again."""
+def _lease_operation(session, user_id, space_id, conversation_id, attempt, request_id) -> SpaceFileOperation:
+    """The conversation locked, `attempt` holding its lease (Busy otherwise), and this key's operation, which that
+    attempt owns (Busy otherwise)."""
+    conversation = lock_lease(session, user_id, space_id, conversation_id, attempt)
+    operation = session.scalar(select(SpaceFileOperation).where(
+        SpaceFileOperation.conversation_id == conversation.id, SpaceFileOperation.user_id == user_id,
+        SpaceFileOperation.client_request_id == request_id,
+    ))
+    if operation is None or operation.attempt != attempt:
+        raise Busy()
+    return operation
+
+
+def check_attempt(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID) -> None:
+    """Immediately before a file send stores a file: its attempt still holds the lease and owns the operation.
+    Raises (Busy, or a database error) otherwise, and then nothing is stored."""
+    _lease_operation(session, user_id, space_id, conversation_id, attempt, request_id)
+
+
+def record_output(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID, reply: str, files,
+                  now: datetime) -> None:
+    """pending -> recorded: the reply and files of a finished generation, before its save (a short transaction of
+    its own), only while `attempt` owns the operation. A retry with the key then saves them without generating.
+    Not recording them is safe: the files are still found by the operation's tag."""
     if not valid_file_refs(files) or not 1 <= len(reply) <= 24000:
         raise ValueError("invalid output")
-    conversation = lock_lease(session, user_id, space_id, conversation_id, attempt)
-    existing = session.scalar(select(SpacePendingOutput).where(
-        SpacePendingOutput.conversation_id == conversation.id, SpacePendingOutput.user_id == user_id,
-        SpacePendingOutput.client_request_id == request_id,
-    ))
-    if existing is not None:
-        session.delete(existing)
-        session.flush()
-    session.add(SpacePendingOutput(
-        conversation_id=conversation.id, user_id=user_id, client_request_id=request_id,
-        message_sha256=message_digest(message), reply=reply, files=json.dumps(list(files), separators=(",", ":")),
-        attempt=attempt, created_at=now))
+    operation = _lease_operation(session, user_id, space_id, conversation_id, attempt, request_id)
+    operation.state, operation.reply = "recorded", reply
+    operation.files = json.dumps(list(files), separators=(",", ":"))
+    operation.updated_at = now
     session.flush()
+
+
+def mark_failed(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID, now: datetime) -> None:
+    """pending -> failed: the generation ended without storing any file (a retry may generate). Only while
+    `attempt` owns the operation."""
+    operation = _lease_operation(session, user_id, space_id, conversation_id, attempt, request_id)
+    if operation.state == "pending":
+        operation.state, operation.updated_at = "failed", now
+        session.flush()
 
 
 def lock_lease(session, user_id, space_id, conversation_id, attempt) -> Conversation:
@@ -613,11 +697,12 @@ def lock_lease(session, user_id, space_id, conversation_id, attempt) -> Conversa
 
 
 def insert_exchange(session, conversation: Conversation, user_id, request_id: uuid.UUID, message: str,
-                    reply: str, now: datetime) -> tuple[Message, Message]:
-    """Insert the user message and the reply, and flush them."""
+                    reply: str, now: datetime, fingerprint: str | None = None) -> tuple[Message, Message]:
+    """Insert the user message (with its request fingerprint) and the reply, and flush them."""
     seq = conversation.message_count + 1
     user_row = Message(conversation_id=conversation.id, user_id=user_id, seq=seq, role="user",
-                       content=message, client_request_id=request_id, created_at=now)
+                       content=message, client_request_id=request_id, created_at=now,
+                       request_sha256=fingerprint or plain_fingerprint(message))
     reply_row = Message(conversation_id=conversation.id, user_id=user_id, seq=seq + 1, role="assistant",
                         content=reply, client_request_id=None, created_at=now)
     session.add_all([user_row, reply_row])
@@ -708,7 +793,7 @@ def _no_op(*args):
 
 def finish_send(session, user_id, space_id, conversation_id, attempt, request_id: uuid.UUID,
                 message: str, reply: str, now: datetime, *, bound=_no_op, lock_account=_no_op,
-                verify=_no_op, settle=_no_op, files=()) -> Replay:
+                verify=_no_op, settle=_no_op, files=(), fingerprint: str | None = None) -> Replay:
     """Transaction B, in the global lock order, one bounded phase at a time.
 
     bound(phase) runs before and after every blocking phase: the caller
@@ -731,16 +816,16 @@ def finish_send(session, user_id, space_id, conversation_id, attempt, request_id
     bound("settlement")
     settle()
     bound("after settlement")
-    rows = insert_exchange(session, conversation, user_id, request_id, message, reply, now)
+    rows = insert_exchange(session, conversation, user_id, request_id, message, reply, now, fingerprint)
     bound("after message flush")
     if files:
         if not valid_file_refs(files):
             raise ValueError("invalid file references")
         _insert_file_refs(session, user_id, rows[0], rows[1], files)
-    # The recorded output (a file send's) becomes the saved exchange: it is not saved twice.
-    session.execute(delete(SpacePendingOutput).where(
-        SpacePendingOutput.conversation_id == conversation.id, SpacePendingOutput.user_id == user_id,
-        SpacePendingOutput.client_request_id == request_id))
+    # A file send's operation becomes the saved exchange: from now on the key replays it.
+    session.execute(delete(SpaceFileOperation).where(
+        SpaceFileOperation.conversation_id == conversation.id, SpaceFileOperation.user_id == user_id,
+        SpaceFileOperation.client_request_id == request_id))
     bound("after file references")
     result = complete_exchange(session, conversation, space, rows, now, files)
     bound("after space update")

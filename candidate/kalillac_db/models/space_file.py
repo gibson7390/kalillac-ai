@@ -5,14 +5,23 @@ owns in the file store (kalillac_files), with the name, type and size shown besi
 file itself. kind is "attached" on a customer message (a file the customer uploaded and sent with it) or "created"
 on a reply (a file Kalillac made for it). Each reference carries user_id and reaches its message through the
 composite (message_id, user_id) key, so the database rejects a reference whose account is not the message's
-owner, and deleting the message -- its conversation, its Space, or the account -- deletes the reference. The
-file stays in the account's files (Your files) under its own retention until the customer deletes it there.
+owner, and deleting the message row -- with its conversation or its Space, or with the account's database row
+(an account-deletion request itself only revokes sessions; it does not delete rows or files at once) -- deletes the
+reference. The file stays in the account's file store (Your files) under its own 30-day retention until it
+expires or the customer deletes it there; deleting a reference never deletes the file.
 
-space_pending_outputs: a Space file send's generated reply and files between generation and the save
-transaction, keyed by the conversation and the client's idempotency key. A generation runs outside any database
-transaction (it can take minutes); recording its output durably before the save lets a retry with the same key
-save that output instead of generating, and making, the document again. The row is deleted in the transaction
-that saves the exchange; it goes with its conversation.
+space_file_operations: one durable operation per Space file send, keyed by the conversation and the client's
+idempotency key, created (pending) in the transaction that takes the send's lease, before any generation. It holds
+the request's fingerprint (request_sha256: its words, format, attachments and reasoning mode), so a key reused
+with different inputs is refused, and its state:
+
+  pending   generation was started and its outcome is not known here; every file it made carries this operation
+            in its own file-store record (FileStore.put), so a retry first saves those files and never makes them
+            again; only an operation with no file is generated again, each provider call reserved as any other;
+  recorded  the reply and files were recorded after generation; a retry saves them without generating;
+  failed    generation ended without any file (a retry may generate);
+
+and the row is deleted in the transaction that saves the exchange. It goes with its conversation.
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ from .user import utc_now
 
 FILES_PER_MESSAGE_MAX = 8          # Attached (at most 5) or created (at most 4) on one message.
 PENDING_FILES_JSON_MAX = 8000
+OPERATION_STATES = ("pending", "recorded", "failed")
 
 
 class SpaceMessageFile(Base):
@@ -74,30 +84,36 @@ class SpaceMessageFile(Base):
     )
 
 
-class SpacePendingOutput(Base):
-    __tablename__ = "space_pending_outputs"
+class SpaceFileOperation(Base):
+    __tablename__ = "space_file_operations"
     __table_args__ = (
         ForeignKeyConstraint(
             ["conversation_id", "user_id"],
             ["kalillac.conversations.id", "kalillac.conversations.user_id"],
-            name="fk_space_pending_outputs_conversation_id_user_id_conversations",
+            name="fk_space_file_operations_conversation_id_user_id_conversations",
             ondelete="CASCADE",
         ),
         UniqueConstraint("conversation_id", "client_request_id",
-                         name="uq_space_pending_outputs_conversation_id_client_request_id"),
-        CheckConstraint("length(message_sha256) = 64", name="message_sha256_length"),
-        CheckConstraint("length(reply) BETWEEN 1 AND 24000", name="reply_length"),
-        CheckConstraint(f"length(files) <= {PENDING_FILES_JSON_MAX}", name="files_length"),
+                         name="uq_space_file_operations_conversation_id_client_request_id"),
+        CheckConstraint("length(request_sha256) = 64", name="request_sha256_length"),
+        CheckConstraint("state IN ('pending', 'recorded', 'failed')", name="state_allowed"),
+        CheckConstraint("(state = 'recorded') = (reply IS NOT NULL AND files IS NOT NULL)", name="recorded_complete"),
+        CheckConstraint("reply IS NULL OR length(reply) BETWEEN 1 AND 24000", name="reply_length"),
+        CheckConstraint(f"files IS NULL OR length(files) <= {PENDING_FILES_JSON_MAX}", name="files_length"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     conversation_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     client_request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
-    message_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    reply: Mapped[str] = mapped_column(Text, nullable=False)
-    files: Mapped[str] = mapped_column(Text, nullable=False)        # JSON: [{"kind", "id", "filename", ...}]
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
     attempt: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    reply: Mapped[str | None] = mapped_column(Text, nullable=True)
+    files: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON: [{"kind", "id", "filename", ...}]
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )

@@ -303,6 +303,13 @@ class FileRequest:
     # or busy worker): codes only. A request that ends with no file and any of these failed; it is never a
     # success (run_file_assistant raises file_generation_failed).
     failures: list = field(default_factory=list)
+    # A durable operation (a Space file send): every file this request stores carries it and the model's tool
+    # invocation in its own record (FileStore.put), so it is recoverable by them from the moment it exists.
+    operation: str | None = None
+    # before_store() runs immediately before each file is stored (the irreversible step) and raises to refuse:
+    # a Space file send proves there, in the database, that its attempt still owns the operation. Any failure,
+    # a database outage included, stores nothing.
+    before_store: Callable | None = None
 
     def __post_init__(self):
         from . import worker
@@ -434,12 +441,34 @@ def _total_detail(spec, file_format):
     return None
 
 
-def _store_result(request, generated, origin, parent=None):
+_INVOCATION_SAFE = re.compile(r"[A-Za-z0-9_.:-]{1,80}")
+
+
+def _invocation_tag(invocation):
+    """The model's tool-call id as a store tag: as it is when it is plain, otherwise a digest of it."""
+    import hashlib
+    text = invocation if isinstance(invocation, str) else ""
+    if _INVOCATION_SAFE.fullmatch(text):
+        return text
+    return "h" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:40]
+
+
+def _store_result(request, generated, origin, parent=None, invocation=None):
     if len(request.created) >= MAX_FILES_PER_REQUEST:
         return None, _refused("too_many_files", f"at most {MAX_FILES_PER_REQUEST} files per request")
+    if request.before_store is not None:
+        try:
+            request.before_store()
+        except AssistantError:
+            raise
+        except Exception as refused:   # A database outage or a lost lease: store nothing, stop the request.
+            print(f"WARN: FILE_STORE_REFUSED {type(refused).__name__}", flush=True)
+            raise AssistantError("operation_unavailable") from None
+    tags = {} if request.operation is None else {"operation": request.operation,
+                                                 "invocation": _invocation_tag(invocation)}
     try:
         stored = request.store.put(request.owner, generated.data, generated.filename, generated.media_type,
-                                   origin, parent)
+                                   origin, parent, **tags)
     except QuotaExceeded as full:
         return None, _refused(full.code)
     request.created.append(stored)
@@ -464,8 +493,9 @@ def _worker_failed(request: FileRequest, task: str, file_format: str, code: str,
         request.failures.append(code)
 
 
-def execute(request: FileRequest, name: str, arguments: Mapping[str, Any]):
-    """Run one requested tool for this request; returns the JSON-ready result for the model."""
+def execute(request: FileRequest, name: str, arguments: Mapping[str, Any], invocation=None):
+    """Run one requested tool for this request; returns the JSON-ready result for the model. invocation is the
+    model's tool-call id, recorded with any file it makes."""
     import time
     from .worker import WorkerError
     request.calls += 1
@@ -480,7 +510,7 @@ def execute(request: FileRequest, name: str, arguments: Mapping[str, Any]):
             _worker_failed(request, "generate", file_format, error.code, started)
             detail = _total_detail(spec, file_format) if error.code == "table_total_mismatch" else None
             return _refused(error.code, detail, where=_where(spec, file_format, error.code))
-        stored, problem = _store_result(request, generated, "generated")
+        stored, problem = _store_result(request, generated, "generated", invocation=invocation)
         if problem:
             return problem
         return {"status": "created", "file_id": stored.file_id, "filename": stored.filename,
@@ -537,7 +567,7 @@ def execute(request: FileRequest, name: str, arguments: Mapping[str, Any]):
                                             "in the product; say which total would no longer add up and offer to "
                                             "update it instead")
             return _refused(error.code)
-        stored, problem = _store_result(request, edited, "edited", parent=file_id)
+        stored, problem = _store_result(request, edited, "edited", parent=file_id, invocation=invocation)
         if problem:
             return problem
         return {"status": "created", "file_id": stored.file_id, "filename": stored.filename, "edited_from": file_id,
@@ -587,9 +617,12 @@ def _image_parts(request):
 
 
 def run_file_assistant(message: str, history: Sequence[Mapping[str, str]], request: FileRequest,
-                       call_model: Callable[[list], Mapping[str, Any]]) -> AssistantResult:
+                       call_model: Callable[[list], Mapping[str, Any]], preferences: str | None = None) -> AssistantResult:
     """One bounded model/tool turn for a file request. call_model(input_items) returns a Responses API
-    response made with FILE_TOOLS and FILE_INSTRUCTIONS (the caller adds them)."""
+    response made with FILE_TOOLS and FILE_INSTRUCTIONS (the caller adds them).
+
+    preferences: a Space's own instructions, with the customer's authority (a user item, never system), placed
+    first and kept whatever the history window drops, so they apply to every request in the conversation."""
     from copy import deepcopy
     from kalillac_routing.openai_tool_loop import extract_output_text, response_incomplete_reason
     from kalillac_routing.provider_refusal import output_has_refusal
@@ -597,6 +630,8 @@ def run_file_assistant(message: str, history: Sequence[Mapping[str, str]], reque
     turns = [turn for turn in (history or []) if isinstance(turn, Mapping) and turn.get("role") in ("user", "assistant")
              and isinstance(turn.get("content"), str) and turn["content"].strip()]
     items = [{"role": turn["role"], "content": turn["content"][:20_000]} for turn in turns[-8:]]
+    if isinstance(preferences, str) and preferences.strip():
+        items.insert(0, {"role": "user", "content": preferences[:20_000]})
     note = _attachment_note(request)
     text = message if note is None else f"{message}\n\n{note}"
     images = _image_parts(request)
@@ -642,7 +677,7 @@ def run_file_assistant(message: str, history: Sequence[Mapping[str, str]], reque
                 arguments = json.loads(item.get("arguments") or "{}")
             except (TypeError, ValueError):
                 arguments = None
-            result = execute(request, name, arguments) if isinstance(arguments, dict) else \
+            result = execute(request, name, arguments, invocation=call_id) if isinstance(arguments, dict) else \
                 _refused("invalid_request", "arguments must be a JSON object")
             items.append({"type": "function_call_output", "call_id": call_id,
                           "output": json.dumps(result, ensure_ascii=False)})

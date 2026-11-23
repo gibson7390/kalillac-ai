@@ -68,6 +68,9 @@ class Message(Base):
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     client_request_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    # A customer message's request fingerprint (Phase 3E, 0027): its words, chosen file format, attachments and
+    # reasoning mode, so a replayed idempotency key is compared on every input. None on messages saved earlier.
+    request_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, server_default=func.now()
     )

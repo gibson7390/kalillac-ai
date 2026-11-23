@@ -116,6 +116,37 @@ def valid_assist_request(message, history, file_ids):
             and all(type(file_id) is str for file_id in file_ids))
 
 
+# What a reply says when the files a request made are delivered without the model's own closing words (the
+# request failed after making them): fixed copy, true whatever failed. Delivering them, rather than an error that
+# hides them, is what keeps a retry from making the same document again.
+PARTIAL_REPLY_ONE = "Here is the file Kalillac made for this request. Its explanation couldn't be completed."
+PARTIAL_REPLY_MANY = "Here are the files Kalillac made for this request. Their explanation couldn't be completed."
+
+# Cleanup a detached worker hands back (a Space send's lease release: blocking database work) runs on a worker
+# thread, never on the event loop; each is tracked until it ends, and a failure is logged (a class name only).
+_CLEANUPS = set()
+
+
+def _run_cleanup(loop, release):
+    def safely():
+        try:
+            release()
+        except Exception as error:
+            print(f"WARN: FILE_CLEANUP_FAILED {type(error).__name__}", flush=True)
+    future = loop.run_in_executor(None, safely)
+    _CLEANUPS.add(future)
+    future.add_done_callback(_CLEANUPS.discard)
+    return future
+
+
+def _partial(file_request):
+    """The files a request stored before it failed, as a reply, or None when it stored none."""
+    if file_request is None or not file_request.created:
+        return None
+    files = [record.public() for record in file_request.created]
+    return {"reply": PARTIAL_REPLY_ONE if len(files) == 1 else PARTIAL_REPLY_MANY, "files": files, "partial": True}
+
+
 def _outcome(origin, outcome, file_request, code, started):
     """One fixed diagnostic line per file request: where it came from, how it ended, how long it took, how many
     files it made, and the system failures it met. Codes and counts only, never content, names or ids."""
@@ -217,7 +248,8 @@ class FileService:
         return found, None
 
     async def assist(self, account, message, history, file_ids, confirmations=(), *, scope=None, stopped=None,
-                     hold=None, on_result=None, origin="chat"):
+                     hold=None, on_result=None, origin="chat", operation=None, before_store=None,
+                     preferences=None):
         """Run the file assistant: ({"reply", "files"[, "confirmations"]}, None) or (None, the refusal
         response). confirmations: exact-edit confirmation ids the customer confirmed in the product.
         scope(): a context manager entered in the worker thread inside request_scope (the request's
@@ -234,7 +266,14 @@ class FileService:
         anything is returned -- also for a worker whose request is gone -- so a caller can record what was made
         (a Space send records its output for a retry). A failure there is logged and changes nothing else.
         origin ("chat" or "space") only labels the diagnostic line each request ends with: fixed codes and
-        counts, never content, names or ids."""
+        counts, never content, names or ids.
+
+        operation and before_store (a Space file send): every file stored carries the operation and its tool
+        invocation in its own record, and before_store() runs (and may refuse, storing nothing) immediately
+        before each one is stored. preferences: a Space's instructions, kept whatever the history window drops.
+        A request that fails after storing files returns those files (fixed reply, "partial": True) instead of
+        an error that would hide them and invite a second document. A detached worker's release (hold()'s
+        cleanup) runs on a worker thread, not on the event loop."""
         from .assistant import AssistantError, AssistantStopped, FileRequest, run_file_assistant
         for file_id in file_ids:
             try:
@@ -252,10 +291,12 @@ class FileService:
                                        run_generate=self.worker.run_generate, run_outline=self.worker.run_outline,
                                        run_edit=self.worker.run_edit,
                                        claim=self._claimer(account.owner, confirmations),
-                                       offer=self._offer(account.owner), stopped=stopped)
+                                       offer=self._offer(account.owner), stopped=stopped,
+                                       operation=operation, before_store=before_store)
             def run():
                 with self.request_scope(account), (scope or nullcontext)():
-                    result = run_file_assistant(message, history, file_request, self.call_model)
+                    result = run_file_assistant(message, history, file_request, self.call_model,
+                                                preferences=preferences)
                 if on_result is not None:
                     try:
                         on_result(result)
@@ -275,17 +316,28 @@ class FileService:
                     if not future.cancelled():
                         future.exception()             # Retrieved: nothing is reported for a detached worker.
                     self.assists.release()
-                    if release is not None:
-                        release()
+                    if release is not None:            # Possibly blocking (a database release): off the loop.
+                        _run_cleanup(future.get_loop(), release)
                 worker.add_done_callback(finished)
                 raise
         except AssistantStopped:
             return None, _error(499, "request_cancelled")
         except AssistantError as failed:
+            partial = _partial(file_request)
+            if partial is not None:
+                _outcome(origin, "partial", file_request, failed.code, started)
+                return partial, None
             _outcome(origin, "failed", file_request, failed.code, started)
             return None, _error(502, failed.code)
         except Exception as failed:  # The model provider, a limit or a defect: a class name only, never content.
+            partial = _partial(file_request)
             mapped = self.failure_status(failed)
+            if partial is not None:
+                code = mapped[1] if mapped is not None else "file_assistant_unavailable"
+                if mapped is None:
+                    print(f"WARN: FILE_ASSISTANT_FAILED {type(failed).__name__}")
+                _outcome(origin, "partial", file_request, code, started)
+                return partial, None
             if mapped is not None:
                 return None, _error(*mapped)
             print(f"WARN: FILE_ASSISTANT_FAILED {type(failed).__name__}")

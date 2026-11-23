@@ -27,7 +27,7 @@ pytest.importorskip("docx")
 pytest.importorskip("typst")
 
 import app_fastapi_candidate as app
-from kalillac_db.models import AccountUsageDaily, Conversation, SpaceMessageFile, SpacePendingOutput
+from kalillac_db.models import AccountUsageDaily, Conversation, SpaceMessageFile, SpaceFileOperation
 from kalillac_files import worker as real_worker
 from kalillac_files.intent import valid_menu_format, wants_file, with_menu_format
 from kalillac_files.router import FileAccount, FileService
@@ -177,7 +177,7 @@ def test_a_document_chosen_in_the_menu_is_made_in_a_space_and_saved_with_its_rep
     assert data[:len(MAGIC[file_format])] == MAGIC[file_format] and record.filename == made["filename"]
     assert [f.file_id for f in files.stored()] == [made["id"]]
     assert charged(files.world) == 1 and not lease_held(files.world, conversation_id)
-    assert files.world.count(SpacePendingOutput) == 0               # The recorded output became the exchange.
+    assert files.world.count(SpaceFileOperation) == 0               # The recorded output became the exchange.
 
 
 def test_a_typed_request_in_a_space_makes_the_document_too(files, api):
@@ -307,7 +307,7 @@ def test_a_save_that_fails_keeps_the_output_and_its_retry_saves_it_without_makin
     key = new_request_id()
     failed = send(api, space_id, conversation_id, "Plan", request_id=key, file_format="docx")
     assert failed.status_code == 409                                  # Not saved, not charged,
-    assert charged(files.world) == 0 and files.world.count(SpacePendingOutput) == 1   # but recorded.
+    assert charged(files.world) == 0 and files.world.count(SpaceFileOperation) == 1   # but recorded.
     assert len(files.stored()) == 1 and not lease_held(files.world, conversation_id)
     calls = files.model.calls
     retried = send(api, space_id, conversation_id, "Plan", request_id=key, file_format="docx")
@@ -315,7 +315,7 @@ def test_a_save_that_fails_keeps_the_output_and_its_retry_saves_it_without_makin
     [made] = retried.json()["assistant_message"]["files"]
     assert [f.file_id for f in files.stored()] == [made["id"]]          # The same document, made once,
     assert files.model.calls == calls and charged(files.world) == 1   # with no model call and one charge.
-    assert files.world.count(SpacePendingOutput) == 0
+    assert files.world.count(SpaceFileOperation) == 0
     # The recorded output belongs to its message: other words under the same key are refused.
     other = new_request_id()
     monkeypatch.setattr(repo, "finish_send", finish_once)
@@ -333,7 +333,7 @@ def test_a_failed_generation_is_an_error_not_a_success_and_its_retry_makes_one_f
     failed = send(api, space_id, conversation_id, "Plan", request_id=key, file_format="pdf")
     assert failed.status_code == 502 and failed.json() == {"error": "file_generation_failed"}
     assert files.stored() == [] and charged(files.world) == 0 and files.world.count(SpaceMessageFile) == 0
-    assert files.world.count(SpacePendingOutput) == 0 and not lease_held(files.world, conversation_id)
+    assert files.world.count(SpaceFileOperation, state="failed") == 1 and not lease_held(files.world, conversation_id)
     retried = send(api, space_id, conversation_id, "Plan", request_id=key, file_format="pdf")
     assert retried.status_code == 200, retried.text
     assert len(files.stored()) == 1 and charged(files.world) == 1
@@ -401,7 +401,7 @@ def test_an_interrupted_request_hands_its_lease_to_the_worker_and_the_retry_save
             while lease_held(files.world, conversation_id) and time.monotonic() < deadline:
                 await asyncio.sleep(0.1)
             released = not lease_held(files.world, conversation_id)
-            recorded = files.world.count(SpacePendingOutput)
+            recorded = files.world.count(SpaceFileOperation)
             stored = len(files.stored())
             before = charged(files.world)
             retried = await _post(space_id, conversation_id, data)(http)
@@ -413,10 +413,10 @@ def test_an_interrupted_request_hands_its_lease_to_the_worker_and_the_retry_save
     [made] = retried.json()["assistant_message"]["files"]
     assert [f.file_id for f in files.stored()] == [made["id"]]        # The one document, saved now,
     assert files.model.calls == calls + 1                              # the worker's own final call, no new run,
-    assert charged(files.world) == 1 and files.world.count(SpacePendingOutput) == 0   # and one charge.
+    assert charged(files.world) == 1 and files.world.count(SpaceFileOperation) == 0   # and one charge.
 
 
-def test_a_conversation_deleted_while_its_document_is_made_saves_nothing_and_keeps_the_file(files, api):
+def test_a_conversation_deleted_while_its_document_is_made_saves_and_stores_nothing(files, api):
     space_id, conversation_id = new_space(api)
     files.model.hold = threading.Event()
     application = files.application()
@@ -432,8 +432,10 @@ def test_a_conversation_deleted_while_its_document_is_made_saves_nothing_and_kee
             return deleted, await first
     deleted, first = asyncio.run(scenario())
     assert deleted.status_code == 204 and first.status_code in (404, 499)
-    assert files.world.count(SpaceMessageFile) == 0 and files.world.count(SpacePendingOutput) == 0
-    assert charged(files.world) == 0 and len(files.stored()) == 1       # The file it made is the account's.
+    assert files.world.count(SpaceMessageFile) == 0 and files.world.count(SpaceFileOperation) == 0
+    # Each store first proves the operation still exists: once its conversation is deleted, nothing is stored.
+    # (A file stored before the deletion would stay in the account's files, as any file does.)
+    assert charged(files.world) == 0 and files.stored() == []
 
 
 # --- the ordinary chat is unchanged ---------------------------------------------------------------------------------

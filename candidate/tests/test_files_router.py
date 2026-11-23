@@ -339,8 +339,11 @@ def test_a_provider_failure_after_the_edit_is_stored_does_not_free_the_confirmat
     client, store, file_id, operations, confirmation, holder = _offer(tmp_path)
     holder["model"] = Stateless(file_id, operations, fail_after_tool=True)
     reply = _assist(client, file_id, [confirmation])
-    assert (reply.status_code, reply.json()) == (502, {"error": "file_assistant_unavailable"})
-    assert len(store.list("a")) == 2                                       # The edit was stored before the failure.
+    # The edit was stored before the failure, so it is delivered (fixed reply), never hidden behind a 502 that
+    # invites a second attempt (Phase 3E corrections, Codex P1).
+    assert reply.status_code == 200 and len(reply.json()["files"]) == 1
+    assert reply.json()["reply"].startswith("Here is the file Kalillac made")
+    assert len(store.list("a")) == 2
     holder["model"] = Stateless(file_id, operations)
     retry = _assist(client, file_id, [confirmation]).json()
     assert retry["files"] == [] and retry["confirmations"][0]["id"] != confirmation
@@ -393,7 +396,7 @@ def test_a_confirmation_stays_bound_to_tracked_mode(tmp_path):
 # succeeds (proved on PostgreSQL in test_v1_file_allowance_postgres.py); here the hook records each
 # outcome, so a failed confirmed attempt is shown to be uncharged while its confirmation stays consumed.
 
-def test_confirmed_edits_are_counted_once_and_a_failed_confirmed_attempt_is_not_charged(tmp_path):
+def test_confirmed_edits_are_counted_once_and_a_delivered_partial_attempt_once(tmp_path):
     outcomes, holder = [], {}
 
     async def authenticate(request):
@@ -415,16 +418,18 @@ def test_confirmed_edits_are_counted_once_and_a_failed_confirmed_attempt_is_not_
     offered = _assist(client, file_id).json()                       # Refused; an offer is minted.
     confirmation = offered["confirmations"][0]["id"]
     holder["model"] = Stateless(file_id, operations, fail_after_tool=True)
-    failed = _assist(client, file_id, [confirmation])                # Confirmed, stored, then the provider fails.
-    assert (failed.status_code, failed.json()) == (502, {"error": "file_assistant_unavailable"})
+    failed = _assist(client, file_id, [confirmation])                # Confirmed, stored, then the provider fails:
+    assert failed.status_code == 200 and len(failed.json()["files"]) == 1    # the stored edit is delivered.
     holder["model"] = Stateless(file_id, operations)
     retried = _assist(client, file_id, [confirmation]).json()        # The chat's retry resends the same id.
     assert retried["files"] == [] and retried["confirmations"][0]["id"] != confirmation
     applied = _assist(client, file_id, [retried["confirmations"][0]["id"]]).json()
     assert len(applied["files"]) == 1 and "confirmations" not in applied
 
-    # One hook call per request; only the three that returned 200 are chargeable, the failure is not.
-    assert outcomes == [("a", 200), ("a", 502), ("a", 200), ("a", 200)]
+    # One hook call per request. The confirmed attempt that failed after storing its edit delivered that edit, so
+    # it is one response like any other (a request that delivers nothing is still never charged: see the
+    # failed-attempt tests above).
+    assert outcomes == [("a", 200), ("a", 200), ("a", 200), ("a", 200)]
     assert len(store.list("a")) == 3                                 # The upload, the failed attempt's stored
                                                                      # copy, and the applied edit: never twice
                                                                      # from one confirmation.
