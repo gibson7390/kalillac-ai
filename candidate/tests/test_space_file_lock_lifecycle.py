@@ -289,10 +289,14 @@ def test_three_processes_lock_the_same_file_one_at_a_time(tmp_path, lockers):
     assert lock_path(tmp_path).stat().st_ino == inode
 
 
-def test_even_a_lock_file_replaced_from_outside_never_gives_two_holders(tmp_path, lockers):
+def test_a_waiter_on_a_replaced_lock_file_does_not_proceed_on_it(tmp_path, lockers):
     """Codex's inode-replacement race, three processes: A holds the lock on inode X; B has opened X and waits; the
-    path is replaced (something outside the application -- forbidden while it runs) by inode Y; C locks Y. When A
-    releases, B gets the kernel lock on X, but finds the path names Y, so it does not proceed: it waits for C."""
+    path is replaced (by something outside the application -- forbidden while it runs) by inode Y; C locks Y.
+
+    This shows why replacement is forbidden: A (on X) and C (on Y) then hold the operation at the same time, and
+    nothing in the lock can prevent that. What the inode check does limit: when A releases, B gets the kernel lock
+    on X, finds that the path names Y, and does not proceed on X; it waits for C. Exclusion is guaranteed only while
+    active lock files are never deleted or replaced."""
     a, b, c = lockers(), lockers(), lockers()
     a.send("acquire 5")
     x = a.held(5)
@@ -304,7 +308,7 @@ def test_even_a_lock_file_replaced_from_outside_never_gives_two_holders(tmp_path
     y = path.stat().st_ino
     assert y != x
     c.send("acquire 5")
-    assert c.held(5) == y                                            # C holds Y.
+    assert c.held(5) == y                                            # C holds Y while A still holds X.
     a.send("release")
     assert a.expect(5) == "released"
     assert b.expect(1.5) is None                                     # B locked X, saw Y, and waits for C.

@@ -186,10 +186,14 @@ class FileStore:
         locks the same inode. Release unlocks it (LOCK_UN, which also covers a copy of the descriptor inherited by
         a forked child) and closes the descriptor in an unconditional finally: whatever fails -- the body, the
         unlock, an acquisition that times out or is interrupted -- the descriptor is closed and the kernel lock
-        released. After locking, the holder checks that the path still names the inode it locked; if something
-        outside the application replaced the file (which must never happen while it runs: removal is a
-        maintenance step with every application process stopped), it starts again on the current file, so even
-        then two holders never coexist.
+        released.
+
+        Exclusion holds only while nothing outside the application deletes or replaces an operation's lock file
+        while application processes run (cleanup is a maintenance step with every application process stopped).
+        If the file were replaced anyway, a process holding the old file and a newcomer locking the new one could
+        hold the operation at the same time; no check here can prevent that. The one thing the check below does
+        limit: after locking, a holder verifies that the path still names the inode it locked, and if not it
+        starts again on the current file, so a waiter that was queued on a replaced file does not proceed on it.
 
         Acquisition polls without blocking and raises OperationLockTimeout after `timeout` seconds
         (OPERATION_LOCK_SECONDS when not given). Not reentrant. Order: this lock, then the database, then the

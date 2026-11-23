@@ -204,8 +204,8 @@ jobs:
       # a process killed while publishing, threads, errors, the guard, retention, and lock timeouts): 1344.
       # The lock lifecycle correction added 8 (tests/test_space_file_lock_lifecycle.py: Codex's lock folder
       # without write permission, a failing unlock, every descriptor closed after an error, an interruption and a
-      # timeout, a lock file that persists and is reused, three processes on one inode, a replaced lock file never
-      # giving two holders, a killed holder): 1352.
+      # timeout, a lock file that persists and is reused, three processes on one inode, a waiter on a replaced lock
+      # file not proceeding on it, a killed holder): 1352.
       # The worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         run: |
