@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261123-spacefiles1"
-CSS_CACHE_KEY = "20261123-spacefiles1"
+CACHE_KEY = "20261123-design4a"
+CSS_CACHE_KEY = "20261123-design4a"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -105,7 +105,12 @@ COPY = {
     "unsupported_media_type": UNREADABLE,
     # A reasoning mode the account may not use, and the file assistant's refusals (files deployments).
     "reasoning_mode_not_allowed": "That reasoning mode isn't available for this account.",
-    "files_require_premium": "Files aren't available for this account.",
+    "files_require_premium": "Files are part of Kalillac Premium.",
+    # A Space file send's refusals (Phase 3E): still answering, or an earlier request's file could not be checked.
+    "conversation_busy": "Kalillac is still working on this conversation. Wait a moment, then try again.",
+    "operation_recovery_unavailable": "Kalillac couldn't check on that file just now. Please try again.",
+    "operation_recovery_blocked": ("Kalillac couldn't finish that request for a file. Your stored files are "
+                                   "unchanged."),
     "not_authenticated": "Sign in to continue.",
     "file_not_found": "An attached file is no longer available. Remove it and try again.",
     "file_assistant_unavailable": FILE_FAILED,
@@ -120,7 +125,7 @@ COPY = {
 NO_RETRY = {"empty_message", "message_too_long", "history_too_long", "processing_limit_reached",
             DAILY_LIMIT_CODE, "session_ended", "reasoning_mode_not_allowed", "files_require_premium",
             "not_authenticated", "file_not_found", "daily_limit_reached", "account_processing_limit_reached",
-            "account_unavailable",
+            "account_unavailable", "operation_recovery_blocked",
             "too_many_images", "image_unavailable"}
 
 # Text that must never reach the page: raw response fields, HTML error pages,
@@ -1246,10 +1251,9 @@ def test_a_retried_space_message_keeps_its_key_and_the_next_message_gets_a_new_o
 def test_creating_a_space_and_a_conversation_opens_it_without_loading(browser_results):
     result = scenario(browser_results, "spaces_create")
     empty = step(result, "empty")
-    assert empty["items"] == [] and empty["status"] == ("You don’t have any Spaces yet. Name your first one "
-                                                        "below to get started.")
+    assert empty["items"] == [] and empty["status"] == "Create your first Space: give it a name below."
     created = step(result, "created-space")
-    assert created["title"] == "Trip" and created["status"] == "No conversations in this Space yet. Start one below."
+    assert created["title"] == "Trip" and created["status"] == "Start this Space’s first conversation below."
     opened = step(result, "created-conversation")
     assert not opened["dialogOpen"] and opened["barShown"]
     # A new conversation holds nothing yet: the bar promises nothing is "saved", only that saving is automatic.
@@ -1925,7 +1929,7 @@ def test_a_free_account_sees_that_files_are_premium_and_cannot_choose_or_upload(
     result = scenario(browser_results, "files_offered_menu_free")
     opened = step(result, "open")
     assert opened["plusShown"] and opened["access"] == "premium" and opened["menuOpen"]
-    assert opened["note"] == "Uploading and creating files is part of Kalillac Premium."
+    assert opened["note"] == "Create documents and upload files with Kalillac Premium."
     assert opened["noteLinks"] == [["See what Premium includes", "/account/premium", "_blank"]]
     assert all(item[2] is True for item in opened["items"])                            # Every action is closed.
     assert opened["focused"] == "See what Premium includes"
@@ -1946,13 +1950,14 @@ def test_without_an_account_the_menu_and_notice_lead_to_sign_in_and_premium(brow
     result = scenario(browser_results, "files_offered_menu_signed_out")
     opened = step(result, "open")
     assert opened["plusShown"] and opened["access"] == "sign-in"
-    assert opened["note"] == "Uploading and creating files needs a Kalillac Premium account."
+    assert opened["note"] == "Create documents and upload files with a Kalillac Premium account."
     assert opened["noteLinks"] == [["Sign in", "/account/sign-in?next=%2Fapp%2F", "_blank"],
                                    ["About Premium", "/account/premium", "_blank"]]
     assert all(item[2] is True for item in opened["items"])
     assert step(result, "noticed")["notices"] == [[
         "files_require_sign_in",
-        "Downloadable files, like Word, Excel, PowerPoint and PDF, need a Kalillac Premium account. Sign in · About Premium",
+        "Downloadable files, like Word, Excel, PowerPoint and PDF, come with a Kalillac Premium account. "
+        "Sign in · About Premium",
         [["Sign in", "/account/sign-in?next=%2Fapp%2F", "_blank"], ["About Premium", "/account/premium", "_blank"]]]]
 
 

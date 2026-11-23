@@ -380,8 +380,8 @@ def test_structure_has_one_h1_and_one_filled_call_to_action(structure):
     assert structure["heroEyebrow"] == ["SPAN", "PRIVATE BY DESIGN"]
     assert [t.replace("\u00a0", " ") for t in structure["filled"]] == ["Start a private session"], structure["filled"]
     if not structure["mobile"] and structure["innerWidth"] >= 1024:
-        assert structure["navLinks"] == [["Product", "/#product"], ["Privacy", "/privacy"],
-                                         ["How it works", "/#how-it-works"]]
+        assert structure["navLinks"] == [["Features", "/#product"], ["Privacy", "/privacy"],
+                                         ["How it works", "/#how-it-works"], ["Open chat", "/app/"]]
 
 
 def test_structure_sections_are_in_the_required_order(structure):
@@ -830,7 +830,10 @@ def test_padding_handler_is_scoped_and_never_intercepts_controls():
     handler = handler[: handler.index("});") + 3]
 
     assert 'var composerShell = document.getElementById("composer-shell");' in source
-    assert "document.addEventListener(\"mousedown\"" not in source and "document.addEventListener('click'" not in source
+    # The only document-level press listener is the file menu's own outside-press close (Phase 3D).
+    assert source.count('document.addEventListener("mousedown"') == 1
+    assert 'document.addEventListener("mousedown", onFileMenuOutside, true);' in source
+    assert "document.addEventListener('click'" not in source
     assert "if (target && target.closest && target.closest(COMPOSER_CONTROLS)) return;" in handler
     assert "input.focus({ preventScroll: true });" in handler
     for forbidden in (".click()", "dispatchEvent", "send(", "input.value"):
@@ -883,7 +886,9 @@ def test_css_keeps_the_header_sticky_and_decorations_inert():
     css = SITE_CSS.read_text(encoding="utf-8")
 
     assert re.search(r"\.site-shell \{[^}]*overflow-x: hidden; overflow-x: clip;", css)
-    assert ".orbital-wrap, .orbital-glow, .hero-signal-line, .phone-stage { pointer-events: none; }" in css
+    app = APP_TSX.read_text(encoding="utf-8")
+    for ornament in ("orbital-wrap", "orbital-glow", "hero-signal-line", "phone-stage", "tool-art"):
+        assert ornament not in css and ornament not in app, ornament
     assert ":focus-visible { outline:" in css
 
 
@@ -1246,8 +1251,7 @@ def run_home_scenario(page: Page, reduced: bool) -> dict:
         cardCursors: hx.cards().map(c => cs(c).cursor),
         ctaCursor: cs(document.querySelector('[data-testid="button-start-session"]')).cursor,
         decorative: ['.orbital-wrap', '.hero-signal-line', '.phone-stage'].map(s =>
-          [s, [...document.querySelectorAll(s)].map(e => cs(e).pointerEvents)]),
-        plate: getComputedStyle(document.querySelector('.hero-workspace'), '::before').pointerEvents };
+          [s, [...document.querySelectorAll(s)].map(e => cs(e).pointerEvents)]) };
       hx.setValue('draft'); await hx.wait(50);
       out.sendWithDraft = [cs(hx.send()).cursor, hx.send().disabled, cs(hx.clear()).cursor, hx.clear().disabled];
       hx.setValue(''); await hx.wait(50); return out;""")
@@ -1454,8 +1458,7 @@ def test_pointer_and_caret_styles(homepage):
     assert styles["sendWithDraft"] == ["pointer", False, "pointer", False]
     assert styles["cardCursors"] == ["pointer"] * 4 and styles["ctaCursor"] == "pointer"
     for _, values in styles["decorative"]:
-        assert all(v == "none" for v in values)
-    assert styles["plate"] == "none"
+        assert values == []                 # Phase 4A: no decorative layer exists.
 
 
 def test_clicking_anywhere_in_the_visible_input_focuses_it_and_stays_on_the_homepage(homepage):

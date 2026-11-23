@@ -12,7 +12,7 @@
    - Nothing is written to browser storage or cookies, and the only state
      carried between pages (a notice, the email just registered) lives in
      memory for this page load. */
-import { type FormEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link, Redirect, useLocation } from 'wouter';
 import NotFound from '@/pages/not-found';
 import * as api from './account-api';
@@ -211,8 +211,8 @@ const NOTE_OVERVIEW: Note = {
   body: 'Your account currently holds your sign-in email, verification status, plan and billing settings. Temporary chat remains available, and you decide what becomes part of your account.',
 };
 
-function AccountLayout({ title, lede, children, note }:
-    { title: string; lede?: ReactNode; children: ReactNode; note: Note }) {
+function AccountLayout({ title, lede, children, note, wide = false }:
+    { title: string; lede?: ReactNode; children: ReactNode; note: Note; wide?: boolean }) {
   const heading = useRef<HTMLHeadingElement>(null);
   const noteId = useId();
   useEffect(() => {
@@ -221,20 +221,22 @@ function AccountLayout({ title, lede, children, note }:
   }, []);
   return (
     <main className="acct" id="main">
-      <div className="acct-frame">
-        <div className="acct-surface">
+      <div className={wide ? 'acct-frame acct-frame-wide' : 'acct-frame'}>
+        <div className={wide ? 'acct-surface acct-surface-wide' : 'acct-surface'}>
           <div className="acct-primary">
             <span className="eyebrow">Account</span>
             <h1 className="acct-title" id="acct-title" ref={heading} tabIndex={-1}>{title}</h1>
             {lede && <p className="acct-lede">{lede}</p>}
             <div className="acct-body">{children}</div>
           </div>
-          <aside className="acct-aside" aria-labelledby={noteId}>
-            <div className="acct-aside-note">
-              <h2 id={noteId}>{note.title}</h2>
-              <p>{note.body}</p>
-            </div>
-          </aside>
+          {!wide && (
+            <aside className="acct-aside" aria-labelledby={noteId}>
+              <div className="acct-aside-note">
+                <h2 id={noteId}>{note.title}</h2>
+                <p>{note.body}</p>
+              </div>
+            </aside>
+          )}
         </div>
       </div>
     </main>
@@ -307,6 +309,54 @@ function SubmitButton({ pending, idle, busy }: { pending: boolean; idle: string;
             data-pending={pending || undefined}>
       {pending && <Spinner />}{pending ? busy : idle}
     </button>
+  );
+}
+
+/* A destructive action is confirmed in a modal dialog (the design system's standard). The native <dialog>
+   supplies the focus trap, Escape and the inert page behind it; focus starts on Cancel, the safe choice, and
+   returns to the control that opened the dialog when it closes. Opening it does nothing: only the confirm
+   button acts, once (its pending guard is the caller's). */
+function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending, error, onConfirm, onCancel, testid }: {
+  open: boolean; title: string; children: ReactNode; confirmLabel: string; busyLabel: string; pending: boolean;
+  error: NoticeData | null; onConfirm: () => void; onCancel: () => void; testid: string;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const textId = useId();
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    if (open && !element.open) element.showModal();
+    else if (!open && element.open) element.close();
+  }, [open]);
+  const cancel = () => { if (!pending) onCancel(); };
+  return (
+    <dialog ref={dialog} className="k-dialog" aria-labelledby={titleId} aria-describedby={textId} data-testid={testid}
+            onCancel={(event) => { event.preventDefault(); cancel(); }}
+            onClick={(event) => { if (event.target === dialog.current) cancel(); }}>
+      <div className="k-dialog-surface">
+        <span className="k-dialog-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" focusable="false">
+            <path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6"/><path d="M14 11v6"/>
+          </svg>
+        </span>
+        <h2 className="k-dialog-title" id={titleId}>{title}</h2>
+        <div className="k-dialog-text" id={textId}>{children}</div>
+        {error && (
+          <div className="k-dialog-error" role="alert" data-testid={`${testid}-error`}>
+            <strong>{error.title}</strong>{error.body && <> {error.body}</>}
+          </div>
+        )}
+        <div className="k-dialog-actions">
+          <button type="button" className="acct-button acct-button-secondary" onClick={cancel}
+                  aria-disabled={pending || undefined} data-testid="button-cancel-delete-file">Cancel</button>
+          <button type="button" className="acct-button acct-button-destructive" onClick={onConfirm}
+                  aria-disabled={pending || undefined} data-testid="button-confirm-delete-file">
+            {pending && <Spinner />}{pending ? busyLabel : confirmLabel}
+          </button>
+        </div>
+      </div>
+    </dialog>
   );
 }
 
@@ -943,11 +993,12 @@ function AccountOverviewPage() {
 
   let body: ReactNode;
   let lede: ReactNode;
+  const dashboard = session.state === 'signed-in';
   if (session.state === 'loading' || session.state === 'signed-out') body = <Pending label="Loading your account…" />;
   else if (session.state === 'unavailable') return <UnavailablePage note={NOTE_OVERVIEW} />;
   else if (session.state === 'error') body = <Unreachable onRetry={() => void reload()} />;
   else {
-    lede = 'Your sign-in, verification, plan and billing settings, in one place.';
+    lede = 'Your plan, files and security settings, in one place.';
     body = <Overview user={session.user} plan={plan} billing={billing}
                      security={security.state === 'ready' ? security.value : null}
                      onRetryPlan={() => void loadPlan()}
@@ -957,10 +1008,45 @@ function AccountOverviewPage() {
   }
 
   return (
-    <AccountLayout title="Your account" lede={lede} note={NOTE_OVERVIEW}>
+    <AccountLayout title="Your account" lede={lede} note={NOTE_OVERVIEW} wide={dashboard}>
       {body}
     </AccountLayout>
   );
+}
+
+/* The account's sections. Every panel stays mounted (hidden when it is not the selected one), so a section's
+   state -- a typed password, the loaded file list, a notice -- survives a change of tab and nothing is asked of
+   the server twice. The tabs follow the WAI-ARIA tabs pattern: one tab stop, arrow keys (either axis, since the
+   list is a column on wide screens and a row on phones), Home and End. */
+type TabId = 'overview' | 'subscription' | 'files' | 'security';
+
+const TAB_ICON_PROPS = {
+  viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.9, strokeLinecap: 'round' as const,
+  strokeLinejoin: 'round' as const, 'aria-hidden': true, focusable: false,
+};
+
+const TABS: Record<TabId, { label: string; icon: ReactNode }> = {
+  overview: { label: 'Overview', icon: <svg {...TAB_ICON_PROPS}><rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/></svg> },
+  subscription: { label: 'Subscription', icon: <svg {...TAB_ICON_PROPS}><rect x="3" y="5.5" width="18" height="13" rx="2.5"/><path d="M3 10h18"/><path d="M7 14.5h3"/></svg> },
+  files: { label: 'My Files', icon: <svg {...TAB_ICON_PROPS}><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5H10l2 2.5h5.5A2.5 2.5 0 0 1 20 10v6.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/></svg> },
+  security: { label: 'Security', icon: <svg {...TAB_ICON_PROPS}><path d="M12 3.5l7 2.6v5.2c0 4.3-2.9 7.6-7 9.2-4.1-1.6-7-4.9-7-9.2V6.1z"/><path d="m9.3 12.2 1.9 1.9 3.6-3.9"/></svg> },
+};
+
+function useAccountFiles(onSessionEnded: () => void) {
+  const [files, setFiles] = useState<Loadable<api.StoredFile[]>>({ state: 'loading' });
+  // The latest callback, without making the load depend on its identity: the list is asked for once when
+  // the dashboard opens, and again only when the customer presses Try again.
+  const ended = useRef(onSessionEnded);
+  ended.current = onSessionEnded;
+  const load = useCallback(async () => {
+    setFiles({ state: 'loading' });
+    const result = await api.listFiles();
+    if (result.ok) setFiles({ state: 'ready', value: result.data });
+    else if (result.status === 401) ended.current();
+    else setFiles({ state: 'error' });
+  }, []);
+  useEffect(() => { if (FILES_OFFERED) void load(); }, [load]);
+  return { files, setFiles, load };
 }
 
 function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, onSessionEnded, checkoutReturn,
@@ -972,15 +1058,11 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
 }) {
   const [, navigate] = useLocation();
   const { returnTarget } = useCustomerSession();
-  // Asked for Billing (the header's Billing, or the chat's): brought into view once it has loaded.
-  const billingShown = useRef(!showBilling);
-  const billingReady = billing.state !== 'loading' && plan.state !== 'loading';
-  useEffect(() => {
-    if (billingShown.current || !billingReady) return;
-    billingShown.current = true;
-    const heading = document.getElementById('acct-billing-heading');
-    if (heading) heading.scrollIntoView({ block: 'start' });
-  }, [billingReady]);
+  const tabs: TabId[] = FILES_OFFERED ? ['overview', 'subscription', 'files', 'security'] : ['overview', 'subscription', 'security'];
+  // Asked for Billing (the Premium page's Upgrade, or the chat's Billing), or just back from Stripe: Subscription.
+  const [tab, setTab] = useState<TabId>(showBilling || checkoutReturn ? 'subscription' : 'overview');
+  const tabButtons = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const stored = useAccountFiles(onSessionEnded);
   const memberSince = formatDate(user.created_at, false);
   const [verification, setVerification] = useState<NoticeData | null>(null);
   const [verificationRef, focusVerification] = useFocusOn<HTMLDivElement>();
@@ -989,6 +1071,22 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   const verify = usePendingGuard();
   const signOut = usePendingGuard();
   const tier = plan.state === 'ready' ? plan.value.tier : null;
+
+  const select = (next: TabId, focus = false) => {
+    setTab(next);
+    if (focus) tabButtons.current[next]?.focus();
+  };
+  const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const index = tabs.indexOf(tab);
+    let next: TabId | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = tabs[(index + 1) % tabs.length];
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = tabs[(index + tabs.length - 1) % tabs.length];
+    else if (event.key === 'Home') next = tabs[0];
+    else if (event.key === 'End') next = tabs[tabs.length - 1];
+    if (!next) return;
+    event.preventDefault();
+    select(next, true);
+  };
 
   const requestVerification = () => void verify.run(async () => {
     const result = await api.requestVerification();
@@ -1014,78 +1112,171 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
     focusSignOut();
   });
 
+  const periodEnd = billing.state === 'ready' ? formatDate(billing.value.current_period_end, true) : null;
+  const fileCount = stored.files.state === 'ready' ? stored.files.value.length : null;
+  const fileBytes = stored.files.state === 'ready' ? stored.files.value.reduce((sum, file) => sum + file.size, 0) : 0;
+  const securityItems = ['Sign out', security?.sessions ? 'signed-in sessions' : null,
+    security?.password_change ? 'password' : null, security?.deletion_request ? 'account deletion' : null]
+    .filter((item): item is string => item !== null);
+  const panel = (id: TabId) => ({
+    role: 'tabpanel' as const, id: `acct-panel-${id}`, 'aria-labelledby': `acct-tab-${id}`, hidden: tab !== id,
+    className: 'dash-panel', 'data-testid': `account-panel-${id}`,
+  });
+
   return (
-    <div className="acct-overview">
-      {returnTarget && (
-        <a className="acct-return" href={chatHref(returnTarget)} data-testid="link-return-to-space">
-          <span aria-hidden="true">←</span>
-          {returnTarget.conversation ? 'Back to your Space and conversation' : 'Back to your Space'}
-        </a>
-      )}
-      <section className="acct-identity" aria-labelledby="acct-details-heading" data-tier={tier ?? undefined}>
-        <h2 id="acct-details-heading" className="sr-only">Account details</h2>
-        <div className="acct-identity-main">
-          <p className="acct-identity-email" data-testid="account-email">{user.email}</p>
-          {memberSince && <p className="acct-identity-meta">Member since <span data-testid="account-member-since">{memberSince}</span></p>}
-        </div>
-        <p className="acct-plan" data-testid="account-plan">
-          {plan.state === 'ready' ? (plan.value.tier === 'paid'
-              ? <><svg className="acct-premium-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2.5l2.6 6.2 6.4.5-4.9 4.2 1.5 6.3L12 16.4l-5.6 3.3 1.5-6.3L3 9.2l6.4-.5z" fill="currentColor"/></svg><span>Kalillac Premium</span></> : 'Free account')
-            : plan.state === 'loading' ? <span className="acct-quiet-inline">Loading…</span>
-              : <span className="acct-inline-problem">Couldn’t load your plan. <button type="button" className="acct-text-button" onClick={onRetryPlan}>Try again</button></span>}
-        </p>
-      </section>
-
-      {user.email_verified !== undefined && (
-        <section className="acct-section" aria-labelledby="acct-verification-heading">
-          <div className="acct-section-head">
-            <h2 id="acct-verification-heading" className="acct-section-title">Email verification</h2>
-            <div className="acct-section-value" data-testid="account-verification">
-              {user.email_verified ? <span className="acct-verified">Verified</span> : (
-                <div className="acct-row-detail">
-                  <span className="acct-unverified">Not verified yet</span>
-                  <button type="button" className="acct-button acct-button-secondary acct-button-compact"
-                          aria-disabled={verify.pending || undefined} onClick={requestVerification}
-                          data-testid="button-request-verification">
-                    {verify.pending && <Spinner />}{verify.pending ? 'Requesting…' : 'Send verification email'}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-          {verification && <Notice notice={verification} focusRef={verificationRef} />}
-        </section>
-      )}
-
-      {tier === 'free' && billing.state === 'ready' && <PremiumDiscovery />}
-
-      {billing.state === 'error' && (
-        <section className="acct-section" aria-labelledby="acct-billing-heading">
-          <h2 id="acct-billing-heading" className="acct-section-title">Plan and billing</h2>
-          <p className="acct-inline-problem">Billing details couldn’t be loaded. <button type="button" className="acct-text-button" onClick={onRetryBilling}>Try again</button></p>
-        </section>
-      )}
-      {billing.state === 'ready' && plan.state === 'ready' && (
-        <BillingSection status={billing.value} tier={plan.value.tier} emailVerified={user.email_verified}
-                        onSessionEnded={onSessionEnded} checkoutReturn={checkoutReturn} onRefreshPlan={onRefreshPlan} />
-      )}
-
-      <section className="acct-section" aria-labelledby="acct-session-heading">
-        <h2 id="acct-session-heading" className="acct-section-title">Security</h2>
-        <p className="acct-section-text">Signing out ends this browser’s account session. Temporary chat isn’t affected.</p>
-        {signOutNotice && <Notice notice={signOutNotice} focusRef={signOutRef} />}
-        <div className="acct-actions">
-          <button type="button" className="acct-button acct-button-secondary" aria-disabled={signOut.pending || undefined}
-                  onClick={doSignOut} data-testid="button-sign-out">
-            {signOut.pending && <Spinner />}{signOut.pending ? 'Signing out…' : 'Sign out'}
+    <div className="dash" data-testid="account-dashboard">
+      <div className="dash-tabs" role="tablist" aria-label="Account sections">
+        {tabs.map((id) => (
+          <button key={id} type="button" role="tab" id={`acct-tab-${id}`} className="dash-tab"
+                  aria-selected={tab === id} aria-controls={`acct-panel-${id}`} tabIndex={tab === id ? 0 : -1}
+                  ref={(element) => { tabButtons.current[id] = element; }}
+                  onClick={() => select(id)} onKeyDown={onTabKey} data-testid={`account-tab-${id}`}>
+            <span className="dash-tab-icon">{TABS[id].icon}</span>{TABS[id].label}
           </button>
-        </div>
-      </section>
+        ))}
+      </div>
 
-      {FILES_OFFERED && <FilesSection onSessionEnded={onSessionEnded} />}
-      {security?.sessions && <SessionsSection onSessionEnded={onSessionEnded} />}
-      {security?.password_change && <PasswordSection onSessionEnded={onSessionEnded} />}
-      {security?.deletion_request && <DeletionSection paid={tier === 'paid'} onSessionEnded={onSessionEnded} />}
+      <div className="dash-panels">
+        <div {...panel('overview')}>
+          <div className="acct-overview">
+            {returnTarget && (
+              <a className="acct-return" href={chatHref(returnTarget)} data-testid="link-return-to-space">
+                <span aria-hidden="true">←</span>
+                {returnTarget.conversation ? 'Back to your Space and conversation' : 'Back to your Space'}
+              </a>
+            )}
+            <section className="acct-identity" aria-labelledby="acct-details-heading" data-tier={tier ?? undefined}>
+              <h2 id="acct-details-heading" className="sr-only">Account details</h2>
+              <div className="acct-identity-main">
+                <p className="acct-identity-email" data-testid="account-email">{user.email}</p>
+                {memberSince && <p className="acct-identity-meta">Member since <span data-testid="account-member-since">{memberSince}</span></p>}
+              </div>
+              <p className="acct-plan" data-testid="account-plan">
+                {plan.state === 'ready' ? (plan.value.tier === 'paid'
+                    ? <><svg className="acct-premium-mark" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2.5l2.6 6.2 6.4.5-4.9 4.2 1.5 6.3L12 16.4l-5.6 3.3 1.5-6.3L3 9.2l6.4-.5z" fill="currentColor"/></svg><span>Kalillac Premium</span></> : 'Free account')
+                  : plan.state === 'loading' ? <span className="acct-quiet-inline">Loading…</span>
+                    : <span className="acct-inline-problem">Couldn’t load your plan. <button type="button" className="acct-text-button" onClick={onRetryPlan}>Try again</button></span>}
+              </p>
+            </section>
+
+            {user.email_verified !== undefined && (
+              <section className="acct-section acct-section-row" aria-labelledby="acct-verification-heading">
+                <div className="acct-section-head">
+                  <h2 id="acct-verification-heading" className="acct-section-title">Email verification</h2>
+                  <div className="acct-section-value" data-testid="account-verification">
+                    {user.email_verified ? <span className="acct-verified">Verified</span> : (
+                      <div className="acct-row-detail">
+                        <span className="acct-unverified">Not verified yet</span>
+                        <button type="button" className="acct-button acct-button-secondary acct-button-compact"
+                                aria-disabled={verify.pending || undefined} onClick={requestVerification}
+                                data-testid="button-request-verification">
+                          {verify.pending && <Spinner />}{verify.pending ? 'Requesting…' : 'Send verification email'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {verification && <Notice notice={verification} focusRef={verificationRef} />}
+              </section>
+            )}
+
+            <ul className="dash-cards" aria-label="Your account at a glance">
+              <li className="dash-card" data-testid="summary-subscription">
+                <span className="dash-card-label">Subscription</span>
+                <span className="dash-card-value">{tier === 'paid' ? 'Kalillac Premium' : tier === 'free' ? 'Free' : '…'}</span>
+                <span className="dash-card-meta">
+                  {tier === 'paid' ? (periodEnd ? `Current billing period ends ${periodEnd}.` : 'Your plan and billing.')
+                    : tier === 'free' ? 'Kalillac Premium adds more reasoning effort and real files.' : 'Your plan and billing.'}
+                </span>
+                <button type="button" className="dash-card-link" onClick={() => select('subscription', true)}
+                        data-testid="summary-open-subscription">{tier === 'free' ? 'See plans and upgrade' : 'Manage subscription'}</button>
+              </li>
+              {FILES_OFFERED && (
+                <li className="dash-card" data-testid="summary-files">
+                  <span className="dash-card-label">My Files</span>
+                  <span className="dash-card-value">
+                    {fileCount === null ? '…' : fileCount === 0 ? 'No files' : `${fileCount} ${fileCount === 1 ? 'file' : 'files'}`}
+                  </span>
+                  <span className="dash-card-meta">
+                    {fileCount ? `${fileSize(fileBytes)} stored. Each file stays available for 30 days.`
+                      : 'Files you attach and documents Kalillac creates are kept here.'}
+                  </span>
+                  <button type="button" className="dash-card-link" onClick={() => select('files', true)}
+                          data-testid="summary-open-files">Open My Files</button>
+                </li>
+              )}
+              <li className="dash-card" data-testid="summary-security">
+                <span className="dash-card-label">Security</span>
+                <span className="dash-card-value">Your sign-in</span>
+                <span className="dash-card-meta">{securityItems.length > 1
+                  ? `${securityItems.slice(0, -1).join(', ')} and ${securityItems[securityItems.length - 1]}.` : 'Sign out of this browser.'}</span>
+                <button type="button" className="dash-card-link" onClick={() => select('security', true)}
+                        data-testid="summary-open-security">Open Security</button>
+              </li>
+            </ul>
+
+            {tier === 'free' && billing.state === 'ready' && <PremiumDiscovery />}
+          </div>
+        </div>
+
+        <div {...panel('subscription')}>
+          {billing.state === 'loading' && <Pending label="Loading your plan and billing…" />}
+          {billing.state === 'error' && (
+            <section className="acct-section" aria-labelledby="acct-billing-heading">
+              <h2 id="acct-billing-heading" className="acct-section-title">Plan and billing</h2>
+              <p className="acct-inline-problem">Billing details couldn’t be loaded. <button type="button" className="acct-text-button" onClick={onRetryBilling}>Try again</button></p>
+            </section>
+          )}
+          {billing.state === 'unavailable' && (
+            <section className="acct-section" aria-labelledby="acct-plan-heading" data-testid="plan-section">
+              <h2 id="acct-plan-heading" className="acct-section-title">Your plan</h2>
+              <p className="acct-section-text">
+                {tier === 'paid' ? 'This account has Kalillac Premium.' : tier === 'free' ? 'This account is on the Free plan.' : 'Your plan couldn’t be loaded.'}
+                {' '}Billing isn’t available here right now.
+              </p>
+            </section>
+          )}
+          {billing.state === 'ready' && plan.state === 'ready' && (
+            <BillingSection status={billing.value} tier={plan.value.tier} emailVerified={user.email_verified}
+                            onSessionEnded={onSessionEnded} checkoutReturn={checkoutReturn} onRefreshPlan={onRefreshPlan} />
+          )}
+          {billing.state === 'ready' && plan.state !== 'ready' && (
+            <p className="acct-inline-problem">Your plan couldn’t be loaded. <button type="button" className="acct-text-button" onClick={onRetryPlan}>Try again</button></p>
+          )}
+        </div>
+
+        {FILES_OFFERED && (
+          <div {...panel('files')}>
+            <FilesSection files={stored.files} setFiles={stored.setFiles} load={stored.load} onSessionEnded={onSessionEnded} />
+          </div>
+        )}
+
+        <div {...panel('security')}>
+          <section className="acct-section acct-setting" aria-labelledby="acct-session-heading">
+            <div className="acct-setting-head">
+              <h2 id="acct-session-heading" className="acct-section-title">This browser</h2>
+              <p className="acct-section-text">Signing out ends this browser’s account session. Temporary chat isn’t affected.</p>
+            </div>
+            <div className="acct-setting-body">
+              {signOutNotice && <Notice notice={signOutNotice} focusRef={signOutRef} />}
+              <div className="acct-actions">
+                <button type="button" className="acct-button acct-button-secondary" aria-disabled={signOut.pending || undefined}
+                        onClick={doSignOut} data-testid="button-sign-out">
+                  {signOut.pending && <Spinner />}{signOut.pending ? 'Signing out…' : 'Sign out'}
+                </button>
+              </div>
+            </div>
+          </section>
+          {security?.sessions && <SessionsSection onSessionEnded={onSessionEnded} />}
+          {security?.password_change && <PasswordSection onSessionEnded={onSessionEnded} />}
+          {security?.deletion_request && <DeletionSection paid={tier === 'paid'} onSessionEnded={onSessionEnded} />}
+        </div>
+
+        <aside className="dash-note" aria-labelledby="acct-note-heading">
+          <h2 id="acct-note-heading">{NOTE_OVERVIEW.title}</h2>
+          <p>{NOTE_OVERVIEW.body}</p>
+        </aside>
+      </div>
     </div>
   );
 }
@@ -1162,91 +1353,131 @@ function fileSize(bytes: number): string {
   return `${mib < 10 ? mib.toFixed(1) : Math.round(mib)} MB`;
 }
 
-function FilesSection({ onSessionEnded }: { onSessionEnded: () => void }) {
-  const [files, setFiles] = useState<Loadable<api.StoredFile[]>>({ state: 'loading' });
-  const [confirming, setConfirming] = useState<string | null>(null);
+/* What a stored file is, from its name: a short badge and a plain description. Presentation only. */
+const FILE_KINDS: Record<string, { label: string; tone: string }> = {
+  pdf: { label: 'PDF document', tone: 'pdf' },
+  docx: { label: 'Word document', tone: 'doc' }, doc: { label: 'Word document', tone: 'doc' },
+  xlsx: { label: 'Excel workbook', tone: 'sheet' }, xls: { label: 'Excel workbook', tone: 'sheet' },
+  csv: { label: 'CSV data', tone: 'sheet' },
+  pptx: { label: 'PowerPoint presentation', tone: 'slides' }, ppt: { label: 'PowerPoint presentation', tone: 'slides' },
+  md: { label: 'Markdown document', tone: 'text' }, txt: { label: 'Text file', tone: 'text' },
+  json: { label: 'JSON file', tone: 'text' },
+  png: { label: 'Image', tone: 'image' }, jpg: { label: 'Image', tone: 'image' }, jpeg: { label: 'Image', tone: 'image' },
+  webp: { label: 'Image', tone: 'image' }, gif: { label: 'Image', tone: 'image' },
+};
+
+function fileKind(filename: string): { badge: string; label: string; tone: string } {
+  const dot = filename.lastIndexOf('.');
+  const extension = dot > 0 ? filename.slice(dot + 1).toLowerCase() : '';
+  const known = FILE_KINDS[extension];
+  const badge = /^[a-z0-9]{1,4}$/.test(extension) ? extension.toUpperCase() : 'FILE';
+  return { badge, label: known ? known.label : 'File', tone: known ? known.tone : 'other' };
+}
+
+function FilesSection({ files, setFiles, load, onSessionEnded }: {
+  files: Loadable<api.StoredFile[]>;
+  setFiles: (update: (current: Loadable<api.StoredFile[]>) => Loadable<api.StoredFile[]>) => void;
+  load: () => Promise<void>; onSessionEnded: () => void;
+}) {
+  // The file whose deletion is being confirmed. Choosing Delete only opens the dialog; nothing is deleted
+  // until Delete file is pressed there.
+  const [target, setTarget] = useState<api.StoredFile | null>(null);
+  const [open, setOpen] = useState(false);
+  const [problem, setProblem] = useState<NoticeData | null>(null);
   const [notice, setNotice] = useState<NoticeData | null>(null);
   const [noticeRef, focusNotice] = useFocusOn<HTMLDivElement>();
   const remove = usePendingGuard();
 
-  const load = useCallback(async () => {
-    setFiles({ state: 'loading' });
-    const result = await api.listFiles();
-    if (result.ok) setFiles({ state: 'ready', value: result.data });
-    else if (result.status === 401) onSessionEnded();
-    else setFiles({ state: 'error' });
-  }, [onSessionEnded]);
-  useEffect(() => { void load(); }, [load]);
+  const ask = (file: api.StoredFile) => { setNotice(null); setProblem(null); setTarget(file); setOpen(true); };
+  const cancel = () => { setOpen(false); setProblem(null); };
 
   const deleteFile = (file: api.StoredFile) => void remove.run(async () => {
-    setNotice(null);
+    setProblem(null);
     const result = await api.deleteFile(file.id);
     if (result.ok || result.status === 404) {   // Gone either way: it is no longer in the account.
-      setConfirming(null);
+      setOpen(false);
       setFiles((current) => current.state === 'ready'
         ? { state: 'ready', value: current.value.filter((item) => item.id !== file.id) } : current);
       setNotice({ tone: 'success', title: 'File deleted', body: `${file.filename} was removed from your account.` });
-    } else if (result.status === 401) { onSessionEnded(); return; }
-    else setNotice(result.status === 0 ? UNREACHABLE : SECURITY_UNAVAILABLE);
-    focusNotice();
+      focusNotice();
+    } else if (result.status === 401) { setOpen(false); onSessionEnded(); }
+    else setProblem(result.status === 0 ? UNREACHABLE : SECURITY_UNAVAILABLE);
   });
 
+  const count = files.state === 'ready' ? files.value.length : 0;
+  const total = files.state === 'ready' ? files.value.reduce((sum, file) => sum + file.size, 0) : 0;
+
   return (
-    <section className="acct-section" aria-labelledby="acct-files-heading" data-testid="files-section">
-      <h2 id="acct-files-heading" className="acct-section-title">Your files</h2>
-      <p className="acct-section-text">
-        Files you attach or Kalillac creates are stored in your account and stay available for 30 days, even when
-        the conversation was temporary. You can download a file while it’s available and delete any file at any time.
-      </p>
+    <section className="acct-section acct-files-section" aria-labelledby="acct-files-heading" data-testid="files-section">
+      <div className="acct-files-head">
+        <div>
+          <h2 id="acct-files-heading" className="acct-section-title">My Files</h2>
+          <p className="acct-section-text">
+            Files you attach and documents Kalillac creates are stored in your account and stay available for 30 days,
+            even when the conversation was temporary. Download a file while it’s available, or delete it at any time.
+          </p>
+        </div>
+        {count > 0 && (
+          <p className="acct-files-summary" data-testid="files-summary">
+            <strong>{count} {count === 1 ? 'file' : 'files'}</strong><span>{fileSize(total)} stored</span>
+          </p>
+        )}
+      </div>
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
-      {files.state === 'loading' && <p className="acct-quiet-inline">Loading your files…</p>}
+      {files.state === 'loading' && <Pending label="Loading your files…" />}
       {files.state === 'error' && (
         <p className="acct-inline-problem">Your files couldn’t be loaded. <button type="button" className="acct-text-button"
           onClick={() => void load()}>Try again</button></p>
       )}
-      {files.state === 'ready' && files.value.length === 0 && (
-        <p className="acct-section-text" data-testid="files-empty">No files are stored in your account.</p>
+      {files.state === 'ready' && count === 0 && (
+        <div className="acct-empty" data-testid="files-empty">
+          <span className="acct-empty-mark" aria-hidden="true">{TABS.files.icon}</span>
+          <p className="acct-empty-title">No files yet</p>
+          <p className="acct-empty-text">Files you attach to a message and documents Kalillac creates for you appear here.</p>
+        </div>
       )}
-      {files.state === 'ready' && files.value.length > 0 && (
+      {files.state === 'ready' && count > 0 && (
         <ul className="acct-files" data-testid="files-list">
           {files.value.map((file) => {
             const until = formatDate(file.expires_at, true);
             const download = file.available ? api.fileDownloadPath(file.id) : null;
+            const kind = fileKind(file.filename);
             return (
               <li key={file.id} className="acct-file" data-testid="file-row" data-available={file.available}>
+                <span className={`file-badge file-badge-${kind.tone}`} aria-hidden="true">{kind.badge}</span>
                 <div className="acct-file-main">
-                  <span className="acct-file-name">{file.filename}</span>
+                  <span className="acct-file-name" title={file.filename}>{file.filename}</span>
                   <span className="acct-file-meta">
-                    {fileSize(file.size)} · {file.available
-                      ? (until ? `Available until ${until}` : 'Available')
-                      : 'Expired, no longer downloadable'}
+                    <span>{kind.label}</span><span>{fileSize(file.size)}</span>
+                    <span className={file.available ? undefined : 'acct-file-expired'}>
+                      {file.available ? (until ? `Available until ${until}` : 'Available') : 'Expired, no longer downloadable'}
+                    </span>
                   </span>
                 </div>
-                {confirming === file.id ? (
-                  <div className="acct-file-actions" role="group" aria-label={`Delete ${file.filename}?`}>
-                    <span className="acct-file-confirm">Delete it permanently?</span>
-                    <button type="button" className="acct-button acct-button-danger acct-button-compact"
-                            aria-disabled={remove.pending || undefined} onClick={() => deleteFile(file)}
-                            data-testid="button-confirm-delete-file">
-                      {remove.pending && <Spinner />}{remove.pending ? 'Deleting…' : 'Delete'}
-                    </button>
-                    <button type="button" className="acct-button acct-button-secondary acct-button-compact"
-                            onClick={() => setConfirming(null)} data-testid="button-cancel-delete-file">Cancel</button>
-                  </div>
-                ) : (
-                  <div className="acct-file-actions">
-                    {download && <a className="acct-button acct-button-secondary acct-button-compact" href={download}
-                                    download={file.filename} data-testid="link-download-file">Download</a>}
-                    <button type="button" className="acct-button acct-button-secondary acct-button-compact"
-                            onClick={() => { setNotice(null); setConfirming(file.id); }}
-                            aria-label={`Delete ${file.filename}`} data-testid="button-delete-file">Delete</button>
-                  </div>
-                )}
+                <div className="acct-file-actions">
+                  {download && (
+                    <a className="acct-button acct-button-secondary acct-button-compact" href={download}
+                       download={file.filename} aria-label={`Download ${file.filename}`} data-testid="link-download-file">
+                      <svg {...TAB_ICON_PROPS}><path d="M12 4v11"/><path d="m7 10.5 5 5 5-5"/><path d="M5 19.5h14"/></svg>Download
+                    </a>
+                  )}
+                  <button type="button" className="acct-button acct-button-danger-quiet acct-button-compact"
+                          onClick={() => ask(file)} aria-haspopup="dialog"
+                          aria-label={`Delete ${file.filename}`} data-testid="button-delete-file">
+                    <svg {...TAB_ICON_PROPS}><path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/></svg>Delete
+                  </button>
+                </div>
               </li>
             );
           })}
         </ul>
       )}
+      <ConfirmDialog open={open} title="Permanently delete this file?" confirmLabel="Delete file" busyLabel="Deleting…"
+                     pending={remove.pending} error={problem} testid="dialog-delete-file"
+                     onConfirm={() => { if (target) deleteFile(target); }} onCancel={cancel}>
+        <p className="k-dialog-file" data-testid="dialog-delete-file-name">{target?.filename}</p>
+        <p>This removes the file from your account. It can’t be undone.</p>
+      </ConfirmDialog>
     </section>
   );
 }
@@ -1298,9 +1529,12 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
   });
 
   return (
-    <section className="acct-section" aria-labelledby="acct-sessions-heading" data-testid="sessions-section">
-      <h2 id="acct-sessions-heading" className="acct-section-title">Signed-in sessions</h2>
-      <p className="acct-section-text">If you signed in on a device you no longer use, sign that session out here.</p>
+    <section className="acct-section acct-setting" aria-labelledby="acct-sessions-heading" data-testid="sessions-section">
+      <div className="acct-setting-head">
+        <h2 id="acct-sessions-heading" className="acct-section-title">Signed-in sessions</h2>
+        <p className="acct-section-text">If you signed in on a device you no longer use, sign that session out here.</p>
+      </div>
+      <div className="acct-setting-body">
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
       <div className="acct-actions">
         <button type="button" className="acct-button acct-button-secondary" aria-disabled={others.pending || undefined}
@@ -1311,6 +1545,7 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
                 onClick={signOutEverywhere} data-testid="button-revoke-all">
           {everywhere.pending && <Spinner />}{everywhere.pending ? 'Signing out…' : 'Sign out everywhere'}
         </button>
+      </div>
       </div>
     </section>
   );
@@ -1365,9 +1600,12 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
   };
 
   return (
-    <section className="acct-section" aria-labelledby="acct-password-heading" data-testid="password-section">
-      <h2 id="acct-password-heading" className="acct-section-title">Password</h2>
-      <p className="acct-section-text">Changing your password signs out every other session of this account.</p>
+    <section className="acct-section acct-setting" aria-labelledby="acct-password-heading" data-testid="password-section">
+      <div className="acct-setting-head">
+        <h2 id="acct-password-heading" className="acct-section-title">Password</h2>
+        <p className="acct-section-text">Changing your password signs out every other session of this account.</p>
+      </div>
+      <div className="acct-setting-body">
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
       <form className="acct-form acct-form-inline" onSubmit={submit} noValidate aria-labelledby="acct-password-heading">
         <Field id="security-current-password" label="Current password" kind="password" autoComplete="current-password"
@@ -1378,6 +1616,7 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
           <SubmitButton pending={guard.pending} idle="Change password" busy="Changing…" />
         </div>
       </form>
+      </div>
     </section>
   );
 }
@@ -1422,20 +1661,23 @@ function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnd
   };
 
   return (
-    <section className="acct-section" aria-labelledby="acct-deletion-heading" data-testid="deletion-section">
-      <h2 id="acct-deletion-heading" className="acct-section-title">Delete this account</h2>
-      <p className="acct-section-text">
-        Requesting deletion signs this account out everywhere and closes sign-in to it. It can’t be undone from this page.
-      </p>
-      {paid && (
-        <p className="acct-section-text" data-testid="deletion-subscription-note">
-          This request doesn’t cancel a paid subscription. Cancel it first in Manage billing.
+    <section className="acct-section acct-setting acct-setting-danger" aria-labelledby="acct-deletion-heading" data-testid="deletion-section">
+      <div className="acct-setting-head">
+        <h2 id="acct-deletion-heading" className="acct-section-title">Delete this account</h2>
+        <p className="acct-section-text">
+          Requesting deletion signs this account out everywhere and closes sign-in to it. It can’t be undone from this page.
         </p>
-      )}
+        {paid && (
+          <p className="acct-section-text" data-testid="deletion-subscription-note">
+            This request doesn’t cancel a paid subscription. Cancel it first in Manage billing.
+          </p>
+        )}
+      </div>
+      <div className="acct-setting-body">
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
       {!open ? (
         <div className="acct-actions">
-          <button type="button" className="acct-button acct-button-secondary" onClick={() => setOpen(true)}
+          <button type="button" className="acct-button acct-button-danger" onClick={() => setOpen(true)}
                   aria-expanded={false} data-testid="button-open-deletion">
             Request account deletion
           </button>
@@ -1455,6 +1697,7 @@ function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnd
           </div>
         </form>
       )}
+      </div>
     </section>
   );
 }

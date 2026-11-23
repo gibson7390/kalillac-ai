@@ -1,0 +1,298 @@
+# Kalillac design system
+
+**Technical precision. Premium craftsmanship. Effortless usability.**
+
+This document describes the design system as it is implemented in Phase 4A, on three experiences: the homepage,
+the chat workspace, and the account dashboard with My Files. Everything here exists in the code. Later phases
+extend the same rules to the remaining pages; they do not introduce a second system.
+
+Kalillac AI is a product of Aroge Tech LLC.
+
+## 1. Principles
+
+1. **Quiet surfaces, precise edges.** White and near-white surfaces, one-pixel hairlines, restrained shadows.
+   Depth says what is above what; it is never decoration.
+2. **One blue, used with intent.** Royal blue marks the action to take, a link, and the selected state. It does
+   not fill backgrounds or glow.
+3. **Type carries the hierarchy.** Size, weight and spacing do the work that boxes and colour would otherwise do.
+4. **One filled action per view.** Every other action is outlined or a link.
+5. **Nothing invented.** No illustration, mock-up, statistic, testimonial or control stands in for something the
+   product does not do.
+6. **The same at every size.** A layout is recomposed for a phone, not shrunk.
+
+What the system avoids: glows and neon, glass effects, large gradients, device mock-ups, floating ornament, 3D
+graphics, and animation that competes with the customer's work.
+
+## 2. Where it lives
+
+| Layer | File | Notes |
+| --- | --- | --- |
+| Tokens and the public site | `site/src/index.css` | The `--k-*` custom properties on `.site-shell`; every route stylesheet consumes them and none redefines them |
+| Account pages, dashboard, dialog | `site/src/account/account.css` | Loaded only with account routes |
+| Chat workspace | `frontend/app.css` | The same values under the chat's own names (`--ink`, `--line`, `--blue`); the last section of the file is the design-system layer |
+
+The site (React) and the chat (plain JavaScript) are separate applications. They share values, not a stylesheet.
+When a token changes, change it in both places.
+
+## 3. Colour
+
+### Identity
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `--k-navy` | `#0b1737` | Headings, the one deep surface ("How it works"), the Premium tag |
+| `--k-blue` | `#0069ff` | The filled action, the selected state, the eyebrow rule, icons |
+| `--k-blue-ink` | `#0057d5` | Blue as text: links and text buttons |
+| `--k-blue-deep` / `--k-blue-press` | `#0054d9` / `#0049bd` | Hover and pressed states of the filled action |
+| White | `#ffffff` | Surfaces |
+
+### Surfaces and lines
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `--k-page` | `#f5f7fb` | The page field behind surfaces, quiet bands |
+| `--k-ground` | `#f8fafd` | A resting tinted area inside a surface (identity card, empty state, file-row hover) |
+| `--k-surface-inset` | `#f3f6fb` | Inset areas: a quoted file name, a segmented control's track |
+| `--k-surface-tint` | `#eef4ff` | The selected tab, icon tiles, the Premium note |
+| `--k-line-soft` / `--k-line` / `--k-line-strong` | `#e8edf5` / `#dde5f1` / `#c6d2e4` | Section rules / card borders / control borders |
+
+### Text
+
+| Token | Value | Contrast on white | Use |
+| --- | --- | --- | --- |
+| `--k-ink` | `#0b1737` | 17.6:1 | Headings and primary text |
+| `--k-ink-2` | `#2a3a57` | 11.4:1 | Navigation, secondary emphasis |
+| `--k-ink-soft` | `#4c5b76` | 6.9:1 | Body copy and descriptions |
+| `--k-ink-muted` | `#5d6b84` | 5.4:1 | Captions, metadata, hints |
+
+White on `--k-blue` is 4.7:1. White on the destructive red is 6.6:1. On the tinted page field (`--k-page`),
+`--k-ink-muted` is 5.0:1. All text meets WCAG AA (4.5:1); nothing lighter than `--k-ink-muted` is used for text.
+Disabled controls and decorative separators are outside that rule.
+
+### States
+
+| State | Text | Border | Background |
+| --- | --- | --- | --- |
+| Success | `#035f60` | `#c4e6e3` | `#f2fbfa` |
+| Warning | `#72542d` | `#e9cfa8` | `#fff6e9` |
+| Error and destructive | `#b42318` (`--k-danger`), deep `#912018`, pressed `#7a1b14` | `#f3c9c5` | `#fef3f2` |
+
+A state is never shown by colour alone: each carries a written title, and where it helps, a mark.
+
+File types keep a quiet colour of their own so kinds are easy to tell apart in a list: Word blue, Excel green,
+PowerPoint orange, PDF red, images violet, everything else neutral. The colour sits on a 44px badge that also
+spells the type ("PDF", "DOCX").
+
+## 4. Typography
+
+**Families.** System fonts only; the site and chat request no font from any other origin.
+
+```
+-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif
+ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace
+```
+
+**Weights: 400, 500, 600, 700 only.** System fonts do not all carry in-between weights (a request for 800 falls
+to a much heavier face on Windows), so nothing else is used.
+
+| Role | Size | Weight | Line height | Tracking |
+| --- | --- | --- | --- | --- |
+| Display (homepage h1) | `clamp(32px, 3vw, 42px)` | 700 | 1.12 | -0.03em |
+| Section heading (h2) | `clamp(26px, 2.3vw, 32px)` | 700 | 1.15 | -0.025em |
+| Page title (account) | `clamp(30px, 2.7vw, 38px)` | 700 | 1.08 | -0.04em |
+| Panel and card heading (h3) | 17px | 600 | 1.3 | -0.01em |
+| Dialog title | 20px | 700 | 1.25 | -0.015em |
+| Lead paragraph | 17px | 400 | 1.6 | 0 |
+| Body | 16px | 400 | 1.6 | 0 |
+| Small body, descriptions | 14.5px | 400 | 1.55–1.6 | 0 |
+| Caption, metadata | 13–13.5px | 400 | 1.5 | 0 |
+| Eyebrow and card label | 12px | 700 / 600 | 1 | 0.1em / 0.06em, uppercase |
+| Navigation | 14.5px | 500 (600 for the current item) | — | 0 |
+| Buttons | 15–15.5px (14px compact) | 600–700 | 1.2 | 0 |
+| Chat message | 15.5–16px | 400 | 1.5–1.55 | 0 |
+
+**Measure.** Running text is held to 44–62 characters (`max-width` in `ch`); legal prose to about 75.
+
+**Headings** wrap in balanced lines (`text-wrap: balance`). The homepage headline gives each capability its own
+line.
+
+**Errors and status** are sentences, in 13–14px, weight 600 for an error under a field. An error says what
+happened and what to do next.
+
+## 5. Spacing and layout
+
+A 4px base. In practice: 4, 8, 12, 16, 20, 24, 28, 32, 40, 48 and the section scale.
+
+| Token or rule | Value |
+| --- | --- |
+| Section padding (`--k-section`) | `clamp(48px, 5.2vw, 76px)` top and bottom |
+| Site container | `min(1160px, 100% - 80px)`; 56px gutters below 1100px; 40px below 720px |
+| Account dashboard frame | `min(1080px, 100% - 80px)` |
+| Chat reading column (`--measure`) | 800px |
+| Card padding | 20–24px (28px for the homepage composer panel and dialogs) |
+| Gap between related items | 8–12px; between groups 20–28px; between sections, the section scale |
+| Header height | 72px; 64px on phones |
+
+**Breakpoints:** 1100px (four columns become two), 899px (two-column heroes and the dashboard become one), 720px
+(phone layout), 440px and 350px (narrow phones).
+
+**Section introduction.** An eyebrow and a heading on the left, one supporting sentence on the right; stacked
+below 899px. Used by every homepage section.
+
+**Density.** Related content is grouped under one hairline rather than boxed separately. A page does not leave
+a full screen of empty field between two sections, and empty space is never filled with ornament.
+
+## 6. Shape and depth
+
+| Token | Value | Use |
+| --- | --- | --- |
+| `--k-radius-sm` | 8px | Buttons, inputs, tabs, menu items |
+| `--k-radius-md` | 12px | Cards, lists, menus |
+| `--k-radius-lg` | 16px | Panels, the account surface, dialogs |
+| `--k-shadow-1` | hairline lift | Buttons and cards at rest |
+| `--k-shadow-2` | soft card | Raised cards |
+| `--k-shadow-3` | panel | The homepage composer, the account surface |
+| `--k-shadow-overlay` | long and soft | Menus and dialogs |
+
+A surface has a one-pixel border and at most one shadow. Overlays share one material: a white sheet, 14–16px
+corners, the overlay shadow, and a navy scrim at 48% behind a modal dialog.
+
+## 7. Components
+
+### Buttons
+
+| Kind | Class | Appearance | Use |
+| --- | --- | --- | --- |
+| Primary | `.primary-link`, `.acct-button-primary` | Filled royal blue, white text | The one main action of a view |
+| Secondary | `.acct-button-secondary`, `.nav-chat` | White, hairline border, navy text | Every other action |
+| Text | `.text-link`, `.acct-text-button`, `.dash-card-link` | Blue text, underlined | Navigation and low-weight actions |
+| Destructive entry | `.acct-button-danger` | White, red border, red text | Starts something irreversible (request account deletion) |
+| Destructive, quiet | `.acct-button-danger-quiet` | White, neutral border, red text; red tint on hover | A row's Delete |
+| Destructive confirm | `.acct-button-destructive` | Filled red, white text | The confirming action inside a dialog, and nowhere else |
+
+**Sizes.** Standalone actions are 48px tall (44px compact), which is also their touch target. Toolbar controls
+that sit inside a bar or a composer are smaller by design: 38–40px in the headers and the composers, 36px for
+the homepage's Clear draft, 30px for a reasoning-mode segment. Nothing interactive is under 24px except links
+inside a line of text.
+
+A pending button stays focusable, is marked `aria-disabled`, shows a spinner and a present-tense label
+("Deleting…"), and ignores repeat activation.
+
+The filled action is flat blue. It carries no highlight or gradient: a highlight would take the white label
+below 4.5:1.
+
+### Inputs
+
+50px tall, 8px corners, a `--k-line-strong` border, a blue border and a 3px blue ring in focus, a red border
+when invalid with the reason on a reserved line beneath (so the form does not move). Labels sit above, in 14px
+weight 700. The chat composer is one box containing the field and its controls; the box shows the focus ring.
+
+### Navigation
+
+- **Site header:** the logo, text links with a short blue indicator on hover and on the current page, and
+  outlined buttons for the way into the product (Open chat, Create account). On phones, a menu button and a
+  panel.
+- **Tabs (account dashboard):** a column of tabs beside the panel on wide screens; a row above it below 899px.
+  The selected tab has the tinted background (a blue underline in the row form), weight 600 and a blue icon.
+  Implemented as the WAI-ARIA tabs pattern: one tab stop, arrow keys on either axis, Home and End. Every panel
+  stays mounted, so what a customer typed or loaded survives a change of tab.
+- **Segmented control (reasoning modes):** a tinted track with a white, lightly raised selected segment.
+
+### Menus and dropdowns
+
+A white sheet with 8px padding; items are 44px rows with 8–9px corners, an icon tile, a title and one short
+line. A menu never covers the header and never exceeds its side of the screen: it scrolls inside itself. The
+chat's file menu opens above the composer, or below when there is more room there.
+
+### Dialogs
+
+`.k-dialog` on the site; the chat's dialogs share the same material. A native `<dialog>` opened with
+`showModal()`, which supplies the focus trap, Escape and an inert page behind. Width `min(440px, 100vw - 32px)`,
+28px padding, a title, a short explanation, and the actions right-aligned (stacked, with the confirming action
+first, on phones).
+
+### Destructive actions (the standard)
+
+1. The entry point never acts. It opens a confirmation dialog.
+2. The dialog's heading names the consequence: **"Permanently delete this file?"**
+3. The object is shown by name, and one sentence says the action can't be undone.
+4. Two buttons: **Cancel** (secondary, and where focus starts) and the action by name (**Delete file**, filled
+   red).
+5. Escape, Cancel and the scrim all close the dialog and change nothing. Focus returns to the control that
+   opened it.
+6. A failure is reported inside the dialog, which stays open; success closes it and is confirmed by a notice.
+
+File deletion follows this standard now. Other destructive actions adopt it in later phases; until then they
+keep their current confirmation steps.
+
+### Notices and status
+
+A notice is a ruled callout: a written title and, if needed, one sentence. Tones: information (blue rule),
+success (teal), error (red), and a compact caution for an everyday slip. Inline status text is 13–14.5px in
+`--k-ink-muted`. A plan is shown as a tag: outlined for "Free and Premium", filled navy for "Premium".
+
+### File attachments and file lists
+
+- **In a conversation:** a card with a download mark, the file name (one line, ellipsis) and its kind and size.
+- **In My Files:** a list in one bordered container. Each row has the type badge, the name (wraps anywhere, never
+  overflows), the kind, size and availability, then Download and Delete. On a phone the actions move under the
+  text, side by side at full width. An expired file is marked in words and can only be deleted.
+
+### Loading, empty and error states
+
+- **Loading:** a spinner and a sentence ("Loading your files…"), in place, at the size of the content it stands
+  for. No skeleton animation.
+- **Empty:** a dashed, tinted block with a mark, a short title ("No files yet") and one sentence saying how the
+  area fills. It offers an action only if the customer can take it there.
+- **Error:** what failed, in a sentence, with "Try again" beside it.
+
+### Focus
+
+Every interactive element shows a 3px `#004dcc` outline, offset 2–4px, on keyboard focus. Composite boxes (the
+composer) show the ring on the box and suppress the inner outline. Focus is never removed without a replacement.
+
+## 8. Motion
+
+Three durations (120, 160 and 200ms) and one curve (`cubic-bezier(.2, .7, .2, 1)`). Motion is used for state
+changes only: colour and border on hover and focus, a 1px press, a menu or dialog arriving (opacity and a few
+pixels of travel). Nothing loops and nothing moves by itself. Under `prefers-reduced-motion: reduce` every
+transition and animation is reduced to an instant change.
+
+## 9. Accessibility
+
+The target is WCAG 2.1 AA.
+
+- **Structure:** one `h1` per page; sections are labelled by their headings; lists are lists; tabs, dialogs and
+  status regions use their ARIA patterns.
+- **Keyboard:** everything is reachable and operable; the order follows the reading order; a dialog traps focus
+  and returns it.
+- **Contrast:** section 3. **Targets:** 44px for standalone actions; 30–40px for toolbar controls (section 7);
+  never under 24px outside running text.
+- **Reflow:** no horizontal scrolling from 320px upward or at 200% zoom. Long file names and addresses wrap.
+- **Language:** errors say what happened and what to do; a control's name says what it does.
+
+## 10. Voice
+
+Confident, direct, natural and short. State what the product does; do not hedge and do not exaggerate.
+
+| Instead of | Write |
+| --- | --- |
+| "Uploading and creating files needs a Kalillac Premium account." | "Create documents and upload files with a Kalillac Premium account." |
+| "Uploading and creating files is part of Kalillac Premium." | "Create documents and upload files with Kalillac Premium." |
+| "You don't have any Spaces yet. Name your first one below to get started." | "Create your first Space: give it a name below." |
+| "Delete it permanently?" | "Permanently delete this file?" |
+| "No files are stored in your account." | "No files yet" |
+
+Rules:
+- Name plans as **Free** and **Kalillac Premium**. Say what each includes; never state a price or a limit the
+  page was not given by the server.
+- Never remove or soften a privacy, security or billing disclosure to make copy shorter.
+- Do not describe a capability a deployment does not offer. Sections about accounts, Premium and files appear only
+  where the deployment marks them as offered.
+
+## 11. Extending the system
+
+1. Use the tokens. A new colour, radius or shadow is a change to this document first.
+2. Reuse a component before adding one. If a page needs a variant, add it to the component's family here.
+3. Keep `data-testid` hooks stable: tests and tools find elements by them.
+4. Check every change at 1440 × 900, 768 × 1024 and 390 × 844, with the keyboard, and with reduced motion.

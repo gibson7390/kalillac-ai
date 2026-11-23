@@ -21,6 +21,9 @@ const brandLogoUrl = '/assets/kalillac-ai-logo.png';
 // deployment without accounts shows none, so no visitor is sent to a page that cannot serve them. The
 // homepage still makes no account request and loads no account code until a visitor follows a link.
 const ACCOUNTS_OFFERED = document.documentElement.getAttribute('data-kalillac-accounts') === 'on';
+// A files deployment marks its pages the same way (data-kalillac-files="on"): only then does the homepage
+// name what Premium does with files.
+const FILES_OFFERED = document.documentElement.getAttribute('data-kalillac-files') === 'on';
 
 // The canonical chat workspace (../frontend), served at /app/. The homepage
 // never loads or frames it: only Send opens it, with the draft.
@@ -136,10 +139,6 @@ function SiteFooter() {
       <div className="container-wide footer-bottom"><span>&copy; 2026 Kalillac AI &middot; Adults 18+</span><span>Kalillac can make mistakes. Verify important information.</span></div>
     </footer>
   );
-}
-
-function OrbitalAssistant() {
-  return <div className="orbital-wrap" aria-hidden="true"><span className="orbit-dot blue"/><span className="orbit-dot mint"/></div>;
 }
 
 function prefersReducedMotion(): boolean {
@@ -664,26 +663,41 @@ function focusComposer(slot: HTMLElement | null, input: HTMLTextAreaElement | nu
 function FlowMarkers() { return <ArrowRight className="flow-arrow" size={22} aria-hidden="true"/>; }
 
 const tools: { title: string; description: string; kind: string; icon: LucideIcon }[] = [
-  { title: 'Research the current web', description: 'Find current information with sources. Brave is primary; Tavily may provide a bounded fallback or follow-up when eligible.', kind: 'research', icon: Search },
-  { title: 'Write and revise', description: 'Draft, edit, and improve your writing. Get clearer, stronger versions and useful feedback.', kind: 'writing', icon: PenLine },
-  { title: 'Code and debug', description: 'Build, debug, and explain code in plain language across multiple languages.', kind: 'code', icon: Code2 },
-  { title: 'Learn anything', description: 'Get clear, step-by-step explanations on complex topics, from everyday questions to advanced concepts.', kind: 'learning', icon: Lightbulb },
+  { title: 'Research the current web', description: 'Find current information, with sources. Brave is the primary search provider; Tavily may provide a bounded fallback or follow-up when eligible.', kind: 'research', icon: Search },
+  { title: 'Write and revise', description: 'Draft, edit and improve your writing. Get clearer, stronger versions and useful feedback.', kind: 'writing', icon: PenLine },
+  { title: 'Code and debug', description: 'Build, debug and explain code in plain language, across multiple languages.', kind: 'code', icon: Code2 },
+  { title: 'Learn anything', description: 'Get clear, step-by-step explanations of complex topics, from everyday questions to advanced concepts.', kind: 'learning', icon: Lightbulb },
 ];
 
-function ToolIllustration({ kind, icon: Icon }: { kind: string; icon: LucideIcon }) {
-  return <div className={`tool-art art-${kind}`} aria-hidden="true">
-    <span className="art-orbit"/><span className="art-dot dot-one"/><span className="art-dot dot-two"/>
-    <span className="art-layer"/>
-    <span className="art-paper"><i/><i/><i/></span>
-    <span className="art-symbol"><Icon size={kind === 'learning' ? 54 : 42} strokeWidth={1.8}/></span>
-  </div>;
-}
+/* What an account adds, and what Kalillac Premium adds, by name. Shown only where the deployment offers accounts
+   (and, for files, files): a page without them names none of it. Plan details and limits are on the Premium page,
+   which reads them from the server; nothing here states an amount or a limit. */
+const accountFeatures: { key: string; title: string; plan: 'Account' | 'Premium'; text: string; files?: boolean }[] = [
+  { key: 'spaces', title: 'Spaces', plan: 'Account',
+    text: 'Keep a project’s conversations together, saved to your account. Each Space can have its own instructions.' },
+  { key: 'deep', title: 'Deep reasoning', plan: 'Premium',
+    text: 'More reasoning effort for demanding work: complex programming, mathematical reasoning and multi-step analysis.' },
+  { key: 'create', title: 'Create documents', plan: 'Premium', files: true,
+    text: 'Ask for a document and Kalillac creates it for you to download: Word, Excel, PowerPoint and PDF.' },
+  { key: 'files', title: 'Work with your files', plan: 'Premium', files: true,
+    text: 'Attach supported documents to a message and ask Kalillac to summarize, analyze or revise them.' },
+];
 
 function PowerfulTools() {
   return <section className="tools-section" id="product" aria-labelledby="tools-heading" data-testid="section-tools">
     <div className="container-wide">
       <div className="section-intro"><div><span className="eyebrow">GET MORE DONE</span><h2 id="tools-heading">Powerful tools for real work.</h2></div><p>A private, flexible workspace for research, writing, coding, and learning—with real-time information when you need it.</p></div>
-      <div className="tools-grid">{tools.map(tool => <article className="tool-card" key={tool.kind}><ToolIllustration kind={tool.kind} icon={tool.icon}/><h3>{tool.title}</h3><p>{tool.description}</p></article>)}</div>
+      <div className="tools-grid">{tools.map(({ kind, title, description, icon: Icon }) => <article className="tool-card" key={kind}>
+        <span className="tool-icon" aria-hidden="true"><Icon size={21} strokeWidth={1.9}/></span><h3>{title}</h3><p>{description}</p>
+        <p className="tool-example"><span>Example</span>{starters.find(starter => starter.kind === kind)?.example}</p>
+      </article>)}</div>
+      {ACCOUNTS_OFFERED && <div className="account-band" data-testid="home-account-features">
+        <div className="account-band-copy"><h3>More with a Kalillac account</h3>
+          <p>Temporary chat needs no account. An account keeps the work you choose to save, and Kalillac Premium adds more reasoning effort and real files.</p>
+          <Link href={ACCOUNT_PATHS.premium} className="text-link" data-testid="link-home-premium">See what Premium includes <ArrowRight size={16} aria-hidden="true" /></Link></div>
+        <ul className="account-list">{accountFeatures.filter(feature => !feature.files || FILES_OFFERED).map(feature => <li key={feature.key} data-testid={`home-feature-${feature.key}`}>
+          <strong>{feature.title}<span className={`plan-tag${feature.plan === 'Premium' ? ' plan-tag-premium' : ''}`}>{feature.plan === 'Premium' ? 'Premium' : 'Free and Premium'}</span></strong><p>{feature.text}</p></li>)}</ul>
+      </div>}
     </div>
   </section>;
 }
@@ -698,7 +712,7 @@ function PrivacyPromise() {
   return <section className="promise-section" aria-labelledby="promise-heading" data-testid="section-promise"><div className="container-wide promise-panel">
     <span className="eyebrow">OUR PRIVACY PROMISE</span><h2 id="promise-heading">Your conversation stays temporary.</h2>
     <p className="promise-qualification">This refers to facts you ask Kalillac to remember. Current conversation context is also held temporarily; this is not a promise of complete anonymity or no third-party processing.</p>
-    <div className="promise-grid">{promises.map(({ title, icon: Icon, text }) => <div className="promise-item" key={title}><span className="promise-icon" aria-hidden="true"><Icon size={25}/></span><div><h3>{title}</h3><p>{text}</p></div></div>)}</div>
+    <div className="promise-grid">{promises.map(({ title, icon: Icon, text }) => <div className="promise-item" key={title}><span className="promise-icon" aria-hidden="true"><Icon size={19} strokeWidth={1.9}/></span><div><h3>{title}</h3><p>{text}</p></div></div>)}</div>
   </div></section>;
 }
 
@@ -711,8 +725,8 @@ function PrivacyFlow() {
   ];
   return <section className="flow-section" id="how-it-works" aria-labelledby="flow-heading" data-testid="section-flow"><div className="container-wide flow-panel">
     <div className="section-intro flow-intro"><div><span className="eyebrow eyebrow-on-dark">HOW IT WORKS</span><h2 id="flow-heading">Your conversation has boundaries.</h2></div><p>Kalillac uses AI from OpenAI and can search the current web when needed. Your conversation stays in a temporary session and isn't saved to an account.</p></div>
-    <ol className="flow-stages" aria-labelledby="flow-heading" data-testid="flow-summary">{stages.map(({ title, icon: Icon, text }, index) => <li className="flow-stage" data-stage={index + 1} key={title}><span className="flow-stage-icon" aria-hidden="true"><Icon size={27}/></span><div><h3>{title}</h3><p>{text}</p></div>{index < 3 && <FlowMarkers/>}</li>)}</ol>
-    <div className="provider-rail"><span className="provider-badge"><Search size={21} aria-hidden="true"/><span><strong>Brave</strong><small>Primary search provider</small></span></span><ArrowRight size={20} aria-hidden="true"/><span className="provider-badge"><Sparkles size={21} aria-hidden="true"/><span><strong>Tavily</strong><small>Fallback or follow-up when eligible</small></span></span></div>
+    <ol className="flow-stages" aria-labelledby="flow-heading" data-testid="flow-summary">{stages.map(({ title, icon: Icon, text }, index) => <li className="flow-stage" data-stage={index + 1} key={title}><span className="flow-stage-icon" aria-hidden="true"><Icon size={20} strokeWidth={1.9}/></span><div><h3>{title}</h3><p>{text}</p></div>{index < 3 && <FlowMarkers/>}</li>)}</ol>
+    <div className="provider-rail"><span className="provider-badge"><Search size={18} aria-hidden="true"/><span><strong>Brave</strong><small>Primary search provider</small></span></span><ArrowRight size={20} aria-hidden="true"/><span className="provider-badge"><Sparkles size={18} aria-hidden="true"/><span><strong>Tavily</strong><small>Fallback or follow-up when eligible</small></span></span></div>
     <p className="flow-policy">Search is used only when needed. A usable Brave response does not automatically trigger Tavily fallback. Tavily may supply one bounded fallback after an eligible Brave failure or, in native routing, one later model-requested evidence follow-up after insufficient Brave results, if Tavily has not already been attempted. Search fallback is not model fallback; there is no automatic alternate generation model. Retrieved evidence can be supplied to OpenAI for the answer.</p>
     <p className="flow-note" data-testid="flow-memory-note"><strong>Temporary session data can remain in server memory until capacity limits or a restart clear it.</strong>{' '}Ending this browser's access is not the same as deleting it from the server.</p>
   </div></section>;
@@ -758,11 +772,11 @@ function SessionExplanation() {
         <h2 id="explain-heading" className="sr-only">Your session and providers in plain language</h2>
         <div className="explain-grid">
           <div className="explain-block" data-testid="explain-session">
-            <span className="explain-icon" aria-hidden="true"><Clock size={24}/></span><div><h3>Your temporary session</h3>
+            <span className="explain-icon" aria-hidden="true"><Clock size={19} strokeWidth={1.9}/></span><div><h3>Your temporary session</h3>
             <p>Kalillac doesn’t require an account and doesn’t offer permanent chat history. Your conversation lasts for the active temporary session. Refreshing or leaving the page ends your browser’s access to it. Temporary session data can remain in server memory until capacity limits or a restart clear it.</p></div>
           </div>
           <div className="explain-block" data-testid="explain-providers">
-            <span className="explain-icon" aria-hidden="true"><ShieldCheck size={24}/></span><div><h3>Who processes what</h3>
+            <span className="explain-icon" aria-hidden="true"><ShieldCheck size={19} strokeWidth={1.9}/></span><div><h3>Who processes what</h3>
             <p>OpenAI generates model answers. Brave is the primary search provider when search is needed. Tavily may supply one bounded fallback after an eligible Brave failure or, in native routing, one later model-requested evidence follow-up after insufficient Brave results, if Tavily has not already been attempted. A usable Brave response does not automatically trigger Tavily fallback. Search fallback is not model fallback; there is no automatic alternate generation model. Relevant query text goes to whichever search provider is used; retrieved evidence can be supplied to OpenAI for the answer. OpenAI, Brave and Tavily process what they receive under their own policies.</p></div>
           </div>
         </div>
@@ -776,8 +790,7 @@ function SessionExplanation() {
 function MobileAppSection() {
   return <section className="mobile-app-section" aria-labelledby="mobile-app-title" data-testid="section-mobile-app"><div className="container-wide mobile-app-panel">
     <div className="app-copy"><span className="eyebrow">COMING SOON</span><h2 id="mobile-app-title">Kalillac AI app in development.</h2><p>Take Kalillac with you. A native mobile app is in progress, bringing the same private, flexible experience to your phone.</p></div>
-    <div className="development-badge"><span aria-hidden="true"><Smartphone size={30}/></span><div><strong>Mobile app in progress</strong><p>No release date announced.</p></div></div>
-    <div className="phone-stage" aria-hidden="true"><span className="phone-halo"/><div className="phone"><span className="phone-island"/><div className="phone-content"><img src={brandLogoUrl} alt="" className="phone-logo"/><p>Private by design.<br/>On the go.</p><span className="phone-home"/></div></div></div>
+    <div className="development-badge"><span aria-hidden="true"><Smartphone size={21} strokeWidth={1.9}/></span><div><strong>Mobile app in progress</strong><p>No release date announced.</p></div></div>
   </div></section>;
 }
 
@@ -792,12 +805,12 @@ function HomePage() {
     document.getElementById(id)?.scrollIntoView();
   }, [startSession]);
   return <div className="site-shell"><SiteHeader/><main>
-    <section className="hero" aria-labelledby="hero-title" data-testid="section-hero"><div className="hero-signal-line" aria-hidden="true"/><div className="container-wide hero-stage">
+    <section className="hero" aria-labelledby="hero-title" data-testid="section-hero"><div className="container-wide hero-stage">
       <div className="hero-copy"><span className="eyebrow">PRIVATE BY DESIGN</span><h1 id="hero-title"><span className="h1-phrase">Think clearly.</span>{' '}<span className="h1-phrase">Write well.</span>{' '}<span className="h1-phrase">Build and debug.</span>{' '}<span className="h1-phrase h1-accent"><span>Search the</span>{' '}<span>current web.</span></span></h1><p className="hero-description">Work through difficult questions, draft and revise writing, explain and repair code, or research current information with sources—without creating an account or building a permanent chat history.</p>
         <button type="button" className="primary-link hero-action" onClick={startSession} data-testid="button-start-session">Start a private session <ArrowRight size={18} aria-hidden="true"/></button>
         {ACCOUNTS_OFFERED && <p className="hero-account" data-testid="hero-account">Have an account?{' '}<Link href={ACCOUNT_PATHS.signIn} data-testid="link-sign-in-hero">Sign in</Link><span aria-hidden="true">·</span><Link href={ACCOUNT_PATHS.create} data-testid="link-create-account-hero">Create one</Link></p>}
         <p className="hero-under-note"><span className="trust-item"><Clock size={16} aria-hidden="true"/> Temporary sessions</span><span className="trust-item"><CircleSlash size={16} aria-hidden="true"/> No account required</span><Link href="/privacy" className="note-link trust-item"><ShieldCheck size={16} aria-hidden="true"/> Clear provider disclosure</Link></p>
-      </div><div className="hero-workspace"><OrbitalAssistant/><HomeComposer slotRef={slotRef} inputRef={inputRef}/></div>
+      </div><div className="hero-workspace"><HomeComposer slotRef={slotRef} inputRef={inputRef}/></div>
     </div></section>
     <PowerfulTools/><PrivacyPromise/><PrivacyFlow/><MemoryDemonstration/><SessionExplanation/><MobileAppSection/>
   </main><SiteFooter/></div>;

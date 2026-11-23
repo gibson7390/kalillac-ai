@@ -1040,7 +1040,7 @@
       message: "That reasoning mode isn't available for this account.", kind: "error", action: null
     },
     // Files (a files deployment only).
-    files_require_premium: { message: "Files aren't available for this account.", kind: "error", action: null },
+    files_require_premium: { message: "Files are part of Kalillac Premium.", kind: "error", action: null },
     // The cookie's session is not live (signed out, expired or ended elsewhere): chat, files, Spaces.
     not_authenticated: { message: "Sign in to continue.", kind: "error", action: null },
     file_not_found: {
@@ -1052,6 +1052,18 @@
       message: "An attached image is no longer available. Remove it and try again.", kind: "error", action: null
     },
     file_assistant_unavailable: OUTCOME_FILE_FAILED,
+    // A Space conversation that is still answering, or whose earlier request for a file could not be checked.
+    conversation_busy: {
+      message: "Kalillac is still working on this conversation. Wait a moment, then try again.",
+      kind: "error", action: "retry"
+    },
+    operation_recovery_unavailable: {
+      message: "Kalillac couldn't check on that file just now. Please try again.", kind: "error", action: "retry"
+    },
+    operation_recovery_blocked: {
+      message: "Kalillac couldn't finish that request for a file. Your stored files are unchanged.",
+      kind: "error", action: null
+    },
     file_generation_failed: OUTCOME_FILE_FAILED,
     model_output_unusable: OUTCOME_FILE_FAILED,
     model_output_incomplete: OUTCOME_FILE_FAILED,
@@ -1854,8 +1866,8 @@
   var PREMIUM_HREF = "/account/premium";
   var SIGN_IN_HREF = "/account/sign-in?next=%2Fapp%2F";
   var FILE_MENU_NOTES = {
-    premium: "Uploading and creating files is part of Kalillac Premium.",
-    "sign-in": "Uploading and creating files needs a Kalillac Premium account."
+    premium: "Create documents and upload files with Kalillac Premium.",
+    "sign-in": "Create documents and upload files with a Kalillac Premium account."
   };
   var DEFAULT_PLACEHOLDER = input.getAttribute("placeholder") || "";
   var fileMenuItems = fileMenu ? Array.prototype.slice.call(fileMenu.querySelectorAll(".file-menu-item")) : [];
@@ -1930,10 +1942,18 @@
     var width = fileMenu.offsetWidth;
     var left = Math.max(box.left - form.left, Math.min(plus.left - form.left - 8, box.right - form.left - width));
     fileMenu.style.left = Math.round(left) + "px";
-    fileMenu.style.bottom = Math.round(form.bottom - box.top + 8) + "px";
-    // Never taller than the room above the composer: the menu scrolls instead, and its top (the note that says
-    // why its actions are closed, when there is one) is always in view.
-    fileMenu.style.maxHeight = Math.round(Math.max(160, Math.min(520, box.top - 16))) + "px";
+    // Above the composer when the whole menu fits between it and the header; otherwise on whichever side has
+    // more room (an empty workspace has the composer mid-screen, with more room below). Never over the header,
+    // and never taller than its side: the menu scrolls instead, and its top (the note that says why its actions
+    // are closed, when there is one) is always in view.
+    var header = document.querySelector(".app-header");
+    var roomAbove = box.top - (header ? header.getBoundingClientRect().bottom : 0) - 16;
+    var roomBelow = (window.innerHeight || document.documentElement.clientHeight) - box.bottom - 16;
+    fileMenu.style.maxHeight = "none";
+    var below = fileMenu.scrollHeight > roomAbove && roomBelow > roomAbove;
+    fileMenu.style.top = below ? Math.round(box.bottom - form.top + 8) + "px" : "auto";
+    fileMenu.style.bottom = below ? "auto" : Math.round(form.bottom - box.top + 8) + "px";
+    fileMenu.style.maxHeight = Math.round(Math.max(160, Math.min(520, below ? roomBelow : roomAbove))) + "px";
     fileMenu.scrollTop = 0;
     attachBtn.setAttribute("aria-expanded", "true");
     document.addEventListener("mousedown", onFileMenuOutside, true);
@@ -1977,7 +1997,7 @@
      server sent (X-Kalillac-File-Notice), with the way forward. Any other value shows nothing. */
   var FILE_NOTICES = {
     files_require_premium: "Downloadable files, like Word, Excel, PowerPoint and PDF, are part of Kalillac Premium.",
-    files_require_sign_in: "Downloadable files, like Word, Excel, PowerPoint and PDF, need a Kalillac Premium account."
+    files_require_sign_in: "Downloadable files, like Word, Excel, PowerPoint and PDF, come with a Kalillac Premium account."
   };
 
   function renderFileNotice(shell, code) {
@@ -2432,8 +2452,8 @@
   var SPACE_MESSAGES_MAX = 100;
   var COPY_SPACES_FAILED = "Kalillac couldn't load your Spaces. Please try again.";
   var COPY_SPACES_CREATE_FAILED = "Kalillac couldn't create that. Please check the name and try again.";
-  var COPY_SPACES_EMPTY = "You don’t have any Spaces yet. Name your first one below to get started.";
-  var COPY_CONVERSATIONS_EMPTY = "No conversations in this Space yet. Start one below.";
+  var COPY_SPACES_EMPTY = "Create your first Space: give it a name below.";
+  var COPY_CONVERSATIONS_EMPTY = "Start this Space’s first conversation below.";
   var spacesBtn = null;
   var spacesTemplate = document.getElementById("spaces-button-template");
   var spacesDialog = document.getElementById("spaces-dialog");

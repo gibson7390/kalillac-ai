@@ -805,7 +805,9 @@
     reasoning_mode_not_allowed: 403, files_require_premium: 403, not_authenticated: 401,
     daily_limit_reached: 429, account_processing_limit_reached: 429, account_unavailable: 403, too_many_images: 502, image_unavailable: 502,
     file_not_found: 404, file_assistant_unavailable: 502, model_output_unusable: 502,
-    model_output_incomplete: 502, model_refused: 502, tool_limit_exceeded: 502
+    model_output_incomplete: 502, model_refused: 502, tool_limit_exceeded: 502,
+    // A Space file send's refusals (Phase 3E).
+    conversation_busy: 409, operation_recovery_unavailable: 503, operation_recovery_blocked: 503
   };
 
   // A failed send, then a deliberate new message that succeeds.

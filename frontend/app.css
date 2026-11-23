@@ -2497,3 +2497,113 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
 @media (prefers-reduced-motion: reduce) {
   .attach-btn svg path { transition: none; }
 }
+
+/* ==== Kalillac design system: the chat workspace (Phase 4A) =================================================
+   The site's design system (docs/KALILLAC-DESIGN-SYSTEM.md, site/src/index.css) applied here under this file's
+   own token names: navy ink on a quiet field, one royal blue for actions and the selected state, hairlines
+   instead of glows, 8/12/16px corners, weights 400-700 only. Presentation only: no control is added, removed
+   or moved in the document, and every size that a control's touch target depends on is kept. */
+:root {
+  --paper: #f5f7fb;
+  --panel-2: #f3f6fb;
+  --ink: #0b1737;
+  --muted: #5d6b84;
+  --line: #dde5f1;
+  --line-strong: #c6d2e4;
+  --blue-soft: #eef4ff;
+  --danger: #b42318;
+  --danger-soft: #fef3f2;
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 2px 6px rgba(11, 23, 55, 0.08), 0 32px 64px -24px rgba(11, 23, 55, 0.38);
+  --shadow-soft: 0 1px 2px rgba(11, 23, 55, 0.06);
+  --shadow-reading: 0 1px 2px rgba(11, 23, 55, 0.05);
+  --shine: none;   /* The filled action is flat, so its white label keeps 4.7:1. */
+  --measure: 800px;
+}
+
+body { background: #f8fafd; }
+
+/* Header: the site's bar. Its controls are the site's quiet outlined buttons, not pills. */
+.app-header { border-bottom-color: #e8edf5; box-shadow: 0 1px 0 rgba(11, 23, 55, 0.02), 0 8px 20px -18px rgba(11, 23, 55, 0.28); }
+.app-header-inner { width: min(1160px, calc(100% - 80px)); }
+.account-link { min-height: 38px; padding: 0 14px; border-radius: 8px; font-size: 14px; font-weight: 600; box-shadow: var(--shadow-soft); }
+.account-link:hover { color: #004dcc; border-color: #8faad6; background: #f8fafd; }
+.account-menu-list { padding: 6px; border-radius: 12px; box-shadow: var(--shadow); }
+.session-status { color: #4c5b76; font-weight: 500; }
+
+/* The conversation: one reading column. The customer's message is a flat blue chip; Kalillac's answer is a
+   white sheet with a hairline -- no coloured rule, no glow. */
+.thread { gap: 22px; padding-top: 28px; }
+.msg-user .bubble { padding: 10px 16px; border-radius: 16px 16px 4px 16px; background-image: none; box-shadow: none; font-size: 15.5px; line-height: 1.5; }
+.msg-assistant .bubble { padding: 16px 20px 18px; border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-reading); }
+.msg-role { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; color: var(--muted); font-family: var(--font-ui); font-size: 11px; font-weight: 700; letter-spacing: 0.09em; }
+.msg-role::before { content: ''; width: 6px; height: 6px; border-radius: 2px; background: var(--blue); }
+.msg-actions { margin-top: 8px; padding-left: 6px; }
+.msg-action { border-radius: 8px; font-size: 13px; }
+.msg-action:hover, .msg-action:focus-visible { border-color: #cfdcf8; }
+.msg-format { margin-top: 6px; font-size: 12.5px; }
+
+/* A file Kalillac made: an attachment card -- a download mark, the name, its kind and size. */
+.file-chip { position: relative; display: inline-grid; grid-template-columns: 36px minmax(0, 1fr); column-gap: 12px; align-items: center;
+  padding: 10px 16px 10px 10px; border-color: var(--line); border-radius: 12px; transition: border-color var(--ease), background var(--ease); }
+.file-chip::before { content: '\2193'; grid-row: 1 / span 2; display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid #cfdcf8;
+  border-radius: 9px; background: var(--blue-soft); color: #0057d5; font-size: 17px; font-weight: 700; line-height: 1; }
+.file-chip:hover { border-color: #8faad6; background: #f8fafd; }
+.file-name { font-size: 14.5px; }
+.file-meta { font-size: 12.5px; }
+.file-notice { padding: 12px 14px; border-color: #cfdcf8; border-radius: 10px; font-size: 14px; }
+
+/* The empty workspace: the question, the composer, then the examples. */
+.empty-title { font-size: 30px; font-weight: 700; letter-spacing: -0.025em; }
+.empty-line { color: #4c5b76; font-size: 16px; }
+.starter-dock .starter-label { margin-bottom: 10px; font-size: 12.5px; font-weight: 600; letter-spacing: 0; }
+.starter-dock .empty-hints .hint { border-color: var(--line); border-radius: 12px; background: #fff; box-shadow: var(--shadow-soft); }
+@media (min-width: 861px) { .starter-dock .empty-hints .hint { min-height: 100px; padding: 14px; } }
+.hint:hover, .hint:focus-visible { border-color: #8faad6; background: var(--blue-soft); color: var(--ink); }
+.hint.hint-guide-active { border-color: #8faad6; background: var(--blue-soft); color: var(--ink); box-shadow: var(--shadow-soft); }
+.starter-dock .empty-hints .hint-icon { border-radius: 9px; }
+.starter-dock .empty-hints .hint-title { font-weight: 600; }
+
+/* The composer: one box. A hairline at rest, the blue ring in focus, and nothing else competing with the text. */
+.dock { box-shadow: none; }
+.composer { padding-top: 14px; }
+.composer-shell { padding: 8px 8px 8px 12px; border-radius: 14px; box-shadow: 0 1px 2px rgba(11, 23, 55, 0.05), 0 12px 28px -20px rgba(11, 23, 55, 0.3); }
+.composer-shell:hover { border-color: #9ec2f5; }
+.composer-shell:focus-within { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(0, 105, 255, 0.16), 0 12px 28px -20px rgba(11, 23, 55, 0.3); }
+.composer textarea { line-height: 1.5; }
+.action-btn { border-radius: 10px; box-shadow: 0 1px 2px rgba(11, 23, 55, 0.22), 0 6px 14px -6px rgba(0, 105, 255, 0.5); }
+.action-btn:disabled { background-color: #b9cdee; background-image: none; opacity: 1; }
+.action-btn:disabled:hover { background-color: #b9cdee; }
+.action-btn.is-stop { box-shadow: 0 1px 2px rgba(11, 23, 55, 0.3); }
+.attach-btn, .erase-btn { border-radius: 9px; }
+
+/* Reasoning: a segmented control that sits on the composer's left edge. */
+.mode-picker { margin-bottom: 8px; padding: 3px; border-color: var(--line); border-radius: 10px; background: var(--panel-2); }
+.mode-option { min-height: 30px; padding: 5px 12px; border-radius: 7px; font-size: 13px; font-weight: 500; }
+.mode-option[aria-checked="true"] { font-weight: 600; box-shadow: 0 1px 2px rgba(11, 23, 55, 0.12); }
+.mode-note { margin: 0 0 8px; font-size: 13px; }
+.file-format { margin-bottom: 8px; border-color: var(--line); border-radius: 10px; }
+.attachment { border-radius: 10px; }
+
+/* Under the composer: the accuracy line and the plan line, as one quiet footer. */
+.accuracy-notice { margin-top: 0; font-size: 12.5px; }
+.app-footer { font-size: 12px; }
+
+/* Menus and dialogs: one overlay material. A white sheet, 16px corners, one long soft shadow, and a navy scrim. */
+.file-menu { padding: 8px; border-color: var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.file-menu-item { border-radius: 9px; }
+.file-menu-label { letter-spacing: 0.08em; }
+.file-menu-note { border-radius: 10px; }
+.limit-dialog, .erase-dialog, .spaces-dialog, .modes-dialog { border-radius: 16px; box-shadow: var(--shadow); }
+.limit-dialog::backdrop, .erase-dialog::backdrop, .spaces-dialog::backdrop, .modes-dialog::backdrop { background: rgba(11, 23, 55, 0.48); }
+
+/* The Space bar: where the conversation lives, in the site's tinted layer. */
+.space-bar { background: #f3f6fb; border-bottom-color: var(--line); }
+
+@media (max-width: 720px) {
+  .app-header-inner { width: calc(100% - 40px); }
+  .empty-title { font-size: 25px; }
+  .empty-line { font-size: 15px; }
+  .msg-assistant .bubble { padding: 14px 16px 16px; }
+}

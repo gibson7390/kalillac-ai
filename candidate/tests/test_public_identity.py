@@ -165,8 +165,8 @@ def test_built_legal_pages_describe_current_service(path, tmp_path_factory):
 
 CONTACT = "contact@arogetech.com"
 ACCURACY_NOTICE = "Kalillac can make mistakes. Verify important information."
-FOOTER_LINKS = [["Product", "/#product"], ["Privacy", "/privacy"], ["How it works", "/#how-it-works"],
-                ["Terms", "/terms"]]
+FOOTER_LINKS = [["Open chat", "/app/"], ["Features", "/#product"], ["Privacy", "/privacy"],
+                ["How it works", "/#how-it-works"], ["Terms", "/terms"]]
 CONTACT_SENTENCE = {
     "/privacy": f"Questions and corrections can be sent to Kalillac AI at {CONTACT}.",
     "/terms": f"Questions about these Terms can be sent to Kalillac AI at {CONTACT}.",

@@ -25,7 +25,7 @@
                 background: var(--k-surface-raised); border: 1px solid var(--acct-line); border-radius: var(--k-radius-lg);
                 box-shadow: var(--k-inner-light), 0 0 0 5px rgba(255, 255, 255, .6), var(--k-shadow-3); }
 .acct-primary { min-width: 0; padding: 44px 52px 48px; }
-.acct-title { margin: 12px 0 0; color: var(--k-navy); font-size: clamp(30px, 2.7vw, 38px); font-weight: 800;
+.acct-title { margin: 12px 0 0; color: var(--k-navy); font-size: clamp(30px, 2.7vw, 38px); font-weight: 700;
               line-height: 1.08; letter-spacing: -.04em; text-wrap: balance; }
 .acct-title:focus { outline: none; }
 .acct-lede { max-width: 46ch; margin: 12px 0 0; color: var(--acct-soft); font-size: 15px; line-height: 1.6; }
@@ -33,7 +33,7 @@
 
 /* Route note: one short statement, not a disclaimer list. */
 .acct-aside { min-width: 0; padding: 48px 32px; background: linear-gradient(180deg, #f6f9fe, #f9fbfe 60%); border-left: 1px solid var(--acct-line); }
-.acct-aside h2 { margin: 0; color: #182a4d; font-size: 13px; font-weight: 750; letter-spacing: .01em; }
+.acct-aside h2 { margin: 0; color: #182a4d; font-size: 13px; font-weight: 700; letter-spacing: .01em; }
 .acct-aside h2::before { content: ''; display: block; width: 22px; height: 2px; margin-bottom: 14px; background: #0069ff; }
 .acct-aside p { margin: 8px 0 0; color: var(--acct-muted); font-size: 13.5px; line-height: 1.6; }
 /* Beside a long page (the account overview) the note travels with the reader
@@ -69,7 +69,7 @@
 .acct-error:not(:empty) { animation: acct-error-in var(--k-dur-fast) ease-out; }
 .acct-error:not(:empty)::before { content: '!'; display: inline-grid; place-items: center; width: 15px; height: 15px;
                                   margin-right: 7px; border-radius: 50%; background: #b42339; color: #fff;
-                                  font-size: 11px; font-weight: 800; vertical-align: 1px; }
+                                  font-size: 11px; font-weight: 700; vertical-align: 1px; }
 @keyframes acct-error-in { from { opacity: 0; } to { opacity: 1; } }
 
 /* --- actions --------------------------------------------------------------------- */
@@ -102,12 +102,12 @@
                 border-radius: 50%; opacity: .85; animation: acct-spin .7s linear infinite; }
 @keyframes acct-spin { to { transform: rotate(360deg); } }
 
-.acct-link { display: inline-flex; align-items: center; min-height: 44px; color: #0057d5; font-size: 14px; font-weight: 650;
+.acct-link { display: inline-flex; align-items: center; min-height: 44px; color: #0057d5; font-size: 14px; font-weight: 600;
              text-decoration: underline; text-decoration-color: #0057d545; text-underline-offset: 4px;
              transition: text-decoration-color var(--k-dur) var(--k-ease); }
 .acct-link:hover { text-decoration-color: currentColor; }
 .acct-notice .acct-link, .acct-alternatives .acct-link { min-height: 0; }
-.acct-text-button { min-height: 44px; padding: 0; border: 0; background: none; color: #0057d5; font: inherit; font-weight: 650;
+.acct-text-button { min-height: 44px; padding: 0; border: 0; background: none; color: #0057d5; font: inherit; font-weight: 600;
                     text-decoration: underline; text-underline-offset: 4px; cursor: pointer; }
 
 .acct-alternatives { display: grid; gap: 2px; margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--acct-line);
@@ -119,7 +119,7 @@
 /* The legal pages' ruled callout. Every notice carries a written title. */
 .acct-notice { margin: 0 0 22px; padding: 13px 16px 14px; border: 1px solid #d9e4f6; border-left: 3px solid #0069ff;
                border-radius: 0 10px 10px 0; background: #f4f8ff; color: #33445f; font-size: 14px; line-height: 1.55; }
-.acct-notice-title { margin: 0; color: #102a5c; font-weight: 750; }
+.acct-notice-title { margin: 0; color: #102a5c; font-weight: 700; }
 .acct-notice-body { margin-top: 3px; }
 .acct-notice-error { border-color: #f0ccd3; border-left-color: #c4314b; background: #fff7f8; }
 .acct-notice-error .acct-notice-title { color: #8f1d30; }
@@ -142,7 +142,7 @@
 .acct-state p { margin: 0 0 12px; }
 .acct-state .acct-actions { margin-top: 22px; }
 .acct-state-title { display: flex; align-items: baseline; gap: 12px; color: var(--acct-ink) !important;
-                    font-size: 19px; font-weight: 750; letter-spacing: -.015em; }
+                    font-size: 19px; font-weight: 700; letter-spacing: -.015em; }
 /* Marker shapes: success a filled teal dot, information an outlined ring,
    a problem a short bar. Each sits beside a written title. */
 .acct-state-title::before { content: ''; flex: none; width: 10px; height: 10px; border-radius: 50%; transform: translateY(-1px); }
@@ -173,14 +173,14 @@
 .acct-section { padding: 24px 0; border-bottom: 1px solid var(--acct-line); }
 .acct-section:last-child { border-bottom: 0; padding-bottom: 0; }
 .acct-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; }
-.acct-section-title { margin: 0; color: #101d3c; font-size: 15px; font-weight: 750; letter-spacing: -.01em; }
+.acct-section-title { margin: 0; color: #101d3c; font-size: 15px; font-weight: 700; letter-spacing: -.01em; }
 .acct-section > .acct-section-title { margin-bottom: 8px; }
 .acct-section-value { color: var(--acct-ink); font-size: 15px; }
 .acct-section-text { max-width: 54ch; margin: 0 0 14px; color: var(--acct-soft); font-size: 14px; line-height: 1.6; }
 .acct-section .acct-actions { margin-top: 4px; }
 .acct-row-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
 .acct-verified { display: inline-flex; align-items: center; gap: 8px; color: #035f60; font-weight: 700; }
-.acct-verified::before { content: '\2713'; color: #007a7b; font-weight: 800; }
+.acct-verified::before { content: '\2713'; color: #007a7b; font-weight: 700; }
 .acct-unverified { color: var(--acct-soft); }
 .acct-quiet-inline { color: var(--acct-muted); }
 .acct-inline-problem { color: #8f1d30; font-size: 14px; }
@@ -255,7 +255,7 @@
 
 /* From the chat: the way straight back to the Space and conversation the customer came from. */
 .acct-return { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin: 0 0 14px; padding: 0 16px;
-  border: 1px solid #b9cdec; border-radius: 10px; background: #f3f8ff; color: #0047b3; font-weight: 650; text-decoration: none; }
+  border: 1px solid #b9cdec; border-radius: 10px; background: #f3f8ff; color: #0047b3; font-weight: 600; text-decoration: none; }
 .acct-return:hover { background: #e7f0ff; border-color: #8faad6; }
 
 /* Kalillac Premium: the plan's name with a small mark, never a generic "paid" label. */
@@ -292,7 +292,7 @@
   background: #f7faff;
 }
 .premium-status-paid { border-color: #b9d3ff; background: #eef5ff; }
-.premium-status-title { margin: 0; font-size: 16px; font-weight: 650; color: var(--k-ink, #0e1526); }
+.premium-status-title { margin: 0; font-size: 16px; font-weight: 600; color: var(--k-ink, #0e1526); }
 .premium-status .acct-actions { margin: 0; align-items: center; }
 .premium-features { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; }
 .premium-feature {
@@ -324,4 +324,160 @@
   .premium-table td:nth-of-type(1)::before { content: 'Free'; }
   .premium-table td:nth-of-type(2)::before { content: 'Premium'; }
   .premium-table td:last-child { background: none; }
+}
+
+/* ==========================================================================================================
+   The account dashboard (Phase 4A): Overview, Subscription, My Files and Security as tabs. A column of tabs
+   beside the selected panel on wide screens; a row of tabs above it on tablets and phones.
+   ========================================================================================================== */
+.acct-frame-wide { width: min(1080px, calc(100% - 80px)); }
+.acct-surface-wide { grid-template-columns: minmax(0, 1fr); }
+.acct-surface-wide .acct-primary { padding: 40px 48px 48px; }
+.acct-surface-wide .acct-body { max-width: none; margin-top: 28px; }
+.dash { display: grid; grid-template-columns: 212px minmax(0, 1fr); gap: 44px; align-items: start;
+        padding-top: 28px; border-top: 1px solid var(--acct-line); }
+.dash-tabs { position: sticky; top: calc(var(--k-header-h, 72px) + 24px); display: grid; gap: 2px; }
+.dash-tab { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 0 12px; border: 0;
+            border-radius: var(--k-radius-sm); background: none; color: var(--acct-soft); font: inherit; font-size: 15px;
+            font-weight: 500; text-align: left; white-space: nowrap; cursor: pointer;
+            transition: background-color var(--k-dur-fast) var(--k-ease), color var(--k-dur-fast) var(--k-ease); }
+.dash-tab:hover { background: var(--k-surface-inset); color: var(--acct-ink); }
+.dash-tab[aria-selected='true'] { background: var(--k-surface-tint); color: var(--k-ink); font-weight: 600; }
+.dash-tab-icon { display: grid; place-items: center; flex: none; width: 20px; height: 20px; color: var(--acct-muted); }
+.dash-tab-icon svg { width: 18px; height: 18px; }
+.dash-tab[aria-selected='true'] .dash-tab-icon { color: var(--k-blue); }
+.site-shell .dash-tab:focus-visible { outline-offset: 2px; }
+.dash-panels { min-width: 0; }
+.dash-panel > .acct-section:first-child, .dash-panel > .acct-overview > .acct-section:first-child { padding-top: 0; }
+.dash-panel > .acct-section:last-child { border-bottom: 0; padding-bottom: 0; }
+.dash-panel .acct-section-title { font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
+.dash-panel .acct-section-text { max-width: 62ch; font-size: 14.5px; }
+.dash-panel .acct-quiet { min-height: 44px; }
+
+/* Overview: who is signed in, then the account at a glance. */
+.dash-panel .acct-identity { padding: 22px 24px; background: var(--k-ground); box-shadow: none; }
+.acct-section-row { padding: 18px 0; }
+.dash-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 16px; margin: 22px 0 0; padding: 0; list-style: none; }
+.dash-card { display: flex; flex-direction: column; min-width: 0; padding: 20px 20px 14px; border: 1px solid var(--acct-line);
+             border-radius: var(--k-radius-md); background: #fff; box-shadow: var(--k-shadow-1); }
+.dash-card-label { color: var(--acct-muted); font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+.dash-card-value { margin-top: 8px; color: var(--acct-ink); font-size: 19px; font-weight: 700; letter-spacing: -.015em; line-height: 1.25; }
+.dash-card-meta { margin: 6px 0 10px; color: var(--acct-soft); font-size: 14px; line-height: 1.55; }
+.dash-card-link { align-self: flex-start; min-height: 44px; margin-top: auto; padding: 0; border: 0; background: none; color: var(--k-blue-ink);
+                  font: inherit; font-size: 14.5px; font-weight: 600; text-decoration: underline; text-decoration-color: rgba(0, 87, 213, .3);
+                  text-underline-offset: 4px; cursor: pointer; }
+.dash-card-link:hover { text-decoration-color: currentColor; }
+.dash-panel .acct-premium { margin-top: 22px; }
+.dash-note { margin-top: 32px; padding: 18px 0 0; border-top: 1px solid var(--acct-line); }
+.dash-note h2 { margin: 0; color: var(--k-ink-2); font-size: 13.5px; font-weight: 600; }
+.dash-note p { max-width: 78ch; margin: 6px 0 0; color: var(--acct-muted); font-size: 13.5px; line-height: 1.6; }
+
+/* Security: a described row per setting; the description on the left, its controls on the right. */
+.acct-setting { display: grid; grid-template-columns: minmax(0, 260px) minmax(0, 1fr); gap: 12px 40px; align-items: start; padding: 26px 0; }
+.acct-setting-head .acct-section-title { margin-bottom: 8px; }
+.acct-setting-head .acct-section-text:last-child { margin-bottom: 0; }
+.acct-setting-body { min-width: 0; }
+.acct-setting-body > .acct-actions:first-child { margin-top: 0; }
+.acct-setting-body .acct-form-inline { margin-top: 0; }
+.acct-setting-body > .acct-notice:first-child { margin-top: 0; margin-bottom: 16px; }
+.acct-setting-danger .acct-section-title { color: var(--k-danger-deep); }
+
+/* Buttons: the destructive family. An entry point to something irreversible is outlined in red; a row's
+   Delete is quiet until hovered; the confirming action in a dialog is filled. */
+.acct-button svg { flex: none; width: 16px; height: 16px; }
+.acct-button-danger-quiet { background: #fff; border-color: #c9d5e9; color: var(--k-danger); box-shadow: var(--k-inner-light), var(--k-shadow-1); }
+.acct-button-danger-quiet:hover { border-color: #e3a8a2; background: var(--k-error-soft); color: var(--k-danger-deep); }
+.acct-button-danger-quiet:active { background: #fde4e1; box-shadow: none; }
+.acct-button-destructive { background-color: var(--k-danger); color: #fff; box-shadow: 0 1px 2px rgba(60, 12, 8, .3), 0 6px 14px -8px rgba(180, 35, 24, .7); }
+.acct-button-destructive:hover { background-color: var(--k-danger-deep); }
+.acct-button-destructive:active { background-color: var(--k-danger-press); box-shadow: inset 0 1px 2px rgba(60, 12, 8, .35); }
+.acct-button-destructive[aria-disabled='true'] { background-color: #c8574d; box-shadow: none; }
+.site-shell .acct-button-destructive:focus-visible { outline-color: var(--k-danger-deep); }
+
+/* My Files: a document list. Badge, name and facts, then the two actions. */
+.acct-files-section { padding-top: 0; }
+.acct-files-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 32px; }
+.acct-files-head .acct-section-title { margin-bottom: 8px; }
+.acct-files-summary { display: flex; flex-direction: column; align-items: flex-end; margin: 0 0 14px; color: var(--acct-muted); font-size: 13.5px; white-space: nowrap; }
+.acct-files-summary strong { color: var(--acct-ink); font-size: 15px; font-weight: 600; }
+.acct-files { margin-top: 6px; border: 1px solid var(--acct-line); border-radius: var(--k-radius-md); background: #fff; overflow: hidden; }
+.acct-file { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 6px 16px; padding: 14px 16px 14px 18px;
+             border-bottom: 1px solid var(--acct-line); transition: background-color var(--k-dur-fast) var(--k-ease); }
+.acct-file:last-child { border-bottom: 0; }
+.acct-file:hover { background: var(--k-ground); }
+.acct-file-main { flex: none; gap: 4px; }
+.acct-file-name { font-size: 15px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; }
+.acct-file-meta { display: flex; flex-wrap: wrap; gap: 0 8px; font-size: 13.5px; line-height: 1.5; }
+.acct-file-meta > span { white-space: nowrap; }
+.acct-file-meta > span:not(:last-child)::after { content: '\00B7'; margin-left: 8px; color: #9aa7bd; }
+.acct-file-expired { color: var(--k-warning); font-weight: 600; }
+.acct-file-actions { flex-wrap: nowrap; gap: 8px; }
+.file-badge { display: grid; place-items: center; width: 44px; height: 44px; border: 1px solid var(--acct-line); border-radius: 10px;
+              background: var(--k-surface-inset); color: var(--k-ink-2); font-size: 10.5px; font-weight: 700; letter-spacing: .04em; }
+.file-badge-doc { border-color: #cfdcf8; background: #eef4ff; color: #1b4fbf; }
+.file-badge-sheet { border-color: #c8e6d4; background: #eefaf2; color: #17693d; }
+.file-badge-slides { border-color: #f3d6c2; background: #fff4ec; color: #a8470f; }
+.file-badge-pdf { border-color: #f3c9c5; background: #fef3f2; color: #a8261c; }
+.file-badge-image { border-color: #ddd3f5; background: #f5f1fd; color: #5b3bb0; }
+.acct-file[data-available='false'] .file-badge { filter: grayscale(1); opacity: .7; }
+.acct-empty { display: grid; justify-items: center; gap: 4px; margin-top: 6px; padding: 40px 24px; border: 1px dashed var(--k-line-strong);
+              border-radius: var(--k-radius-md); background: var(--k-ground); text-align: center; }
+.acct-empty-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 8px; border: 1px solid var(--acct-line);
+                   border-radius: 12px; background: #fff; color: var(--k-blue); }
+.acct-empty-mark svg { width: 21px; height: 21px; }
+.acct-empty-title { margin: 0; color: var(--acct-ink); font-size: 16px; font-weight: 600; }
+.acct-empty-text { max-width: 44ch; margin: 0; color: var(--acct-soft); font-size: 14.5px; line-height: 1.55; }
+
+/* The confirmation dialog (design-system standard for destructive actions). */
+.k-dialog { width: min(440px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 0;
+            border-radius: var(--k-radius-lg); background: transparent; color: var(--k-ink); overflow: visible; }
+.k-dialog::backdrop { background: rgba(11, 23, 55, .48); }
+.k-dialog-surface { padding: 28px 28px 24px; border: 1px solid var(--k-line); border-radius: var(--k-radius-lg); background: #fff;
+                    box-shadow: var(--k-shadow-overlay); }
+.k-dialog-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 16px; border-radius: 12px;
+                 background: var(--k-error-soft); border: 1px solid var(--k-error-line); color: var(--k-danger); }
+.k-dialog-mark svg { width: 21px; height: 21px; }
+.k-dialog-title { margin: 0; color: var(--k-ink); font-size: 20px; font-weight: 700; line-height: 1.25; letter-spacing: -.015em; }
+.k-dialog-text { margin-top: 10px; color: var(--k-ink-soft); font-size: 15px; line-height: 1.6; }
+.k-dialog-text p { margin: 0; }
+.k-dialog-text p + p { margin-top: 10px; }
+.k-dialog-file { padding: 10px 12px; border: 1px solid var(--k-line); border-radius: var(--k-radius-sm); background: var(--k-surface-inset);
+                 color: var(--k-ink); font-size: 14.5px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.k-dialog-error { margin-top: 14px; padding: 10px 12px; border: 1px solid var(--k-error-line); border-radius: var(--k-radius-sm);
+                  background: var(--k-error-soft); color: #7a1b14; font-size: 14px; line-height: 1.5; }
+.k-dialog-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 24px; }
+@media (prefers-reduced-motion: no-preference) {
+  .k-dialog[open] .k-dialog-surface { animation: k-dialog-in var(--k-dur-slow) var(--k-ease) both; }
+  .k-dialog[open]::backdrop { animation: k-backdrop-in var(--k-dur-slow) ease-out both; }
+  @keyframes k-dialog-in { from { opacity: 0; transform: translateY(8px) scale(.985); } }
+  @keyframes k-backdrop-in { from { opacity: 0; } }
+}
+
+@media (max-width: 1100px) { .acct-frame-wide { width: calc(100% - 56px); } .acct-surface-wide .acct-primary { padding: 36px 36px 40px; } .dash { gap: 32px; } }
+@media (max-width: 899px) {
+  .dash { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-top: 0; border-top: 0; }
+  /* A row of tabs under the title; it scrolls sideways if it ever has to, and never wraps. */
+  .dash-tabs { position: static; display: flex; gap: 4px; overflow-x: auto; margin: 0 -4px; padding: 0 4px; border-bottom: 1px solid var(--acct-line);
+               scrollbar-width: none; }
+  .dash-tabs::-webkit-scrollbar { display: none; }
+  .dash-tab { width: auto; flex: none; padding: 0 12px; border-radius: var(--k-radius-sm) var(--k-radius-sm) 0 0; }
+  .dash-tab[aria-selected='true'] { background: none; box-shadow: inset 0 -2px 0 var(--k-blue); }
+  .site-shell .dash-tab:focus-visible { outline-offset: -3px; }
+  .acct-files-summary { flex-direction: row; gap: 8px; align-items: baseline; }
+}
+@media (max-width: 720px) {
+  .acct-frame-wide { width: calc(100% - 24px); }
+  .acct-surface-wide .acct-primary { padding: 26px 18px 28px; }
+  .acct-surface-wide .acct-body { margin-top: 20px; }
+  .dash-tabs { gap: 0; }
+  .dash-tab { flex: 1 0 auto; justify-content: center; padding: 0 7px; font-size: 14px; }
+  .dash-tab-icon { display: none; }
+  .acct-setting { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 22px 0; }
+  .acct-file { grid-template-columns: 40px minmax(0, 1fr); align-items: start; padding: 14px; }
+  .file-badge { width: 40px; height: 40px; }
+  .acct-file-actions { grid-column: 1 / -1; margin-top: 6px; }
+  .acct-file-actions .acct-button { flex: 1 1 0; }
+  .k-dialog-surface { padding: 24px 20px 20px; }
+  .k-dialog-actions { flex-direction: column-reverse; gap: 10px; }
+  .k-dialog-actions .acct-button { width: 100%; }
 }

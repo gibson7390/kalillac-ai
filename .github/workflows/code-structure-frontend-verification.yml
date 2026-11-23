@@ -191,7 +191,10 @@ jobs:
           for line in unexpected:
               print("unexpected skip:", line)
           # +6 error-contract tests: reasoning modes whose availability is not known (1981 -> 1987).
-          expected = {"tests": 2001, "passed": 1982, "skipped": 19, "failures": 0, "errors": 0}
+          # Phase 4A (design system): +3 error-contract tests (the three Space file-send codes now have fixed
+          # copy) and +4 account tests (the tabbed dashboard, the Overview's summary, the delete confirmation
+          # dialog's keyboard behaviour, a failed deletion): 2001 -> 2008.
+          expected = {"tests": 2008, "passed": 1989, "skipped": 19, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

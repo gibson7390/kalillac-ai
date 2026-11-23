@@ -544,7 +544,7 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
     app = APP_TSX.read_text(encoding="utf-8")
     home = app[app.index("function HomePage()"):app.index("type DocSectionProps")]
     header = app[app.index("function SiteHeader()"):app.index("function SiteFooter()")]
-    footer = app[app.index("function SiteFooter()"):app.index("function OrbitalAssistant()")]
+    footer = app[app.index("function SiteFooter()"):app.index("function prefersReducedMotion()")]
     # The deployment's mark is the only switch, read once from the page's <html> element (no request).
     assert app.count("const ACCOUNTS_OFFERED = document.documentElement.getAttribute('data-kalillac-accounts') === 'on';") == 1
     for part in (home, header, footer):
@@ -556,6 +556,11 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
         guarded = sum(block.count("<Link href={ACCOUNT_PATHS.") for block in
                       re.findall(r"\{ACCOUNTS_OFFERED && (<>.*?</>|<p .*?</p>)\}", part, re.S))
         assert guarded == expected
+    # The homepage names what an account and Premium add (and links to the Premium page) only inside that switch.
+    band = app[app.index('{ACCOUNTS_OFFERED && <div className="account-band"'):app.index("function PrivacyPromise()")]
+    assert app.count("<Link href={ACCOUNT_PATHS.premium}") == 1 and "<Link href={ACCOUNT_PATHS.premium}" in band
+    assert app.count("accountFeatures.filter(") == 1 and "accountFeatures.filter(" in band
+    assert "feature => !feature.files || FILES_OFFERED" in band
     # A signed-in customer's header exists only on an accounts deployment, once an account page has asked.
     assert "const signedIn = ACCOUNTS_OFFERED && presence === 'signed-in';" in app
     assert "lazy(() => import('@/account/account-pages'))" in app
@@ -589,6 +594,24 @@ def shown(page, testid):
 
 def no_overflow(page):
     return page.eval("return document.documentElement.scrollWidth <= window.innerWidth;")
+
+
+ACCOUNT_TABS = ("overview", "subscription", "files", "security")
+
+
+def open_tab(page, name):
+    """Select one of the account dashboard's tabs (Overview, Subscription, My Files, Security) by pressing it."""
+    page.click_selector(f"[data-testid='account-tab-{name}']")
+    page.wait_for(f"document.querySelector('[data-testid=\"account-panel-{name}\"]').hidden === false")
+
+
+def dashboard_state(page):
+    return page.eval("""return {
+      tabs: [...document.querySelectorAll('[role="tab"]')].map(t => [t.dataset.testid.replace('account-tab-', ''),
+        t.getAttribute('aria-selected'), t.tabIndex, t.getAttribute('aria-controls'), t.textContent.trim()]),
+      list: [document.querySelector('[role="tablist"]').getAttribute('aria-label')],
+      panels: [...document.querySelectorAll('[role="tabpanel"]')].map(p => [p.id, p.hidden, p.getAttribute('aria-labelledby')]),
+      focus: document.activeElement ? document.activeElement.dataset.testid || document.activeElement.id || null : null };""")
 
 
 def follow(page, testid, path, ready):
@@ -1460,6 +1483,7 @@ def open_security(page, **reset):
     page.site.api.reset(signed_in=True, security=True, **reset)
     page.open("/account")
     page.wait_for("document.querySelector('[data-testid=\"deletion-section\"]')")
+    open_tab(page, "security")
 
 
 def test_security_sections_appear_only_where_the_server_offers_them(page):
@@ -1662,18 +1686,40 @@ def test_layout_reflows_without_horizontal_overflow(page, size, mobile):
             ready = "document.querySelector('main form')"
         page.open(path)
         page.wait_for(ready)
-        geometry = page.eval("""
+        measure = """
           const primary = document.querySelector('.acct-primary').getBoundingClientRect();
-          const aside = document.querySelector('.acct-aside').getBoundingClientRect();
+          const asideEl = document.querySelector('.acct-aside');
+          const aside = asideEl ? asideEl.getBoundingClientRect() : null;
+          const tabsEl = document.querySelector('[role="tablist"]');
+          const tabs = tabsEl ? tabsEl.getBoundingClientRect() : null;
+          const panelEl = document.querySelector('[role="tabpanel"]:not([hidden])');
+          const panel = panelEl ? panelEl.getBoundingClientRect() : null;
           const small = [...document.querySelectorAll('main button, main a, main input')]
             .filter(e => e.offsetParent !== null)
             .map(e => [e.dataset.testid || e.id || e.textContent.trim(), e.getBoundingClientRect().height])
             .filter(([, h]) => h < 44);
           return { scroll: document.documentElement.scrollWidth, width: window.innerWidth,
-                   primary: [primary.left, primary.top, primary.right], aside: [aside.left, aside.top], small };""")
+                   primary: [primary.left, primary.top, primary.right], aside: aside ? [aside.left, aside.top] : null,
+                   tabs: tabs ? [tabs.left, tabs.top, tabs.right, tabs.bottom] : null,
+                   panel: panel ? [panel.left, panel.top, panel.right] : null, small };"""
+        geometry = page.eval(measure)
         assert geometry["scroll"] <= geometry["width"], (path, size)
         assert geometry["small"] == [], (path, size, geometry["small"])
-        if size == DESKTOP:
+        if path == "/account":
+            # The dashboard: no side note; its tabs are a column beside the panel on a desktop and a row above
+            # it otherwise, and every tab's panel fits the screen with full-size controls.
+            assert geometry["aside"] is None
+            for name in ("overview", "subscription", "security"):
+                open_tab(page, name)
+                shown = page.eval(measure)
+                assert shown["scroll"] <= shown["width"], (name, size)
+                assert shown["small"] == [], (name, size, shown["small"])
+                if size == DESKTOP:
+                    assert shown["tabs"][2] <= shown["panel"][0], (name, shown)
+                else:
+                    assert shown["tabs"][3] <= shown["panel"][1] and shown["tabs"][0] >= 0, (name, shown)
+                    assert shown["panel"][2] <= shown["width"], (name, shown)
+        elif size == DESKTOP:
             # Two columns of one surface: the note starts where the task ends
             # (no overlap) and both begin on the same line.
             assert geometry["aside"][0] >= geometry["primary"][2], path
@@ -1702,39 +1748,45 @@ def test_forms_keep_their_measure_on_tablets_and_landscape_phones(page):
                 assert geometry["firstBottom"] <= geometry["height"], (path, geometry)
 
 
-def test_the_note_stays_beside_a_long_overview(page):
+def test_the_tabs_stay_beside_a_long_panel(page):
     open_security(page, tier="paid", verification=True, billing={
         "subscription_status": "active", "cancel_at_period_end": False,
         "current_period_end": "2026-12-01T17:00:00+00:00", "portal_available": True})
+    page.resize((1280, 600), False)
+    open_tab(page, "security")
     # Instant: the site scrolls smoothly by default.
     page.eval("window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });")
     page.eval("await new Promise(r => requestAnimationFrame(() => setTimeout(r, 50)));")
-    note = page.eval("""
-      const note = document.querySelector('.acct-aside-note').getBoundingClientRect();
+    tabs = page.eval("""
+      const tabs = document.querySelector('[role="tablist"]').getBoundingClientRect();
       const header = document.querySelector('.site-header').getBoundingClientRect();
-      const primary = document.querySelector('.acct-primary').getBoundingClientRect();
-      return { top: note.top, bottom: note.bottom, left: note.left, headerBottom: header.bottom,
-               primaryRight: primary.right, height: window.innerHeight, scrolled: window.scrollY };""")
-    assert note["scrolled"] > 300, note                       # the page really is long
-    assert note["top"] >= note["headerBottom"] and note["bottom"] <= note["height"], note
-    assert note["left"] >= note["primaryRight"], note
-    # On a phone the note is an ordinary block after the task.
+      const panel = document.querySelector('[role="tabpanel"]:not([hidden])').getBoundingClientRect();
+      return { top: tabs.top, bottom: tabs.bottom, right: tabs.right, headerBottom: header.bottom,
+               panelLeft: panel.left, height: window.innerHeight, scrolled: window.scrollY };""")
+    assert tabs["scrolled"] > 300, tabs                       # the panel really is long
+    assert tabs["top"] >= tabs["headerBottom"] and tabs["bottom"] <= tabs["height"], tabs
+    assert tabs["right"] <= tabs["panelLeft"], tabs
+    # On a phone the tabs are an ordinary row above the panel.
     page.resize(PHONE, True)
     page.eval("window.scrollTo(0, 0);")
-    assert page.eval("return getComputedStyle(document.querySelector('.acct-aside-note')).position;") == "static"
+    assert page.eval("return getComputedStyle(document.querySelector('[role=\"tablist\"]')).position;") == "static"
+    assert no_overflow(page)
 
 
 def test_every_overview_action_spans_its_section_on_a_phone(page):
     page.resize(PHONE, True)
     open_security(page, verification=False, billing=dict(FREE_BILLING))
-    widths = page.eval("""
-      return [...document.querySelectorAll('main .acct-section')].flatMap(section => {
-        const style = getComputedStyle(section);
-        const inner = section.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-        return [...section.querySelectorAll('.acct-button')].filter(b => b.offsetParent !== null)
-          .map(b => [b.dataset.testid || b.textContent.trim(), Math.round(b.getBoundingClientRect().width),
-                     Math.round(inner)]);
-      });""")
+    widths = []
+    for name in ("overview", "subscription", "security"):
+        open_tab(page, name)
+        widths += page.eval("""
+          return [...document.querySelectorAll('main .acct-section')].flatMap(section => {
+            const style = getComputedStyle(section);
+            const inner = section.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            return [...section.querySelectorAll('.acct-button')].filter(b => b.offsetParent !== null)
+              .map(b => [b.dataset.testid || b.textContent.trim(), Math.round(b.getBoundingClientRect().width),
+                         Math.round(inner)]);
+          });""")
     labels = [label for label, _, _ in widths]
     assert "button-request-verification" in labels and "button-sign-out" in labels, labels
     assert [w for w in widths if abs(w[1] - w[2]) > 1] == []
@@ -1749,7 +1801,7 @@ def test_reduced_motion_removes_transitions(page):
     assert all(value < 0.001 for group in durations for value in group)
 
 
-# --- Your files (a files deployment): every stored file, managed whatever the plan (Codex F2, F6) ------------
+# --- My Files (a files deployment): every stored file, managed whatever the plan (Codex F2, F6) --------------
 
 FILES = [
     {"id": "AaAaAaAaAaAaAaAaAaAaAa", "filename": "launch-plan.pptx", "media_type": "x", "size": 186_257,
@@ -1767,6 +1819,21 @@ def open_files(page, files=FILES, **reset):
     page.site.api.reset(signed_in=True, files=files, **reset)
     page.open("/account")
     page.wait_for(FILES_READY)
+    open_tab(page, "files")
+
+
+DIALOG_OPEN = "document.querySelector('[data-testid=\"dialog-delete-file\"]').open"
+
+
+def delete_dialog(page):
+    return page.eval("""const d = document.querySelector('[data-testid="dialog-delete-file"]');
+      return { open: d.open, tag: d.tagName, modal: d.matches(':modal'),
+        title: document.getElementById(d.getAttribute('aria-labelledby')).textContent,
+        text: document.getElementById(d.getAttribute('aria-describedby')).innerText.replace(/\\s+/g, ' ').trim(),
+        file: d.querySelector('[data-testid="dialog-delete-file-name"]').textContent,
+        buttons: [...d.querySelectorAll('button')].map(b => b.textContent.trim()),
+        error: d.querySelector('[role="alert"]')?.textContent ?? null,
+        focus: document.activeElement ? document.activeElement.dataset.testid || null : null };""")
 
 
 def file_rows(page):
@@ -1783,7 +1850,7 @@ def test_the_files_section_appears_only_on_a_files_deployment(page):
     assert page.eval("return document.querySelector('[data-testid=\"files-section\"]');") is None
     assert api_calls(page, "/api/files") == []
     open_files(page)
-    assert page.text("#acct-files-heading") == "Your files"
+    assert page.text("#acct-files-heading") == "My Files"
     assert_only_current_functionality(page)
 
 
@@ -1791,30 +1858,146 @@ def test_a_customer_who_left_premium_downloads_and_deletes_files_and_an_expired_
     open_files(page, tier="free")                              # No longer Premium: the files are still theirs.
     rows = file_rows(page)
     assert rows[0]["available"] == "true" and rows[0]["download"] == "/api/files/AaAaAaAaAaAaAaAaAaAaAa"
-    assert "launch-plan.pptx" in rows[0]["text"] and "182 KB · Available until" in rows[0]["text"]
+    assert rows[0]["text"].startswith("PPTX launch-plan.pptx PowerPoint presentation 182 KB Available until")
     assert rows[1]["available"] == "false" and rows[1]["download"] is None
-    assert "notes.txt" in rows[1]["text"] and "912 bytes · Expired, no longer downloadable" in rows[1]["text"]
+    assert rows[1]["text"].startswith("TXT notes.txt Text file 912 bytes Expired, no longer downloadable")
     # Deleting asks once, then removes it from the account.
+    assert not page.eval("return " + DIALOG_OPEN + ";")
     page.click_selector("[data-testid='file-row'][data-available='false'] [data-testid='button-delete-file']")
-    page.wait_for("document.querySelector('[data-testid=\"button-confirm-delete-file\"]')")
-    assert api_calls(page, "/api/files/BbBbBbBbBbBbBbBbBbBbBb") == []
+    page.wait_for(DIALOG_OPEN)
+    dialog = delete_dialog(page)
+    assert dialog["tag"] == "DIALOG" and dialog["modal"] and dialog["title"] == "Permanently delete this file?"
+    assert dialog["file"] == "notes.txt" and "can’t be undone" in dialog["text"]
+    assert dialog["buttons"] == ["Cancel", "Delete file"] and dialog["focus"] == "button-cancel-delete-file"
+    assert api_calls(page, "/api/files/BbBbBbBbBbBbBbBbBbBbBb") == []      # Opening it deletes nothing.
     page.click_selector("[data-testid='button-confirm-delete-file']")
     page.wait_for("document.querySelector('[data-testid=\"account-notice\"]')")
     assert page.text("[data-testid='account-notice']") == "File deleted\nnotes.txt was removed from your account."
     (call,) = api_calls(page, "/api/files/BbBbBbBbBbBbBbBbBbBbBb")
     assert call["method"] == "DELETE" and call["cookie"] is True and call["body"] is None
-    assert [r["text"].split(" ")[0] for r in file_rows(page)] == ["launch-plan.pptx"]
+    assert not page.eval("return " + DIALOG_OPEN + ";")
+    assert [r["text"].split(" ")[1] for r in file_rows(page)] == ["launch-plan.pptx"]
     assert [f["id"] for f in page.site.api.files] == ["AaAaAaAaAaAaAaAaAaAaAa"]
     # Cancel leaves the file alone.
     page.click_selector("[data-testid='button-delete-file']")
+    page.wait_for(DIALOG_OPEN)
+    assert delete_dialog(page)["file"] == "launch-plan.pptx"
     page.click_selector("[data-testid='button-cancel-delete-file']")
-    page.wait_for("!document.querySelector('[data-testid=\"button-confirm-delete-file\"]')")
+    page.wait_for("!" + DIALOG_OPEN)
     assert len(page.site.api.files) == 1 and api_calls(page, "/api/files/AaAaAaAaAaAaAaAaAaAaAa") == []
+    assert len(file_rows(page)) == 1
+
+
+def test_the_delete_dialog_is_modal_keyboard_operable_and_returns_focus(page):
+    open_files(page)
+    # Opened from the keyboard: focus moves into the dialog, on Cancel (the safe choice).
+    page.eval("document.querySelector('[data-testid=\"button-delete-file\"]').focus();")
+    page.key("Enter", "Enter", 13, text="\r")
+    page.wait_for(DIALOG_OPEN)
+    assert delete_dialog(page)["focus"] == "button-cancel-delete-file"
+    # Tab stays inside the dialog (the page behind a modal dialog is inert).
+    # From the last control Tab may leave the document for the browser's own controls (nothing in the page is
+    # focused then); it never reaches the page behind the dialog.
+    seen = set()
+    for _ in range(6):
+        page.key("Tab", "Tab", 9)
+        seen.add(page.eval("const a = document.activeElement; return a.closest('[data-testid=\"dialog-delete-file\"]') ? "
+                           "a.dataset.testid : a === document.body ? 'browser' : 'page behind';"))
+    assert {"button-cancel-delete-file", "button-confirm-delete-file"} <= seen and "page behind" not in seen, seen
+    # Escape closes it, deletes nothing and returns focus to the Delete button that opened it.
+    page.key("Escape", "Escape", 27)
+    page.wait_for("!" + DIALOG_OPEN)
+    assert page.eval("return document.activeElement.dataset.testid;") == "button-delete-file"
+    assert api_calls(page, "/api/files/AaAaAaAaAaAaAaAaAaAaAa") == [] and len(page.site.api.files) == 2
+    # The confirming button is the filled destructive one; Cancel is the quiet one.
+    page.click_selector("[data-testid='button-delete-file']")
+    page.wait_for(DIALOG_OPEN)
+    colours = page.eval("""const cs = t => getComputedStyle(document.querySelector(`[data-testid="${t}"]`));
+      return [cs('button-confirm-delete-file').backgroundColor, cs('button-confirm-delete-file').color,
+              cs('button-cancel-delete-file').backgroundColor];""")
+    assert colours == ["rgb(180, 35, 24)", "rgb(255, 255, 255)", "rgb(255, 255, 255)"], colours
+    page.click_selector("[data-testid='button-cancel-delete-file']")
+    page.wait_for("!" + DIALOG_OPEN)
+
+
+def test_a_deletion_that_fails_stays_in_the_dialog_and_says_so(page):
+    open_files(page)
+    page.site.api.override("DELETE", "/api/files/AaAaAaAaAaAaAaAaAaAaAa", 503, {"error": "service_unavailable"})
+    page.click_selector("[data-testid='button-delete-file']")
+    page.wait_for(DIALOG_OPEN)
+    page.click_selector("[data-testid='button-confirm-delete-file']")
+    page.wait_for("document.querySelector('[data-testid=\"dialog-delete-file\"] [role=\"alert\"]')")
+    dialog = delete_dialog(page)
+    assert dialog["open"] and dialog["error"].startswith("That couldn’t be completed right now")
+    assert len(file_rows(page)) == 2 and len(page.site.api.files) == 2
+    page.click_selector("[data-testid='button-cancel-delete-file']")
+    page.wait_for("!" + DIALOG_OPEN)
+    # Asking again starts clean: the earlier failure is not shown for another attempt.
+    page.click_selector("[data-testid='button-delete-file']")
+    page.wait_for(DIALOG_OPEN)
+    assert delete_dialog(page)["error"] is None
+
+
+def test_the_account_is_a_tabbed_dashboard(page):
+    # A Premium account: a Free one also asks /api/files once more, to learn what Premium adds (PremiumDiscovery).
+    open_files(page, security=True, tier="paid", billing={
+        "subscription_status": "active", "cancel_at_period_end": False,
+        "current_period_end": "2026-12-01T17:00:00+00:00", "portal_available": True})
+    open_tab(page, "overview")
+    state = dashboard_state(page)
+    assert state["list"] == ["Account sections"]
+    assert [tab[0] for tab in state["tabs"]] == list(ACCOUNT_TABS)
+    assert [tab[4] for tab in state["tabs"]] == ["Overview", "Subscription", "My Files", "Security"]
+    # One selected tab, the only one in the tab order; each tab names its panel and each panel its tab.
+    assert [(tab[1], tab[2]) for tab in state["tabs"]] == [("true", 0), ("false", -1), ("false", -1), ("false", -1)]
+    assert [tab[3] for tab in state["tabs"]] == [f"acct-panel-{name}" for name in ACCOUNT_TABS]
+    assert state["panels"] == [[f"acct-panel-{name}", name != "overview", f"acct-tab-{name}"] for name in ACCOUNT_TABS]
+    # Arrow keys move the selection and the focus together, in either direction, and wrap; Home and End jump.
+    page.eval("document.querySelector('[data-testid=\"account-tab-overview\"]').focus();")
+    for key, code, expected in (("ArrowRight", 39, "subscription"), ("ArrowDown", 40, "files"), ("End", 35, "security"),
+                                ("ArrowRight", 39, "overview"), ("ArrowLeft", 37, "security"), ("ArrowUp", 38, "files"),
+                                ("Home", 36, "overview")):
+        page.key(key, key, code)
+        page.wait_for(f"document.querySelector('[data-testid=\"account-tab-{expected}\"]').getAttribute('aria-selected') === 'true'")
+        state = dashboard_state(page)
+        assert state["focus"] == f"account-tab-{expected}", (key, state["focus"])
+        assert [panel[0] for panel in state["panels"] if not panel[1]] == [f"acct-panel-{expected}"], key
+    # What a section holds is found in its own panel, and stays there when another tab is opened.
+    homes = page.eval("""return ['account-email', 'billing-section', 'files-section', 'password-section', 'button-sign-out']
+      .map(t => document.querySelector(`[data-testid="${t}"]`).closest('[role="tabpanel"]').id);""")
+    assert homes == ["acct-panel-overview", "acct-panel-subscription", "acct-panel-files", "acct-panel-security",
+                     "acct-panel-security"]
+    open_tab(page, "security")
+    page.type_into("#security-new-password", "kept while looking elsewhere")
+    open_tab(page, "files")
+    open_tab(page, "security")
+    assert page.eval("return document.querySelector('#security-new-password').value;") == "kept while looking elsewhere"
+    assert [c["method"] for c in api_calls(page, "/api/files")] == ["GET"]          # Loaded once, not per tab.
+
+
+def test_the_overview_summarises_the_account_and_leads_to_each_section(page):
+    open_files(page, tier="paid", billing={
+        "subscription_status": "active", "cancel_at_period_end": False,
+        "current_period_end": "2026-12-01T17:00:00+00:00", "portal_available": True})
+    open_tab(page, "overview")
+    cards = page.eval("""return [...document.querySelectorAll('.dash-card')].map(c => c.innerText.replace(/\\s+/g, ' ').trim());""")
+    assert cards[0].startswith("SUBSCRIPTION Kalillac Premium Current billing period ends December 1, 2026.")
+    assert cards[1].startswith("MY FILES 2 files 183 KB stored.")
+    assert cards[2].startswith("SECURITY Your sign-in")
+    for testid, name in (("summary-open-files", "files"), ("summary-open-security", "security"),
+                         ("summary-open-subscription", "subscription")):
+        open_tab(page, "overview")
+        page.click_selector(f"[data-testid='{testid}']")
+        page.wait_for(f"document.querySelector('[data-testid=\"account-panel-{name}\"]').hidden === false")
+        assert dashboard_state(page)["focus"] == f"account-tab-{name}"
+    assert_only_current_functionality_after = page.text("body").lower()
+    assert "permanently delete" not in assert_only_current_functionality_after          # No dialog text on screen.
 
 
 def test_no_files_a_failed_load_and_an_ended_session(page):
     open_files(page, files=[])
-    assert page.text("[data-testid='files-empty']") == "No files are stored in your account."
+    assert page.text("[data-testid='files-empty']") == (
+        "No files yet\nFiles you attach to a message and documents Kalillac creates for you appear here.")
     page.site.files_mark = True
     page.site.api.reset(signed_in=True, files=FILES)
     page.site.api.override("GET", "/api/files", 503, {"error": "service_unavailable"})
@@ -1825,6 +2008,7 @@ def test_no_files_a_failed_load_and_an_ended_session(page):
     open_files(page)
     page.site.api.sessions.clear()                             # Signed out elsewhere.
     page.click_selector("[data-testid='button-delete-file']")
+    page.wait_for(DIALOG_OPEN)
     page.click_selector("[data-testid='button-confirm-delete-file']")
     page.wait_for("location.pathname === '/account/sign-in'")
     assert len(page.site.api.files) == 2
@@ -1921,7 +2105,10 @@ def test_billing_opens_the_account_at_billing(page):
     page.site.api.reset(signed_in=True, billing=dict(FREE_BILLING))
     page.resize((1280, 600), False)
     page.open("/account?show=billing", ready="document.querySelector('[data-testid=\"billing-section\"]')")
-    page.wait_for("Math.abs(document.getElementById('acct-billing-heading').getBoundingClientRect().top) < 120")
+    # The account opens on its Subscription tab, with Plan and billing on screen.
+    state = dashboard_state(page)
+    assert [tab[0] for tab in state["tabs"] if tab[1] == "true"] == ["subscription"]
+    assert shown(page, "billing-section") and shown(page, "billing-section")[1] < 600
     assert page.eval("return location.pathname + location.search;") == "/account"
     assert page.eval("return !!document.querySelector('[data-testid=\"link-billing-nav\"]');") is False
 
