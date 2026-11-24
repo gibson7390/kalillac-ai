@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261124-home4b3"
-CSS_CACHE_KEY = "20261124-home4b3"
+CACHE_KEY = "20261124-id4c1"
+CSS_CACHE_KEY = "20261124-id4c1"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -226,7 +226,7 @@ SCENARIOS = (
     + ["highlight_languages"]
     + list(FILE_SCENARIOS)
     + list(REASONING_SCENARIOS)
-    + ["spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary",
+    + ["appearance_dialog_1280x800", "spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary",
        "spaces_start_twice", "spaces_confirm_twice_while_creating", "spaces_other_conversation_while_opening", "spaces_open_fails", "spaces_create_fails", "spaces_close_while_opening", "spaces_files_select_nothing", "spaces_files_select_draft", "spaces_files_select_attachment", "spaces_files_select_format", "spaces_files_select_everything", "spaces_failed_exchange_leave", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
        "spaces_header_360x640", "spaces_manage", "spaces_earlier_messages", "spaces_with_modes",
        "spaces_conversations_edit", "spaces_manage_360x640", "spaces_account_menu", "spaces_restore_from_address",
@@ -264,7 +264,8 @@ class Harness:
     ALLOWED = re.compile(
         r"^(/app/(\?scenario=[a-z0-9_]+)?|/app/[A-Za-z0-9_./-]+(\?v=[A-Za-z0-9._-]+)?"
         r"|/__harness__/harness\.js|/__harness__/runner\?scenarios=[a-z0-9_,]+"
-        r"|/favicon\.ico|/assets/kalillac-ai-logo\.png\?v=[A-Za-z0-9-]+)$"
+        # Phase 4C.1: the navy header shows the reversed logo.
+        r"|/favicon\.ico|/assets/kalillac-ai-logo(-reversed)?\.png\?v=[A-Za-z0-9-]+)$"
     )
 
     def __init__(self):
@@ -973,9 +974,11 @@ def test_daily_limit_markup_is_fixed_accessible_copy():
     markup = daily_limit_markup()
     page = INDEX_HTML.read_text(encoding="utf-8")
 
-    # Exactly five native dialogs: this one, the End & erase confirmation, Spaces, the reasoning modes and (Phase 4B)
-    # the confirmation before a Space conversation replaces a temporary one.
-    assert page.count("<dialog") == 5
+    # Exactly six native dialogs: this one, the End & erase confirmation, Spaces, the reasoning modes, (Phase 4B)
+    # the confirmation before a Space conversation replaces a temporary one, and (Phase 4C.1) Appearance.
+    assert page.count("<dialog") == 6
+    assert page.count('<dialog class="appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-dialog-title" '
+                      'aria-describedby="appearance-dialog-text">') == 1
     assert page.count('<dialog class="erase-dialog leave-dialog" id="leave-dialog" aria-labelledby="leave-dialog-title" '
                       'aria-describedby="leave-dialog-text">') == 1
     assert page.count('<dialog class="spaces-dialog" id="spaces-dialog"') == 1
@@ -1192,6 +1195,31 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 
 def spaces_requests(result):
     return [(r["method"] or "GET", r["url"], r["body"]) for r in result["requests"]]
+
+
+def test_the_appearance_dialog_changes_the_page_and_keeps_one_word_in_this_browser(browser_results):
+    """Phase 4C.1: Light, Dark or System from the footer's Appearance button. The choice applies at once, is kept as
+    the single word "light" or "dark" (System keeps nothing), moves with the arrow keys as a radio group does, and
+    sends nothing; the navy header is the same in both appearances."""
+    result = scenario(browser_results, "appearance_dialog_1280x800")
+    start, opened, dark, light, system, closed = (step(result, label) for label in
+                                                  ("start", "opened", "dark", "light", "system", "closed"))
+    assert (start["theme"], start["choice"], start["stored"], start["keys"]) == ("light", "system", None, 0)
+    assert start["headerBackground"] == "rgb(5, 13, 42)" and start["paper"] == "rgb(245, 247, 251)"
+    assert opened["open"] and opened["focus"] == "system"
+    assert opened["checked"] == [["light", "false", -1], ["dark", "false", -1], ["system", "true", 0]]
+    assert opened["role"] == ["radiogroup", "appearance-dialog-title"]
+    assert (dark["theme"], dark["choice"], dark["stored"], dark["keys"]) == ("dark", "dark", "dark", 1)
+    assert dark["checked"] == [["light", "false", -1], ["dark", "true", 0], ["system", "false", -1]]
+    # The surfaces really change (a designed dark palette), and the header does not.
+    assert dark["paper"] == "rgb(7, 13, 31)" and dark["ink"] == "rgb(238, 243, 255)" and dark["panel"] == "rgb(16, 27, 54)"
+    assert dark["headerBackground"] == start["headerBackground"] and dark["colorScheme"] == "dark"
+    assert (light["theme"], light["choice"], light["stored"], light["keys"], light["focus"]) == ("light", "light", "light", 1, "light")
+    assert light["paper"] == start["paper"]
+    assert (system["theme"], system["choice"], system["stored"], system["keys"], system["focus"]) == ("light", "system", None, 0, "system")
+    assert not closed["open"] and closed["focus"] == "appearance-btn"
+    assert all(s_["requestCount"] == 0 for s_ in (start, opened, dark, light, system, closed))
+    assert result["requests"] == []
 
 
 def test_choosing_a_space_conversation_over_a_temporary_one_asks_first(browser_results):
@@ -1959,9 +1987,10 @@ def test_only_app_js_app_css_and_index_html_changed_in_the_frontend():
         cwd=REPO, capture_output=True, text=True, check=True,
     ).stdout.split()
 
-    # Plus exactly the two vendored highlight.js files (pinned by hash below).
+    # Plus exactly the two vendored highlight.js files (pinned by hash below), and (Phase 4C.1) the appearance
+    # script, whose every permitted action test_homepage_handoff.py checks.
     assert set(changed) | set(untracked) <= {
-        "frontend/app.js", "frontend/app.css", "frontend/index.html",
+        "frontend/app.js", "frontend/app.css", "frontend/index.html", "frontend/appearance.js",
     } | VENDORED_HIGHLIGHT
 
 

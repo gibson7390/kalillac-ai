@@ -569,3 +569,127 @@ html:focus-within { scroll-behavior: auto; }
 /* Using Kalillac (Open chat, the outlined Chat button signed-in customers see) is told apart from reading about it
    (Features, Privacy, How it works). The header keeps no second filled button. */
 .mobile-site-menu a.mobile-menu-chat { background: var(--k-surface-tint); color: #0b3fa8; font-weight: 600; }
+
+/* ==========================================================================================================
+   Phase 4C.1: one visual identity across the site, and Light / Dark / System appearance.
+   (docs/KALILLAC-DESIGN-SYSTEM.md, sections 13 and 14.)
+
+   Appearance. <html data-theme="light|dark"> is set before the first frame (public/appearance-init.js) and kept
+   current by src/appearance.ts. Dark is a designed palette, not an inversion: deep navy fields, slate-navy raised
+   surfaces, light ink and a lighter blue for links, so the brand's navy and blue carry through. The tokens below
+   are redefined for every page except the homepage, whose marketing composition is fixed.
+   ========================================================================================================== */
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="dark"] body { background: #070d1f; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) {
+  --k-blue-ink: #8cc0ff; --k-navy: #f2f6ff; --k-teal: #4fd1c5;
+  --k-page: #070d1f; --k-ground: #0b1429; --k-surface: #101b36; --k-surface-raised: #111d3a;
+  --k-surface-inset: #0c1630; --k-surface-tint: #152a57;
+  --k-atmosphere: linear-gradient(180deg, rgba(0, 105, 255, .07) 0, rgba(0, 105, 255, 0) 420px);
+  --k-line: #24345a; --k-line-soft: #1a2848; --k-line-strong: #34487a;
+  --k-ink: #eef3ff; --k-ink-2: #d3dcf0; --k-ink-soft: #b4c1dc; --k-ink-muted: #96a6c6;
+  --k-focus: #8cc0ff; --k-focus-halo: 0 0 0 3px rgba(90, 162, 255, .3);
+  --k-shadow-1: 0 1px 2px rgba(0, 0, 0, .45);
+  --k-shadow-2: 0 1px 2px rgba(0, 0, 0, .45), 0 8px 20px -12px rgba(0, 0, 0, .7);
+  --k-shadow-3: 0 1px 2px rgba(0, 0, 0, .45), 0 24px 48px -24px rgba(0, 0, 0, .8);
+  --k-shadow-overlay: 0 2px 6px rgba(0, 0, 0, .5), 0 32px 64px -24px rgba(0, 0, 0, .85);
+  --k-inner-light: inset 0 1px 0 rgba(255, 255, 255, .04);
+  --k-success: #5fd6c4; --k-success-line: #1d4f4c; --k-success-soft: #0c2a2c;
+  --k-warning: #f1c77a; --k-warning-line: #5a4520; --k-warning-soft: #2a2010;
+  --k-error: #ff9d92; --k-error-line: #6b2a26; --k-error-soft: #2d1416;
+  --k-danger: #ff9086; --k-danger-deep: #ffb1a8;
+  background: var(--k-page); color: var(--k-ink);
+}
+/* On dark surfaces the focus ring is the light blue (at least 7:1 on every dark surface above). */
+:root[data-theme="dark"] .site-shell:not(.home-shell) :focus-visible { outline-color: #8cc0ff; }
+
+/* The header is the homepage's navy bar on every page. Its menu on small screens follows the appearance. */
+:root[data-theme="dark"] .site-shell:not(.home-shell) .mobile-site-menu { background: var(--k-surface-raised); border-color: var(--k-line); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .mobile-site-menu a.mobile-menu-chat { background: var(--k-surface-tint); color: #cfe2ff; }
+.site-header-dark .site-nav a[aria-current="page"]::after { background: #5aa2ff; }
+.site-header-dark[data-route="privacy"] [data-testid="link-privacy-nav"], .site-header-dark[data-route="terms"] [data-testid="link-terms-nav"] { color: #fff; }
+
+/* The footer: the logo for the surface it is on, and the appearance control. */
+.brand-logo-on-dark { display: none; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .brand-logo-on-light { display: none; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .brand-logo-on-dark { display: block; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .site-footer { background: var(--k-ground); border-top-color: var(--k-line-soft); }
+.footer-appearance { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 14px; color: var(--k-ink-muted); font-size: 13px; font-weight: 500; }
+
+/* The appearance control (appearance-control.tsx): one radio group. Compact in the footer; cards, each with a small
+   preview of the interface, in the account dashboard. */
+.appearance { min-width: 0; }
+.appearance-option { font: inherit; cursor: pointer; transition: background-color var(--k-dur) var(--k-ease), border-color var(--k-dur) var(--k-ease), color var(--k-dur) var(--k-ease), box-shadow var(--k-dur) var(--k-ease); }
+.appearance-label { display: inline-flex; align-items: center; gap: 7px; }
+.appearance-compact { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--k-line); border-radius: 11px; background: var(--k-surface-inset); }
+.appearance-compact .appearance-option { display: inline-flex; align-items: center; min-height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: none; color: var(--k-ink-soft); font-size: 13px; font-weight: 600; }
+.appearance-compact .appearance-option:hover { color: var(--k-ink); }
+.appearance-compact .appearance-option[aria-checked="true"] { background: var(--k-surface); color: var(--k-ink); box-shadow: var(--k-shadow-1), inset 0 0 0 1px var(--k-line); }
+.appearance-compact .appearance-option[aria-checked="true"] svg { color: var(--k-blue-ink); }
+.site-shell .appearance-compact .appearance-option:focus-visible { outline-offset: 1px; }
+@media (pointer: coarse) { .appearance-compact .appearance-option { min-height: 44px; padding: 0 14px; } }
+.appearance-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.appearance-cards .appearance-option { display: grid; gap: 9px; align-content: start; min-width: 0; padding: 12px 12px 13px; border: 1px solid var(--k-line); border-radius: 14px; background: var(--k-surface); color: var(--k-ink); text-align: left; box-shadow: var(--k-shadow-1); }
+.appearance-cards .appearance-option:hover { border-color: var(--k-line-strong); }
+.appearance-cards .appearance-option[aria-checked="true"] { border-color: var(--k-blue); background: var(--k-surface-tint); box-shadow: 0 0 0 1px var(--k-blue), var(--k-shadow-2); }
+.appearance-cards .appearance-label { font-size: 14.5px; font-weight: 600; }
+.appearance-cards .appearance-option[aria-checked="true"] .appearance-label svg { color: var(--k-blue-ink); }
+.appearance-hint { color: var(--k-ink-muted); font-size: 13px; line-height: 1.4; }
+.site-shell .appearance-cards .appearance-option:focus-visible { outline-offset: 3px; }
+/* A small picture of the interface in each appearance: the navy bar, a surface, the blue action. */
+.appearance-preview { position: relative; display: block; height: 70px; border-radius: 9px; border: 1px solid #d5deed; background: #eef2f9; overflow: hidden; }
+.appearance-preview i { position: absolute; display: block; }
+.appearance-preview i:nth-child(1) { inset: 0 0 auto 0; height: 15px; background: #071233; }
+.appearance-preview i:nth-child(2) { left: 10px; top: 25px; width: 58%; height: 34px; border-radius: 5px; background: #fff; box-shadow: 0 1px 2px rgba(11, 23, 55, .16); }
+.appearance-preview i:nth-child(3) { right: 10px; bottom: 11px; width: 26px; height: 10px; border-radius: 5px; background: #0069ff; }
+.appearance-preview-dark { border-color: #2a3c66; background: #070d1f; }
+.appearance-preview-dark i:nth-child(2) { background: #16244a; box-shadow: 0 0 0 1px #2a3c66; }
+.appearance-preview-system { background: linear-gradient(105deg, #eef2f9 0 50%, #070d1f 50% 100%); }
+.appearance-preview-system i:nth-child(2) { background: linear-gradient(105deg, #fff 0 47%, #16244a 47% 100%); }
+@media (max-width: 520px) { .appearance-cards { grid-template-columns: minmax(0, 1fr); } .appearance-cards .appearance-option { grid-template-columns: 96px minmax(0, 1fr); align-items: center; column-gap: 14px; } .appearance-preview { grid-row: 1 / 3; height: 56px; } .footer-appearance { justify-content: flex-start; flex-wrap: wrap; } }
+
+/* Privacy and Terms: the same navy band under the header carries the title; the text reads on a calm surface. */
+.doc { padding-top: 0; background: var(--k-page); }
+.doc-shell { grid-template-areas: "head head" "toc body"; row-gap: 40px; }
+.doc-head { position: relative; isolation: isolate; padding: 44px 0 40px; border-bottom: 0; color: #c9d5ee; }
+.doc-head::before { content: ''; position: absolute; z-index: -1; top: 0; bottom: 0; left: 50%; width: 100vw; margin-left: -50vw;
+  background: radial-gradient(46% 120% at 82% 0%, rgba(18, 104, 255, .42), rgba(18, 104, 255, 0) 70%), linear-gradient(165deg, #040a20 0%, #071538 52%, #0a2263 100%); }
+.doc-home { color: #a3cdff; }
+.doc-home:hover { color: #fff; }
+.doc-title { color: #fff; font-weight: 700; font-size: clamp(34px, 4.4vw, 50px); letter-spacing: -.035em; line-height: 1.04; }
+.doc-lede { color: #c9d5ee; }
+.site-shell .doc-head :focus-visible { outline-color: #fff; }
+.doc-toc { top: calc(var(--k-header-h) + 24px); max-height: calc(100vh - var(--k-header-h) - 48px); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc h2 { color: var(--k-ink-muted); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc a { color: var(--k-ink-soft); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc a::before { color: #7486a8; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc a:hover { border-left-color: #3f5a94; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc a[aria-current] { background: linear-gradient(90deg, rgba(90, 162, 255, .14), transparent); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section h2 { color: var(--k-ink); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section h2::before { background: #2f4472; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section:target h2::before { background: #5aa2ff; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section h3, :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section strong { color: var(--k-ink); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section p, :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section li { color: var(--k-ink-2); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section li::marker { color: #7486a8; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section th, :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section td { color: var(--k-ink-2); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-section th { color: var(--k-ink); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-callout { border-color: #2f4472; border-left-color: #5aa2ff; background: var(--k-surface-tint); color: var(--k-ink-2); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-callout-amber { border-color: var(--k-warning-line); border-left-color: #d9a441; background: var(--k-warning-soft); color: var(--k-warning); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .doc-updated { color: var(--k-ink-muted); }
+:root[data-theme="dark"] .not-found { color: #b4c1dc; }
+:root[data-theme="dark"] .not-found h1 { color: #f2f6ff; }
+:root[data-theme="dark"] .not-found .text-link { color: #8cc0ff; }
+@media (max-width: 899px) { .doc-shell { grid-template-areas: "head" "toc" "body"; row-gap: 0; } .doc-head { padding: 34px 0 32px; } .doc-toc { margin-top: 24px; } :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc { background: var(--k-surface); } }
+@media (max-width: 720px) { .doc-head { padding: 26px 0 26px; } }
+
+/* The sample gallery and its preview dialog away from the homepage (the Premium page), in the dark appearance:
+   documents stay as they are; the sheet and the dialog around them are dark surfaces. */
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-gallery { background: var(--k-surface); color: var(--k-ink); box-shadow: var(--k-shadow-3), inset 0 0 0 1px var(--k-line); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-sample { border-color: var(--k-line); background: var(--k-surface-raised); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-sample:hover { border-color: #3f5a94; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-sample-preview, :root[data-theme="dark"] .site-shell:not(.home-shell) .m-dialog-view { background: linear-gradient(180deg, #0c1630, #0a1228); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-sample-zoom { background: rgba(238, 243, 255, .92); color: #071233; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-dialog { background: var(--k-surface); color: var(--k-ink); box-shadow: var(--k-shadow-overlay), 0 0 0 1px var(--k-line); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-dialog-close, :root[data-theme="dark"] .site-shell:not(.home-shell) .m-dialog-step { background: var(--k-surface-raised); border-color: var(--k-line-strong); color: var(--k-ink); }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-dialog-step:hover:not(:disabled) { border-color: #8cc0ff; color: #8cc0ff; }
+:root[data-theme="dark"] .site-shell:not(.home-shell) .m-dialog-thumb[aria-current] { border-color: #5aa2ff; }

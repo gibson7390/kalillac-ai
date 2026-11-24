@@ -207,7 +207,7 @@ def test_contact_address_is_exactly_the_two_legal_contact_links():
     # The company that owns Kalillac AI, as the owner approved it for the footer (Phase 4B): named once, in one
     # constant that only the footer reads, and nowhere else in the public pages' sources.
     assert source.count("const COMPANY = 'Aroge Tech LLC';") == 1
-    footer = source[source.index("function SiteFooter()"):source.index("function prefersReducedMotion()")]
+    footer = source[source.index("function SiteFooter("):source.index("function prefersReducedMotion()")]
     assert source.count("{COMPANY}") == footer.count("{COMPANY}") == 2
     for path in public_source_files():
         found = len(re.findall(r"\bLLC\b|Aroge Tech", path.read_text(encoding="utf-8")))

@@ -2607,3 +2607,179 @@ body { background: #f8fafd; }
   .empty-line { font-size: 15px; }
   .msg-assistant .bubble { padding: 14px 16px 16px; }
 }
+
+/* ==========================================================================
+   Phase 4C.1: the workspace in Kalillac's identity, and Light / Dark / System.
+
+   The header is the site's navy bar with the reversed logo, in both
+   appearances, so the chat is recognisably the same product as the homepage.
+   The conversation stays a calm reading surface. appearance.js sets
+   <html data-theme="light|dark"> before the first frame; the dark palette
+   below is designed (deep navy field, slate-navy surfaces, light ink, a
+   lighter blue for text and a solid blue for filled controls), never an
+   inversion or a filter.
+   ========================================================================== */
+body { background: radial-gradient(ellipse 70% 34% at 50% 0%, rgba(0, 105, 255, 0.07), transparent 70%), #f5f7fb; }
+.app-header { background: #050d2a; border-bottom: 1px solid rgba(255, 255, 255, 0.08); box-shadow: 0 10px 30px -24px rgba(0, 0, 0, 0.8); }
+.app-header .brand-name { color: #fff; }
+.app-header .account-link { min-height: 38px; padding: 0 15px; border-color: rgba(255, 255, 255, 0.42); border-radius: 10px; background: transparent; color: #fff; }
+.app-header .account-link:hover { border-color: #fff; background: rgba(255, 255, 255, 0.1); color: #fff; }
+.app-header .account-link:active { background: rgba(255, 255, 255, 0.16); }
+.app-header .session-status { color: #c9d5ee; }
+.app-header .session-status svg { color: #6fe3d3; }
+.account-menu-list { border-radius: 14px; }
+.account-menu-item:hover { background: var(--blue-soft); }
+/* Keyboard focus: a solid ring that contrasts with what is behind it (white on the navy bar). */
+html[data-theme] :focus-visible { outline-color: #004dcc; }
+html[data-theme] .app-header-inner > .brand :focus-visible, html[data-theme] .app-header .account-link:focus-visible { outline-color: #fff; }
+html[data-theme] .msg-user :focus-visible { outline-color: #fff; }
+
+/* Surfaces: a little more shape, one family with the site's cards. */
+.hint { border-radius: 14px; }
+.hint-icon { border-radius: 10px; }
+.composer-shell { border-radius: 16px; }
+.spaces-item { border-radius: 12px; }
+.limit-dialog, .erase-dialog, .spaces-dialog, .modes-dialog { border-radius: 20px; }
+
+/* The footer's Appearance button and its dialog (appearance.js). */
+.app-footer-button { min-height: 24px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.app-footer-button:hover { color: var(--ink); }
+.appearance-dialog { width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 0; border-radius: 20px; background: var(--panel); color: var(--ink); box-shadow: var(--shadow); overflow: auto; }
+.appearance-dialog::backdrop { background: rgba(11, 23, 55, 0.48); }
+.appearance-panel { padding: 26px 26px 22px; }
+.appearance-panel h2 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.015em; }
+.appearance-panel p { margin: 8px 0 0; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
+.appearance-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
+.appearance-option { display: grid; gap: 9px; align-content: start; min-width: 0; padding: 10px 10px 12px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--panel); color: var(--ink); font: 600 14.5px/1.25 var(--font-ui); text-align: left; cursor: pointer; transition: border-color var(--ease), background var(--ease), box-shadow var(--ease); }
+.appearance-option:hover { border-color: var(--blue); }
+.appearance-option[aria-checked="true"] { border-color: var(--blue); background: var(--blue-soft); box-shadow: 0 0 0 1px var(--blue); }
+.appearance-option small { display: block; margin-top: 2px; color: var(--muted); font-size: 12.5px; font-weight: 400; }
+.appearance-option:focus-visible { outline: 3px solid #004dcc; outline-offset: 3px; }
+/* A small picture of the interface in each appearance: the navy bar, a surface, the blue action. */
+.appearance-swatch { position: relative; display: block; height: 64px; border: 1px solid #d5deed; border-radius: 9px; background: #eef2f9; overflow: hidden; }
+.appearance-swatch i { position: absolute; display: block; }
+.appearance-swatch i:nth-child(1) { inset: 0 0 auto 0; height: 14px; background: #071233; }
+.appearance-swatch i:nth-child(2) { left: 9px; top: 23px; width: 58%; height: 31px; border-radius: 5px; background: #fff; box-shadow: 0 1px 2px rgba(11, 23, 55, 0.16); }
+.appearance-swatch i:nth-child(3) { right: 9px; bottom: 10px; width: 24px; height: 9px; border-radius: 5px; background: #0069ff; }
+.appearance-swatch-dark { border-color: #2a3c66; background: #070d1f; }
+.appearance-swatch-dark i:nth-child(2) { background: #16244a; box-shadow: 0 0 0 1px #2a3c66; }
+.appearance-swatch-system { background: linear-gradient(105deg, #eef2f9 0 50%, #070d1f 50% 100%); }
+.appearance-swatch-system i:nth-child(2) { background: linear-gradient(105deg, #fff 0 47%, #16244a 47% 100%); }
+.appearance-actions { display: flex; justify-content: flex-end; margin-top: 20px; }
+.appearance-close { min-height: 44px; padding: 0 22px; border: 0; border-radius: 10px; background: #0069ff; color: #fff; font: 600 15px/1 var(--font-ui); cursor: pointer; box-shadow: 0 1px 2px rgba(11, 23, 55, 0.22), 0 6px 14px -6px rgba(0, 105, 255, 0.5); }
+.appearance-close:hover { background: #005ef0; }
+@media (max-width: 480px) {
+  .appearance-panel { padding: 22px 18px 18px; }
+  .appearance-options { grid-template-columns: minmax(0, 1fr); }
+  .appearance-option { grid-template-columns: 92px minmax(0, 1fr); align-items: center; column-gap: 14px; }
+  .appearance-swatch { height: 52px; }
+  .appearance-close { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) { .appearance-option { transition: none; } }
+
+/* ---------------- Dark appearance ---------------- */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #070d1f; --panel: #101b36; --panel-2: #0c1630;
+  --ink: #eef3ff; --muted: #96a6c6; --line: #24345a; --line-strong: #34487a;
+  --blue: #5aa2ff; --blue-deep: #8cc0ff; --blue-soft: #152a57;
+  --live: #3ecf8e; --live-soft: #0f2a1e; --danger: #ff9086; --danger-soft: #2d1416;
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 24px 48px -20px rgba(0, 0, 0, 0.85);
+  --shadow-soft: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-reading: 0 1px 2px rgba(0, 0, 0, 0.45), 0 10px 24px -18px rgba(0, 0, 0, 0.7);
+  --inner-light: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --navy: #f2f6ff;
+}
+:root[data-theme="dark"] body { background: radial-gradient(ellipse 70% 34% at 50% 0%, rgba(0, 105, 255, 0.1), transparent 70%), #070d1f; }
+html[data-theme="dark"] :focus-visible { outline-color: #8cc0ff; }
+html[data-theme="dark"] .appearance-option:focus-visible { outline-color: #8cc0ff; }
+/* Filled controls keep the solid Kalillac blue under white (4.7:1); the lighter blue is for text, icons and lines. */
+:root[data-theme="dark"] .msg-user .bubble, :root[data-theme="dark"] .action-btn, :root[data-theme="dark"] .limit-dialog-ok,
+:root[data-theme="dark"] .spaces-primary, :root[data-theme="dark"] .spaces-new-submit.spaces-primary, :root[data-theme="dark"] .brand-fallback { background: #0069ff; background-color: #0069ff; color: #fff; }
+:root[data-theme="dark"] .action-btn:hover, :root[data-theme="dark"] .limit-dialog-ok:hover,
+:root[data-theme="dark"] .spaces-primary:hover:not(:disabled), :root[data-theme="dark"] .spaces-new-submit.spaces-primary:hover { background: #0a5ce0; background-color: #0a5ce0; }
+:root[data-theme="dark"] .spaces-primary:active:not(:disabled), :root[data-theme="dark"] .spaces-new-submit.spaces-primary:active { background: #0045ad; }
+:root[data-theme="dark"] .action-btn:disabled, :root[data-theme="dark"] .action-btn:disabled:hover { background-color: #1c2b4f; color: #6f80a6; box-shadow: none; }
+:root[data-theme="dark"] .action-btn.is-stop { background-color: #eef3ff; color: #071233; }
+:root[data-theme="dark"] .action-btn.is-stop:hover { background-color: #fff; }
+:root[data-theme="dark"] .erase-dialog-confirm { background: #b42318; color: #fff; }
+:root[data-theme="dark"] .erase-dialog-confirm:hover { background: #c72c20; }
+:root[data-theme="dark"] .erase-dialog-confirm:active { background: #912018; }
+/* Menus, the Space bar and the Spaces dialog. */
+:root[data-theme="dark"] .account-menu-item:hover { background: var(--blue-soft); }
+:root[data-theme="dark"] .space-bar { background: #0c1630; border-bottom-color: var(--line); box-shadow: none; }
+:root[data-theme="dark"] .space-bar-action { background: var(--panel); }
+:root[data-theme="dark"] .spaces-item.is-open { background: var(--blue-soft); }
+:root[data-theme="dark"] .spaces-item-open { background: #1b356d; }
+:root[data-theme="dark"] .spaces-item:hover { border-color: #4a64a0; background: #13224a; }
+:root[data-theme="dark"] .space-leave:hover, :root[data-theme="dark"] .spaces-secondary:hover, :root[data-theme="dark"] .spaces-manage-btn:hover:not(:disabled),
+:root[data-theme="dark"] .erase-dialog-cancel:hover, :root[data-theme="dark"] .modes-close:hover { border-color: #4a64a0; background: #13224a; }
+:root[data-theme="dark"] .space-leave:active, :root[data-theme="dark"] .spaces-secondary:active, :root[data-theme="dark"] .spaces-manage-btn:active:not(:disabled),
+:root[data-theme="dark"] .erase-dialog-cancel:active, :root[data-theme="dark"] .modes-close:active, :root[data-theme="dark"] .spaces-close:active,
+:root[data-theme="dark"] .attachment-remove:active { background: #1b356d; }
+:root[data-theme="dark"] .spaces-danger:active:not(:disabled) { background: #3a181a; }
+:root[data-theme="dark"] .spaces-edit-field::placeholder, :root[data-theme="dark"] .spaces-search input::placeholder { color: #7486a8; }
+:root[data-theme="dark"] .space-save { background: var(--blue-soft); }
+:root[data-theme="dark"] .space-save[data-state="unsaved"], :root[data-theme="dark"] .space-save[data-state="unknown"] { background: #2a2010; color: #f1c77a; }
+:root[data-theme="dark"] .spaces-example { color: var(--muted); }
+:root[data-theme="dark"] .spaces-compare li:last-child, :root[data-theme="dark"] .spaces-dialog-panel[data-empty="true"] .spaces-new,
+:root[data-theme="dark"] .file-notice { border-color: #2f4472; }
+:root[data-theme="dark"] .spaces-switch-note, :root[data-theme="dark"] .file-menu-note[data-state="space"],
+:root[data-theme="dark"] .file-notice[data-notice="files_not_in_spaces"] { border-color: #5a4520; background: #2a2010; color: #f1c77a; }
+:root[data-theme="dark"] .limit-dialog::backdrop, :root[data-theme="dark"] .erase-dialog::backdrop, :root[data-theme="dark"] .spaces-dialog::backdrop,
+:root[data-theme="dark"] .modes-dialog::backdrop, :root[data-theme="dark"] .appearance-dialog::backdrop { background: rgba(2, 5, 16, 0.7); }
+/* The empty state and its examples. */
+:root[data-theme="dark"] .empty-line { color: var(--muted); }
+:root[data-theme="dark"] .hint, :root[data-theme="dark"] .starter-dock .empty-hints .hint { border-color: var(--line); background: var(--panel); color: var(--ink); box-shadow: var(--shadow-soft); }
+:root[data-theme="dark"] .hint-icon { background: var(--blue-soft); color: #8cc0ff; }
+:root[data-theme="dark"] .hint-learning .hint-icon { background: #0c2a2c; color: #5fd6c4; }
+:root[data-theme="dark"] .hint-title { color: var(--ink); }
+:root[data-theme="dark"] .hint-description { color: var(--muted); }
+:root[data-theme="dark"] .hint-arrow { color: #8cc0ff; }
+:root[data-theme="dark"] .hint:hover, :root[data-theme="dark"] .hint:focus-visible { background: #13224a; border-color: #5aa2ff; box-shadow: var(--shadow-soft); }
+:root[data-theme="dark"] .hint:active { background: #1b356d; }
+:root[data-theme="dark"] .hint.hint-guide-active { border-color: #4a64a0; background: #13224a; box-shadow: 0 0 0 3px rgba(90, 162, 255, 0.08), 0 0 17px rgba(90, 162, 255, 0.16); }
+/* Messages, actions, code and notices. */
+:root[data-theme="dark"] .msg-action:hover, :root[data-theme="dark"] .msg-action:focus-visible, :root[data-theme="dark"] .code-copy:hover,
+:root[data-theme="dark"] .code-copy:focus-visible { border-color: #34487a; }
+:root[data-theme="dark"] .msg-assistant .md pre, :root[data-theme="dark"] .msg-assistant .md .code-block { box-shadow: none; }
+:root[data-theme="dark"] .md .hljs-keyword, :root[data-theme="dark"] .md .hljs-selector-tag, :root[data-theme="dark"] .md .hljs-name, :root[data-theme="dark"] .md .hljs-doctag { color: #9db8ff; }
+:root[data-theme="dark"] .md .hljs-built_in, :root[data-theme="dark"] .md .hljs-type, :root[data-theme="dark"] .md .hljs-selector-class, :root[data-theme="dark"] .md .hljs-selector-id { color: #66d3e8; }
+:root[data-theme="dark"] .md .hljs-title.function_, :root[data-theme="dark"] .md .hljs-title.class_, :root[data-theme="dark"] .md .hljs-title, :root[data-theme="dark"] .md .hljs-section { color: #c8adff; }
+:root[data-theme="dark"] .md .hljs-string, :root[data-theme="dark"] .md .hljs-regexp, :root[data-theme="dark"] .md .hljs-symbol, :root[data-theme="dark"] .md .hljs-char.escape_,
+:root[data-theme="dark"] .md .hljs-template-variable, :root[data-theme="dark"] .md .hljs-template-tag { color: #7fdcaa; }
+:root[data-theme="dark"] .md .hljs-number, :root[data-theme="dark"] .md .hljs-literal, :root[data-theme="dark"] .md .hljs-variable.constant_ { color: #ffb48a; }
+:root[data-theme="dark"] .md .hljs-attr, :root[data-theme="dark"] .md .hljs-attribute, :root[data-theme="dark"] .md .hljs-property, :root[data-theme="dark"] .md .hljs-params { color: #e9c77f; }
+:root[data-theme="dark"] .md .hljs-meta, :root[data-theme="dark"] .md .hljs-meta .hljs-keyword { color: #a9b8d8; }
+:root[data-theme="dark"] .md .hljs-comment, :root[data-theme="dark"] .md .hljs-quote { color: #8a9aba; }
+:root[data-theme="dark"] .md .hljs-addition { color: #7fdcaa; background: #0f2a1e; }
+:root[data-theme="dark"] .md .hljs-deletion { color: #ffa59b; background: #2d1416; }
+:root[data-theme="dark"] .error-note, :root[data-theme="dark"] .erase-receipt.is-failed { border-color: #6b2a26; }
+:root[data-theme="dark"] .erase-receipt { border-left-color: #4fd1c5; }
+:root[data-theme="dark"] .limit-notice { border-color: #2f4472; background: var(--blue-soft); color: #d3dcf0; }
+:root[data-theme="dark"] .msg-assistant .md .source-link:hover, :root[data-theme="dark"] .file-chip:hover { border-color: #4a64a0; background: #13224a; }
+:root[data-theme="dark"] .file-chip::before { border-color: #2f4472; color: #8cc0ff; }
+/* The composer, the reasoning selector and files. */
+:root[data-theme="dark"] .dock { box-shadow: 0 -14px 28px -26px rgba(0, 0, 0, 0.8); }
+:root[data-theme="dark"] .composer-shell { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 12px 28px -20px rgba(0, 0, 0, 0.8); }
+:root[data-theme="dark"] .composer-shell:hover { border-color: #4a64a0; }
+:root[data-theme="dark"] .composer-shell:focus-within { box-shadow: 0 0 0 3px rgba(90, 162, 255, 0.28), 0 12px 28px -20px rgba(0, 0, 0, 0.8); }
+:root[data-theme="dark"] .composer[data-authority="withheld"] .composer-shell { background: #0c1630; }
+:root[data-theme="dark"] .erase-btn:not(:disabled), :root[data-theme="dark"] .attach-btn, :root[data-theme="dark"] .file-menu-icon,
+:root[data-theme="dark"] .file-format-icon { color: #b4c1dc; }
+:root[data-theme="dark"] .erase-btn:active:not(:disabled) { background: #3a181a; }
+:root[data-theme="dark"] .mode-option[aria-checked="true"] { box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5); }
+:root[data-theme="dark"] .mode-option:active:not(.is-unavailable) { background: rgba(90, 162, 255, 0.14); }
+:root[data-theme="dark"] .mode-option.is-unavailable, :root[data-theme="dark"] .mode-option.is-unavailable:hover { color: #6f80a6; }
+:root[data-theme="dark"] .attachment .attachment-icon { background: var(--blue-soft); }
+:root[data-theme="dark"] .attachment .attachment-state { color: #7fdcaa; }
+:root[data-theme="dark"] .attach-summarize { border-color: #2f4472; background: var(--blue-soft); }
+:root[data-theme="dark"] .attach-summarize:hover { background: #1b356d; border-color: #4a64a0; }
+:root[data-theme="dark"] .attach-summarize:active { background: #21407f; }
+/* File formats keep their own hue on a dark tile. */
+:root[data-theme="dark"] .file-icon-docx { background: #13254d; color: #9fc0ff; }
+:root[data-theme="dark"] .file-icon-xlsx { background: #0f2a1e; color: #7fdcaa; }
+:root[data-theme="dark"] .file-icon-pptx { background: #33190b; color: #ffb48a; }
+:root[data-theme="dark"] .file-icon-pdf { background: #33130f; color: #ffa59b; }
+:root[data-theme="dark"] .file-icon-md { background: #1a2338; color: #c3cde0; }
+:root[data-theme="dark"] .file-icon-csv { background: #0c2a2c; color: #6fd8d0; }

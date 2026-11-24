@@ -325,7 +325,7 @@ def test_scroll_reset_is_centralized_in_the_router():
     assert "popstate" not in app and "scrollRestoration" not in app
     # The logo and Privacy are in-app page links governed by this handler;
     # Product and How it works use native section anchors.
-    header = app[app.index("function SiteHeader("):app.index("function SiteFooter()")]
+    header = app[app.index("function SiteHeader("):app.index("function SiteFooter(")]
     assert header.count('<Link href="/" ') == 1                 # header logo only
     assert header.count('<Link href="/privacy" ') == 2          # Privacy, mobile Privacy
     assert header.count('href="/#product"') == 2 and 'href="/#privacy"' not in header

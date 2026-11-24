@@ -4,19 +4,22 @@
   <meta charset="utf-8">
   <!-- viewport-fit=cover enables env(safe-area-inset-*) on iOS notch devices -->
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="same-origin">
   <meta name="robots" content="noindex, follow">
   <title>Kalillac AI</title>
+  <!-- Appearance (Light, Dark or System) is applied before anything is drawn: appearance.js sets data-theme on
+       <html>. It stores nothing but that choice, and only when the customer makes one. -->
+  <script src="appearance.js?v=20261124-id4c1"></script>
   <link rel="stylesheet" href="vendor/katex/katex.min.css?v=0.18.4">
-  <link rel="stylesheet" href="app.css?v=20261124-home4b3">
+  <link rel="stylesheet" href="app.css?v=20261124-id4c1">
 </head>
 <body>
   <!-- The chat workspace at /app/: reached directly, or from the homepage's
        Send with that one draft. No framework branding. -->
   <div class="app" role="application" aria-label="Kalillac AI chat">
 
-    <!-- The same white bar and full logo as the public site. Not a link: leaving
+    <!-- The same navy bar and reversed logo as the public site. Not a link: leaving
          the page would end this browser's access to the conversation. The end
          of the bar holds only what is true for every visitor now. -->
     <header class="app-header">
@@ -24,7 +27,7 @@
         <div class="brand has-logo">
           <!-- The production logo from the first frame, at its own aspect ratio;
                the wordmark replaces it only if it fails to load. -->
-          <img src="/assets/kalillac-ai-logo.png?v=20260820-logo1" alt="Kalillac AI" class="brand-logo" id="brand-logo" width="172" height="64">
+          <img src="/assets/kalillac-ai-logo-reversed.png?v=20261124-logo2" alt="Kalillac AI" class="brand-logo" id="brand-logo" width="172" height="64">
           <span class="brand-name" id="brand-name">Kalillac AI</span>
         </div>
         <div class="app-header-end">
@@ -227,6 +230,8 @@
         <a href="/privacy" target="_blank" rel="noopener">Privacy</a>
         <span class="dot-sep" aria-hidden="true">·</span>
         <a href="/terms" target="_blank" rel="noopener">Terms</a>
+        <span class="dot-sep" aria-hidden="true">·</span>
+        <button type="button" class="app-footer-button" id="appearance-btn" aria-haspopup="dialog">Appearance</button>
       </footer>
     </div>
   </div>
@@ -267,6 +272,22 @@
       <div class="erase-dialog-actions">
         <button type="button" class="erase-dialog-cancel" id="leave-dialog-cancel">Keep this conversation</button>
         <button type="button" class="erase-dialog-confirm" id="leave-dialog-confirm">Open the Space conversation</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Appearance: Light, Dark or System (appearance.js). One radio group; the choice applies at once. -->
+  <dialog class="appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-dialog-title" aria-describedby="appearance-dialog-text">
+    <div class="appearance-panel">
+      <h2 id="appearance-dialog-title">Appearance</h2>
+      <p id="appearance-dialog-text">Choose how Kalillac looks. The choice is kept in this browser only.</p>
+      <div class="appearance-options" role="radiogroup" aria-labelledby="appearance-dialog-title">
+        <button type="button" class="appearance-option" role="radio" aria-checked="false" data-appearance-choice="light"><span class="appearance-swatch appearance-swatch-light" aria-hidden="true"><i></i><i></i><i></i></span><span>Light<small>Bright surfaces</small></span></button>
+        <button type="button" class="appearance-option" role="radio" aria-checked="false" data-appearance-choice="dark"><span class="appearance-swatch appearance-swatch-dark" aria-hidden="true"><i></i><i></i><i></i></span><span>Dark<small>Easier in low light</small></span></button>
+        <button type="button" class="appearance-option" role="radio" aria-checked="true" data-appearance-choice="system"><span class="appearance-swatch appearance-swatch-system" aria-hidden="true"><i></i><i></i><i></i></span><span>System<small>Follows this device</small></span></button>
+      </div>
+      <div class="appearance-actions">
+        <button type="button" class="appearance-close" id="appearance-close">Done</button>
       </div>
     </div>
   </dialog>
@@ -356,6 +377,6 @@
   <script src="vendor/katex/katex.min.js?v=0.18.4"></script>
   <script src="vendor/katex/contrib/auto-render.min.js?v=0.18.4"></script>
   <script src="vendor/highlight/highlight.min.js?v=11.12.0"></script>
-  <script src="app.js?v=20261124-home4b3"></script>
+  <script src="app.js?v=20261124-id4c1"></script>
 </body>
 </html>

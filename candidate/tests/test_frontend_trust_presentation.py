@@ -285,7 +285,8 @@ class TrustServer:
         r"^(/app/(\?scenario=[a-z0-9_]+(&fixture=[a-z0-9_]+)?)?|/app/[A-Za-z0-9_./-]+(\?v=[A-Za-z0-9._-]+)?"
         r"|/__trust__/trust_presentation\.js|/__trust__/fixtures\.json"
         r"|/__trust__/runner\?scenarios=[a-z0-9_,]+"
-        r"|/favicon\.ico|/assets/kalillac-ai-logo\.png\?v=[A-Za-z0-9-]+)$"
+        # Phase 4C.1: the navy header shows the reversed logo.
+        r"|/favicon\.ico|/assets/kalillac-ai-logo(-reversed)?\.png\?v=[A-Za-z0-9-]+)$"
     )
 
     def __init__(self, fixtures):

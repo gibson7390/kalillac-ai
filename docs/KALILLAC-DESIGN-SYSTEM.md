@@ -3,7 +3,8 @@
 **Technical precision. Premium craftsmanship. Effortless usability.**
 
 This document describes the design system as it is implemented: Phase 4A on the chat workspace and the account
-dashboard with My Files, and Phase 4B on the homepage. Everything here exists in the code.
+dashboard with My Files, Phase 4B on the homepage, and Phase 4C.1 on the site-wide identity and the Light, Dark and
+System appearance (sections 13 and 14). Everything here exists in the code.
 
 The system has **two layers that share one identity**:
 
@@ -359,3 +360,73 @@ motion every transition is instant.
 **Tablets.** Between 721px and 1120px, on an accounts deployment, the header keeps the logo, Open chat, Sign in,
 Create account and the menu; the section links move into the menu.
 
+## 13. Three environments, one identity (Phase 4C.1)
+
+Every page opens under the same navy bar with the reversed logo, so the product is recognisable from the first
+homepage visit to the daily workspace. Below the bar, three environments share the palette, type, icons, focus and
+voice, and differ in how much they show:
+
+| Environment | Pages | Character | What carries the brand |
+| --- | --- | --- | --- |
+| **Marketing** | Homepage | Expressive, persuasive (section 12) | Navy fields, blue light, real documents |
+| **Authentication and subscription** | Sign in, create account, recovery, verification, Premium | Welcoming and composed; one task, one way forward | A navy band under the header; the task on a raised surface that rises over it; beside a form, a navy panel with the page's one note and the large circle of Kalillac's document covers. Premium has a navy hero, the membership card, feature cards, real sample documents and the comparison |
+| **Application workspaces** | Chat, Spaces, account dashboard, Privacy, Terms | Calm, organised, built for long reading and work | The navy bar; the dashboard's title on the navy band and its work on one raised surface; the Premium membership card; blue for the selected and the actionable; the legal pages' navy title band |
+
+Rules:
+
+- **The navy band** (`.acct::before`, `.doc-head::before`, `.premium-hero`) is the homepage hero's gradient
+  (`#040a20 → #071538 → #0a2263` with radial blue light) and one or two fine rings. It never sits behind running
+  text other than a page's title block.
+- **Surfaces rise over the band**: 18–24px corners, a hairline, and one long soft shadow. A page has one such
+  surface; cards inside it are flat with hairlines.
+- **Gold is for membership only**: the Premium mark and the Premium badge (`#ffd66b → #f3a922`, dark brown text).
+- **Decoration stays out of the work**: no gradients behind messages, forms, tables or lists.
+- **The header** is `.site-header-dark` on every site page and `.app-header` in the chat (`#050d2a`), in both
+  appearances. Focus rings on it are white.
+- **Nothing is invented**: the Premium page states only what the server's plan facts give it; without a price
+  from the server it explains where the price is shown.
+
+## 14. Appearance: Light, Dark and System (Phase 4C.1)
+
+**The choice.** Light, Dark or System; System is the default and follows the device. It is made in the account
+dashboard (Overview → Appearance), in the footer of every site page except the homepage, and in the chat (footer →
+Appearance). Each control is one radio group: arrow keys move the choice, only the chosen option is in the tab
+order, and the change applies at once.
+
+**Where it lives.** One `localStorage` key, `kalillac.appearance`, holding exactly `light` or `dark`. System is the
+absence of the key, so a browser that never chose stores nothing. It contains no identity, account or conversation
+data and is never sent anywhere; there is no server-side preference yet. Only three files touch it:
+`frontend/appearance.js`, `site/public/appearance-init.js` and `site/src/appearance.ts` (a test enforces this).
+
+**How it is applied.** A small same-origin script in `<head>` sets `data-theme="light|dark"` (what is shown) and
+`data-appearance` (the choice) on `<html>` before anything is drawn, so a page never flashes the wrong appearance;
+no inline script or style is used. Stylesheets key on `:root[data-theme="dark"]`.
+
+**The homepage is fixed.** Its marketing composition does not change with the appearance (`.home-shell` is
+excluded from the dark tokens) and it offers no control.
+
+**The dark palette is designed, not inverted.** No `filter`, no blanket inversion.
+
+| Role | Light | Dark |
+| --- | --- | --- |
+| Page field | `#f5f7fb` | `#070d1f` |
+| Ground / inset | `#f8fafd` / `#f3f6fb` | `#0b1429` / `#0c1630` |
+| Surface / raised | `#ffffff` | `#101b36` / `#111d3a` |
+| Tinted (selected) | `#eef4ff` | `#152a57` |
+| Lines (soft, normal, strong) | `#e8edf5`, `#dde5f1`, `#c6d2e4` | `#1a2848`, `#24345a`, `#34487a` |
+| Ink (primary, secondary, soft, muted) | `#0b1737`, `#2a3a57`, `#4c5b76`, `#5d6b84` | `#eef3ff`, `#d3dcf0`, `#b4c1dc`, `#96a6c6` |
+| Link and accent text | `#0057d5` | `#8cc0ff` |
+| Filled action | `#0069ff`, white label | `#0069ff`, white label (unchanged: 4.7:1) |
+| Focus ring | `#004dcc` | `#8cc0ff` (white on the navy bar) |
+| Success / warning / error text | `#035f60` / `#72542d` / `#b42318` | `#5fd6c4` / `#f1c77a` / `#ff9d92` on their dark tints |
+
+- **Text blue and fill blue are different in dark.** Links, icons and selected lines use the light blue; filled
+  controls keep the solid `#0069ff` under white.
+- **File formats keep their hue** on dark tiles (Word blue, Excel green, PowerPoint orange, PDF red, image violet).
+- **Code** has its own dark syntax colours on the inset surface; documents and their previews are never recoloured.
+- **Dialogs and menus** use the raised surface with a darker scrim (`rgba(2, 5, 16, .7)`).
+- **The chat** carries the same values under its own token names (`--paper`, `--panel`, `--ink`, `--line`, `--blue`).
+
+**Checking a change.** Review every changed page in both appearances at 1440 × 900, 768 × 1024 and 390 × 844, with
+the keyboard. Measure text contrast against the surface actually behind it; a ring or text over a gradient is
+measured from pixels, not assumed.

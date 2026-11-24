@@ -543,8 +543,8 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
 def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_accounts():
     app = APP_TSX.read_text(encoding="utf-8")
     home = app[app.index("function HomePage()"):app.index("type DocSectionProps")]
-    header = app[app.index("function SiteHeader("):app.index("function SiteFooter()")]
-    footer = app[app.index("function SiteFooter()"):app.index("function prefersReducedMotion()")]
+    header = app[app.index("function SiteHeader("):app.index("function SiteFooter(")]
+    footer = app[app.index("function SiteFooter("):app.index("function prefersReducedMotion()")]
     # The deployment's mark is the only switch, read once from the page's <html> element (no request).
     assert app.count("const ACCOUNTS_OFFERED = document.documentElement.getAttribute('data-kalillac-accounts') === 'on';") == 1
     for part in (home, header, footer):
@@ -2038,6 +2038,153 @@ def test_continue_without_an_account_goes_to_the_private_chat(page):
     assert page.eval("return document.querySelector('[data-testid=\"link-continue-private\"]').getAttribute('href');") == "/#chat"
 
 
+# --- appearance: Light, Dark or System (Phase 4C.1) ----------------------------------------------------------------
+# The choice is made in the dashboard (cards) or any page's footer (compact); it applies at once, is kept in this
+# browser as one word, holds across pages from their first frame, and never changes the homepage's own composition.
+
+THEME = ("return [document.documentElement.getAttribute('data-theme'), "
+         "document.documentElement.getAttribute('data-appearance'), localStorage.getItem('kalillac.appearance')];")
+FIRST_FRAME = ("requestAnimationFrame(() => { window.__firstFrame = "
+               "[document.documentElement.getAttribute('data-theme'), !!document.querySelector('link[rel=stylesheet]')]; });")
+ACCOUNT_SHOWN = "document.querySelector('[data-testid=\"appearance-section\"]')"
+
+
+def device_scheme(page, value):
+    page.dt.call("Emulation.setEmulatedMedia", {"features": [
+        {"name": "prefers-color-scheme", "value": value},
+        {"name": "prefers-reduced-motion", "value": "no-preference"}]}, page.session)
+
+
+CONTRAST = """
+const lum = c => { const v = c.slice(0, 3).map(x => x / 255).map(x => x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]; };
+const parse = s => s.match(/[\\d.]+/g).map(Number);
+const behind = el => { for (let e = el; e; e = e.parentElement) { const s = getComputedStyle(e), b = parse(s.backgroundColor);
+    if (s.backgroundImage !== 'none') return null;                       // a gradient: not measured here
+    if (b.length < 4 || b[3] > 0.99) return b; } return [255, 255, 255]; };
+const out = [];
+for (const selector of SELECTORS) for (const el of document.querySelectorAll(selector)) {
+  if (el.offsetParent === null) continue;
+  const bg = behind(el); if (!bg) continue;
+  const fg = parse(getComputedStyle(el).color), a = lum(fg), b = lum(bg);
+  out.push([selector, Math.round((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) * 100) / 100]);
+}
+return out;
+"""
+DASHBOARD_TEXT = [".dash-tab", ".dash-card-label", ".dash-card-value", ".dash-card-meta", ".dash-card-link",
+                  ".acct-section-title", ".acct-section-text", ".appearance-label", ".appearance-hint", ".dash-note p",
+                  ".acct-identity-email", ".acct-identity-meta"]
+
+
+def contrasts(page, selectors):
+    return page.eval(CONTRAST.replace("SELECTORS", json.dumps(selectors)))
+
+
+def test_system_is_the_default_follows_the_device_and_stores_nothing(page):
+    page.site.api.reset()
+    device_scheme(page, "light")
+    page.open("/account/sign-in", ready="document.querySelector('main form')")
+    assert page.eval(THEME) == ["light", "system", None]
+    assert page.eval("return document.querySelector('[data-testid=\"appearance-compact-system\"]').getAttribute('aria-checked');") == "true"
+    light = page.eval("return getComputedStyle(document.querySelector('.acct-primary')).color;")
+    device_scheme(page, "dark")                                   # The device changes while the page is open.
+    page.wait_for("document.documentElement.getAttribute('data-theme') === 'dark'")
+    assert page.eval(THEME) == ["dark", "system", None]
+    assert page.eval("return getComputedStyle(document.querySelector('.acct-primary')).color;") != light
+    # A page opened on a dark device is dark from its first frame, before its stylesheet could flash light.
+    recorder = page.dt.call("Page.addScriptToEvaluateOnNewDocument", {"source": FIRST_FRAME}, page.session)
+    try:
+        page.open("/account/create", ready="document.querySelector('main form')")
+        assert page.eval("return window.__firstFrame;")[0] == "dark"
+    finally:
+        page.dt.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": recorder["identifier"]}, page.session)
+        device_scheme(page, "light")
+    assert page.eval("return localStorage.length;") == 0
+
+
+def test_choosing_an_appearance_applies_at_once_and_holds_across_pages(page):
+    page.site.accounts_mark = True
+    page.site.api.reset(signed_in=True)
+    device_scheme(page, "light")
+    page.open("/account", ready=ACCOUNT_SHOWN)
+    group = page.eval("""const g = document.querySelector('[data-testid="appearance-cards"]');
+      return [g.getAttribute('role'), document.getElementById(g.getAttribute('aria-labelledby')).textContent,
+              [...g.querySelectorAll('[role="radio"]')].map(r => [r.dataset.appearanceChoice, r.getAttribute('aria-checked'), r.tabIndex])];""")
+    assert group == ["radiogroup", "Appearance", [["light", "false", -1], ["dark", "false", -1], ["system", "true", 0]]]
+    assert all(ratio >= 4.5 for _, ratio in contrasts(page, DASHBOARD_TEXT)), contrasts(page, DASHBOARD_TEXT)
+    try:
+        page.click_selector("[data-testid='appearance-cards-dark']")
+        assert page.eval(THEME) == ["dark", "dark", "dark"]
+        time.sleep(0.5)                                            # Colours settle (their own short transitions).
+        # A designed dark surface, not a filter: the panel is the dark palette's raised surface, with light ink.
+        assert page.eval("return [getComputedStyle(document.querySelector('.acct-body')).backgroundColor, "
+                         "getComputedStyle(document.documentElement).filter, getComputedStyle(document.body).filter];") \
+            == ["rgb(17, 29, 58)", "none", "none"]
+        dark = contrasts(page, DASHBOARD_TEXT)
+        assert len(dark) >= 12 and all(ratio >= 4.5 for _, ratio in dark), dark
+        # It holds after a refresh and on other pages, from their first frame, with exactly the one word stored.
+        recorder = page.dt.call("Page.addScriptToEvaluateOnNewDocument", {"source": FIRST_FRAME}, page.session)
+        try:
+            for path, ready in (("/account", ACCOUNT_SHOWN), ("/privacy", "document.querySelector('.doc-title')"),
+                                ("/account/premium", "document.querySelector('[data-testid=\"premium-page\"]')")):
+                page.open(path, ready=ready)
+                assert page.eval(THEME) == ["dark", "dark", "dark"], path
+                assert page.eval("return window.__firstFrame;")[0] == "dark", path
+        finally:
+            page.dt.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": recorder["identifier"]}, page.session)
+        assert page.eval("return [localStorage.length, Object.keys(localStorage)];") == [1, ["kalillac.appearance"]]
+        # The homepage keeps its own composition whatever is chosen, and offers no control of its own.
+        page.open("/", ready=HERO)
+        assert page.eval("return [getComputedStyle(document.querySelector('.home-composer')).backgroundColor, "
+                         "getComputedStyle(document.querySelector('.site-footer')).backgroundColor, "
+                         "getComputedStyle(document.querySelector('.home-shell')).backgroundColor, "
+                         "!!document.querySelector('[role=\"radiogroup\"]')];") \
+            == ["rgb(255, 255, 255)", "rgb(255, 255, 255)", "rgb(244, 247, 252)", False]
+        # The footer's control on any other page: a radio group moved with the arrow keys; System keeps nothing.
+        page.open("/terms", ready="document.querySelector('.doc-title')")
+        page.eval("document.querySelector('[data-testid=\"appearance-compact-dark\"]').focus(); return true;")
+        page.key("ArrowRight", "ArrowRight", 39)
+        assert page.eval(THEME) == ["light", "system", None]
+        assert page.eval("return document.activeElement.dataset.testid;") == "appearance-compact-system"
+        page.key("ArrowLeft", "ArrowLeft", 37)
+        page.key("ArrowLeft", "ArrowLeft", 37)
+        assert page.eval(THEME) == ["light", "light", "light"]
+        assert page.eval("return [...document.querySelectorAll('[data-testid=\"appearance-compact\"] [role=\"radio\"]')]"
+                         ".map(r => [r.getAttribute('aria-checked'), r.tabIndex]);") == [["true", 0], ["false", -1], ["false", -1]]
+        # Light chosen on a dark device stays light.
+        device_scheme(page, "dark")
+        time.sleep(0.3)
+        assert page.eval(THEME) == ["light", "light", "light"]
+        page.click_selector("[data-testid='appearance-compact-system']")
+        page.wait_for("document.documentElement.getAttribute('data-theme') === 'dark'")
+        assert page.eval(THEME) == ["dark", "system", None]
+    finally:
+        device_scheme(page, "light")
+        page.eval("localStorage.removeItem('kalillac.appearance'); return true;")
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_sign_in_and_premium_text_contrast_in_both_appearances(page, appearance):
+    """Text on flat surfaces of the sign-in form and the Premium page: at least 4.5:1 in each appearance. (Text on the
+    navy gradients is measured in the review, not here; this is a spot check, not a full audit.)"""
+    page.site.files_mark = True
+    page.site.api.reset()
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    device_scheme(page, appearance)
+    try:
+        page.open("/account/sign-in", ready="document.querySelector('main form')")
+        assert page.eval("return document.documentElement.getAttribute('data-theme');") == appearance
+        form = contrasts(page, [".acct-title", ".acct-lede", ".acct-field label", ".acct-link", ".acct-alternatives p",
+                                ".acct-reveal", ".appearance-compact .appearance-option", ".footer-bottom span"])
+        assert len(form) >= 8 and all(ratio >= 4.5 for _, ratio in form), form
+        page.open("/account/premium", ready=PREMIUM_READY)
+        premium = contrasts(page, [".premium-h2", ".premium-feature strong", ".premium-feature-text", ".premium-table tbody th",
+                                   ".premium-table td", ".premium-footnote", ".m-sample h4", ".m-sample p", ".m-gallery-note"])
+        assert len(premium) >= 20 and all(ratio >= 4.5 for _, ratio in premium), premium
+    finally:
+        device_scheme(page, "light")
+
+
 # --- layout, reflow and motion -------------------------------------------------------------------------------------
 
 
@@ -2443,7 +2590,9 @@ def test_the_header_sign_out_ends_the_session_and_offers_sign_in_again(page):
     page.open("/account", ready=OVERVIEW_READY)
     page.wait_for("document.querySelector('[data-testid=\"button-sign-out-nav\"]')")
     page.click_selector("[data-testid='button-sign-out-nav']")
-    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('[data-testid=\"link-sign-in-nav\"]')")
+    # The sign-in page checks the session before it shows its form and the notice: wait for the notice itself.
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('[data-testid=\"link-sign-in-nav\"]')"
+                  " && document.querySelector('[data-testid=\"account-notice\"]')")
     assert len(api_calls(page, "/api/account/logout")) == 1
     assert page.text("[data-testid='account-notice']").startswith("You’re signed out")
     assert page.eval("return !!document.querySelector('[data-testid=\"link-chat-nav\"]');") is False
@@ -2637,7 +2786,7 @@ def test_explore_premium_opens_the_premium_page_with_the_deployments_own_facts(p
         ["Reasoning modes", "Quick and Balanced", "Quick, Balanced and Deep"],
         ["Create downloadable files", "Not included", "PDF, Word, Excel, PowerPoint, CSV and Markdown"],
         ["Upload files", "Not included", "PDF, Word, Excel, PowerPoint, text, Markdown, CSV, JSON and images, up to 10 MB each"],
-        ["File storage", "Not included", "250 MB; each file kept 30 days"],
+        ["File storage", "Not included", "250 MB; each file available for 30 days"],
     ]
     text = page.text("main")
     assert "Without an account: 10 responses a day" in text and "aren’t available inside Spaces yet" in text

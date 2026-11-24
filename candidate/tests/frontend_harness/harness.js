@@ -2373,6 +2373,47 @@
     await openPlan(a, true);
   };
 
+  // Phase 4C.1: the Appearance dialog. Every step leaves the choice where the next expects it, and the scenario
+  // ends on System, so nothing stays stored for the scenarios after it.
+  // A desktop-sized frame: the footer (and its Appearance button) is hidden in a short landscape viewport.
+  SCENARIOS.appearance_dialog_1280x800 = async function (a) {
+    await a.wait(60);
+    var root = document.documentElement, dialog = $("appearance-dialog");
+    function state(label) {
+      a.push({ label: label, theme: root.getAttribute("data-theme"), choice: root.getAttribute("data-appearance"),
+               stored: localStorage.getItem("kalillac.appearance"), keys: localStorage.length, open: !!dialog.open,
+               role: [dialog.querySelector(".appearance-options").getAttribute("role"),
+                      dialog.querySelector(".appearance-options").getAttribute("aria-labelledby")],
+               checked: Array.prototype.map.call(dialog.querySelectorAll('[role="radio"]'), function (r) {
+                 return [r.getAttribute("data-appearance-choice"), r.getAttribute("aria-checked"), r.tabIndex]; }),
+               focus: document.activeElement ? (document.activeElement.id
+                 || document.activeElement.getAttribute("data-appearance-choice")) : null,
+               headerBackground: getComputedStyle(document.querySelector(".app-header")).backgroundColor,
+               paper: getComputedStyle(document.body).backgroundColor, ink: getComputedStyle(document.body).color,
+               panel: getComputedStyle($("composer-shell")).backgroundColor,
+               colorScheme: getComputedStyle(root).colorScheme, requestCount: requests.length });
+    }
+    state("start");
+    $("appearance-btn").click();
+    await a.wait(60);
+    state("opened");
+    dialog.querySelector('[data-appearance-choice="dark"]').click();
+    await a.wait(60);
+    state("dark");
+    dialog.querySelector('[data-appearance-choice="dark"]').focus();
+    pressKey(document.activeElement, "ArrowLeft");
+    await a.wait(60);
+    state("light");
+    pressKey(document.activeElement, "ArrowRight");
+    pressKey(document.activeElement, "ArrowRight");
+    await a.wait(60);
+    state("system");
+    $("appearance-close").click();
+    await a.wait(80);
+    state("closed");
+    a.snap("end");
+  };
+
   SCENARIOS.spaces_open_send_leave = async function (a) {
     await a.wait(60);
     a.spaces("loaded");

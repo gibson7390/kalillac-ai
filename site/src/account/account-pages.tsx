@@ -19,6 +19,8 @@ import * as api from './account-api';
 import * as registrationApi from './registration-api';
 import { ACCOUNT_PATHS, CHAT_PATH, signInDestination, signInFor } from './account-routes';
 import { chatHref, currentSession, markSignedIn, markSignedOut, registerSignOut, reportSession, takeArrival, useCustomerSession } from '@/customer-session';
+import { AppearanceControl } from '@/appearance-control';
+import { SampleGallery } from '@/home/document-showcase';
 import './account.css';
 
 /* --- page-lifetime memory ---------------------------------------------------- */
@@ -214,22 +216,30 @@ const NOTE_OVERVIEW: Note = {
   body: 'Your account currently holds your sign-in email, verification status, plan and billing settings. Temporary chat remains available, and you decide what becomes part of your account.',
 };
 
-function AccountLayout({ title, lede, children, note, wide = false }:
-    { title: string; lede?: ReactNode; children: ReactNode; note: Note; wide?: boolean }) {
+/* After the first account page, each page's heading takes focus when it opens (the page changed without a load). */
+function usePageHeading() {
   const heading = useRef<HTMLHeadingElement>(null);
-  const noteId = useId();
   useEffect(() => {
     if (firstAccountPage) { firstAccountPage = false; return; }
     heading.current?.focus({ preventScroll: true });
   }, []);
+  return heading;
+}
+
+function AccountLayout({ title, lede, children, note, wide = false }:
+    { title: string; lede?: ReactNode; children: ReactNode; note: Note; wide?: boolean }) {
+  const heading = usePageHeading();
+  const noteId = useId();
   return (
-    <main className="acct" id="main">
+    <main className={wide ? 'acct acct-wide' : 'acct acct-focus'} id="main">
       <div className={wide ? 'acct-frame acct-frame-wide' : 'acct-frame'}>
         <div className={wide ? 'acct-surface acct-surface-wide' : 'acct-surface'}>
           <div className="acct-primary">
-            <span className="eyebrow">Account</span>
-            <h1 className="acct-title" id="acct-title" ref={heading} tabIndex={-1}>{title}</h1>
-            {lede && <p className="acct-lede">{lede}</p>}
+            <div className="acct-head">
+              <span className="eyebrow">Account</span>
+              <h1 className="acct-title" id="acct-title" ref={heading} tabIndex={-1}>{title}</h1>
+              {lede && <p className="acct-lede">{lede}</p>}
+            </div>
             <div className="acct-body">{children}</div>
           </div>
           {!wide && (
@@ -1218,6 +1228,14 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
               </li>
             </ul>
 
+            <section className="dash-appearance" aria-labelledby="acct-appearance-heading" data-testid="appearance-section">
+              <div className="dash-appearance-head">
+                <h2 id="acct-appearance-heading" className="acct-section-title">Appearance</h2>
+                <p className="acct-section-text">Choose how Kalillac looks in this browser. The choice is kept in this browser only.</p>
+              </div>
+              <AppearanceControl variant="cards" labelledBy="acct-appearance-heading" />
+            </section>
+
             {tier === 'free' && billing.state === 'ready' && <PremiumDiscovery />}
           </div>
         </div>
@@ -2043,6 +2061,7 @@ function uploadKinds(types: string[]): string {
 }
 
 function PremiumPage() {
+  const heading = usePageHeading();
   const { session } = useSession();
   const [facts, setFacts] = useState<Loadable<api.PlanFacts>>({ state: 'loading' });
   const [tier, setTier] = useState<'free' | 'paid' | null>(null);
@@ -2135,52 +2154,95 @@ function PremiumPage() {
     rows.push({ key: 'upload', label: 'Upload files', free: no,
                 premium: `${uploadKinds(files.uploadTypes)}, up to ${files.uploadMaxMb} MB each` });
     rows.push({ key: 'storage', label: 'File storage', free: no,
-                premium: `${files.storageMb.toLocaleString('en-US')} MB; each file kept ${files.keptDays} days` });
+                premium: `${files.storageMb.toLocaleString('en-US')} MB; each file available for ${files.keptDays} days` });
   }
 
   return (
-    <AccountLayout title="Kalillac Premium" note={NOTE_PREMIUM}
-                   lede="More reasoning effort for hard problems, and real files: documents Kalillac creates for you, and files you bring to it.">
+    <main className="acct premium-page" id="main">
       <div className="premium" data-testid="premium-page">
-        {status}
-        {facts.state === 'loading' && <Pending label="Loading what Premium includes…" />}
-        {facts.state === 'error' && (
-          <p className="acct-inline-problem" data-testid="premium-facts-error">What Premium includes couldn’t be loaded. Please reload the page.</p>
-        )}
-        {features.length > 0 && (
-          <ul className="premium-features" data-testid="premium-features">
-            {features.map((item) => (
-              <li key={item.key} className="premium-feature" data-testid={`premium-feature-${item.key}`}>
-                <span className="acct-premium-icon">{item.icon}</span>
-                <span><strong>{item.title}</strong><span className="premium-feature-text">{item.text}</span></span>
-              </li>
-            ))}
-          </ul>
-        )}
-        {rows.length > 0 && (
-          <section className="acct-section premium-compare" aria-labelledby="premium-compare-heading">
-            <h2 id="premium-compare-heading" className="acct-section-title">Free and Premium</h2>
-            <div className="premium-table-wrap">
-              <table className="premium-table" data-testid="premium-table">
-                <thead><tr><th scope="col"><span className="sr-only">Feature</span></th><th scope="col">Free</th><th scope="col">Premium</th></tr></thead>
-                <tbody>
-                  {rows.map((row) => (
-                    <tr key={row.key} data-testid={`premium-row-${row.key}`}>
-                      <th scope="row">{row.label}</th><td>{row.free}</td><td>{row.premium}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        <section className="premium-hero" aria-labelledby="acct-title">
+          <div className="premium-frame premium-hero-inner">
+            <div className="premium-hero-copy">
+              <span className="eyebrow eyebrow-on-dark">Membership</span>
+              <h1 className="acct-title premium-title" id="acct-title" ref={heading} tabIndex={-1}>Kalillac <span className="premium-title-accent">Premium</span></h1>
+              <p className="premium-lede">More reasoning effort for hard problems, and real files: documents Kalillac creates for you, and files you bring to it.</p>
+              {status}
             </div>
-            {plan && plan.daily.anonymous !== null && (
-              <p className="acct-section-text premium-footnote">Without an account: {plan.daily.anonymous.toLocaleString('en-US')} responses a day in a temporary chat. Daily allowances reset at midnight UTC.</p>
-            )}
-            {files && !files.inSpaces && (
-              <p className="acct-section-text premium-footnote">Files work in the ordinary chat. They aren’t available inside Spaces yet.</p>
-            )}
-          </section>
-        )}
+            <div className="premium-card" data-testid="premium-card">
+              <div className="premium-card-top">
+                <span className="premium-card-mark" aria-hidden="true"><svg {...PREMIUM_ICON_PROPS}><path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></span>
+                <span className="premium-card-name">Kalillac Premium</span>
+                <span className="premium-card-tag">Membership</span>
+              </div>
+              {features.length > 0 && (
+                <ul className="premium-card-list" aria-label="Included with Premium">
+                  {features.map((item) => (
+                    <li key={item.key}><svg {...PREMIUM_ICON_PROPS}><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>{item.title}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="premium-price" data-testid="premium-price">
+                <h2>{NOTE_PREMIUM.title}</h2>
+                <p>{NOTE_PREMIUM.body}</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div className="premium-frame premium-sections">
+          {facts.state === 'loading' && <Pending label="Loading what Premium includes…" />}
+          {facts.state === 'error' && (
+            <p className="acct-inline-problem" data-testid="premium-facts-error">What Premium includes couldn’t be loaded. Please reload the page.</p>
+          )}
+          {features.length > 0 && (
+            <section className="premium-section" aria-labelledby="premium-adds-heading">
+              <div className="premium-section-head">
+                <span className="eyebrow">What you get</span>
+                <h2 id="premium-adds-heading" className="premium-h2">What Premium adds</h2>
+              </div>
+              <ul className="premium-features" data-testid="premium-features">
+                {features.map((item) => (
+                  <li key={item.key} className="premium-feature" data-testid={`premium-feature-${item.key}`}>
+                    <span className="acct-premium-icon">{item.icon}</span>
+                    <span><strong>{item.title}</strong><span className="premium-feature-text">{item.text}</span></span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {premiumFiles && FILES_OFFERED && (
+            <section className="premium-section premium-samples" aria-labelledby="premium-samples-heading" data-testid="premium-samples">
+              <SampleGallery heading={<h2 id="premium-samples-heading" className="m-gallery-title">See what Kalillac can create</h2>} />
+            </section>
+          )}
+          {rows.length > 0 && (
+            <section className="premium-section premium-compare" aria-labelledby="premium-compare-heading">
+              <div className="premium-section-head">
+                <span className="eyebrow">Compare</span>
+                <h2 id="premium-compare-heading" className="premium-h2">Free and Premium</h2>
+              </div>
+              <div className="premium-table-wrap">
+                <table className="premium-table" data-testid="premium-table">
+                  <thead><tr><th scope="col"><span className="sr-only">Feature</span></th><th scope="col">Free</th><th scope="col">Premium</th></tr></thead>
+                  <tbody>
+                    {rows.map((row) => (
+                      <tr key={row.key} data-testid={`premium-row-${row.key}`}>
+                        <th scope="row">{row.label}</th><td>{row.free}</td><td>{row.premium}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {plan && plan.daily.anonymous !== null && (
+                <p className="acct-section-text premium-footnote">Without an account: {plan.daily.anonymous.toLocaleString('en-US')} responses a day in a temporary chat. Daily allowances reset at midnight UTC.</p>
+              )}
+              {files && !files.inSpaces && (
+                <p className="acct-section-text premium-footnote">Files work in the ordinary chat. They aren’t available inside Spaces yet.</p>
+              )}
+            </section>
+          )}
+        </div>
       </div>
-    </AccountLayout>
+    </main>
   );
 }

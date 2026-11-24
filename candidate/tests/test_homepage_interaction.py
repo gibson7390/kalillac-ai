@@ -997,7 +997,8 @@ def test_app_frontend_and_site_dependencies_are_untouched():
         pytest.skip(f"git or the slice base commit {SLICE_BASE} is unavailable")
     # Plus exactly the two vendored highlight.js files for code highlighting
     # (pinned by hash in test_frontend_error_contract.py).
-    assert set(frontend) <= {"frontend/app.css", "frontend/app.js", "frontend/index.html",
+    # Phase 4C.1 adds one file: the appearance script (test_homepage_handoff checks all it may do).
+    assert set(frontend) <= {"frontend/app.css", "frontend/app.js", "frontend/index.html", "frontend/appearance.js",
                              "frontend/vendor/highlight/highlight.min.js",
                              "frontend/vendor/highlight/LICENSE"}, frontend
 
@@ -1016,7 +1017,10 @@ def test_app_frontend_and_site_dependencies_are_untouched():
     }
     # Phase 4B adds static files only, no dependency or build change: the reversed logo for the navy header and the
     # sample documents with their previews (each verified by test_sample_documents_on_the_page_are_the_published_files).
-    added = {n for n in names if n.startswith("site/public/samples/") or n == "site/public/assets/kalillac-ai-logo-reversed.png"}
+    # Phase 4C.1 adds the first-frame appearance script (and its one <script> line in index.html, below).
+    added = {n for n in names if n.startswith("site/public/samples/")
+             or n in ("site/public/assets/kalillac-ai-logo-reversed.png", "site/public/appearance-init.js")}
+    assert "site/public/appearance-init.js" in added
     assert "site/public/assets/kalillac-ai-logo-reversed.png" in added
     names = [n for n in names if n not in added]
     assert set(names) == approved, names
@@ -1048,6 +1052,9 @@ def test_app_frontend_and_site_dependencies_are_untouched():
                 '    <meta name="twitter:card" content="summary_large_image" />\n'
                 '    <meta name="twitter:image" content="https://kalillac.ai/assets/kalillac-ai-logo.png" />\n'
                 '    <meta name="twitter:image:alt" content="Kalillac AI" />',
+            ).replace(
+                '    <link rel="icon" href="/favicon.ico" />',
+                '    <link rel="icon" href="/favicon.ico" />\n    <script src="/appearance-init.js"></script>',
             )
         else:
             expected = baseline.replace("/robots.txt\n", "").replace("/sitemap.xml\n", "")
@@ -1921,9 +1928,10 @@ return {
 """
 
 
-def test_app_header_is_white_with_the_full_logo_and_a_truthful_status(app_composer):
+def test_app_header_is_the_navy_bar_with_the_full_logo_and_a_truthful_status(app_composer):
     chrome = app_composer["chrome"]
-    assert chrome["headerBackground"] == "rgb(255, 255, 255)"
+    # Phase 4C.1: the chat's header is the site's navy bar (with the reversed logo), not a white one.
+    assert chrome["headerBackground"] == "rgb(5, 13, 42)"
     assert chrome["header"]["height"] >= 64 and chrome["header"]["top"] == 0
     assert chrome["logoShown"] is True and chrome["wordmarkShown"] is False and chrome["logoAlt"] == "Kalillac AI"
     assert chrome["logo"]["width"] == (172 if app_composer["viewport"] == "desktop" else 128)

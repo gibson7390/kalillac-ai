@@ -500,6 +500,10 @@ def test_storage_is_only_the_one_time_sessionstorage_handoff():
                           r"\bcookieStore\s*\.", r"URLSearchParams", r"location\.hash\s*=",
                           r"location\.search\s*=", r"[?&#]prompt=", r"\bwindow\.name\b",
                           r"BroadcastChannel", r"console\.(log|info|debug)\("):
+            # Phase 4C.1: the appearance choice is the site's one use of localStorage, confined to its own module;
+            # test_the_appearance_choice_is_the_only_use_of_localstorage checks exactly what that module may do.
+            if path.name == "appearance.ts" and forbidden.startswith(r"\blocalStorage"):
+                continue
             assert not re.search(forbidden, source), (path, forbidden)
     # sessionStorage: the homepage composer's envelope and /app/'s consumption only, by these exact keys.
     users = {path.name for path, source in sources.items()
@@ -608,6 +612,46 @@ def test_storage_is_only_the_one_time_sessionstorage_handoff():
 
 
 
+APPEARANCE_FILES = (FRONTEND / "appearance.js", SITE / "public" / "appearance-init.js", SITE_SRC / "appearance.ts")
+
+
+def test_the_appearance_choice_is_the_only_use_of_localstorage():
+    """Phase 4C.1. The Light / Dark / System choice is kept in this browser under one key, as the word "light" or
+    "dark" (System is the absence of the key). Only the three appearance files touch localStorage, only with that key,
+    only to read, write that word or remove it; they store nothing else and send nothing anywhere."""
+    for path in APPEARANCE_FILES:
+        code = re.sub(r"//.*|/\*[\s\S]*?\*/", "", path.read_text(encoding="utf-8"))
+        assert len(re.findall(r"""["']kalillac\.appearance["']""", code)) == 1, path
+        calls = re.findall(r"localStorage\.(\w+)\(([^)]*)\)", code)
+        assert calls and len(calls) == len(re.findall(r"\blocalStorage\b", code)), path
+        for method, arguments in calls:
+            assert method in ("getItem", "setItem", "removeItem"), (path, method)
+            assert arguments.split(",")[0].strip() in ("KEY", '"kalillac.appearance"'), (path, arguments)
+            if method == "setItem":
+                assert arguments.split(",")[1].strip() == "choice", (path, arguments)
+        if "setItem" in code:
+            # What is written has been narrowed to "light" or "dark" first: anything else removes the key.
+            assert re.search(r"""if \(choice === ["']system["']\) window\.localStorage\.removeItem\(KEY\);\s*else window\.localStorage\.setItem\(KEY, choice\);""", code), path
+        for forbidden in (r"\bfetch\(", "XMLHttpRequest", "sendBeacon", r"\bsessionStorage\b", r"document\.cookie",
+                          r"\bindexedDB\b", r"\bnavigator\.", r"\blocation\b", "WebSocket", r"\bimport\("):
+            assert not re.search(forbidden, code), (path, forbidden)
+    # The first-frame script only reads.
+    first = APPEARANCE_FILES[1].read_text(encoding="utf-8")
+    assert "setItem" not in first and "removeItem" not in first
+    # Nothing else in the chat or the site uses localStorage.
+    others = {APP_JS: APP_JS.read_text(encoding="utf-8"),
+              **{p: s for p, s in site_sources().items() if p.name != "appearance.ts"}}
+    for path, source in others.items():
+        assert not re.search(r"\blocalStorage\s*[.\[]", source), path
+    # Each page loads its appearance script from this origin, in <head>, before any stylesheet: no inline script.
+    chat = INDEX_HTML.read_text(encoding="utf-8")
+    assert chat.index('<script src="appearance.js?v=') < chat.index('<link rel="stylesheet"') < chat.index("</head>")
+    site = (SITE / "index.html").read_text(encoding="utf-8")
+    assert site.index('<script src="/appearance-init.js"></script>') < site.index("</head>")
+    for page in (chat, site):
+        assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page)
+
+
 def test_site_contains_no_duplicate_chat_or_replit_leftovers():
     names = {p.relative_to(SITE).as_posix() for p in SITE.rglob("*")
              if p.is_file() and "node_modules" not in p.parts and "dist" not in p.parts}
@@ -655,7 +699,7 @@ def test_homepage_copy_and_navigation():
                   'Clear provider disclosure</Link>'):
         assert trust in home, trust
     # Restrained navigation: no second filled button in the header.
-    header = app[app.index("function SiteHeader("):app.index("function SiteFooter()")]
+    header = app[app.index("function SiteHeader("):app.index("function SiteFooter(")]
     # Features and How it works are native homepage section anchors; Privacy
     # opens its full page through an in-app link; Open chat (outlined, not filled) opens the chat itself.
     for item in ('<a href="/#product" className="nav-link" data-testid="link-product-nav">Features</a>',
