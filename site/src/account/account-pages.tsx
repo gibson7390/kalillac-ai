@@ -425,7 +425,9 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
       setProblem(null);
       setStatus('');
       element.showModal();
-      requestAnimationFrame(() => { input.current?.focus(); input.current?.select(); });
+      // At once, not a frame later: a quick Tab must never be pulled back to the field.
+      input.current?.focus();
+      input.current?.select();
     } else if (!open && element.open) {
       element.close();
     }
