@@ -396,7 +396,10 @@ order, and the change applies at once.
 **Where it lives.** One `localStorage` key, `kalillac.appearance`, holding exactly `light` or `dark`. System is the
 absence of the key, so a browser that never chose stores nothing. It contains no identity, account or conversation
 data and is never sent anywhere; there is no server-side preference yet. Only three files touch it:
-`frontend/appearance.js`, `site/public/appearance-init.js` and `site/src/appearance.ts` (a test enforces this).
+`frontend/appearance.js`, `site/public/appearance-init.js` and `site/src/appearance.ts`. The tests name those files
+by their full path, pin every statement in them that touches storage (the key, the three operations, the narrowed
+value) and reject the word `localStorage` anywhere else; a set of deliberate violations proves the tests catch them.
+Changing how the choice is stored means changing those pinned statements in `test_homepage_handoff.py` on purpose.
 
 **How it is applied.** A small same-origin script in `<head>` sets `data-theme="light|dark"` (what is shown) and
 `data-appearance` (the choice) on `<html>` before anything is drawn, so a page never flashes the wrong appearance;
@@ -426,7 +429,14 @@ excluded from the dark tokens) and it offers no control.
 - **Code** has its own dark syntax colours on the inset surface; documents and their previews are never recoloured.
 - **Dialogs and menus** use the raised surface with a darker scrim (`rgba(2, 5, 16, .7)`).
 - **The chat** carries the same values under its own token names (`--paper`, `--panel`, `--ink`, `--line`, `--blue`).
+- **Placeholders** have an explicit colour at full opacity in each appearance (never the browser's default grey):
+  light `#5d6b84` on white, dark `#96a6c6` on the field. They are measured from the `::placeholder` pseudo-element.
+- **A control shown as an image names itself.** Where a link shows one of two logos depending on the appearance, the
+  link carries the name (`aria-label`) and both images are decorative; a hidden image's `alt` names nothing.
+- **Controls are pressed, not read.** Arrows, thumbnails and page images in the document preview are unselectable and
+  not draggable; ordinary text, including the preview's title and notes, stays selectable.
 
 **Checking a change.** Review every changed page in both appearances at 1440 × 900, 768 × 1024 and 390 × 844, with
 the keyboard. Measure text contrast against the surface actually behind it; a ring or text over a gradient is
-measured from pixels, not assumed.
+measured from pixels, not assumed. Placeholders are pseudo-elements and names are computed by the browser: measure
+both from the browser, not from the markup.

@@ -500,15 +500,17 @@ def test_storage_is_only_the_one_time_sessionstorage_handoff():
                           r"\bcookieStore\s*\.", r"URLSearchParams", r"location\.hash\s*=",
                           r"location\.search\s*=", r"[?&#]prompt=", r"\bwindow\.name\b",
                           r"BroadcastChannel", r"console\.(log|info|debug)\("):
-            # Phase 4C.1: the appearance choice is the site's one use of localStorage, confined to its own module;
-            # test_the_appearance_choice_is_the_only_use_of_localstorage checks exactly what that module may do.
-            if path.name == "appearance.ts" and forbidden.startswith(r"\blocalStorage"):
+            # Phase 4C.1: the appearance choice is the site's one use of localStorage, in exactly this file (by its
+            # full path, not its name); storage_violations() pins every statement of it, here and in the chat.
+            if path == SITE_SRC / "appearance.ts" and forbidden.startswith(r"\blocalStorage"):
                 continue
             assert not re.search(forbidden, source), (path, forbidden)
-    # sessionStorage: the homepage composer's envelope and /app/'s consumption only, by these exact keys.
-    users = {path.name for path, source in sources.items()
-             if re.search(r"\bsessionStorage\b", re.sub(r"//.*|/\*[\s\S]*?\*/", "", source))}
-    assert users == {"App.tsx", "app.js"}, users
+    assert storage_violations(browser_sources()) == []
+    # sessionStorage: the homepage composer's envelope and /app/'s consumption only, in exactly these two files (by
+    # their full paths) and by these exact keys.
+    users = {path.relative_to(REPO).as_posix() for path, source in sources.items()
+             if re.search(r"\bsessionStorage\b", without_comments(source))}
+    assert users == set(SESSION_STORAGE_FILES), users
     app, js = APP_TSX.read_text(encoding="utf-8"), APP_JS.read_text(encoding="utf-8")
     assert "const HANDOFF_KEY = 'kalillac.handoff';" in app and 'var HANDOFF_KEY = "kalillac.handoff";' in js
     assert 'var HANDOFF_LEDGER_KEY = "kalillac.handoff.ledger";' in js
@@ -611,38 +613,236 @@ def test_storage_is_only_the_one_time_sessionstorage_handoff():
     assert 'fetch("/api/chat"' in reply
 
 
+# --- browser storage: exact paths, exact access sites (Phase 4C.1 corrections) ------------------------------------
+#
+# The frontend may keep two things in this browser and nothing else:
+#   * sessionStorage: the homepage's one-time handoff envelope and the chat's ledger of used nonces, in exactly
+#     site/src/App.tsx and frontend/app.js (their keys and limits are asserted in
+#     test_storage_is_only_the_one_time_sessionstorage_handoff);
+#   * localStorage: the appearance choice, key "kalillac.appearance", value "light" or "dark" (System removes the key),
+#     in exactly the three files below, at exactly the statements listed for each.
+# Files are identified by their path from the repository root, never by their name: a second "appearance.ts" somewhere
+# else is an unauthorized file. Inside an authorized file every statement that touches localStorage is pinned, so one
+# more read, write, key or value is a failure too. storage_violations() takes the sources as a mapping, so the tests
+# below can hand it a tree with a deliberate violation and require that it is caught.
 
-APPEARANCE_FILES = (FRONTEND / "appearance.js", SITE / "public" / "appearance-init.js", SITE_SRC / "appearance.ts")
+SCANNED_SUFFIXES = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts", ".cts", ".html", ".htm")
+VENDOR = "frontend/vendor/"                     # third-party files, pinned by hash in test_frontend_error_contract.py
+SESSION_STORAGE_FILES = ("frontend/app.js", "site/src/App.tsx")
+
+JS_SAVED = """function saved() {
+    if (unsaved) return unsaved;
+    try {
+      var value = window.localStorage.getItem(KEY);
+      return value === "light" || value === "dark" ? value : "system";
+    } catch (e) {
+      return "system";
+    }
+  }"""
+JS_CHOOSE = """function choose(choice) {
+    if (choice !== "light" && choice !== "dark") choice = "system";
+    unsaved = null;
+    try {
+      if (choice === "system") window.localStorage.removeItem(KEY);
+      else window.localStorage.setItem(KEY, choice);
+      if (saved() !== choice) unsaved = choice;
+    } catch (e) {
+      unsaved = choice;
+    }
+    apply();
+  }"""
+TS_SAVED = """function saved(): Appearance {
+  if (unsaved) return unsaved;
+  try {
+    const value = window.localStorage.getItem(KEY);
+    return value === 'light' || value === 'dark' ? value : 'system';
+  } catch {
+    return 'system';
+  }
+}"""
+TS_CHOOSE = """export function chooseAppearance(choice: Appearance) {
+  if (choice !== 'light' && choice !== 'dark') choice = 'system';
+  unsaved = null;
+  try {
+    if (choice === 'system') window.localStorage.removeItem(KEY);
+    else window.localStorage.setItem(KEY, choice);
+    if (saved() !== choice) unsaved = choice;
+  } catch {
+    unsaved = choice;
+  }
+  apply();
+}"""
+INIT_CODE = """(function () {
+  "use strict";
+  var choice = "system";
+  try {
+    var value = window.localStorage.getItem("kalillac.appearance");
+    if (value === "light" || value === "dark") choice = value;
+  } catch (e) { }
+  var dark = choice === "dark" || (choice === "system" && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  document.documentElement.setAttribute("data-appearance", choice);
+})();"""
+
+# path -> what that file may do with localStorage. "mentions" counts the word in the whole file, comments included,
+# so nothing can be added behind a comment marker either; "sites" are its statements, in order; "functions" are the
+# only functions that read or write, in full, so the value written is the one narrowed to "light" or "dark" above it.
+APPEARANCE_STORAGE = {
+    "frontend/appearance.js": {
+        "mentions": 4, "key": 'var KEY = "kalillac.appearance";', "key_uses": 5,
+        "sites": ["var value = window.localStorage.getItem(KEY);",
+                  'if (choice === "system") window.localStorage.removeItem(KEY);',
+                  "else window.localStorage.setItem(KEY, choice);"],
+        "functions": [JS_SAVED, JS_CHOOSE]},
+    "site/public/appearance-init.js": {
+        "mentions": 2, "key": None, "key_uses": 0,
+        "sites": ['var value = window.localStorage.getItem("kalillac.appearance");'],
+        "whole": INIT_CODE},
+    "site/src/appearance.ts": {
+        "mentions": 4, "key": "const KEY = 'kalillac.appearance';", "key_uses": 5,
+        "sites": ["const value = window.localStorage.getItem(KEY);",
+                  "if (choice === 'system') window.localStorage.removeItem(KEY);",
+                  "else window.localStorage.setItem(KEY, choice);"],
+        "functions": [TS_SAVED, TS_CHOOSE]},
+}
+# Where the words appear as words: the Privacy page's own sentences and one comment. Exact text, exact file.
+STORAGE_PROSE = {
+    "site/src/App.tsx": (
+        "It does not write them to localStorage, sessionStorage, IndexedDB, cookies, or the page address.",
+        "are not passed through the page address, cookies, localStorage, or messages between browser windows.",
+        "keep that choice in this browser’s localStorage as the single word “light” or “dark”",
+    ),
+    "frontend/app.js": ("or writes localStorage, IndexedDB, cookies, or any persistent store.",),
+}
+# Ways to reach storage, or to send it somewhere, that an appearance file has no reason to contain.
+APPEARANCE_FORBIDDEN = (r"\bfetch\s*\(", "XMLHttpRequest", "sendBeacon", r"\bsessionStorage\b", r"\bcookie", r"\bindexedDB\b",
+                        r"\bnavigator\b", r"\blocation\b", "WebSocket", r"\bimport\s*\(", r"\bStorage\b", r"\bglobalThis\b",
+                        r"\bself\b", r"\bwindow\s*\[", r"\beval\b", r"\bFunction\b", r"\bReflect\b", r"\bpostMessage\b",
+                        r"\bBroadcastChannel\b", r"\bcaches\b", r"\bJSON\b", r"\bdocument\.title\b")
+OTHER_STORES = (r"\bindexedDB\b\s*[.\[]", r"document\s*\.\s*cookie", r"\bcookieStore\b\s*[.\[]", r"\bcaches\s*\.\s*open\b")
+
+
+def without_comments(code: str) -> str:
+    """JavaScript or TypeScript with its comments removed; string and template literals are kept whole, so a comment
+    marker inside a string (a URL) removes nothing after it."""
+    out, i, n = [], 0, len(code)
+    while i < n:
+        c = code[i]
+        if c in "\"'`":
+            j, closed = i + 1, False
+            while j < n:
+                if code[j] == "\\":
+                    j += 2
+                    continue
+                if code[j] == c:
+                    closed = True
+                    break
+                if code[j] == "\n" and c != "`":
+                    break                      # an unterminated quote ends with its line (an apostrophe in JSX text)
+                j += 1
+            end = j + 1 if closed else j
+            out.append(code[i:end])
+            i = end
+        elif code.startswith("//", i):
+            j = code.find("\n", i)
+            i = n if j < 0 else j
+        elif code.startswith("/*", i):
+            j = code.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def squeezed(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def browser_sources() -> dict[str, str]:
+    """Everything the browser can be given by the chat and the site, by its path from the repository root."""
+    found = {}
+    for root in (FRONTEND, SITE_SRC, SITE / "public"):
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix in SCANNED_SUFFIXES:
+                found[path.relative_to(REPO).as_posix()] = path.read_text(encoding="utf-8")
+    for path in SITE.glob("*.htm*"):
+        found[path.relative_to(REPO).as_posix()] = path.read_text(encoding="utf-8")
+    return found
+
+
+def storage_violations(sources: dict[str, str]) -> list[str]:
+    """Every way `sources` (path from the repository root -> text) breaks the storage contract above; [] if none."""
+    bad = []
+    for path in APPEARANCE_STORAGE:
+        if path not in sources:
+            bad.append(f"{path}: the authorized appearance file is missing")
+    for path, source in sorted(sources.items()):
+        if path.startswith(VENDOR):
+            # Third-party code: no use of either store (a syntax highlighter lists the words as JavaScript names).
+            for store in ("localStorage", "sessionStorage"):
+                if re.search(rf"\b{store}\b\s*[.\[]", source):
+                    bad.append(f"{path}: vendored code uses {store}")
+            continue
+        code = source if path.endswith((".html", ".htm")) else without_comments(source)
+        for pattern in OTHER_STORES:
+            if re.search(pattern, code):
+                bad.append(f"{path}: uses another browser store ({pattern})")
+        plain = source
+        for phrase in STORAGE_PROSE.get(path, ()):
+            plain = plain.replace(phrase, "")
+        if path not in SESSION_STORAGE_FILES and "sessionStorage" in plain:
+            bad.append(f"{path}: sessionStorage outside {', '.join(SESSION_STORAGE_FILES)}")
+        rules = APPEARANCE_STORAGE.get(path)
+        if rules is None:
+            # Not one of the three authorized paths: the word may not appear at all, in code or in a comment, however
+            # the file is named (window["localStorage"], an alias and a destructuring all contain it).
+            if "localStorage" in plain:
+                bad.append(f"{path}: localStorage outside the authorized appearance files")
+            continue
+        if source.count("localStorage") != rules["mentions"]:
+            bad.append(f"{path}: localStorage appears {source.count('localStorage')} times, {rules['mentions']} authorized")
+        sites = [squeezed(line) for line in code.splitlines() if "localStorage" in line]
+        if sites != rules["sites"]:
+            extra = [s for s in sites if s not in rules["sites"]] or sites
+            bad.append(f"{path}: localStorage statements differ from the authorized ones: {extra}")
+        for site in sites:
+            for method, arguments in re.findall(r"localStorage\s*\.\s*(\w+)\s*\(([^)]*)\)", site):
+                if method not in ("getItem", "setItem", "removeItem"):
+                    bad.append(f"{path}: localStorage.{method} is not an authorized operation")
+                key = arguments.split(",")[0].strip()
+                if key not in ("KEY", '"kalillac.appearance"'):
+                    bad.append(f"{path}: localStorage key {key} is not the appearance key")
+                if method == "setItem" and [a.strip() for a in arguments.split(",")][1:] != ["choice"]:
+                    bad.append(f"{path}: localStorage.setItem writes a value other than the narrowed choice")
+        if len(re.findall(r"kalillac\.appearance", code)) != 1:
+            bad.append(f"{path}: the appearance key must be written exactly once")
+        key_uses = len(re.findall(r"\bKEY\b", code))
+        if key_uses != rules["key_uses"]:
+            bad.append(f"{path}: KEY is used {key_uses} times, {rules['key_uses']} authorized")
+        if rules["key"] and (rules["key"] not in code or len(re.findall(r"\bKEY\s*=(?!=)", code)) != 1):
+            bad.append(f"{path}: the key is not the one constant {rules['key']}")
+        for function in rules.get("functions", ()):
+            if squeezed(function) not in squeezed(code):
+                bad.append(f"{path}: {function.split('(')[0].split()[-1]}() is not the authorized storage function")
+        if "whole" in rules and squeezed(code) != squeezed(rules["whole"]):
+            bad.append(f"{path}: the first-frame script is not the authorized read-only script")
+        if path == "site/public/appearance-init.js" and re.search(r"setItem|removeItem|\bclear\s*\(", code):
+            bad.append(f"{path}: the first-frame script may only read")
+        for pattern in APPEARANCE_FORBIDDEN:
+            if re.search(pattern, code):
+                bad.append(f"{path}: an appearance file contains {pattern}")
+    return bad
 
 
 def test_the_appearance_choice_is_the_only_use_of_localstorage():
     """Phase 4C.1. The Light / Dark / System choice is kept in this browser under one key, as the word "light" or
-    "dark" (System is the absence of the key). Only the three appearance files touch localStorage, only with that key,
-    only to read, write that word or remove it; they store nothing else and send nothing anywhere."""
-    for path in APPEARANCE_FILES:
-        code = re.sub(r"//.*|/\*[\s\S]*?\*/", "", path.read_text(encoding="utf-8"))
-        assert len(re.findall(r"""["']kalillac\.appearance["']""", code)) == 1, path
-        calls = re.findall(r"localStorage\.(\w+)\(([^)]*)\)", code)
-        assert calls and len(calls) == len(re.findall(r"\blocalStorage\b", code)), path
-        for method, arguments in calls:
-            assert method in ("getItem", "setItem", "removeItem"), (path, method)
-            assert arguments.split(",")[0].strip() in ("KEY", '"kalillac.appearance"'), (path, arguments)
-            if method == "setItem":
-                assert arguments.split(",")[1].strip() == "choice", (path, arguments)
-        if "setItem" in code:
-            # What is written has been narrowed to "light" or "dark" first: anything else removes the key.
-            assert re.search(r"""if \(choice === ["']system["']\) window\.localStorage\.removeItem\(KEY\);\s*else window\.localStorage\.setItem\(KEY, choice\);""", code), path
-        for forbidden in (r"\bfetch\(", "XMLHttpRequest", "sendBeacon", r"\bsessionStorage\b", r"document\.cookie",
-                          r"\bindexedDB\b", r"\bnavigator\.", r"\blocation\b", "WebSocket", r"\bimport\("):
-            assert not re.search(forbidden, code), (path, forbidden)
-    # The first-frame script only reads.
-    first = APPEARANCE_FILES[1].read_text(encoding="utf-8")
-    assert "setItem" not in first and "removeItem" not in first
-    # Nothing else in the chat or the site uses localStorage.
-    others = {APP_JS: APP_JS.read_text(encoding="utf-8"),
-              **{p: s for p, s in site_sources().items() if p.name != "appearance.ts"}}
-    for path, source in others.items():
-        assert not re.search(r"\blocalStorage\s*[.\[]", source), path
+    "dark" (System is the absence of the key). Exactly three files, named by their full path, touch localStorage, at
+    exactly the pinned statements; no other file contains the word outside the Privacy page's own sentences."""
+    sources = browser_sources()
+    assert set(APPEARANCE_STORAGE) <= set(sources)
+    assert storage_violations(sources) == []
     # Each page loads its appearance script from this origin, in <head>, before any stylesheet: no inline script.
     chat = INDEX_HTML.read_text(encoding="utf-8")
     assert chat.index('<script src="appearance.js?v=') < chat.index('<link rel="stylesheet"') < chat.index("</head>")
@@ -650,6 +850,128 @@ def test_the_appearance_choice_is_the_only_use_of_localstorage():
     assert site.index('<script src="/appearance-init.js"></script>') < site.index("</head>")
     for page in (chat, site):
         assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page)
+
+
+def _add(path, text):
+    return lambda sources: {**sources, path: text}
+
+
+def _append(path, text):
+    return lambda sources: {**sources, path: sources[path] + "\n" + text + "\n"}
+
+
+def _swap(path, old, new):
+    def change(sources):
+        assert sources[path].count(old) == 1, (path, old)
+        return {**sources, path: sources[path].replace(old, new)}
+    return change
+
+
+# Each case is a source tree with one deliberate violation; the protection must report it. The first two are the
+# mutations an independent review got past the earlier, name-based version of these tests.
+STORAGE_MUTATIONS = {
+    "review-1-unauthorized-file-named-appearance-ts-stores-a-draft": (
+        _add("site/src/home/appearance.ts",
+             "export function keepDraft(draft: string) { window.localStorage.setItem('kalillac.private-draft', draft); }\n"),
+        "site/src/home/appearance.ts: localStorage outside the authorized appearance files"),
+    "review-2-extra-arbitrary-value-write-inside-the-authorized-module": (
+        _append("site/src/appearance.ts",
+                "export function remember(choice: string) { window.localStorage.setItem(KEY, choice); }"),
+        "site/src/appearance.ts: localStorage statements differ from the authorized ones"),
+    "unauthorized-file-named-appearance-js-in-the-chat": (
+        _add("frontend/panels/appearance.js", 'window.localStorage.setItem("kalillac.appearance", document.title);\n'),
+        "frontend/panels/appearance.js: localStorage outside the authorized appearance files"),
+    "unauthorized-file-named-appearance-init-js": (
+        _add("site/public/assets/appearance-init.js", 'window.localStorage.getItem("kalillac.appearance");\n'),
+        "site/public/assets/appearance-init.js: localStorage outside the authorized appearance files"),
+    "an-ordinary-component-reads-localstorage": (
+        _append("site/src/home/home-sections.tsx", "export const seen = window.localStorage.getItem('kalillac.seen');"),
+        "site/src/home/home-sections.tsx: localStorage outside the authorized appearance files"),
+    "the-chat-stores-a-draft": (
+        _append("frontend/app.js", 'window.localStorage.setItem("kalillac.draft", input.value);'),
+        "frontend/app.js: localStorage outside the authorized appearance files"),
+    "bracket-access-in-the-site-shell": (
+        _append("site/src/App.tsx", "export const store = (window as any)['localStorage'];"),
+        "site/src/App.tsx: localStorage outside the authorized appearance files"),
+    "behind-a-url-on-the-same-line": (
+        _append("site/src/customer-check.ts", "const help = 'https://kalillac.ai'; window.localStorage.setItem('k', help);"),
+        "site/src/customer-check.ts: localStorage outside the authorized appearance files"),
+    "authorized-module-writes-an-arbitrary-value": (
+        _swap("site/src/appearance.ts", "else window.localStorage.setItem(KEY, choice);",
+              "else window.localStorage.setItem(KEY, JSON.stringify({ choice, title: document.title }));"),
+        "site/src/appearance.ts: localStorage.setItem writes a value other than the narrowed choice"),
+    "authorized-module-writes-another-key": (
+        _append("site/src/appearance.ts", "window.localStorage.setItem('kalillac.account', 'someone@example.test');"),
+        "site/src/appearance.ts: localStorage key 'kalillac.account' is not the appearance key"),
+    "authorized-module-loses-its-narrowing": (
+        _swap("site/src/appearance.ts", "  if (choice !== 'light' && choice !== 'dark') choice = 'system';\n", ""),
+        "site/src/appearance.ts: chooseAppearance() is not the authorized storage function"),
+    "chat-module-loses-its-narrowing": (
+        _swap("frontend/appearance.js", '    if (choice !== "light" && choice !== "dark") choice = "system";\n', ""),
+        "frontend/appearance.js: choose() is not the authorized storage function"),
+    "chat-module-gains-a-second-write": (
+        _append("frontend/appearance.js", "function remember(choice) { window.localStorage.setItem(KEY, choice); }"),
+        "frontend/appearance.js: localStorage statements differ from the authorized ones"),
+    "chat-module-aliases-the-store": (
+        _append("frontend/appearance.js", "var store = window.localStorage; store.setItem('kalillac.history', document.title);"),
+        "frontend/appearance.js: localStorage statements differ from the authorized ones"),
+    "chat-module-reassigns-the-key": (
+        _append("frontend/appearance.js", 'KEY = "kalillac.draft";'),
+        "frontend/appearance.js: the key is not the one constant"),
+    "chat-module-uses-another-operation": (
+        _append("frontend/appearance.js", "window.localStorage.clear();"),
+        "frontend/appearance.js: localStorage.clear is not an authorized operation"),
+    "chat-module-reads-every-key": (
+        _append("frontend/appearance.js", "var all = Object.keys(window.localStorage);"),
+        "frontend/appearance.js: localStorage statements differ from the authorized ones"),
+    "a-write-hidden-in-a-comment-looking-line-still-counts": (
+        _append("frontend/appearance.js", "/* */ window.localStorage.setItem(KEY, document.title); /* */"),
+        "frontend/appearance.js: localStorage appears 5 times, 4 authorized"),
+    "first-frame-script-writes": (
+        _append("site/public/appearance-init.js", 'window.localStorage.setItem("kalillac.appearance", "dark");'),
+        "site/public/appearance-init.js: the first-frame script may only read"),
+    "first-frame-script-reads-another-key": (
+        _swap("site/public/appearance-init.js", 'window.localStorage.getItem("kalillac.appearance")',
+              'window.localStorage.getItem("kalillac.handoff")'),
+        'site/public/appearance-init.js: localStorage key "kalillac.handoff" is not the appearance key'),
+    "appearance-module-sends-the-choice-somewhere": (
+        _append("site/src/appearance.ts", "void fetch('/api/preferences', { method: 'POST', body: current });"),
+        "site/src/appearance.ts: an appearance file contains"),
+    "appearance-module-uses-sessionstorage": (
+        _append("site/src/appearance.ts", "window.sessionStorage.setItem('kalillac.draft', current);"),
+        "site/src/appearance.ts: sessionStorage outside frontend/app.js, site/src/App.tsx"),
+    "unauthorized-file-named-app-tsx-uses-sessionstorage": (
+        _add("site/src/account/App.tsx", "export const keep = (draft: string) => window.sessionStorage.setItem('kalillac.draft', draft);\n"),
+        "site/src/account/App.tsx: sessionStorage outside frontend/app.js, site/src/App.tsx"),
+    "unauthorized-file-named-app-js-uses-sessionstorage": (
+        _add("frontend/panels/app.js", 'window.sessionStorage.setItem("kalillac.history", "[]");\n'),
+        "frontend/panels/app.js: sessionStorage outside frontend/app.js, site/src/App.tsx"),
+    "a-new-file-opens-indexeddb": (
+        _add("site/src/history.ts", "export const db = indexedDB.open('kalillac-history');\n"),
+        "site/src/history.ts: uses another browser store"),
+    "a-new-file-sets-a-cookie": (
+        _add("frontend/remember.js", 'document.cookie = "kalillac_draft=" + encodeURIComponent(document.title);\n'),
+        "frontend/remember.js: uses another browser store"),
+    "an-authorized-file-is-removed-and-replaced-elsewhere": (
+        lambda sources: {**{p: s for p, s in sources.items() if p != "site/src/appearance.ts"},
+                         "site/src/theme/appearance.ts": sources["site/src/appearance.ts"]},
+        "site/src/theme/appearance.ts: localStorage outside the authorized appearance files"),
+    "vendored-code-uses-localstorage": (
+        _append("frontend/vendor/marked/marked.min.js", "localStorage.setItem('m', '1');"),
+        "frontend/vendor/marked/marked.min.js: vendored code uses localStorage"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(STORAGE_MUTATIONS))
+def test_storage_protection_rejects_a_deliberate_violation(name):
+    """The protection is itself tested: each of these trees differs from the real one by one unauthorized storage
+    use (another file with an authorized file's name, another key, value, operation or statement), and each must be
+    reported, by the path and the reason."""
+    mutate, expected = STORAGE_MUTATIONS[name]
+    real = browser_sources()
+    assert storage_violations(real) == []
+    found = storage_violations(mutate(real))
+    assert any(expected in line for line in found), (name, found)
 
 
 def test_site_contains_no_duplicate_chat_or_replit_leftovers():

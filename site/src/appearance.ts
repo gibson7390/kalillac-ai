@@ -38,6 +38,8 @@ function apply() {
 }
 
 export function chooseAppearance(choice: Appearance) {
+  // Only these two words are ever stored; anything else (TypeScript's types are not there at run time) is System.
+  if (choice !== 'light' && choice !== 'dark') choice = 'system';
   unsaved = null;
   try {
     if (choice === 'system') window.localStorage.removeItem(KEY);

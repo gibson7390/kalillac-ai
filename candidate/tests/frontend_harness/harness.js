@@ -2414,6 +2414,75 @@
     a.snap("end");
   };
 
+  // Phase 4C.1 corrections: the Spaces dialog's placeholders. A placeholder is a pseudo-element, not a text node:
+  // its own computed colour and opacity are read and composited over the field's own background, in Light and Dark.
+  function placeholderState(label) {
+    function parts(value) { return (value.match(/[\d.]+/g) || []).map(Number); }
+    function lum(c) {
+      var v = c.slice(0, 3).map(function (x) { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+      return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    }
+    var fields = ["spaces-new-name", "spaces-search-input", "spaces-edit-field"].map($).filter(function (el) {
+      return el && el.placeholder && !el.value && el.offsetParent !== null;
+    });
+    steps.push({ label: label, theme: document.documentElement.getAttribute("data-theme"), fields: fields.map(function (el) {
+      var p = getComputedStyle(el, "::placeholder"), colour = parts(p.color), back = null;
+      for (var e = el; e && !back; e = e.parentElement) {
+        var b = parts(getComputedStyle(e).backgroundColor);
+        if (b.length === 3 || b[3] === 1) back = b;
+      }
+      var alpha = (colour.length > 3 ? colour[3] : 1) * parseFloat(p.opacity);
+      var shown = [0, 1, 2].map(function (i) { return colour[i] * alpha + back[i] * (1 - alpha); });
+      var hi = Math.max(lum(shown), lum(back)), lo = Math.min(lum(shown), lum(back));
+      return { id: el.id, placeholder: el.placeholder, colour: p.color, opacity: parseFloat(p.opacity),
+               background: back.slice(0, 3), fontSize: parseFloat(p.fontSize),
+               contrast: Math.round((hi + 0.05) / (lo + 0.05) * 100) / 100 };
+    }) });
+  }
+  function chooseAppearanceOption(choice) {
+    document.querySelector('[data-appearance-choice="' + choice + '"]').click();
+    return wait(60);
+  }
+  SCENARIOS.spaces_placeholders_1280x800 = async function (a) {
+    await a.wait(60);
+    a.respondWith(manySpaces(6, null), conversationsList([]));
+    await a.clickSpaces();
+    await until(function () { return document.querySelectorAll("#spaces-list .spaces-item").length === 6; }, "six spaces");
+    placeholderState("list-light");
+    await chooseAppearanceOption("dark");
+    placeholderState("list-dark");
+    await a.clickSpacesItem(0);
+    await until(function () { return $("spaces-new-name").placeholder.indexOf("Conversation") === 0; }, "conversation field");
+    placeholderState("conversations-dark");
+    await chooseAppearanceOption("light");
+    placeholderState("conversations-light");
+    await chooseAppearanceOption("system");               // Nothing is left stored for the scenarios that follow.
+    steps.push({ label: "stored", value: localStorage.getItem("kalillac.appearance"), keys: localStorage.length });
+    a.snap("end");
+  };
+  SCENARIOS.spaces_placeholders_360x640 = SCENARIOS.spaces_placeholders_1280x800;
+  // The instructions box of a Space that has no instructions yet shows its example as a placeholder.
+  SCENARIOS.spaces_placeholder_instructions_1280x800 = async function (a) {
+    await a.wait(60);
+    openResearchPlan(a);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    await until(function () { return !$("space-bar").hidden; }, "space bar");
+    a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 1, updated_at: AT }]),
+                  conversationsList([]));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    a.respondWith(spaceRecord("Research", "", 3));
+    await clickManage("Instructions");
+    await until(function () { return $("spaces-edit-field"); }, "instructions box");
+    placeholderState("instructions-light");
+    await chooseAppearanceOption("dark");
+    placeholderState("instructions-dark");
+    await chooseAppearanceOption("system");
+    a.snap("end");
+  };
+
   SCENARIOS.spaces_open_send_leave = async function (a) {
     await a.wait(60);
     a.spaces("loaded");

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Expand, X } from 'lucide-react';
 import { SAMPLE_FILES, type SampleFile } from './sample-manifest';
 
@@ -84,17 +84,38 @@ function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose:
   };
 
   const count = sample?.pages.length ?? 0;
-  const go = (next: number) => setPage(Math.min(count - 1, Math.max(0, next)));
+  // From the page actually shown when the press is handled, so presses in quick succession each move one page.
+  const step = (by: number) => setPage(shown => Math.min(count - 1, Math.max(0, shown + by)));
   const current = sample?.pages[page];
+  /* The arrows, the page and the thumbnails are pressed, not read. A second or third press in quick succession is
+     the browser's gesture for selecting a word or a block, and it highlighted the page image, the thumbnails and the
+     text around them (seen in Microsoft Edge, with its selection toolbar). Two things are stopped, both only for a
+     run of presses that began on one of these controls:
+       - the repeated press itself, so no selection starts (the stylesheet also makes these regions unselectable,
+         which covers a press on an arrow that has just become disabled: a disabled button receives no events);
+       - a repeated press that lands outside the controls. The dialog's height follows the page shown (a
+         spreadsheet's sheets differ in height), so the second press of a quick pair can land on whatever moved under
+         the pointer: the source note, the download, the backdrop. That press does nothing.
+     A single press, a deliberate double-click that begins on the dialog's own text (title, page label, source
+     note), focus and the keyboard are untouched. */
+  const beganOnControl = useRef(false);
+  const onControl = (target: EventTarget) => target instanceof Element && !!target.closest('.m-dialog-view, .m-dialog-pages, .m-dialog-close');
+  const pressOnly = (event: ReactMouseEvent) => {
+    if (event.detail <= 1) { beganOnControl.current = onControl(event.target); return; }
+    if (beganOnControl.current || onControl(event.target)) event.preventDefault();
+  };
+  const strayPress = (event: ReactMouseEvent) => {
+    if (event.detail > 1 && beganOnControl.current && !onControl(event.target)) { event.preventDefault(); event.stopPropagation(); }
+  };
 
   return (
     <dialog ref={dialog} className="m-dialog" aria-labelledby="m-dialog-title" aria-describedby="m-dialog-source"
-      data-testid="sample-dialog" onClose={onClose}
+      data-testid="sample-dialog" onClose={onClose} onMouseDown={pressOnly} onClickCapture={strayPress}
       onClick={event => { if (event.target === dialog.current) close(); }}
       onKeyDown={event => {
         if ((event.target as HTMLElement).closest('a')) return;
-        if (event.key === 'ArrowRight') { event.preventDefault(); go(page + 1); }
-        if (event.key === 'ArrowLeft') { event.preventDefault(); go(page - 1); }
+        if (event.key === 'ArrowRight') { event.preventDefault(); step(1); }
+        if (event.key === 'ArrowLeft') { event.preventDefault(); step(-1); }
       }}>
       {sample && copy && current && <div className="m-dialog-panel">
         <header className="m-dialog-head">
@@ -106,19 +127,19 @@ function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose:
           <button type="button" className="m-dialog-close" onClick={close} aria-label="Close preview" data-testid="sample-dialog-close"><X size={20} aria-hidden="true" /></button>
         </header>
         <div className="m-dialog-view">
-          <button type="button" className="m-dialog-step m-dialog-prev" onClick={() => go(page - 1)} disabled={page === 0} aria-label="Previous page"><ChevronLeft size={22} aria-hidden="true" /></button>
+          <button type="button" className="m-dialog-step m-dialog-prev" onClick={() => step(-1)} disabled={page === 0} aria-label="Previous page"><ChevronLeft size={22} aria-hidden="true" /></button>
           <figure className="m-dialog-figure">
             <img key={current.large.src} src={current.large.src} srcSet={`${current.small.src} ${current.small.width}w, ${current.large.src} ${current.large.width}w`}
               sizes="(max-width: 760px) 92vw, 860px" width={current.large.width} height={current.large.height}
-              alt={`${copy.title}: ${current.label.toLowerCase()} (page ${page + 1} of ${count} in this preview).`} data-testid="sample-dialog-image" />
+              alt={`${copy.title}: ${current.label.toLowerCase()} (page ${page + 1} of ${count} in this preview).`} draggable={false} data-testid="sample-dialog-image" />
           </figure>
-          <button type="button" className="m-dialog-step m-dialog-next" onClick={() => go(page + 1)} disabled={page === count - 1} aria-label="Next page"><ChevronRight size={22} aria-hidden="true" /></button>
+          <button type="button" className="m-dialog-step m-dialog-next" onClick={() => step(1)} disabled={page === count - 1} aria-label="Next page"><ChevronRight size={22} aria-hidden="true" /></button>
         </div>
         <div className="m-dialog-pages" role="group" aria-label="Pages in this preview">
           {sample.pages.map((p, index) => (
             <button key={p.small.src} type="button" className="m-dialog-thumb" onClick={() => setPage(index)} aria-current={index === page || undefined}
               aria-label={`Page ${index + 1}: ${p.label}`}>
-              <img src={p.small.src} width={p.small.width} height={p.small.height} alt="" loading="lazy" decoding="async" />
+              <img src={p.small.src} width={p.small.width} height={p.small.height} alt="" loading="lazy" decoding="async" draggable={false} />
             </button>))}
         </div>
         <footer className="m-dialog-foot">
@@ -152,7 +173,7 @@ export function SampleGallery({ heading, titleAs: Title = 'h4' }: { heading: Rea
               <button type="button" className="m-sample-preview" data-testid={`sample-preview-${sample.key}`}
                 aria-label={`Preview the ${copy.kind}: ${copy.title}`}
                 onClick={event => { opener.current = event.currentTarget; setOpen(sample); }}>
-                <img src={cover.small.src} width={cover.small.width} height={cover.small.height} alt="" loading="lazy" decoding="async" />
+                <img src={cover.small.src} width={cover.small.width} height={cover.small.height} alt="" loading="lazy" decoding="async" draggable={false} />
                 <span className="m-sample-zoom" aria-hidden="true"><Expand size={16} />Preview</span>
               </button>
               <div className="m-sample-body">

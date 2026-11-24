@@ -209,7 +209,12 @@ jobs:
           # Phase 4C.1 (visual identity and appearance): +1 error-contract test (the chat's Appearance dialog), +4
           # account tests (System by default, a choice held across pages, text contrast in Light and in Dark) and +1
           # static test (the appearance choice is the only use of localStorage): 2183 -> 2189, skips unchanged.
-          expected = {"tests": 2189, "passed": 2160, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.1 corrections: +28 static tests (the storage protection must reject each of 28 deliberate
+          # violations, by exact path), +3 error-contract tests (the Spaces placeholders' contrast, read from the
+          # pseudo-element, at two sizes, and the instructions box) and +33 account tests (the Premium hero for
+          # fourteen answers of the plan endpoint, while pending and for Free and Premium accounts: 17; the footer
+          # link's computed name in both appearances: 2; the document preview's presses: 14): 2189 -> 2253.
+          expected = {"tests": 2253, "passed": 2224, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

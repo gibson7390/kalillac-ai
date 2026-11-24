@@ -48,7 +48,7 @@ export const ACCOUNT_PAGES: Record<string, { title: string; description: string 
   },
   [ACCOUNT_PATHS.premium]: {
     title: 'Kalillac Premium — Kalillac AI',
-    description: 'What Kalillac Premium includes: Deep reasoning, downloadable documents and working with your files.',
+    description: 'What Kalillac Premium, the paid membership, includes and how it compares with the Free plan.',
   },
 };
 

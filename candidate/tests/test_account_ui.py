@@ -2832,3 +2832,412 @@ def test_the_premium_page_states_nothing_the_server_did_not_give(page, facts):
     assert page.eval("return document.querySelectorAll('[data-testid=\"premium-features\"] li').length;") == 0
     if facts is None:
         assert page.text("[data-testid='premium-facts-error']").startswith("What Premium includes couldn’t be loaded")
+
+
+# --- Phase 4C.1 corrections: what the Premium hero may say ----------------------------------------------------------
+
+FILES_FACTS = PLAN_FACTS["files"]
+DAILY_FACTS = PLAN_FACTS["daily_responses"]
+LEDE_BOTH = "More reasoning effort for hard problems, and real files: documents Kalillac creates for you, and files you bring to it."
+LEDE_FILES = "Real files in the chat: documents Kalillac creates for you, and files you bring to it."
+LEDE_REASONING = "More reasoning effort for hard problems: complex programming, mathematical reasoning and multi-step analysis."
+LEDE_COMPARISON = "Kalillac’s paid membership. The comparison below shows how it differs from the Free plan."
+LEDE_NEUTRAL = "Kalillac’s paid membership."
+DEEP_CARD, FILE_CARDS = ["Deep reasoning"], ["Create documents", "Work with your files"]
+FILE_ROWS = ["Create downloadable files", "Upload files", "File storage"]
+
+# name -> (what GET /api/plan answers, the hero's sentence, its basis, the card's list, the feature cards, the table's
+# rows, whether the page says the facts could not be loaded). The server's answer is the only source of every claim.
+PREMIUM_CAPABILITIES = {
+    "files-and-premium-only-reasoning": (
+        (200, PLAN_FACTS), LEDE_BOTH, "reasoning-and-files", DEEP_CARD + FILE_CARDS, ["deep", "create", "files"],
+        ["Responses per day", "Reasoning modes"] + FILE_ROWS, False),
+    "files-with-every-reasoning-mode-free": (
+        (200, {"daily_responses": DAILY_FACTS, "reasoning": {"modes": ["quick", "balanced", "deep"], "premium_only": []},
+               "files": FILES_FACTS}),
+        LEDE_FILES, "files", FILE_CARDS, ["create", "files"], ["Responses per day"] + FILE_ROWS, False),
+    "files-with-no-reasoning-facts": (
+        (200, {"daily_responses": DAILY_FACTS, "files": FILES_FACTS}),
+        LEDE_FILES, "files", FILE_CARDS, ["create", "files"], ["Responses per day"] + FILE_ROWS, False),
+    "premium-only-reasoning-without-files": (
+        (200, {"daily_responses": DAILY_FACTS, "reasoning": PLAN_FACTS["reasoning"]}),
+        LEDE_REASONING, "reasoning", DEEP_CARD, ["deep"], ["Responses per day", "Reasoning modes"], False),
+    "premium-only-reasoning-with-files-for-every-plan": (
+        (200, {"daily_responses": DAILY_FACTS, "reasoning": PLAN_FACTS["reasoning"], "files": {**FILES_FACTS, "tier": "any"}}),
+        LEDE_REASONING, "reasoning", DEEP_CARD, ["deep"], ["Responses per day", "Reasoning modes"], False),
+    "premium-only-reasoning-with-malformed-files": (
+        (200, {"daily_responses": DAILY_FACTS, "reasoning": PLAN_FACTS["reasoning"], "files": {"tier": "paid", "storage_mb": "lots"}}),
+        LEDE_REASONING, "reasoning", DEEP_CARD, ["deep"], ["Responses per day", "Reasoning modes"], False),
+    "neither-only-daily-allowances": (
+        (200, {"daily_responses": DAILY_FACTS}), LEDE_COMPARISON, "comparison", [], [], ["Responses per day"], False),
+    "deep-reserved-but-not-offered": (
+        (200, {"daily_responses": DAILY_FACTS, "reasoning": {"modes": ["quick", "balanced"], "premium_only": ["deep"]}}),
+        LEDE_COMPARISON, "comparison", [], [], ["Responses per day", "Reasoning modes"], False),
+    "neither-an-empty-answer": ((200, {}), LEDE_NEUTRAL, "neutral", [], [], [], False),
+    "malformed-values": (
+        (200, {"daily_responses": {"free": "20", "premium": -1}, "reasoning": {"modes": ["deep", "turbo"], "premium_only": "deep"},
+               "files": {"tier": "paid"}}),
+        LEDE_NEUTRAL, "neutral", [], [], [], False),
+    "malformed-not-an-object": ((200, ["deep", "files"]), LEDE_NEUTRAL, "neutral", [], [], [], True),
+    "malformed-not-json": ((200, Raw("text/html", b"<html>deep reasoning and files</html>")), LEDE_NEUTRAL, "neutral", [], [], [], True),
+    "failed-server-error": ((500, {"error": "internal_error"}), LEDE_NEUTRAL, "neutral", [], [], [], True),
+    "unavailable-not-found": ((404, {"detail": "Not Found"}), LEDE_NEUTRAL, "neutral", [], [], [], True),
+}
+
+
+def premium_claims(page):
+    """Everything on the Premium page that describes the membership, read together."""
+    return page.eval("""const q = s => document.querySelector(s), all = s => [...document.querySelectorAll(s)];
+      const lede = q('[data-testid="premium-lede"]');
+      return { lede: lede.innerText.trim(), basis: lede.dataset.basis,
+        card: all('[data-testid="premium-card"] .premium-card-list li').map(li => li.innerText.trim()),
+        cardName: q('[data-testid="premium-card"] .premium-card-name').innerText.trim(),
+        price: q('[data-testid="premium-price"]').innerText.replace(/\\s+/g, ' ').trim(),
+        features: all('[data-testid="premium-features"] li').map(li => li.dataset.testid.replace('premium-feature-', '')),
+        rows: all('[data-testid="premium-table"] tbody tr').map(r => r.children[0].innerText.trim()),
+        samples: !!q('[data-testid="premium-samples"]'), error: !!q('[data-testid="premium-facts-error"]'),
+        loading: /Loading what Premium includes/.test(q('main').innerText),
+        description: q('meta[name="description"]').content, hero: q('.premium-hero').innerText.replace(/\\s+/g, ' ').trim() };""")
+
+
+def assert_only_established_claims(claims, lede, basis, card, features, rows):
+    assert (claims["lede"], claims["basis"]) == (lede, basis), claims
+    assert (claims["card"], claims["features"], claims["rows"]) == (card, features, rows), claims
+    assert claims["cardName"] == "Kalillac Premium"
+    # The hero (sentence and card) names a capability only where its feature card stands below it.
+    hero = claims["hero"].lower()
+    if "deep" not in features:
+        assert "reasoning" not in hero and "deep" not in hero, claims["hero"]
+    if "create" not in features:
+        assert "file" not in hero and "document" not in hero, claims["hero"]
+    # The page's description names no capability at all, and nothing states a price or a limit of its own.
+    assert claims["description"] == "What Kalillac Premium, the paid membership, includes and how it compares with the Free plan."
+    assert not re.search(r"[$€£]\s?\d|\d\s?(usd|eur|gbp)|per month|/month|/mo\b|unlimited", claims["hero"].lower())
+    assert claims["price"].startswith("About the price Upgrading opens Stripe’s secure checkout")
+
+
+@pytest.mark.parametrize("name", sorted(PREMIUM_CAPABILITIES))
+def test_the_premium_hero_says_only_what_the_plan_facts_establish(page, name):
+    """Phase 4C.1 corrections. The hero used to promise reasoning effort and files whatever the server said. Its
+    sentence, the membership card, the feature cards and the comparison are read together for each answer the plan
+    endpoint can give: both capabilities, either one, neither, and an answer that is malformed, failed or missing."""
+    (status, body), lede, basis, card, features, rows, failed = PREMIUM_CAPABILITIES[name]
+    page.site.files_mark = True
+    page.site.api.reset()
+    page.site.api.override("GET", "/api/plan", status, body)
+    page.open("/account/premium", ready="document.querySelector('[data-testid=\"premium-status\"]')")
+    page.wait_for("!/Loading what Premium includes/.test(document.querySelector('main').innerText)")
+    time.sleep(0.2)
+    claims = premium_claims(page)
+    assert_only_established_claims(claims, lede, basis, card, features, rows)
+    assert claims["error"] is failed and claims["loading"] is False
+    # The sample documents are offered only with the files capability.
+    assert claims["samples"] is ("create" in features)
+    assert len(api_calls(page, "/api/plan")) == 1
+
+
+def test_the_premium_hero_claims_nothing_while_the_plan_facts_are_pending(page):
+    page.site.files_mark = True
+    page.site.api.reset()
+    gate = page.site.api.hold("GET", "/api/plan", (200, PLAN_FACTS, {}))
+    page.open("/account/premium", ready="document.querySelector('[data-testid=\"premium-status\"]')")
+    assert gate.arrived.wait(10)
+    time.sleep(0.3)
+    pending = premium_claims(page)
+    assert_only_established_claims(pending, LEDE_NEUTRAL, "neutral", [], [], [])
+    assert pending["loading"] is True and pending["error"] is False and pending["samples"] is False
+    gate.release()
+    page.wait_for("document.querySelector('[data-testid=\"premium-table\"]')")
+    assert_only_established_claims(premium_claims(page), LEDE_BOTH, "reasoning-and-files", DEEP_CARD + FILE_CARDS,
+                                   ["deep", "create", "files"], ["Responses per day", "Reasoning modes"] + FILE_ROWS)
+
+
+@pytest.mark.parametrize("tier", ["free", "paid"])
+def test_the_premium_hero_is_the_same_for_free_and_premium_accounts(page, tier):
+    """The sentence follows the plan facts, not the viewer: an account sees its own status under the same claims."""
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, tier=tier, verification=True,
+                        billing=dict(PAID_ACTIVE if tier == "paid" else FREE_BILLING))
+    page.site.api.override("GET", "/api/plan", 200, {"daily_responses": DAILY_FACTS, "reasoning": PLAN_FACTS["reasoning"]})
+    page.open("/account/premium", ready="document.querySelector('[data-testid=\"premium-table\"]') && "
+                                        "document.querySelector('[data-testid=\"premium-status\"]')")
+    assert_only_established_claims(premium_claims(page), LEDE_REASONING, "reasoning", DEEP_CARD, ["deep"],
+                                   ["Responses per day", "Reasoning modes"])
+    assert page.text("[data-testid='premium-status']").startswith(
+        "You have Kalillac Premium." if tier == "paid" else "You’re on the Free plan.")
+
+
+# --- Phase 4C.1 corrections: names the browser computes --------------------------------------------------------------
+
+def accessible(page, selector):
+    """The role and name the browser itself computed for an element (its accessibility tree), not its markup."""
+    page.dt.call("Accessibility.enable", {}, page.session)
+    root = page.dt.call("DOM.getDocument", {"depth": 0}, page.session)["root"]["nodeId"]
+    node = page.dt.call("DOM.querySelector", {"nodeId": root, "selector": selector}, page.session)["nodeId"]
+    assert node, selector
+    found = page.dt.call("Accessibility.getPartialAXTree", {"nodeId": node, "fetchRelatives": False}, page.session)["nodes"][0]
+    return {"role": (found.get("role") or {}).get("value"), "name": (found.get("name") or {}).get("value", ""),
+            "ignored": found.get("ignored", False)}
+
+
+def links_and_buttons(page):
+    page.dt.call("Accessibility.enable", {}, page.session)
+    nodes = page.dt.call("Accessibility.getFullAXTree", {}, page.session)["nodes"]
+    return [(node["role"]["value"], (node.get("name") or {}).get("value", "").strip()) for node in nodes
+            if not node.get("ignored") and (node.get("role") or {}).get("value") in ("link", "button")]
+
+
+FOOTER_LOGOS = """return [...document.querySelectorAll('[data-testid="link-footer-home"] img')].map(i =>
+    [i.className.includes('on-dark') ? 'reversed' : 'standard', i.getAttribute('alt'), i.getAttribute('aria-hidden'),
+     getComputedStyle(i).display !== 'none']);"""
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_the_footer_home_link_names_itself_in_both_appearances(page, appearance):
+    """Phase 4C.1 corrections. In Dark the footer's labelled logo is hidden and the one shown was decorative, so the
+    link had no name. The link now names itself, and the name asserted here is the one the browser computed: the
+    alt text of a hidden image contributes nothing to it. Every other link and button on these pages is checked too."""
+    page.site.accounts_mark = True
+    page.site.files_mark = True
+    page.site.api.reset()
+    device_scheme(page, appearance)
+    try:
+        for path, ready in (("/privacy", "document.querySelector('.doc-title')"), ("/terms", "document.querySelector('.doc-title')"),
+                            ("/account/sign-in", "document.querySelector('main form')"),
+                            ("/account/create", "document.querySelector('main form')"), ("/account/premium", None)):
+            if ready is None:
+                page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+                ready = PREMIUM_READY
+            page.open(path, ready=ready + " && document.querySelector('[data-testid=\"link-footer-home\"]')")
+            assert page.eval("return document.documentElement.getAttribute('data-theme');") == appearance
+            assert accessible(page, "[data-testid='link-footer-home']") == {"role": "link", "name": "Kalillac AI home", "ignored": False}, path
+            # Exactly one logo is shown, the one for this appearance; neither carries the name.
+            logos = page.eval(FOOTER_LOGOS)
+            assert logos == [["standard", "", None, appearance == "light"], ["reversed", "", None, appearance == "dark"]], (path, logos)
+            assert accessible(page, "[data-testid='link-home-brand']")["name"] == "Kalillac AI home"
+            controls = links_and_buttons(page)
+            assert len(controls) >= 10 and [c for c in controls if not c[1]] == [], (path, controls)
+        # The homepage keeps its fixed appearance and the same name.
+        page.open("/", ready="document.querySelector('[data-testid=\"link-footer-home\"]')")
+        assert accessible(page, "[data-testid='link-footer-home']")["name"] == "Kalillac AI home"
+        assert [c for c in links_and_buttons(page) if not c[1]] == []
+    finally:
+        device_scheme(page, "light")
+
+
+# --- Phase 4C.1 corrections: the document preview is pressed, not selected --------------------------------------------
+
+PREVIEW_STATE = """const d = document.querySelector('[data-testid="sample-dialog"]'), s = getSelection();
+  const open = !!(d && d.open);
+  const m = open ? /Page (\\d+) of (\\d+)/.exec(d.querySelector('[data-testid="sample-dialog-page"]').textContent) : null;
+  const img = open ? d.querySelector('[data-testid="sample-dialog-image"]') : null;
+  const alt = img ? /\\(page (\\d+) of (\\d+)/.exec(img.alt) : null;
+  const thumbs = open ? [...d.querySelectorAll('.m-dialog-thumb')] : [];
+  const a = document.activeElement;
+  return { open, page: m ? +m[1] : null, count: m ? +m[2] : null, imagePage: alt ? +alt[1] : null,
+    thumb: thumbs.findIndex(t => t.getAttribute('aria-current')) + 1,
+    prevDisabled: open ? d.querySelector('.m-dialog-prev').disabled : null, nextDisabled: open ? d.querySelector('.m-dialog-next').disabled : null,
+    selected: s.type === 'Range' || !s.isCollapsed, text: s.toString().trim(),
+    drags: (window.__drags || []).slice(), active: a ? (a.dataset.testid || a.getAttribute('aria-label') || a.tagName) : null,
+    inDialog: !!(d && a && d.contains(a)), ring: !!a && a.matches(':focus-visible') && getComputedStyle(a).outlineStyle !== 'none'
+      && parseFloat(getComputedStyle(a).outlineWidth) >= 2 };"""
+
+
+def preview(page):
+    return page.eval(PREVIEW_STATE)
+
+
+def at(page, selector, index=0, text=False):
+    """The middle of an element once it is in view (with text=True, a point inside the first line of its text)."""
+    page.eval(f"document.querySelectorAll({json.dumps(selector)})[{index}].scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});")
+    time.sleep(0.25)
+    return page.eval(f"""const e = document.querySelectorAll({json.dumps(selector)})[{index}];
+      if ({'true' if text else 'false'}) {{ const r = document.createRange(); r.selectNodeContents(e); const line = r.getClientRects()[0];
+        return [line.left + Math.min(24, line.width / 2), line.top + line.height / 2]; }}
+      const b = e.getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2];""")
+
+
+def mouse(page, kind, x, y, count=0, buttons=0):
+    page.dt.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left" if kind != "mouseMoved" else "none",
+                                              "buttons": buttons, "clickCount": count}, page.session)
+
+
+def presses(page, point, count=1, gap=0.03):
+    """`count` real presses at one point in quick succession: a single, a double or a triple click as a mouse sends it."""
+    x, y = point
+    mouse(page, "mouseMoved", x, y)
+    for n in range(1, count + 1):
+        mouse(page, "mousePressed", x, y, n, 1)
+        mouse(page, "mouseReleased", x, y, n, 0)
+        time.sleep(gap)
+    time.sleep(0.2)
+
+
+def open_preview(page, path, appearance, sample):
+    page.site.accounts_mark = True
+    page.site.files_mark = True
+    page.site.api.reset()
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    device_scheme(page, appearance)
+    page.open(path, ready="document.querySelector('[data-testid=\"sample-gallery\"]')")
+    if path != "/":
+        assert page.eval("return document.documentElement.getAttribute('data-theme');") == appearance
+    page.eval("window.__drags = []; addEventListener('dragstart', e => window.__drags.push(e.target.tagName)); getSelection().removeAllRanges();")
+    presses(page, at(page, f"[data-testid='sample-preview-{sample}']"))
+    page.wait_for("document.querySelector('[data-testid=\"sample-dialog\"]').open && document.querySelector('[data-testid=\"sample-dialog-image\"]')")
+    time.sleep(0.3)
+
+
+@pytest.mark.parametrize("path,appearance", [("/", "light"), ("/account/premium", "light"), ("/account/premium", "dark")])
+@pytest.mark.parametrize("sample", ["word", "excel", "powerpoint", "pdf"])
+def test_the_document_preview_is_pressed_not_selected(page, path, appearance, sample):
+    """Phase 4C.1 corrections (reported by the owner in Microsoft Edge). A second or third press on the preview's
+    arrows, on an arrow that has just become disabled, on a thumbnail or on the page image is the browser's gesture
+    for selecting a word or a block: it highlighted the image, the thumbnails and the text around them. Real presses
+    here, single, double, triple and rapid, on the homepage and on the Premium page; afterwards the browser must hold
+    no selection, the page shown must be consistent, and the keyboard, focus, Escape and the download still work."""
+    try:
+        open_preview(page, path, appearance, sample)
+        state = preview(page)
+        count = state["count"]
+        assert (state["page"], state["imagePage"], state["thumb"], state["selected"]) == (1, 1, 1, False), state
+        forward, back = at(page, ".m-dialog-next"), at(page, ".m-dialog-prev")
+
+        presses(page, forward)
+        state = preview(page)
+        assert (state["page"], state["selected"]) == (2, False), state
+        presses(page, forward, 2)
+        state = preview(page)
+        assert (state["page"], state["selected"], state["text"]) == (min(count, 4), False, ""), state
+        presses(page, back, 3)
+        state = preview(page)
+        assert (state["page"], state["selected"], state["text"]) == (max(1, min(count, 4) - 3), False, ""), state
+        while preview(page)["page"] > 1:
+            presses(page, back)
+        # Previous is now disabled: a disabled button receives nothing, so the press falls to what is behind it.
+        presses(page, back, 2)
+        state = preview(page)
+        assert (state["page"], state["prevDisabled"], state["selected"], state["text"]) == (1, True, False, ""), state
+        # Many presses, faster than the page can redraw, past the last page: one page each, then it stops.
+        presses(page, forward, count + 3, gap=0.01)
+        state = preview(page)
+        assert (state["page"], state["imagePage"], state["thumb"], state["nextDisabled"]) == (count, count, count, True), state
+        assert (state["selected"], state["text"]) == (False, ""), state
+        presses(page, forward, 3)
+        state = preview(page)
+        assert (state["page"], state["selected"], state["text"]) == (count, False, ""), state
+
+        presses(page, at(page, ".m-dialog-thumb", 1))
+        state = preview(page)
+        assert (state["page"], state["imagePage"], state["thumb"], state["selected"]) == (2, 2, 2, False), state
+        presses(page, at(page, ".m-dialog-thumb", 2), 2)
+        state = preview(page)
+        assert (state["page"], state["imagePage"], state["thumb"], state["selected"]) == (3, 3, 3, False), state
+
+        # The dialog's height follows the page (a spreadsheet's sheets differ), so the second press of a quick pair can
+        # land on whatever moved under the pointer. Such a press, here on the download, does nothing: no selection, no
+        # download, and the preview stays open on the same page.
+        files = lambda: [u for u in page.requests() if "/samples/kalillac-sample" in u and "/previews/" not in u]  # noqa: E731
+        assert files() == []
+        thumb, download = at(page, ".m-dialog-thumb", 1), at(page, "[data-testid='sample-dialog-download']")
+        mouse(page, "mouseMoved", *thumb)
+        mouse(page, "mousePressed", *thumb, 1, 1)
+        mouse(page, "mouseReleased", *thumb, 1, 0)
+        mouse(page, "mousePressed", *download, 2, 1)
+        mouse(page, "mouseReleased", *download, 2, 0)
+        time.sleep(0.4)
+        state = preview(page)
+        assert (state["open"], state["page"], state["selected"], state["text"]) == (True, 2, False, ""), state
+        assert files() == []
+        # ...while one deliberate press on the download still downloads (checked below), and on the backdrop still closes.
+
+        # The page image: a double press selects nothing, and it cannot be dragged out of the page.
+        image = at(page, "[data-testid='sample-dialog-image']")
+        presses(page, image, 2)
+        assert preview(page)["selected"] is False
+        mouse(page, "mouseMoved", image[0] - 60, image[1] - 20)
+        mouse(page, "mousePressed", image[0] - 60, image[1] - 20, 1, 1)
+        for move in range(1, 9):
+            mouse(page, "mouseMoved", image[0] - 60 + move * 18, image[1] - 20 + move * 5, 0, 1)
+            time.sleep(0.02)
+        mouse(page, "mouseReleased", image[0] + 84, image[1] + 20, 1, 0)
+        time.sleep(0.2)
+        state = preview(page)
+        assert (state["selected"], state["drags"]) == (False, []), state
+        images = page.eval("""const look = i => [i.draggable, getComputedStyle(i).webkitUserDrag, getComputedStyle(i).userSelect];
+          return { page: look(document.querySelector('[data-testid="sample-dialog-image"]')),
+                   thumbs: [...document.querySelectorAll('.m-dialog-thumb img')].map(look),
+                   covers: [...document.querySelectorAll('.m-sample-preview img')].map(look) };""")
+        assert images["page"] == [False, "none", "none"], images
+        assert images["thumbs"] == [[False, "none", "none"]] * count and images["covers"] == [[False, "none", "none"]] * 4, images
+
+        # The keyboard: Left and Right turn the page; Tab stays in the dialog and every stop shows its ring.
+        page.eval("document.querySelector('.m-dialog-thumb').focus();")
+        shown = preview(page)["page"]
+        page.key("ArrowRight", "ArrowRight", 39)
+        assert preview(page)["page"] == min(count, shown + 1)
+        page.key("ArrowLeft", "ArrowLeft", 37)
+        assert preview(page)["page"] == max(1, min(count, shown + 1) - 1)
+        stops = []
+        for _ in range(count + 6):
+            page.key("Tab", "Tab", 9)
+            stop = preview(page)
+            if stop["active"] != "BODY":             # Once per cycle focus passes through the browser's own interface.
+                stops.append((stop["active"], stop["inDialog"], stop["ring"]))
+        assert len(stops) >= count + 3 and all(inside and ring for _, inside, ring in stops), stops
+        assert {"sample-dialog-close", "sample-dialog-download"} <= {name for name, _, _ in stops}, stops
+
+        # The download is the published file; the dialog's own text can still be selected on purpose.
+        link = page.eval("""const a = document.querySelector('[data-testid="sample-dialog-download"]');
+          const reply = await fetch(a.getAttribute('href'));
+          return [a.getAttribute('href'), a.hasAttribute('download'), reply.status, (await reply.arrayBuffer()).byteLength];""")
+        assert link[1] is True and link[2] == 200 and link[3] == (SITE_DIST / link[0].lstrip("/")).stat().st_size, link
+        page.eval("getSelection().removeAllRanges();")
+        presses(page, at(page, "#m-dialog-title", text=True), 2)
+        state = preview(page)
+        assert state["selected"] is True and len(state["text"]) > 2, state
+        page.eval("getSelection().removeAllRanges();")
+
+        # The dialog stays inside the window, and Escape closes it and returns focus to the button that opened it.
+        box = page.eval("""const d = document.querySelector('[data-testid="sample-dialog"]').getBoundingClientRect();
+          const i = document.querySelector('[data-testid="sample-dialog-image"]').getBoundingClientRect();
+          return [d.left >= 0 && d.top >= 0 && d.right <= innerWidth && d.bottom <= innerHeight,
+                  i.left >= d.left && i.right <= d.right && i.top >= d.top && i.bottom <= d.bottom,
+                  document.documentElement.scrollWidth <= innerWidth];""")
+        assert box == [True, True, True], box
+        page.eval("document.querySelector('.m-dialog-thumb').focus();")
+        page.key("Escape", "Escape", 27)
+        page.wait_for("!document.querySelector('[data-testid=\"sample-dialog\"]').open")
+        assert preview(page)["active"] == f"sample-preview-{sample}"
+        # Outside the preview nothing changed: a triple press still selects a paragraph of the page.
+        presses(page, at(page, ".m-sample-body p", text=True), 3)
+        state = preview(page)
+        assert state["selected"] is True and len(state["text"]) > 20, state
+    finally:
+        page.eval("getSelection().removeAllRanges();")
+        device_scheme(page, "light")
+
+
+@pytest.mark.parametrize("path", ["/", "/account/premium"])
+def test_the_document_preview_on_a_phone_turns_pages_without_selecting(page, path):
+    """On a phone the arrows are not shown: the thumbnails and the keys turn the page, and the same rules hold."""
+    page.resize(PHONE, True)
+    try:
+        open_preview(page, path, "light", "powerpoint")
+        state = preview(page)
+        assert state["page"] == 1 and page.eval("return getComputedStyle(document.querySelector('.m-dialog-next')).display;") == "none"
+        presses(page, at(page, ".m-dialog-thumb", 2), 2)
+        state = preview(page)
+        assert (state["page"], state["imagePage"], state["thumb"], state["selected"], state["text"]) == (3, 3, 3, False, ""), state
+        presses(page, at(page, "[data-testid='sample-dialog-image']"), 3)
+        assert preview(page)["selected"] is False
+        box = page.eval("""const d = document.querySelector('[data-testid="sample-dialog"]').getBoundingClientRect();
+          return [d.left >= 0 && d.top >= 0 && d.right <= innerWidth && d.bottom <= innerHeight, document.documentElement.scrollWidth <= innerWidth];""")
+        assert box == [True, True], box
+        page.eval("document.querySelector('.m-dialog-thumb').focus();")
+        page.key("Escape", "Escape", 27)
+        page.wait_for("!document.querySelector('[data-testid=\"sample-dialog\"]').open")
+        assert preview(page)["active"] == "sample-preview-powerpoint"
+    finally:
+        page.eval("getSelection().removeAllRanges();")
+        page.resize(DESKTOP, False)

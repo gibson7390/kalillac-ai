@@ -2082,7 +2082,8 @@ function PremiumPage() {
   const plan = facts.state === 'ready' ? facts.value : null;
   const files = plan?.files ?? null;
   const premiumFiles = files !== null && files.tier === 'paid';
-  const deep = plan?.reasoning?.premiumOnly.includes('deep') ?? false;
+  // Deep is advertised only when the plan facts both offer it and reserve it for Premium.
+  const deep = !!plan?.reasoning && plan.reasoning.modes.includes('deep') && plan.reasoning.premiumOnly.includes('deep');
   const freeModes = plan?.reasoning ? plan.reasoning.modes.filter((mode) => !plan.reasoning!.premiumOnly.includes(mode)) : [];
   const createNames = files ? listed(files.createFormats.map((format) => FORMAT_LABELS[format] ?? format.toUpperCase())) : '';
 
@@ -2157,6 +2158,22 @@ function PremiumPage() {
                 premium: `${files.storageMb.toLocaleString('en-US')} MB; each file available for ${files.keptDays} days` });
   }
 
+  /* The hero says only what the validated plan facts establish (the same facts as the cards and the table below).
+     While they are loading, or when they could not be read or were malformed, it names the membership and claims
+     nothing about it. */
+  let lede: { basis: 'reasoning-and-files' | 'files' | 'reasoning' | 'comparison' | 'neutral'; text: string };
+  if (deep && premiumFiles) {
+    lede = { basis: 'reasoning-and-files', text: 'More reasoning effort for hard problems, and real files: documents Kalillac creates for you, and files you bring to it.' };
+  } else if (premiumFiles) {
+    lede = { basis: 'files', text: 'Real files in the chat: documents Kalillac creates for you, and files you bring to it.' };
+  } else if (deep) {
+    lede = { basis: 'reasoning', text: 'More reasoning effort for hard problems: complex programming, mathematical reasoning and multi-step analysis.' };
+  } else if (rows.length > 0) {
+    lede = { basis: 'comparison', text: 'Kalillac’s paid membership. The comparison below shows how it differs from the Free plan.' };
+  } else {
+    lede = { basis: 'neutral', text: 'Kalillac’s paid membership.' };
+  }
+
   return (
     <main className="acct premium-page" id="main">
       <div className="premium" data-testid="premium-page">
@@ -2165,7 +2182,7 @@ function PremiumPage() {
             <div className="premium-hero-copy">
               <span className="eyebrow eyebrow-on-dark">Membership</span>
               <h1 className="acct-title premium-title" id="acct-title" ref={heading} tabIndex={-1}>Kalillac <span className="premium-title-accent">Premium</span></h1>
-              <p className="premium-lede">More reasoning effort for hard problems, and real files: documents Kalillac creates for you, and files you bring to it.</p>
+              <p className="premium-lede" data-testid="premium-lede" data-basis={lede.basis}>{lede.text}</p>
               {status}
             </div>
             <div className="premium-card" data-testid="premium-card">

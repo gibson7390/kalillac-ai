@@ -142,7 +142,8 @@ function SiteFooter({ appearance = true }: { appearance?: boolean }) {
   return (
     <footer className="site-footer">
       <div className="container-wide footer-inner">
-        <div className="footer-brand"><Link href="/" className="brand" data-testid="link-footer-home"><img className="brand-logo brand-logo-on-light" src={brandLogoUrl} width={2059} height={763} alt="Kalillac AI" /><img className="brand-logo brand-logo-on-dark" src={brandLogoReversedUrl} width={688} height={255} alt="" aria-hidden="true" /></Link>
+        <div className="footer-brand">{/* The link names itself: one of its two logos is hidden in each appearance, so neither image may carry the name. */}
+          <Link href="/" className="brand" data-testid="link-footer-home" aria-label="Kalillac AI home"><img className="brand-logo brand-logo-on-light" src={brandLogoUrl} width={2059} height={763} alt="" /><img className="brand-logo brand-logo-on-dark" src={brandLogoReversedUrl} width={688} height={255} alt="" /></Link>
           <p className="footer-company" data-testid="footer-company"><span className="footer-company-name">{COMPANY}</span><span>A more private, helpful internet.</span></p></div>
         <nav className="footer-links" aria-label="Footer navigation">
           <a href={CHAT_PATH} data-testid="link-footer-chat">Open chat</a>

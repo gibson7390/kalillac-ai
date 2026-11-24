@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261124-id4c1"
-CSS_CACHE_KEY = "20261124-id4c1"
+CACHE_KEY = "20261124-id4c1b"
+CSS_CACHE_KEY = "20261124-id4c1b"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -226,7 +226,8 @@ SCENARIOS = (
     + ["highlight_languages"]
     + list(FILE_SCENARIOS)
     + list(REASONING_SCENARIOS)
-    + ["appearance_dialog_1280x800", "spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary",
+    + ["appearance_dialog_1280x800", "spaces_placeholders_1280x800", "spaces_placeholders_360x640",
+       "spaces_placeholder_instructions_1280x800", "spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary",
        "spaces_start_twice", "spaces_confirm_twice_while_creating", "spaces_other_conversation_while_opening", "spaces_open_fails", "spaces_create_fails", "spaces_close_while_opening", "spaces_files_select_nothing", "spaces_files_select_draft", "spaces_files_select_attachment", "spaces_files_select_format", "spaces_files_select_everything", "spaces_failed_exchange_leave", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
        "spaces_header_360x640", "spaces_manage", "spaces_earlier_messages", "spaces_with_modes",
        "spaces_conversations_edit", "spaces_manage_360x640", "spaces_account_menu", "spaces_restore_from_address",
@@ -1220,6 +1221,49 @@ def test_the_appearance_dialog_changes_the_page_and_keeps_one_word_in_this_brows
     assert not closed["open"] and closed["focus"] == "appearance-btn"
     assert all(s_["requestCount"] == 0 for s_ in (start, opened, dark, light, system, closed))
     assert result["requests"] == []
+
+
+PLACEHOLDER_COLOURS = {"light": "rgb(93, 107, 132)", "dark": "rgb(150, 166, 198)"}
+
+
+def placeholder_fields(result, label, theme):
+    """The placeholders on screen at one step, each read from its ::placeholder pseudo-element: an explicit colour at
+    full opacity, at least 4.5:1 against the field behind it."""
+    state = step(result, label)
+    assert state["theme"] == theme, (label, state["theme"])
+    for field in state["fields"]:
+        assert field["colour"] == PLACEHOLDER_COLOURS[theme] and field["opacity"] == 1, (label, field)
+        assert field["contrast"] >= 4.5, (label, field)
+    return {field["id"]: field for field in state["fields"]}
+
+
+@pytest.mark.parametrize("name", ["spaces_placeholders_1280x800", "spaces_placeholders_360x640"])
+def test_spaces_placeholders_have_text_contrast_in_light_and_dark(browser_results, name):
+    """Phase 4C.1 corrections: "Name a new Space" and "Conversation title (optional)" had no placeholder rule of their
+    own and fell back to the browser's grey, 3.7:1 on the dark field. Measured here from the pseudo-element (a
+    text-node walk never sees a placeholder), on a desktop and on a phone, in both appearances; the search field too."""
+    result = scenario(browser_results, name)
+    for label, theme, placeholder in (("list-light", "light", "Name a new Space"), ("list-dark", "dark", "Name a new Space"),
+                                      ("conversations-dark", "dark", "Conversation title (optional)"),
+                                      ("conversations-light", "light", "Conversation title (optional)")):
+        fields = placeholder_fields(result, label, theme)
+        assert fields["spaces-new-name"]["placeholder"] == placeholder, label
+        assert fields["spaces-new-name"]["background"] == ([16, 27, 54] if theme == "dark" else [255, 255, 255]), label
+        if label.startswith("list"):
+            assert fields["spaces-search-input"]["placeholder"] == "Search Spaces…"
+    # The measured values themselves (the dark one was 3.7 before the correction).
+    assert placeholder_fields(result, "list-dark", "dark")["spaces-new-name"]["contrast"] >= 6.9
+    assert placeholder_fields(result, "conversations-dark", "dark")["spaces-new-name"]["contrast"] >= 6.9
+    assert placeholder_fields(result, "list-light", "light")["spaces-new-name"]["contrast"] >= 5.3
+    # The choice made to measure was put back: nothing is left in this browser.
+    assert step(result, "stored")["keys"] == 0 and step(result, "stored")["value"] is None
+
+
+def test_the_space_instructions_placeholder_has_text_contrast_in_light_and_dark(browser_results):
+    result = scenario(browser_results, "spaces_placeholder_instructions_1280x800")
+    for label, theme in (("instructions-light", "light"), ("instructions-dark", "dark")):
+        fields = placeholder_fields(result, label, theme)
+        assert fields["spaces-edit-field"]["placeholder"].startswith("For example: I’m preparing a product launch."), label
 
 
 def test_choosing_a_space_conversation_over_a_temporary_one_asks_first(browser_results):

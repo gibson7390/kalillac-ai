@@ -2718,7 +2718,12 @@ html[data-theme="dark"] .appearance-option:focus-visible { outline-color: #8cc0f
 :root[data-theme="dark"] .erase-dialog-cancel:active, :root[data-theme="dark"] .modes-close:active, :root[data-theme="dark"] .spaces-close:active,
 :root[data-theme="dark"] .attachment-remove:active { background: #1b356d; }
 :root[data-theme="dark"] .spaces-danger:active:not(:disabled) { background: #3a181a; }
-:root[data-theme="dark"] .spaces-edit-field::placeholder, :root[data-theme="dark"] .spaces-search input::placeholder { color: #7486a8; }
+/* Placeholders in the Spaces dialog (corrections): an explicit colour at full opacity in each appearance, measured
+   from the pseudo-element itself. Light #5d6b84 on white is 5.4:1; dark #96a6c6 on the field (#101b36) is 6.9:1.
+   The name field had no rule of its own and fell back to the browser's grey (3.7:1 on the dark field). */
+.spaces-new input::placeholder, .spaces-edit-field::placeholder, .spaces-search input::placeholder { color: #5d6b84; opacity: 1; }
+:root[data-theme="dark"] .spaces-new input::placeholder, :root[data-theme="dark"] .spaces-edit-field::placeholder,
+:root[data-theme="dark"] .spaces-search input::placeholder { color: #96a6c6; opacity: 1; }
 :root[data-theme="dark"] .space-save { background: var(--blue-soft); }
 :root[data-theme="dark"] .space-save[data-state="unsaved"], :root[data-theme="dark"] .space-save[data-state="unknown"] { background: #2a2010; color: #f1c77a; }
 :root[data-theme="dark"] .spaces-example { color: var(--muted); }
