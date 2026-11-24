@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261124-home4b"
-CSS_CACHE_KEY = "20261124-home4b"
+CACHE_KEY = "20261124-home4b2"
+CSS_CACHE_KEY = "20261124-home4b2"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -226,7 +226,7 @@ SCENARIOS = (
     + ["highlight_languages"]
     + list(FILE_SCENARIOS)
     + list(REASONING_SCENARIOS)
-    + ["spaces_open_send_leave", "spaces_leave_temporary", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
+    + ["spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
        "spaces_header_360x640", "spaces_manage", "spaces_earlier_messages", "spaces_with_modes",
        "spaces_conversations_edit", "spaces_manage_360x640", "spaces_account_menu", "spaces_restore_from_address",
        "spaces_restore_refused", "spaces_list_from_address", "spaces_no_empty_pile", "spaces_signed_out_accounts",
@@ -482,7 +482,8 @@ def test_every_scenario_completed(browser_results):
 def test_no_request_left_the_page(browser_results):
     for name, result in browser_results["results"].items():
         for request in result["requests"]:
-            if name.startswith(("files_offered", "files_edit_confirm", "files_summarize")) and request["url"] == "/api/files":
+            if name.startswith(("files_offered", "files_edit_confirm", "files_summarize", "spaces_files_leave_temporary")) \
+                    and request["url"] == "/api/files":
                 continue                      # A files deployment's account probe and upload (tested below).
             if name.startswith("images_") and (request["url"] == "/api/files" or (
                     request["url"].startswith("/api/files/") and request["method"] == "GET")):
@@ -1216,6 +1217,29 @@ def test_choosing_a_space_conversation_over_a_temporary_one_asks_first(browser_r
         ("GET", "/api/spaces?limit=1"), ("GET", "/api/spaces?limit=50"),
         ("GET", f"/api/spaces/{SPACE_A}/conversations?limit=50"),
         ("GET", f"/api/spaces/{SPACE_A}/conversations/{CONV_A}?limit=100")]
+
+
+def test_the_space_confirmation_tells_the_truth_about_attachments_and_the_format(browser_results):
+    """Phase 4B corrections: the confirmation says the typed text stays and attached files and a chosen format are
+    cleared from the message box, files already in the account not deleted -- and that is what happens. Cancel keeps
+    the conversation, the draft, the attachment and the format."""
+    result = scenario(browser_results, "spaces_files_leave_temporary")
+    before, asked, kept, opened = (step(result, label) for label in ("before", "asked", "kept", "opened"))
+    assert before["attachments"] == ["budget.xlsx"] and before["format"] and before["draft"] == "An unsent draft"
+    assert "The text you’ve typed stays in the message box" in asked["dialogText"]
+    assert "attached files and a chosen file format are cleared from it" in asked["dialogText"]
+    assert "Files already in your account aren’t deleted." in asked["dialogText"]
+    assert asked["leaveOpen"] and not asked["barShown"]
+    for state in (asked, kept):
+        assert state["users"] == ["A temporary question"], state
+        assert (state["attachments"], state["format"], state["draft"]) == (
+            before["attachments"], before["format"], before["draft"]), state
+    assert not kept["leaveOpen"] and kept["spacesOpen"] and not kept["barShown"]
+    assert opened["barShown"] and not opened["leaveOpen"] and opened["users"] == ["Earlier question"]
+    assert opened["draft"] == "An unsent draft" and opened["attachments"] == [] and opened["format"] is None
+    # Nothing was deleted: no DELETE; the only file requests are the page's own probe on load and the upload.
+    assert not any(r.startswith("DELETE") for r in opened["requests"]), opened["requests"]
+    assert [r for r in opened["requests"] if "/api/files" in r] == ["GET /api/files", "POST /api/files"], opened["requests"]
 
 
 def test_a_saved_conversation_opens_sends_with_a_key_and_leaves(browser_results):

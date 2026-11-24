@@ -1,15 +1,16 @@
 import { type ReactNode, type RefObject, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ArrowRight, ArrowUp, Clock, Menu, ShieldCheck, UserRound, X, Zap } from 'lucide-react';
+import { ArrowRight, ArrowUp, Clock, Layers, Menu, ShieldCheck, UserRound, X, Zap } from 'lucide-react';
 import { type AroundNavHandler, Link, Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
 import { ErrorBoundary } from '@/components/error-boundary';
 import NotFound from '@/pages/not-found';
 import { updatePublicMetadata } from '@/public-identity';
 import { ACCOUNT_PATHS, isAccountPath, updateAccountMetadata } from '@/account/account-routes';
 import { SPACES_HREF, chatHref, signOut, useCustomerSession } from '@/customer-session';
+import { checkCustomer, recheckOnRestore } from '@/customer-check';
 import { SocialLinks } from '@/social-links';
 import { DocumentStack } from '@/home/document-showcase';
-import { ClosingAction, HowItWorks, type Offer, PremiumSection, TrustSection } from '@/home/home-sections';
+import { ClosingAction, HowItWorks, type Offer, PremiumSection, TrustSection, type Viewer } from '@/home/home-sections';
 
 // Account pages load only on /account routes: the homepage, Privacy and Terms
 // never request their code or styles.
@@ -55,7 +56,9 @@ function useCustomerNav(close: () => void) {
     close();
     if (ok) navigate(ACCOUNT_PATHS.signIn);
   };
-  return { signedIn, chat: chatHref(returnTarget), leave, signingOut };
+  // Until the server has answered, the page claims neither: account entries keep their place, unseen.
+  const pending = ACCOUNTS_OFFERED && presence === 'unknown';
+  return { signedIn, pending, chat: chatHref(returnTarget), leave, signingOut };
 }
 
 function SiteHeader({ tone = 'light' }: { tone?: 'light' | 'dark' }) {
@@ -96,8 +99,8 @@ function SiteHeader({ tone = 'light' }: { tone?: 'light' | 'dark' }) {
           <a href={CHAT_PATH} className="nav-chat nav-open-chat" data-testid="link-open-chat-nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 0 1-11.6 7.1L4 20l1-4.2A8 8 0 1 1 20 12z"/></svg>Open chat</a>
           </>}
           {ACCOUNTS_OFFERED && <>
-            {!customer.signedIn && <Link href={ACCOUNT_PATHS.signIn} className="nav-link nav-sign-in" data-testid="link-sign-in-nav">Sign in</Link>}
-            {!customer.signedIn && <Link href={ACCOUNT_PATHS.create} className="nav-account" data-testid="link-create-account-nav">Create account</Link>}
+            {!customer.signedIn && <Link href={ACCOUNT_PATHS.signIn} className="nav-link nav-sign-in" data-account-pending={customer.pending || undefined} data-testid="link-sign-in-nav">Sign in</Link>}
+            {!customer.signedIn && <Link href={ACCOUNT_PATHS.create} className="nav-account" data-account-pending={customer.pending || undefined} data-testid="link-create-account-nav">Create account</Link>}
           </>}
           <button ref={toggle} type="button" className="mobile-nav-toggle" onClick={() => setOpen(!open)} aria-expanded={open} aria-controls="mobile-site-menu" aria-label={open ? 'Close navigation menu' : 'Open navigation menu'} data-testid="button-mobile-menu">
             {open ? <X size={20} aria-hidden="true" /> : <Menu size={20} aria-hidden="true" />}
@@ -119,8 +122,8 @@ function SiteHeader({ tone = 'light' }: { tone?: 'light' | 'dark' }) {
           {ACCOUNTS_OFFERED && <><a href="/#premium" onClick={close} data-testid="link-mobile-premium">Premium</a></>}
           </>}
           {ACCOUNTS_OFFERED && <>
-            {!customer.signedIn && <Link href={ACCOUNT_PATHS.signIn} onClick={close} className="mobile-menu-account" data-testid="link-mobile-sign-in">Sign in</Link>}
-            {!customer.signedIn && <Link href={ACCOUNT_PATHS.create} onClick={close} data-testid="link-mobile-create-account">Create account</Link>}
+            {!customer.signedIn && <Link href={ACCOUNT_PATHS.signIn} onClick={close} className="mobile-menu-account" data-account-pending={customer.pending || undefined} data-testid="link-mobile-sign-in">Sign in</Link>}
+            {!customer.signedIn && <Link href={ACCOUNT_PATHS.create} onClick={close} data-account-pending={customer.pending || undefined} data-testid="link-mobile-create-account">Create account</Link>}
           </>}
         </nav>
       )}
@@ -669,9 +672,32 @@ function focusComposer(slot: HTMLElement | null, input: HTMLTextAreaElement | nu
   input.focus({ preventScroll: true });
 }
 
+/* On a deployment that offers accounts, the public pages ask the server who is here (customer-check.ts: the account
+   pages' own client and endpoints), once per showing; a page restored by Back asks again. Without accounts nothing
+   is asked. */
+function useCustomerCheck() {
+  useEffect(() => {
+    if (!ACCOUNTS_OFFERED) return;
+    void checkCustomer();
+    window.addEventListener('pageshow', recheckOnRestore);
+    return () => window.removeEventListener('pageshow', recheckOnRestore);
+  }, []);
+}
+
+/* Who the homepage is speaking to, from the server's answers (customer-session.ts). 'pending' until it has answered;
+   a signed-in customer's plan is 'checking' until the entitlement answers, and 'unresolved' if it could not. */
+function useViewer(): Viewer {
+  const { presence, plan } = useCustomerSession();
+  if (!ACCOUNTS_OFFERED) return { kind: 'visitor' };
+  if (presence === 'unknown') return { kind: 'pending' };
+  if (presence !== 'signed-in') return { kind: 'visitor' };
+  return { kind: 'customer', plan: plan === 'unknown' ? 'checking' : plan };
+}
+
 /* What this deployment offers the homepage's sections (home/home-sections.tsx): its own marks, read above. */
 const OFFER: Offer = { accounts: ACCOUNTS_OFFERED, files: ACCOUNTS_OFFERED && FILES_OFFERED,
-  premiumHref: ACCOUNT_PATHS.premium, createHref: ACCOUNT_PATHS.create, chatHref: CHAT_PATH };
+  premiumHref: ACCOUNT_PATHS.premium, createHref: ACCOUNT_PATHS.create, chatHref: CHAT_PATH,
+  billingHref: `${ACCOUNT_PATHS.overview}?show=billing`, spacesHref: SPACES_HREF };
 
 /* The homepage, one customer journey: what Kalillac is and a way to start (the hero), the real message box with
    its examples, what Premium makes (genuine sample documents) and the three ways to use Kalillac, how it works,
@@ -681,6 +707,8 @@ function HomePage() {
   const slotRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const startSession = useCallback(() => focusComposer(slotRef.current, inputRef.current), []);
+  useCustomerCheck();
+  const viewer = useViewer();
   useEffect(() => {
     const id = window.location.hash.slice(1);
     if (!id) return;
@@ -709,7 +737,9 @@ function HomePage() {
             : 'Kalillac AI helps you work through difficult questions, draft and revise writing, explain and repair code, and research current information with sources.'}</p>
           <div className="hero-actions">
             <button type="button" className="primary-link hero-action" onClick={startSession} data-testid="button-start-session">Start a private session <ArrowRight size={18} aria-hidden="true"/></button>
-            {ACCOUNTS_OFFERED && <><Link href={ACCOUNT_PATHS.create} className="m-button m-button-outline hero-create" data-testid="link-create-account-hero"><UserRound size={18} aria-hidden="true"/>Create an account</Link></>}
+            {ACCOUNTS_OFFERED && <>{viewer.kind === 'customer'
+              ? <a href={SPACES_HREF} className="m-button m-button-outline hero-create" data-testid="link-spaces-hero"><Layers size={18} aria-hidden="true"/>Open My Spaces</a>
+              : <Link href={ACCOUNT_PATHS.create} className="m-button m-button-outline hero-create" data-account-pending={viewer.kind === 'pending' || undefined} data-testid="link-create-account-hero"><UserRound size={18} aria-hidden="true"/>Create an account</Link>}</>}
           </div>
           <p className="hero-under-note"><span className="trust-item"><Zap size={16} aria-hidden="true"/> No account required</span><span className="trust-item"><Clock size={16} aria-hidden="true"/> Temporary chat</span><Link href="/privacy" className="note-link trust-item"><ShieldCheck size={16} aria-hidden="true"/> Clear provider disclosure</Link></p>
         </div>
@@ -719,10 +749,10 @@ function HomePage() {
     <section className="m-entry" id="product" aria-label="Start a conversation" data-testid="section-entry">
       <div className="container-wide"><HomeComposer slotRef={slotRef} inputRef={inputRef}/></div>
     </section>
-    {ACCOUNTS_OFFERED && <PremiumSection offer={OFFER}/>}
+    {ACCOUNTS_OFFERED && <PremiumSection offer={OFFER} viewer={viewer}/>}
     <HowItWorks offer={OFFER}/>
     <TrustSection offer={OFFER}/>
-    <ClosingAction offer={OFFER}/>
+    <ClosingAction offer={OFFER} viewer={viewer}/>
   </main><SiteFooter/></div>;
 }
 
@@ -758,6 +788,7 @@ function useCurrentSection(toc: [string, string][]) {
 
 function DocLayout({ title, lede, children, toc, updated }: { title: string; lede: ReactNode; children: ReactNode; toc: [string, string][]; updated: string }) {
   const current = useCurrentSection(toc);
+  useCustomerCheck();
   return (
     <div className="site-shell">
       <SiteHeader />
@@ -786,7 +817,7 @@ const privacyToc: [string, string][] = [
 
 function PrivacyPage() {
   return <DocLayout title="Privacy" toc={privacyToc} updated="Last updated: November 6, 2026" lede={<><p className="doc-lede">This page describes how information is handled when you use Kalillac AI at <span className="mono">kalillac.ai</span>, including the chat application.</p><p className="doc-lede">Kalillac is an AI assistant for questions, research, writing, coding, learning, and answers that may use the current web. No account or paid subscription is currently offered. This page describes the service as it is designed now. It is not a promise that the service is anonymous, that data is never stored at any layer, or that the service will never change.</p></>}>
-    <DocSection id="overview" title="Information Kalillac processes"><p>To answer a message, the application handles:</p><ul><li><strong>The message you type.</strong> Currently limited to 4,000 characters.</li><li><strong>Recent turns of the open conversation.</strong> The chat interface holds the current thread in page memory and sends recent turns with each request so the assistant has context.</li><li><strong>A session identifier.</strong> The server generates an opaque identifier and uses it as the key for a temporary session entry. The chat interface keeps that identifier in page memory. It is not an account.</li><li><strong>Facts you explicitly ask Kalillac to remember during the session.</strong> Those facts are stored as short entries in that temporary session entry.</li><li><strong>Timestamps of recent web searches in the session.</strong> Used only to enforce the current limit of five searches per ten minutes.</li><li><strong>A daily allowance cookie, when the anonymous daily allowance is active.</strong> A random visitor value used only to apply the free daily limit, as described in <a href="#visitor-cookie">Daily allowance cookie</a>.</li></ul><p>Kalillac does not ask for your name, email address, phone number, or account details.{FILES_OFFERED ? <> A signed-in Kalillac Premium customer can attach supported files to a message and ask Kalillac to create documents. Those files are stored in that customer’s account, not in the temporary session: each stays available for 30 days, even when the conversation was temporary, and can be deleted sooner from the account’s My Files. When Kalillac works with a file, the relevant content of that file is sent to OpenAI.</> : ' The current service has no file upload and does not read documents from your device.'}</p><p>The systems that deliver the site, including the web server, the operating system, the hosting provider, and Cloudflare, also process ordinary request data such as IP address, date and time, and user agent.</p></DocSection>
+    <DocSection id="overview" title="Information Kalillac processes"><p>To answer a message, the application handles:</p><ul><li><strong>The message you type.</strong> Currently limited to 4,000 characters.</li><li><strong>Recent turns of the open conversation.</strong> The chat interface holds the current thread in page memory and sends recent turns with each request so the assistant has context.</li><li><strong>A session identifier.</strong> The server generates an opaque identifier and uses it as the key for a temporary session entry. The chat interface keeps that identifier in page memory. It is not an account.</li><li><strong>Facts you explicitly ask Kalillac to remember during the session.</strong> Those facts are stored as short entries in that temporary session entry.</li><li><strong>Timestamps of recent web searches in the session.</strong> Used only to enforce the current limit of five searches per ten minutes.</li><li><strong>A daily allowance cookie, when the anonymous daily allowance is active.</strong> A random visitor value used only to apply the free daily limit, as described in <a href="#visitor-cookie">Daily allowance cookie</a>.</li></ul><p>Kalillac does not ask for your name, email address, phone number, or account details.{FILES_OFFERED ? <> A signed-in Kalillac Premium customer can attach supported files to a message and ask Kalillac to create documents. Those files are kept in that customer’s account, not in the temporary session. Each is available for 30 days, even when the conversation was temporary, and can be deleted sooner from the account’s My Files. Once its availability period has ended, a file is removed from storage by a scheduled cleanup, so it can remain stored for a time after it stops being available. When Kalillac works with a file, the relevant content of that file is sent to OpenAI.</> : ' The current service has no file upload and does not read documents from your device.'}</p><p>The systems that deliver the site, including the web server, the operating system, the hosting provider, and Cloudflare, also process ordinary request data such as IP address, date and time, and user agent.</p></DocSection>
     <DocSection id="not-persisted" title="What Kalillac does not save"><p>Kalillac does not save chat transcripts as persistent conversations in its own application database. In its own application, Kalillac does not:</p><ul><li>store chat history across visits</li><li>keep a user profile tied to you</li><li>keep search results in a Kalillac database after using them to write an answer</li></ul><p>Those statements describe Kalillac’s own application. They do not mean that no copy, log, or metadata can exist anywhere else. OpenAI, Brave, Tavily, Cloudflare, and DigitalOcean handle what they receive under their own policies.</p></DocSection>
     <DocSection id="session-state" title="Temporary session state"><p>Kalillac’s session state is an entry in the memory of the running application process. It is not written to a database.</p><p>The entry holds two things:</p><ol><li>memory facts from that session</li><li>timestamps of recent searches in that session</li></ol><p>The application keeps at most 200 session entries at once and at most 50 memory entries per session. When a new session arrives and the store is full, the oldest entry is removed.</p><h3>How this state ends</h3><ul><li>Refreshing or closing the page removes the browser’s access to that session. The chat interface does not keep the thread in saved browser storage, and a new page starts a new, empty session that cannot read the previous entry.</li><li>That does not promise immediate deletion of the server-memory entry. Active-session context may remain in server memory until eviction or service restart.</li><li>The chat’s <strong>End &amp; erase</strong> control ends a conversation on demand. It clears the conversation, the session identifier and any unsent draft from the page, and asks Kalillac to remove that session’s temporary server-memory entry. When that request reaches Kalillac, it removes the entry it holds for that session and asks any response still being prepared for it to stop. If the page cannot confirm this, it says so and offers to retry. Stopping is best effort: an AI or search provider may keep processing what it already received.</li><li>End &amp; erase does not retract information already sent to OpenAI, Brave or Tavily. It does not erase daily allowance records, account or billing records, or operational and security logs kept by Kalillac, Cloudflare or DigitalOcean, and it is not a secure wipe of server memory.</li><li>When the application process restarts, the in-memory store is gone, because it existed only in that process.</li></ul></DocSection>
     <DocSection id="isolation" title="Session isolation"><p>Each session is stored under its own identifier. A request looks up only the matching entry. There is no shared conversation buffer and no cross-session lookup, so one visitor’s memory entries are not read into another visitor’s context.</p><p>Capacity is shared. With a limit of 200 sessions, heavy traffic can evict older sessions sooner. That affects when state disappears, not who can read it.</p></DocSection>

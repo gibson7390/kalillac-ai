@@ -3501,14 +3501,18 @@
 
   /* Opening a Space conversation replaces the temporary conversation on screen, which can't be reopened afterwards.
      While one is on screen the customer confirms first, in a dialog whose default is Cancel; Cancel keeps the
-     conversation and the draft exactly as they are, and nothing is moved into the Space. A draft alone is not asked
-     about: it stays in the message box either way and is sent only if the customer presses Send. */
+     conversation, the draft, attached files and a chosen file format exactly as they are, and nothing is moved into
+     the Space. Confirming keeps the typed draft; enterSpace() clears the attachments and the format from the message
+     box (the files stay in the account). A draft alone is not asked about: it stays in the message box either way
+     and is sent only if the customer presses Send. */
   var leaveDialog = document.getElementById("leave-dialog");
   var leaveConfirm = document.getElementById("leave-dialog-confirm");
   var leaveCancel = document.getElementById("leave-dialog-cancel");
   var leavePending = null;
   var LEAVE_CONFIRM_FALLBACK = "Leave this temporary conversation? Opening a Space conversation replaces it on " +
-                               "this screen. It isn’t moved into the Space or saved, and it can’t be reopened.";
+                               "this screen. It isn’t moved into the Space or saved, and it can’t be reopened. " +
+                               "Your typed text stays; attached files and a chosen file format are cleared from " +
+                               "the message box (files already in your account aren’t deleted).";
 
   function hasTemporaryConversation() {
     return !SPACE && (TURNS.length > 0 || !!failedExchange || !!thread.querySelector(".msg"));
@@ -3542,8 +3546,9 @@
       leavePending = null;
       if (leaveDialog.open) leaveDialog.close();
     });
-    // Escape, or any other way the dialog closes, is Cancel.
-    leaveDialog.addEventListener("close", function () { leavePending = null; });
+    // Escape, or any other way the dialog closes, is Cancel. The close event arrives after close() returns: one that
+    // arrives once the dialog has been opened again (a new question) leaves that question's answer alone.
+    leaveDialog.addEventListener("close", function () { if (!leaveDialog.open) leavePending = null; });
   }
 
   function enterSpace(space, conversation, messages, earlier) {

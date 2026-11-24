@@ -1,31 +1,42 @@
-/* What the header knows about the visitor's account, in this page's memory only.
+/* What the site knows about the visitor's account, in this page's memory only.
 
-   Nothing here makes a request or stores anything in the browser. The account pages, which already ask the
-   server whether this browser is signed in, report the answer here; the header then offers a signed-in
-   customer the way around (Chat, My Spaces, Account, Billing, Sign out) instead of Sign in and Create account.
-   Until an account page has asked, the state is 'unknown': the homepage, Privacy and Terms never ask, so a
-   fresh load of them offers sign-in as before. A full page load starts again from 'unknown'.
+   Nothing here makes a request or stores anything in the browser. Whoever asks the server reports the answer
+   here: the account pages (their own session check), and on the public pages customer-check.ts (Phase 4B
+   corrections), through the same account client and endpoints. The header and the homepage then offer a
+   signed-in customer the way around (Chat, My Spaces, Account, Sign out) instead of Sign in and Create account,
+   and do not offer Premium to a customer who has it. A full page load starts again from 'unknown', which shows
+   neither (nothing account-related is claimed before the server has answered). 'unresolved' means the server was
+   asked and could not say (a network or server failure): the page then offers sign-in, which is always safe.
+   None of this is authorization: the server decides on every request what an account may do.
 
    The chat workspace can send a customer here with the Space and conversation they were in
    (/account?space=<id>&conversation=<id>): that pair is kept here, checked, so the account pages and the
    header can offer the way straight back to it. */
 import { useSyncExternalStore } from 'react';
 
-export type Presence = 'unknown' | 'signed-in' | 'signed-out';
+export type Presence = 'unknown' | 'signed-in' | 'signed-out' | 'unresolved';
+/* A signed-in account's plan, from GET /api/account/entitlements: 'unknown' until asked or answered. */
+export type Plan = 'unknown' | 'free' | 'paid' | 'unresolved';
 export type ReturnTarget = { space: string; conversation: string | null };
 
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CHAT = '/app/';
 
 let presence: Presence = 'unknown';
+let plan: Plan = 'unknown';
 let returnTarget: ReturnTarget | null = null;
 let signOutHandler: (() => Promise<boolean>) | null = null;
 const listeners = new Set<() => void>();
-let snapshot: { presence: Presence; returnTarget: ReturnTarget | null } = { presence, returnTarget };
+type Snapshot = { presence: Presence; plan: Plan; returnTarget: ReturnTarget | null };
+let snapshot: Snapshot = { presence, plan, returnTarget };
 
 function changed() {
-  snapshot = { presence, returnTarget };
+  snapshot = { presence, plan, returnTarget };
   listeners.forEach((listener) => listener());
+}
+
+export function currentSession(): Snapshot {
+  return snapshot;
 }
 
 function subscribe(listener: () => void) {
@@ -36,7 +47,24 @@ function subscribe(listener: () => void) {
 export function setPresence(next: Presence) {
   if (next === presence) return;
   presence = next;
+  // A plan belongs to the account that was signed in: any other answer forgets it.
+  if (next !== 'signed-in') plan = 'unknown';
   if (next === 'signed-out') returnTarget = null;
+  changed();
+}
+
+export function setPlan(next: Plan) {
+  if (next === plan || presence !== 'signed-in') return;
+  plan = next;
+  changed();
+}
+
+/* A page restored from the back/forward cache may show an answer that is no longer true (the customer signed
+   out in the chat, or in another tab): it is forgotten, so it is asked again. */
+export function forgetSession() {
+  if (presence === 'unknown' && plan === 'unknown') return;
+  presence = 'unknown';
+  plan = 'unknown';
   changed();
 }
 

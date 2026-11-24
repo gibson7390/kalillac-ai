@@ -7,7 +7,12 @@ import { SampleGallery } from './document-showcase';
    and `files` are the page's own marks (data-kalillac-accounts / data-kalillac-files, read once in App.tsx), so a
    deployment without them names neither. Plan facts beyond these (prices, limits, which reasoning modes) live on the
    Premium page, which reads them from the server: nothing here states an amount or a limit it cannot check. */
-export type Offer = { accounts: boolean; files: boolean; premiumHref: string; createHref: string; chatHref: string };
+export type Offer = { accounts: boolean; files: boolean; premiumHref: string; createHref: string; chatHref: string;
+  billingHref: string; spacesHref: string };
+/* Who the page is speaking to (App.tsx, from customer-session.ts). 'pending': the server has not answered yet, so
+   nothing account-related is claimed. A customer's plan is 'checking' until the entitlement answers. This decides
+   only what is offered; the server decides what an account may do. */
+export type Viewer = { kind: 'pending' | 'visitor' } | { kind: 'customer'; plan: 'checking' | 'free' | 'paid' | 'unresolved' };
 
 function Ticks({ items }: { items: ReactNode[] }) {
   return <ul className="m-ticks">{items.map((item, index) => <li key={index}><Check size={16} strokeWidth={2.6} aria-hidden="true" />{item}</li>)}</ul>;
@@ -15,7 +20,8 @@ function Ticks({ items }: { items: ReactNode[] }) {
 
 /* What each way of using Kalillac includes, side by side. Only what the code enforces: temporary chat for everyone,
    Spaces for any signed-in account (no paid gate), files for Premium (the file service's paid tier). */
-function PlanComparison({ offer }: { offer: Offer }) {
+function PlanComparison({ offer, viewer }: { offer: Offer; viewer: Viewer }) {
+  const yours = viewer.kind === 'customer' ? (viewer.plan === 'free' ? 'free' : viewer.plan === 'paid' ? 'premium' : null) : null;
   const plans: { key: string; name: string; line: string; items: ReactNode[]; highlight?: boolean }[] = [
     { key: 'none', name: 'Without an account', line: 'Start right away.', items: [
       'Temporary chat', 'Research, writing, code and learning', 'Current web search with sources'] },
@@ -33,8 +39,9 @@ function PlanComparison({ offer }: { offer: Offer }) {
       <h3 className="m-plans-title">Three ways to use Kalillac</h3>
       <ol className="m-plans-list">
         {plans.map(plan => (
-          <li key={plan.key} className={`m-plan${plan.highlight ? ' m-plan-highlight' : ''}`} data-testid={`plan-${plan.key}`}>
-            <p className="m-plan-name">{plan.name}</p>
+          <li key={plan.key} className={`m-plan${plan.highlight ? ' m-plan-highlight' : ''}`} data-testid={`plan-${plan.key}`}
+            aria-current={yours === plan.key || undefined}>
+            <p className="m-plan-name">{plan.name}{yours === plan.key && <span className="m-plan-yours" data-testid="plan-yours">Your plan</span>}</p>
             <p className="m-plan-line">{plan.line}</p>
             <Ticks items={plan.items} />
           </li>))}
@@ -43,30 +50,45 @@ function PlanComparison({ offer }: { offer: Offer }) {
   );
 }
 
-export function PremiumSection({ offer }: { offer: Offer }) {
+export function PremiumSection({ offer, viewer }: { offer: Offer; viewer: Viewer }) {
   const benefits: ReactNode[] = offer.files
     ? ['Create Word, Excel, PowerPoint and PDF documents', 'Upload your own files for summaries, analysis and revisions',
-       'Download from the chat or My Files for 30 days', 'Everything in a free account, including Spaces']
+       'Download them from the chat or My Files, available for 30 days', 'Everything in a free account, including Spaces']
     : ['Everything in a free account, including Spaces', 'More for demanding work, as the Premium page lists'];
+  const plan = viewer.kind === 'customer' ? viewer.plan : null;
+  // Nothing about the visitor's plan is said until the server has said it.
+  const pending = viewer.kind === 'pending' || plan === 'checking';
+  const member = plan === 'paid';
+  const heading = member ? <>You’re on <span className="m-accent">Kalillac Premium</span></>
+    : plan === 'unresolved' ? <span className="m-accent">Kalillac Premium</span>
+    : <>Upgrade to <span className="m-accent">Kalillac Premium</span></>;
+  const lead = member
+    ? (offer.files ? 'Your plan includes real files: documents Kalillac creates for you, and files you bring to it.'
+      : 'Your account is on Kalillac Premium. The Premium page lists exactly what it includes.')
+    : offer.files ? 'Do more with real files: documents Kalillac creates for you, and files you bring to it.'
+    : 'Premium adds more to a Kalillac account. The Premium page lists exactly what it includes.';
+  const action = member
+    ? <Link href={offer.billingHref} className="m-button m-button-primary" data-testid="link-home-manage">Manage your subscription <ArrowRight size={18} aria-hidden="true" /></Link>
+    : <Link href={offer.premiumHref} className="m-button m-button-primary" data-account-pending={pending || undefined} data-testid="link-home-premium">
+        {plan === 'free' ? 'Upgrade to Premium' : 'See what Premium includes'} <ArrowRight size={18} aria-hidden="true" /></Link>;
   return (
     <section className="m-premium" id="premium" aria-labelledby="premium-heading" data-testid="section-premium">
       <div className="container-wide">
         <div className={`m-premium-panel${offer.files ? '' : ' m-premium-panel-plain'}`}>
           <div className="m-premium-copy">
-            <div className="m-premium-lead">
+            <div className="m-premium-lead" data-account-pending={pending || undefined} data-testid="premium-lead">
               <span className="m-crown" aria-hidden="true"><Sparkles size={22} strokeWidth={2} /></span>
-              <h2 id="premium-heading">Upgrade to <span className="m-accent">Kalillac Premium</span></h2>
-              <p>{offer.files ? 'Do more with real files: documents Kalillac creates for you, and files you bring to it.'
-                : 'Premium adds more to a Kalillac account. The Premium page lists exactly what it includes.'}</p>
+              <h2 id="premium-heading">{heading}</h2>
+              <p>{lead}</p>
             </div>
             <div className="m-premium-points">
               <Ticks items={benefits} />
-              <Link href={offer.premiumHref} className="m-button m-button-primary" data-testid="link-home-premium">See what Premium includes <ArrowRight size={18} aria-hidden="true" /></Link>
+              {action}
             </div>
           </div>
           {offer.files && <SampleGallery heading={<h3 className="m-gallery-title">See what Kalillac can create</h3>} />}
         </div>
-        <PlanComparison offer={offer} />
+        <PlanComparison offer={offer} viewer={viewer} />
       </div>
     </section>
   );
@@ -80,8 +102,9 @@ export function HowItWorks({ offer }: { offer: Offer }) {
     { icon: Layers, title: 'Kalillac works on it', text: offer.files
       ? 'It researches the current web, writes, analyzes or codes, and with Premium builds the document.'
       : 'It researches the current web, writes, analyzes or codes, and shows its sources.' },
-    { icon: Check, title: 'Use the result', text: offer.accounts
-      ? 'Copy the answer, download a file, or keep the conversation in a Space with an account.'
+    { icon: Check, title: 'Use the result', text: offer.files
+      ? 'Copy the answer, download a file you asked for, or start a saved conversation in a Space with an account.'
+      : offer.accounts ? 'Copy the answer, or start a saved conversation in a Space with an account.'
       : 'Copy the answer and keep going while your session lasts.' },
   ];
   return (
@@ -117,8 +140,8 @@ export function TrustSection({ offer }: { offer: Offer }) {
       text: <>A temporary conversation isn’t saved to an account. Refreshing or leaving ends your browser’s access to it; that is not immediate deletion. {MEMORY_SENTENCE}</> },
     ...(offer.accounts ? [{ key: 'spaces', icon: Layers, title: 'Saved Spaces, with an account',
       text: 'Conversations you start in a Space are saved to your account until you delete them.' }] : []),
-    ...(offer.files ? [{ key: 'files', icon: FolderOpen, title: 'Your files, for 30 days',
-      text: 'Files you upload and documents Kalillac creates are stored in your account for 30 days, even from a temporary chat. Delete them sooner at any time.' }] : []),
+    ...(offer.files ? [{ key: 'files', icon: FolderOpen, title: 'Your files, available for 30 days',
+      text: 'Files you upload and documents Kalillac creates are available in your account for 30 days, including files from temporary conversations. You can delete them sooner in My Files; after that, a scheduled cleanup removes them from storage.' }] : []),
     { key: 'providers', icon: ShieldCheck, title: 'Who processes what',
       text: <>OpenAI generates answers{offer.files ? ', including from files you attach' : ''}. When a search is needed, relevant query text goes to Brave or Tavily. Each handles what it receives under its own policies.</> },
   ];
@@ -145,7 +168,8 @@ export function TrustSection({ offer }: { offer: Offer }) {
   );
 }
 
-export function ClosingAction({ offer }: { offer: Offer }) {
+export function ClosingAction({ offer, viewer }: { offer: Offer; viewer: Viewer }) {
+  const customer = viewer.kind === 'customer';
   return (
     <section className="m-closing" aria-labelledby="closing-heading" data-testid="section-closing">
       <div className="container-wide">
@@ -155,11 +179,14 @@ export function ClosingAction({ offer }: { offer: Offer }) {
             <path d="M-20 200 C 300 110, 560 260, 860 150 S 1160 80, 1240 130" />
           </svg>
           <h2 id="closing-heading">Ready to try Kalillac AI?</h2>
-          <p>{offer.accounts ? 'Start a private session now, or create a free account to keep your work in Spaces.'
+          <p>{customer ? 'Start a temporary chat now, or continue your saved conversations in My Spaces.'
+            : offer.accounts ? 'Start a private session now, or create a free account to save new conversations in Spaces.'
             : 'Start a private session now. No account required.'}</p>
           <div className="m-closing-actions">
             <a href={offer.chatHref} className="m-button m-button-light" data-testid="link-closing-chat"><MessageSquare size={18} aria-hidden="true" />Open chat</a>
-            {offer.accounts && <><Link href={offer.createHref} className="m-button m-button-ghost" data-testid="link-create-account-closing"><UserRound size={18} aria-hidden="true" />Create an account</Link></>}
+            {offer.accounts && (customer
+              ? <a href={offer.spacesHref} className="m-button m-button-ghost" data-testid="link-spaces-closing"><Layers size={18} aria-hidden="true" />My Spaces</a>
+              : <Link href={offer.createHref} className="m-button m-button-ghost" data-account-pending={viewer.kind === 'pending' || undefined} data-testid="link-create-account-closing"><UserRound size={18} aria-hidden="true" />Create an account</Link>)}
           </div>
         </div>
       </div>

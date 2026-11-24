@@ -348,6 +348,9 @@ STRUCTURE_VIEWPORTS = {
     # A 1440 x 900 browser window at the browser's own 200% page zoom (no emulation).
     "1440x900-window-zoom200": ((1440, 900), False, False, 200, LAUNCH),
     "1440x900-without-accounts": ((1440, 900), False, False, None, ()),
+    # Phase 4B corrections: accounts without files (Codex: file wording keyed on accounts) -- no file is promised.
+    "1440x900-accounts-without-files": ((1440, 900), False, False, None, ("accounts",)),
+    "390x844-accounts-without-files": ((390, 844), True, False, None, ("accounts",)),
     "390x844-without-accounts": ((390, 844), True, False, None, ()),
     "320x844-without-accounts": ((320, 844), True, False, None, ()),
 }
@@ -368,18 +371,19 @@ def structure(request, tmp_path_factory):
             devtools.call("Page.navigate", {"url": site.http.origin + "/"}, session)
             time.sleep(0.5)
             result = page.eval(STRUCTURE)
-            result["requests"] = len([path for path in site.http.paths
-                                      if path.startswith("/app/") or path.startswith("/api/") or "POST" in path])
+            result["requests"] = [path for path in site.http.paths
+                                  if path.startswith("/app/") or path.startswith("/api/") or "POST" in path]
 
     shutil.rmtree(profile, ignore_errors=True)
-    result.update(name=request.param, size=size, mobile=mobile, reduced=reduced, zoom=zoom, launch=bool(marks))
+    result.update(name=request.param, size=size, mobile=mobile, reduced=reduced, zoom=zoom, launch=marks == LAUNCH,
+                  accounts="accounts" in marks, files="files" in marks)
     return result
 
 
 def test_structure_has_one_h1_and_one_primary_action_in_the_hero(structure):
-    launch = structure["launch"]
-    assert structure["showcase"] == ("documents" if launch else "statement")
-    assert structure["h1s"] == ["Research. Write. Code. Create Documents. All in One Place." if launch
+    launch, accounts, files = structure["launch"], structure["accounts"], structure["files"]
+    assert structure["showcase"] == ("documents" if files else "statement")
+    assert structure["h1s"] == ["Research. Write. Code. Create Documents. All in One Place." if files
                                 else "Research. Write. Code. Learn. All in One Place."]
     assert structure["heroEyebrow"] == ["SPAN", "A private AI assistant"]
     filled = [[label.replace(" ", " "), where] for label, where in structure["filled"]]
@@ -389,28 +393,28 @@ def test_structure_has_one_h1_and_one_primary_action_in_the_hero(structure):
     allowed = {("Start a private session", "section-hero"), ("Create account", "header"),
                ("See what Premium includes", "section-premium")}
     assert all(tuple(item) in allowed for item in filled), filled
-    if not launch:
+    if not accounts:
         assert filled == [["Start a private session", "section-hero"]], filled
     width = structure["innerWidth"]
-    if not structure["mobile"] and width >= 1121 and launch:
+    if not structure["mobile"] and width >= 1121 and accounts:
         assert structure["navLinks"] == [["Features", "/#product"], ["Privacy", "/privacy"],
                                          ["How it works", "/#how-it-works"], ["Premium", "/#premium"],
                                          ["Open chat", "/app/"], ["Sign in", "/account/sign-in"],
                                          ["Create account", "/account/create"]]
         assert not structure["menuToggle"]
-    elif 721 <= width <= 1120 and launch:
+    elif 721 <= width <= 1120 and accounts:
         # Tablets: the section links move into the menu, so the header never wraps or crowds.
         assert structure["navLinks"] == [["Open chat", "/app/"], ["Sign in", "/account/sign-in"],
                                          ["Create account", "/account/create"]], structure["navLinks"]
         assert structure["menuToggle"]
-    elif not launch and width >= 1024:
+    elif not accounts and width >= 1024:
         assert structure["navLinks"] == [["Features", "/#product"], ["Privacy", "/privacy"],
                                          ["How it works", "/#how-it-works"], ["Open chat", "/app/"]]
 
 
 def test_structure_sections_are_in_the_required_order(structure):
     expected = ["section-hero", "section-entry", "section-premium", "section-how", "section-trust", "section-closing"]
-    if not structure["launch"]:
+    if not structure["accounts"]:
         expected.remove("section-premium")
     assert structure["sections"] == expected
     assert structure["sectionsInOrder"] and structure["footerLast"]
@@ -450,7 +454,7 @@ def test_structure_desktop_first_screen_shows_the_working_message_box(structure)
 
 
 def test_the_hero_shows_real_document_pages_where_files_are_offered(structure):
-    if not structure["launch"]:
+    if not structure["files"]:
         assert structure["heroDocs"] == [] and structure["heroDocsLabel"] is None
         return
     docs = structure["heroDocs"]
@@ -461,9 +465,13 @@ def test_the_hero_shows_real_document_pages_where_files_are_offered(structure):
 
 
 def test_the_premium_showcase_offers_the_four_genuine_samples(structure):
-    if not structure["launch"]:
+    if not structure["accounts"]:
         assert structure["samples"] == [] and structure["premiumLink"] is None
         assert "Premium" not in structure["pageText"]
+        return
+    if not structure["files"]:
+        # Premium is offered (accounts), but there is no document to show: no gallery, no download.
+        assert structure["samples"] == [] and structure["premiumLink"] == "/account/premium"
         return
     samples = structure["samples"]
     assert [s["testid"] for s in samples] == ["sample-word", "sample-excel", "sample-powerpoint", "sample-pdf"]
@@ -488,7 +496,7 @@ def test_the_premium_showcase_offers_the_four_genuine_samples(structure):
 
 
 def test_the_three_ways_to_use_kalillac_are_accurate(structure):
-    if not structure["launch"]:
+    if not structure["accounts"]:
         assert structure["plans"] == []
         return
     plans = dict(structure["plans"])
@@ -497,20 +505,27 @@ def test_the_three_ways_to_use_kalillac_are_accurate(structure):
     # Spaces belong to every signed-in account (no paid gate): never presented as Premium-only.
     assert "Spaces that save conversations by project" in plans["plan-free"]
     assert "Temporary chat whenever you want it" in plans["plan-free"]
-    assert "Create Word, Excel, PowerPoint and PDF files" in plans["plan-premium"]
+    assert ("Create Word, Excel, PowerPoint and PDF files" in plans["plan-premium"]) == structure["files"]
     assert "Create Word" not in plans["plan-free"] and "Upload" not in plans["plan-free"]
 
 
 def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
     trust = {key: (title, text) for key, title, text in structure["trust"]}
-    assert list(trust) == (["trust-temporary", "trust-spaces", "trust-files", "trust-providers"] if structure["launch"]
-                           else ["trust-temporary", "trust-providers"])
+    assert list(trust) == (["trust-temporary"] + (["trust-spaces"] if structure["accounts"] else [])
+                           + (["trust-files"] if structure["files"] else []) + ["trust-providers"])
     title, text = trust["trust-temporary"]
-    assert title == ("Temporary chat, with or without an account" if structure["launch"] else "Temporary chat, no account needed")
+    assert title == ("Temporary chat, with or without an account" if structure["accounts"] else "Temporary chat, no account needed")
     assert "isn’t saved to an account" in text and "not immediate deletion" in text and MEMORY_SENTENCE in text
-    if structure["launch"]:
+    if structure["accounts"]:
         assert trust["trust-spaces"][1] == "Conversations you start in a Space are saved to your account until you delete them."
-        assert "30 days" in trust["trust-files"][1] and "even from a temporary chat" in trust["trust-files"][1]
+    if structure["files"]:
+        # Phase 4B corrections: available for 30 days (FileStore's availability period), not "stored for 30 days":
+        # removal from storage follows on a schedule (kalillac_files/retention.py).
+        files = trust["trust-files"][1]
+        assert files == ("Files you upload and documents Kalillac creates are available in your account for 30 days, "
+                         "including files from temporary conversations. You can delete them sooner in My Files; after "
+                         "that, a scheduled cleanup removes them from storage."), files
+        assert "stored in your account for 30 days" not in structure["pageText"]
     providers = trust["trust-providers"][1]
     assert "OpenAI generates answers" in providers and "Brave or Tavily" in providers
     assert structure["privacySections"] == 1 and structure["privacyLink"] == "/privacy"
@@ -520,7 +535,30 @@ def test_how_it_works_and_the_closing_action(structure):
     assert structure["steps"] == ["Ask anything", "Kalillac works on it", "Use the result"]
     closing = structure["closing"]
     assert closing[0] == ["Open chat", "/app/"]
-    assert closing[1:] == ([["Create an account", "/account/create"]] if structure["launch"] else [])
+    assert closing[1:] == ([["Create an account", "/account/create"]] if structure["accounts"] else [])
+
+
+# What a deployment does not offer is never promised (Phase 4B corrections: Codex found "download a file" under
+# How it works on an accounts deployment without files).
+FILE_PROMISES = ("download a file", "download them", "Word, Excel", "PowerPoint", "Upload", "upload", "attach a file",
+                 "files you attach", "Your files", "My Files", "documents Kalillac creates", "Create Documents")
+SPACE_TRANSFER = ("keep the conversation in a Space", "move this conversation", "save this conversation",
+                  "keep your work in Spaces")
+
+
+def test_no_capability_the_deployment_lacks_is_advertised(structure):
+    page = structure["pageText"]
+    if not structure["files"]:
+        for promise in FILE_PROMISES:
+            assert promise not in page, promise
+    if not structure["accounts"]:
+        for promise in ("Space", "Premium", "account to"):
+            assert promise not in page, promise
+    # A temporary conversation is never said to move into a Space: Spaces start saved conversations.
+    for claim in SPACE_TRANSFER:
+        assert claim not in page, claim
+    steps = structure["steps"]
+    assert steps == ["Ask anything", "Kalillac works on it", "Use the result"]
 
 
 def test_the_footer_names_the_company(structure):
@@ -540,7 +578,9 @@ def test_page_makes_no_absolute_privacy_claims(structure):
 
 
 def test_structure_loads_without_sending_or_navigating(structure):
-    assert structure["requests"] == 0
+    # Phase 4B corrections: an accounts deployment asks the one question the account pages ask (who is signed in);
+    # nothing else is requested, and without accounts nothing at all.
+    assert structure["requests"] == (["/api/account/me"] if structure["accounts"] else []), structure["requests"]
     assert structure["path"] == "/" and "#" not in structure["href"]
 
 
@@ -1017,6 +1057,125 @@ def test_app_frontend_and_site_dependencies_are_untouched():
     assert set(package["dependencies"]) == {"lucide-react", "react", "react-dom", "wouter"}
 
 
+# ---- focus indicators on the homepage's navy and light surfaces (Phase 4B corrections) --------------------------
+# Codex found the light ring (#8cc0ff, 1.6-1.9:1) on the white sample sheet and in the preview dialog, and preview
+# rings clipped by their card. Every author-defined ring is checked where it is drawn: its colour for the surface it
+# is on, nothing that clips it, and each ring colour's contrast against every colour of the surfaces it is used on.
+
+FOCUS_RECORDER = r"""
+const DARK = '.site-header-inner, .hero, .m-premium-copy, .m-trust-panel, .m-closing-panel';
+const LIGHT_INSIDE_DARK = '.m-gallery, .m-dialog, .mobile-site-menu';
+const surface = el => (el.closest(LIGHT_INSIDE_DARK) ? 'light' : el.closest(DARK) ? 'dark' : 'light');
+const clippedBy = el => { const s = getComputedStyle(el), b = el.getBoundingClientRect();
+  const grow = parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth);
+  const ring = {left: b.left - grow, top: b.top - grow, right: b.right + grow, bottom: b.bottom + grow};
+  const out = [];
+  for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+    const as = getComputedStyle(a);
+    if (as.overflowX === 'visible' && as.overflowY === 'visible') continue;
+    if (a === document.body || a.classList.contains('site-shell')) continue;   // page-level clip only (no scroll)
+    const r = a.getBoundingClientRect();
+    if (ring.left < r.left - 0.5 || ring.right > r.right + 0.5 || ring.top < r.top - 0.5 || ring.bottom > r.bottom + 0.5)
+      out.push(typeof a.className === 'string' ? a.className : a.tagName);
+  }
+  return out; };
+window.__fw = { stops: [], record(where) { const el = document.activeElement;
+  if (!el || el === document.body) return false; const s = getComputedStyle(el);
+  this.stops.push({ where, testid: el.getAttribute('data-testid'), tag: el.tagName,
+    name: (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 40), surface: surface(el),
+    color: s.outlineColor, style: s.outlineStyle, width: parseFloat(s.outlineWidth), offset: parseFloat(s.outlineOffset),
+    shellFocus: !!el.closest('.hc-shell'), clipped: clippedBy(el) });
+  return true; } };
+return true;
+"""
+
+
+@pytest.fixture(scope="module")
+def focus_walk(tmp_path_factory):
+    browser = require_browser_and_build()
+    profile = tmp_path_factory.mktemp("edge-focus-walk")
+    site = Site()
+    site.marks = ("accounts", "files")
+    with site.http:
+        with browser_page(browser, profile, VIEWPORTS["desktop"], False) as (devtools, session):
+            page = Page(devtools, session)
+            devtools.call("Page.navigate", {"url": site.http.origin + "/"}, session)
+            time.sleep(0.5)
+            page.eval("for (let i = 0; i < 400 && !document.getElementById('home-composer-input'); i++)"
+                      " await new Promise(r => setTimeout(r, 25)); await new Promise(r => setTimeout(r, 600)); return true;")
+            page.eval(FOCUS_RECORDER)
+            # Real Tab presses through the whole page, from the top.
+            for _ in range(70):
+                press(page, "Tab", "Tab", 9)
+                time.sleep(0.04)
+                page.eval("return window.__fw.record('page');")
+            # The preview dialog: opened from its button with the keyboard, then every control in it.
+            page.eval("document.querySelector('[data-testid=\"sample-preview-word\"]').focus(); return true;")
+            press(page, "Enter", "Enter", 13, text="\r")
+            time.sleep(0.6)
+            page.eval("return window.__fw.record('dialog-open');")
+            for _ in range(14):
+                press(page, "Tab", "Tab", 9)
+                time.sleep(0.04)
+                page.eval("return window.__fw.record('dialog');")
+            press(page, "Escape", "Escape", 27)
+            time.sleep(0.4)
+            returned = page.eval("return document.activeElement.getAttribute('data-testid');")
+            dialog_open = page.eval("return document.querySelector('.m-dialog').open;")
+            stops = page.eval("return window.__fw.stops;")
+    shutil.rmtree(profile, ignore_errors=True)
+    return {"stops": stops, "returned": returned, "dialogOpen": dialog_open}
+
+
+WHITE_RING, BLUE_RING = "rgb(255, 255, 255)", "rgb(0, 77, 204)"
+
+
+def test_every_focus_ring_has_the_colour_for_its_surface_and_is_not_clipped(focus_walk):
+    stops = [s for s in focus_walk["stops"] if not s["shellFocus"]]    # The message box shows focus on its frame.
+    assert len(stops) > 30 and any(s["where"] == "dialog" for s in stops)
+    for stop in stops:
+        assert stop["style"] == "solid" and stop["width"] >= 2, stop
+        assert stop["color"] == (WHITE_RING if stop["surface"] == "dark" else BLUE_RING), stop
+        assert stop["clipped"] == [], stop
+    # The surfaces Codex named are covered: the gallery's preview buttons and downloads, and the dialog's controls.
+    seen = {s["testid"] for s in stops}
+    for testid in ("sample-preview-word", "sample-download-pdf", "sample-dialog-close", "sample-dialog-download",
+                   "button-start-session", "link-home-premium", "link-full-privacy", "link-closing-chat"):
+        assert testid in seen, testid
+    assert all(s["surface"] == "light" for s in stops if s["where"].startswith("dialog"))
+
+
+def test_the_preview_dialog_returns_focus_to_its_button(focus_walk):
+    assert focus_walk["dialogOpen"] is False and focus_walk["returned"] == "sample-preview-word"
+
+
+def contrast(a: str, b: str) -> float:
+    def lum(hexcolor):
+        rgb = f"rgb({int(hexcolor[1:3], 16)}, {int(hexcolor[3:5], 16)}, {int(hexcolor[5:7], 16)})"
+        return luminance(rgb)
+    high, low = sorted((lum(a), lum(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+# The colours each ring can sit next to: the surfaces' flat colours and gradient stops, and for the navy panels the
+# lightest point under their blue light (the colours of site/src/index.css's marketing layer).
+DARK_SURFACES = ("#050d2c", "#040a20", "#071538", "#0a2263", "#0e45b1", "#050d2c", "#0a1c52", "#0e2a78", "#0844b1",
+                 "#073589", "#0a2a8f", "#0b46d6", "#0069ff")
+LIGHT_SURFACES = ("#ffffff", "#f4f7fc", "#f8fafd", "#f1f5fb", "#e6edf7", "#eef2f9", "#e4ebf6", "#f3f6fb", "#eef4ff",
+                  "#f2f7ff")
+
+
+def test_ring_colours_have_at_least_3_to_1_against_every_surface_they_are_used_on():
+    css = SITE_CSS.read_text(encoding="utf-8")
+    assert ".home-shell .m-closing-panel :focus-visible { outline-color: #ffffff; }" in css
+    assert ".site-shell :focus-visible { outline: 3px solid #004dcc; outline-offset: 4px; }" in css
+    assert "#8cc0ff; }" not in css.split("Focus rings (Phase 4B corrections)")[1].split("[data-account-pending]")[0]
+    assert ".home-shell .m-sample-preview:focus-visible { outline-offset: -5px; }" in css
+    worst_dark = min(contrast("#ffffff", c) for c in DARK_SURFACES)
+    worst_light = min(contrast("#004dcc", c) for c in LIGHT_SURFACES)
+    assert worst_dark >= 4.5 and worst_light >= 3, (worst_dark, worst_light)
+
+
 # ---- End & erase: discoverable and operable everywhere the chat appears --------------------------
 # The control's label is visible text (never only a tooltip or a screen-reader
 # label) in the /app/ workspace, down to a 360 x 640 phone, by keyboard and by
@@ -1424,6 +1583,7 @@ def homepage(request, tmp_path_factory):
 
     shutil.rmtree(profile, ignore_errors=True)
     result["viewport"], result["size"] = viewport, VIEWPORTS[viewport]
+    result["accounts"] = "accounts" in marks
     return result
 
 
@@ -1584,7 +1744,9 @@ def test_nothing_was_sent_stored_or_navigated(homepage):
     assert final["path"] == "/" and final["historyLength"] == homepage["landing"]["historyLength"]
     assert final["session"] == [] and final["local"] == 0 and final["cookie"] == ""
     assert final["docScrollWidth"] <= final["innerWidth"]
-    assert not any(p.startswith("/app/") or p.startswith("/api/") or "POST" in p for p in homepage["serverPaths"])
+    asked = [p for p in homepage["serverPaths"] if p.startswith("/app/") or p.startswith("/api/") or "POST" in p]
+    # Phase 4B corrections: on an accounts deployment, the one session question and nothing else.
+    assert asked in ([], ["/api/account/me"]) and (asked == [] or homepage["accounts"]), asked
 
 
 # --- real 200% browser zoom ------------------------------------------------------------------------

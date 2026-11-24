@@ -224,8 +224,17 @@ h1,h2,h3,p { overflow-wrap: break-word; }
 .site-header-dark .site-nav a.nav-account, .site-header-dark .site-nav a.nav-chat { min-height: 42px; }
 .site-header-dark .mobile-nav-toggle { border-color: rgba(255,255,255,.32); background: transparent; color: #fff; }
 .site-header-dark .mobile-nav-toggle:hover { border-color: #fff; background: rgba(255,255,255,.08); }
-.site-header-dark :focus-visible, .home-shell .hero :focus-visible, .home-shell .m-premium-panel :focus-visible,
-.home-shell .m-trust-panel :focus-visible, .home-shell .m-closing-panel :focus-visible { outline-color: #8cc0ff; }
+/* Focus rings (Phase 4B corrections): white on the navy and blue surfaces, where it has at least 7:1 against what is
+   next to it; everything on a light surface keeps the site's dark blue ring (#004dcc, at least 7:1 on white and the
+   pale panels) -- including the white sample sheet, the preview dialog and the header's white menu, which sit
+   inside dark sections in the document but are light themselves. */
+.site-header-dark .site-header-inner :focus-visible, .home-shell .hero :focus-visible,
+.home-shell .m-premium-copy :focus-visible, .home-shell .m-trust-panel :focus-visible,
+.home-shell .m-closing-panel :focus-visible { outline-color: #ffffff; }
+/* A sample's preview button fills the top of a card that clips its content: its ring is drawn inside it. */
+.home-shell .m-sample-preview:focus-visible { outline-offset: -5px; }
+/* Account entries the server has not yet confirmed keep their place, unseen and out of the tab order. */
+[data-account-pending] { visibility: hidden; }
 
 
 /* The filled action: flat blue (a highlight over it would lower the label's contrast below 4.5:1). */
@@ -403,7 +412,8 @@ h1,h2,h3,p { overflow-wrap: break-word; }
 .m-plans-list { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin: 0; padding: 0; list-style: none; }
 .m-plan { min-width: 0; padding: 24px 24px 22px; border: 1px solid var(--k-line); border-radius: 18px; background: #fff; box-shadow: 0 1px 2px rgba(11,23,55,.04); }
 .m-plan-highlight { border-color: #9fc0f5; background: linear-gradient(180deg, #f2f7ff, #fff 60%); box-shadow: 0 18px 40px -30px rgba(0,60,180,.6); }
-.m-plan-name { margin: 0; color: var(--k-navy); font-size: 18px; font-weight: 700; letter-spacing: -.015em; }
+.m-plan-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; color: var(--k-navy); font-size: 18px; font-weight: 700; letter-spacing: -.015em; }
+.m-plan-yours { display: inline-flex; align-items: center; height: 24px; padding: 0 9px; border-radius: 999px; background: var(--k-navy); color: #fff; font-size: 12px; font-weight: 700; letter-spacing: .02em; }
 .m-plan-line { margin: 4px 0 16px; color: var(--k-ink-soft); font-size: 14px; }
 .m-plan .m-ticks { gap: 9px; color: var(--k-ink-2); font-size: 14.5px; }
 .m-plan .m-ticks li > svg { background: #e3edff; color: var(--k-blue); }
@@ -459,7 +469,7 @@ h1,h2,h3,p { overflow-wrap: break-word; }
 .m-dialog-heading p { margin: 2px 0 0; color: var(--k-ink-soft); font-size: 13.5px; }
 .m-dialog-close { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border: 1px solid var(--k-line); border-radius: 10px; background: #fff; color: var(--k-ink-2); cursor: pointer; }
 .m-dialog-close:hover { background: var(--k-surface-inset); }
-.m-dialog-view { position: relative; display: grid; grid-template-columns: 52px minmax(0, 1fr) 52px; align-items: center; min-height: 0; flex: 1; padding: 18px 8px; background: linear-gradient(180deg, #eef2f9, #e4ebf6); overflow: auto; }
+.m-dialog-view { position: relative; display: grid; grid-template-columns: 64px minmax(0, 1fr) 64px; align-items: center; min-height: 0; flex: 1; padding: 18px 8px; background: linear-gradient(180deg, #eef2f9, #e4ebf6); overflow: auto; }
 .m-dialog-figure { display: grid; place-items: center; margin: 0; min-width: 0; }
 .m-dialog-figure img { display: block; width: auto; height: auto; max-width: 100%; max-height: calc(100dvh - 300px); border-radius: 4px; background: #fff; box-shadow: 0 16px 36px -18px rgba(4,16,60,.6); }
 .m-dialog-step { display: grid; place-items: center; width: 44px; height: 44px; margin: 0 auto; border: 1px solid var(--k-line-strong); border-radius: 50%; background: #fff; color: var(--k-ink); cursor: pointer; }

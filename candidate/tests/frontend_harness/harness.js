@@ -106,6 +106,11 @@
 
   // Spaces scenarios: the page is marked as a Spaces deployment before app.js runs, and the one
   // question app.js then asks (may this account use Spaces?) is answered first.
+  if (scenarioName === "spaces_files_leave_temporary") {
+    // Phase 4B corrections: also a files deployment, a Premium account; app.js asks about files first.
+    document.documentElement.setAttribute("data-kalillac-files", "on");
+    queue.push({ status: 200, json: { files: [], can_add: true } });
+  }
   if (scenarioName.indexOf("spaces_") === 0) {
     document.documentElement.setAttribute("data-kalillac-spaces", "on");
     queue.push(scenarioName === "spaces_not_offered" || scenarioName === "spaces_signed_out_accounts"
@@ -126,6 +131,7 @@
   if (ADDRESSES[scenarioName]) {
     history.replaceState(null, "", location.pathname + location.search + ADDRESSES[scenarioName]);
   }
+
 
   // Files scenarios: the page is marked as a files deployment before app.js runs, and the account
   // probe (GET /api/files) app.js then makes is answered first.
@@ -2067,6 +2073,51 @@
     await until(function () { return !$("space-bar").hidden; }, "space conversation opened");
     await a.wait(60);
     leaveState(a, "opened");
+    a.snap("opened");
+  };
+
+  // Phase 4B corrections: what the confirmation says about the message box, checked. A temporary conversation, an
+  // attached file, a chosen format and a typed draft: Cancel keeps all four; confirming keeps the typed draft and
+  // clears the attachment and the format from the message box, and no file is deleted (no DELETE request).
+  function composerState(a, label) {
+    var chip = document.getElementById("file-format");
+    a.push({ label: label, leaveOpen: !!$("leave-dialog").open, barShown: !$("space-bar").hidden,
+             spacesOpen: !!$("spaces-dialog").open,
+             users: Array.prototype.map.call(document.querySelectorAll("#thread .msg-user .bubble"), text),
+             attachments: Array.prototype.map.call(document.querySelectorAll("#attachments .attachment-name"), text),
+             format: chip && !chip.hidden ? text(chip) : null,
+             draft: $("composer-input").value,
+             dialogText: text($("leave-dialog-text")),
+             requests: requests.map(function (r) { return (r.method || "GET") + " " + r.url; }) });
+  }
+  SCENARIOS.spaces_files_leave_temporary = async function (a) {
+    await a.wait(80);
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    a.respondWith({ status: 201, json: { file: { id: "CcCcCcCcCcCcCcCcCcCcCc", filename: "budget.xlsx", size: 9000,
+                                                 media_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } } });
+    await a.chooseFile("budget.xlsx", "PK fake workbook");
+    await until(function () { return document.querySelector("#attachments .attachment-name"); }, "attached");
+    $("attach-btn").click();
+    await a.wait(30);
+    document.querySelector('.file-menu-item[data-format="docx"]').click();
+    await a.wait(30);
+    a.type("An unsent draft");
+    composerState(a, "before");
+    openResearchPlan(a);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    composerState(a, "asked");
+    $("leave-dialog-cancel").click();
+    await a.wait(60);
+    composerState(a, "kept");
+    await a.clickSpacesItem(0);
+    $("leave-dialog-confirm").click();
+    await until(function () { return !$("space-bar").hidden; }, "space conversation opened");
+    await a.wait(60);
+    composerState(a, "opened");
     a.snap("opened");
   };
 

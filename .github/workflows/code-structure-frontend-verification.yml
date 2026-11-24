@@ -200,7 +200,11 @@ jobs:
           # provenance test; +1 error-contract test (the confirmation before a Space replaces a temporary
           # conversation): 2008 -> 2104, of them 26 per-viewport skips (12 reduced-motion-only, 11 below the
           # 1440 px first screen, 3 phone layout checks).
-          expected = {"tests": 2104, "passed": 2078, "skipped": 26, "failures": 0, "errors": 0}
+          # Phase 4B corrections: the structure suite adds the accounts-without-files deployment (two viewports) and
+          # a capability test; the focus-ring walk (three tests); the signed-in homepage (eight account tests); the
+          # Space confirmation with attachments (one error-contract test): 2104 -> 2161, of them 29 per-viewport
+          # skips (14 reduced-motion-only, 12 below the 1440 px first screen, 3 phone layout).
+          expected = {"tests": 2161, "passed": 2132, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

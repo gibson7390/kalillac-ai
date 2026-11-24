@@ -155,7 +155,7 @@ function useSession() {
     setSession({ state: 'loading' });
     const result = await api.getSession();
     // The header learns the answer too (memory only), so it offers a signed-in customer the way around.
-    setPresence(result.state === 'signed-in' ? 'signed-in' : 'signed-out');
+    setPresence(result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved');
     if (alive.current) setSession(result);
   }, []);
   useEffect(() => {

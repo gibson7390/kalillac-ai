@@ -559,7 +559,7 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
     # The homepage names what an account and Premium add (and links to the Premium page) only inside that switch:
     # the Premium section renders only with accounts, and what it says about files only with files as well
     # (site/src/home/home-sections.tsx reads both from OFFER, built here from the page's own marks).
-    assert "{ACCOUNTS_OFFERED && <PremiumSection offer={OFFER}/>}" in home
+    assert "{ACCOUNTS_OFFERED && <PremiumSection offer={OFFER} viewer={viewer}/>}" in home
     assert "const OFFER: Offer = { accounts: ACCOUNTS_OFFERED, files: ACCOUNTS_OFFERED && FILES_OFFERED," in app
     assert app.count("ACCOUNT_PATHS.premium") == 1 and "premiumHref: ACCOUNT_PATHS.premium" in app
     # A signed-in customer's header exists only on an accounts deployment, once an account page has asked.
@@ -581,7 +581,8 @@ def test_built_account_entry_is_noindex_and_outside_the_sitemap():
 
 # --- homepage account navigation (only where the deployment offers accounts) ---------------------------------
 
-HERO = "document.querySelector('[data-testid=\"section-hero\"]')"
+# The homepage once the server has said who is here (Phase 4B corrections: account entries wait, unseen, for it).
+HERO = "document.querySelector('[data-testid=\"section-hero\"]') && !document.querySelector('[data-account-pending]')"
 ENTRY_IDS = ("link-sign-in-nav", "link-create-account-nav", "link-create-account-hero", "link-create-account-closing",
              "link-mobile-sign-in", "link-mobile-create-account", "link-premium-nav", "link-home-premium")
 
@@ -636,15 +637,148 @@ def test_without_the_accounts_mark_no_page_offers_an_account_entry(page):
             assert page.eval("return document.querySelectorAll('a[href^=\"/account\"]').length;") == 0, path
 
 
-def test_with_accounts_offered_the_homepage_still_requests_nothing_about_accounts(page):
+def test_with_accounts_offered_the_homepage_asks_only_who_is_signed_in(page):
+    """Phase 4B corrections (the owner's finding: a signed-in Premium customer was offered Sign in, Create account and
+    Upgrade). On an accounts deployment the homepage asks the server the one question the account pages ask --
+    GET /api/account/me -- and, for a visitor who is not signed in, nothing else; it still loads no account code."""
     page.site.accounts_mark = True
     page.open("/", ready=HERO)
     page.wait_for("document.readyState === 'complete'")
     time.sleep(1.5)
     assert shown(page, "link-sign-in-nav") and shown(page, "link-create-account-nav")
-    assert [c for c in api_calls(page) if c["path"].startswith("/api/account")] == []
-    assert not any("account" in url for url in page.requests())            # No account code or styles yet.
+    assert [(c["method"], c["path"]) for c in api_calls(page)] == [("GET", "/api/account/me")]
+    assert not any("account-pages" in url for url in page.requests())      # No account page code or styles.
     assert page.eval("return document.querySelector('meta[name=robots]').content;") == "index, follow"
+
+
+SIGNED_IN_HOME = HERO + " && document.querySelector('[data-testid=\"link-spaces-hero\"]')"
+
+
+def home_state(page):
+    return page.eval("""const q = s => document.querySelector(s), t = s => (q(s) || {textContent: null}).textContent;
+      const seen = id => { const e = q(`[data-testid="${id}"]`);
+        return !!e && e.offsetParent !== null && getComputedStyle(e).visibility !== 'hidden'; };
+      return { premiumHeading: t('#premium-heading'), premiumLead: t('[data-testid="premium-lead"] p'),
+        upgrade: seen('link-home-premium') ? t('[data-testid="link-home-premium"]').trim() : null,
+        manage: seen('link-home-manage') ? q('[data-testid="link-home-manage"]').getAttribute('href') : null,
+        yours: (q('[data-testid="plan-yours"]') || {closest: () => null}).closest('li')?.getAttribute('data-testid') || null,
+        heroSpaces: seen('link-spaces-hero') ? q('[data-testid="link-spaces-hero"]').getAttribute('href') : null,
+        heroCreate: !!q('[data-testid="link-create-account-hero"]'), start: seen('button-start-session'),
+        closingSpaces: seen('link-spaces-closing'), closingCreate: !!q('[data-testid="link-create-account-closing"]'),
+        closingChat: seen('link-closing-chat'),
+        downloads: [...document.querySelectorAll('[data-testid^="sample-download-"]')].map(a => a.getAttribute('href')),
+        pageText: document.body.innerText.replace(/\s+/g, ' ') };""")
+
+
+@pytest.mark.parametrize("tier", ["free", "paid"])
+@pytest.mark.parametrize("size,mobile", [(DESKTOP, False), (PHONE, True)])
+def test_a_signed_in_customer_is_shown_their_own_way_around_the_homepage(page, tier, size, mobile):
+    """Free: My Spaces, Account, Open chat and an upgrade. Premium: the same, and managing the subscription instead of
+    buying it again. Temporary chat stays on offer; the sample documents stay public."""
+    page.site.accounts_mark = page.site.files_mark = True
+    page.site.api.reset(signed_in=True, tier=tier)
+    page.resize(size, mobile)
+    page.open("/", ready=SIGNED_IN_HOME + " && document.querySelector('[data-testid=\"plan-yours\"]')")
+    if mobile:
+        assert shown(page, "link-sign-in-nav") is None and shown(page, "link-create-account-nav") is None
+        page.click_selector("[data-testid='button-mobile-menu']")
+        page.wait_for("document.querySelector('#mobile-site-menu')")
+        items = page.eval("return [...document.querySelectorAll('#mobile-site-menu a, #mobile-site-menu button')]"
+                          ".map(e => e.textContent.trim());")
+        assert items == ["Chat", "My Spaces", "Account", "Sign out"], items
+        page.key("Escape", "Escape", 27)
+    else:
+        assert shown(page, "link-chat-nav") and shown(page, "link-spaces-nav") and shown(page, "link-account-nav")
+        assert shown(page, "button-sign-out-nav")
+        assert shown(page, "link-sign-in-nav") is None and shown(page, "link-create-account-nav") is None
+    state = home_state(page)
+    assert state["start"] and state["heroSpaces"] == "/app/?spaces=open" and not state["heroCreate"]
+    assert state["closingChat"] and state["closingSpaces"] and not state["closingCreate"]
+    assert "Create an account" not in state["pageText"] and "Sign in" not in state["pageText"]
+    assert len(state["downloads"]) == 4                                          # The samples stay public.
+    if tier == "paid":
+        assert state["premiumHeading"] == "You’re on Kalillac Premium" and state["yours"] == "plan-premium"
+        assert state["manage"] == "/account?show=billing" and state["upgrade"] is None
+        assert "Upgrade" not in state["pageText"], state["pageText"]
+    else:
+        assert state["premiumHeading"] == "Upgrade to Kalillac Premium" and state["yours"] == "plan-free"
+        assert state["upgrade"] == "Upgrade to Premium" and state["manage"] is None
+    # The same two questions the account pages and the chat ask, once each; nothing else about the account.
+    assert [(c["method"], c["path"]) for c in api_calls(page)] == [("GET", "/api/account/me"),
+                                                                   ("GET", "/api/account/entitlements")]
+
+
+def test_no_account_status_is_shown_before_the_server_answers(page):
+    """Before the server has answered, the page shows neither Sign in nor My Spaces: nothing misleading flashes."""
+    page.site.accounts_mark = page.site.files_mark = True
+    page.site.api.reset(signed_in=True, tier="paid")
+    recorder = page.dt.call("Page.addScriptToEvaluateOnNewDocument", {"source": """(() => {
+      const seen = window.__accountFrames = [];
+      const visible = id => { const e = document.querySelector(`[data-testid="${id}"]`);
+        return !!e && e.offsetParent !== null && getComputedStyle(e).visibility !== 'hidden'; };
+      const sample = () => {
+        if (location.pathname === '/' && document.querySelector('[data-testid="section-hero"]')) {
+          seen.push(['link-sign-in-nav', 'link-create-account-nav', 'link-create-account-hero', 'link-home-premium',
+                     'link-create-account-closing'].filter(visible).concat(
+                     /Upgrade to/.test((document.getElementById('premium-heading') || {}).textContent || '')
+                       && visible('premium-lead') ? ['upgrade-heading'] : []));
+        }
+        if (seen.length < 400) requestAnimationFrame(sample);
+      };
+      requestAnimationFrame(sample);
+    })();"""}, page.session)
+    try:
+        page.open("/", ready=SIGNED_IN_HOME + " && document.querySelector('[data-testid=\"plan-yours\"]')")
+        time.sleep(0.5)
+        frames = page.eval("return window.__accountFrames;")
+    finally:
+        page.dt.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": recorder["identifier"]}, page.session)
+    assert frames and all(frame == [] for frame in frames), [f for f in frames if f][:5]
+
+
+def test_refresh_and_the_way_between_the_account_page_and_the_homepage_keep_the_customers_view(page):
+    page.site.accounts_mark = page.site.files_mark = True
+    page.site.api.reset(signed_in=True, tier="paid")
+    page.open("/", ready=SIGNED_IN_HOME)
+    page.open("/", ready=SIGNED_IN_HOME)                                       # A refresh asks again.
+    page.open("/account", ready="document.querySelector('[data-testid=\"account-email\"]')")
+    page.click_selector("[data-testid='link-home-brand']")                     # In-app navigation to the homepage.
+    page.wait_for("location.pathname === '/' && " + SIGNED_IN_HOME
+                  + " && document.querySelector('[data-testid=\"link-home-manage\"]')")
+    assert home_state(page)["premiumHeading"] == "You’re on Kalillac Premium"
+
+
+def test_signing_out_from_the_homepage_and_an_expired_session_show_the_visitors_view(page):
+    page.site.accounts_mark = page.site.files_mark = True
+    page.site.api.reset(signed_in=True, tier="paid")
+    page.open("/", ready=SIGNED_IN_HOME)
+    page.click_selector("[data-testid='button-sign-out-nav']")
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    assert ("POST", "/api/account/logout") in [(c["method"], c["path"]) for c in api_calls(page)]
+    page.open("/", ready=HERO)
+    state = home_state(page)
+    assert shown(page, "link-sign-in-nav") and state["heroCreate"] and state["upgrade"] == "See what Premium includes"
+    assert state["premiumHeading"] == "Upgrade to Kalillac Premium" and state["yours"] is None
+    # An expired session: the browser still sends its cookie, the server no longer knows it.
+    page.site.api.reset(signed_in=True, tier="paid")
+    page.open("/account", ready="document.querySelector('[data-testid=\"account-email\"]')")
+    page.site.api.sessions.clear()
+    page.open("/", ready=HERO)
+    assert shown(page, "link-sign-in-nav") and home_state(page)["heroCreate"]
+
+
+def test_when_the_server_cannot_say_the_page_offers_sign_in_and_claims_no_plan(page):
+    page.site.accounts_mark = page.site.files_mark = True
+    # Accounts are not mounted on this server although the page is marked: sign-in stays on offer.
+    page.site.api.reset(enabled=False)
+    page.open("/", ready=HERO)
+    assert shown(page, "link-sign-in-nav") and home_state(page)["heroCreate"]
+    # Signed in, but the plan cannot be read: no plan is claimed, nothing is sold as if it were missing.
+    page.site.api.reset(signed_in=True, tier="gold")
+    page.open("/", ready=SIGNED_IN_HOME + " && !document.querySelector('[data-testid=\"premium-lead\"][data-account-pending]')")
+    state = home_state(page)
+    assert state["premiumHeading"] == "Kalillac Premium" and state["yours"] is None
+    assert state["upgrade"] == "See what Premium includes" and state["manage"] is None
 
 
 @pytest.mark.parametrize("size,mobile", [(DESKTOP, False), ((1024, 768), False), (TABLET, True)])
