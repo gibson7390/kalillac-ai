@@ -24,6 +24,8 @@ export type AccountUser = {
   created_at: string;
   /* Present only while email verification is enabled on the server. */
   email_verified?: boolean;
+  /* How Kalillac greets the account (Phase 4C.2); null when the server could not say. Shown as text only. */
+  display_name: string | null;
 };
 
 export type Entitlements = {
@@ -71,7 +73,7 @@ function errorCode(body: unknown): string | null {
     : null;
 }
 
-async function request(method: 'GET' | 'POST' | 'DELETE', path: string, body?: Record<string, unknown>,
+async function request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: Record<string, unknown>,
                        signal?: AbortSignal): Promise<{ response: Response; json: unknown; body: Body } | ApiError> {
   const init: RequestInit = {
     method,
@@ -118,11 +120,21 @@ export async function acknowledge(method: 'POST', path: string, body?: Record<st
   return failure(response, json);
 }
 
+/* A display name as the server validated it: 1 to 32 characters. Anything else reads as no name (the greeting is
+   then neutral); the interface renders it as text, never markup. */
+export const DISPLAY_NAME_MAX = 32;
+
+export function displayName(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const length = [...value].length;
+  return length >= 1 && length <= DISPLAY_NAME_MAX ? value : null;
+}
+
 function parseUser(json: unknown): AccountUser | null {
   if (!isRecord(json) || !isRecord(json.user)) return null;
-  const { email, created_at: createdAt, email_verified: verified } = json.user;
+  const { email, created_at: createdAt, email_verified: verified, display_name: name } = json.user;
   if (typeof email !== 'string' || typeof createdAt !== 'string') return null;
-  const user: AccountUser = { email, created_at: createdAt };
+  const user: AccountUser = { email, created_at: createdAt, display_name: displayName(name) };
   if (typeof verified === 'boolean') user.email_verified = verified;
   return user;
 }
@@ -188,6 +200,27 @@ export async function getEntitlements(signal?: AbortSignal): Promise<ApiResult<E
     if (tier === 'free' || tier === 'paid') return { ok: true, status: 200, data: { tier } };
   }
   return failure(response, json);
+}
+
+/* --- profile (Phase 4C.2): the account's display name ----------------------------- */
+
+/* Saves the signed-in account's display name; the server validates it and answers with the name it stored
+   (trimmed and normalized). Only the name is sent: the account is the session's own. */
+export async function updateProfile(name: string): Promise<ApiResult<string>> {
+  const result = await request('PUT', '/api/account/profile', { display_name: name });
+  if ('ok' in result) return result;
+  const { response, json } = result;
+  const saved = response.status === 200 && isRecord(json) && isRecord(json.profile) ? displayName(json.profile.display_name) : null;
+  return saved ? { ok: true, status: 200, data: saved } : failure(response, json);
+}
+
+/* Another generated name to consider. Nothing is saved until updateProfile. */
+export async function getNameSuggestion(): Promise<ApiResult<string>> {
+  const result = await request('GET', '/api/account/profile/suggestion');
+  if ('ok' in result) return result;
+  const { response, json } = result;
+  const suggestion = response.status === 200 && isRecord(json) ? displayName(json.suggestion) : null;
+  return suggestion ? { ok: true, status: 200, data: suggestion } : failure(response, json);
 }
 
 /* --- account security (sessions, password, deletion request) --------------------- */

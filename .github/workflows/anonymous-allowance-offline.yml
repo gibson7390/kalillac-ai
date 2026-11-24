@@ -158,6 +158,10 @@ jobs:
       # (counted on the integration of 2026-11-22; release/staging-v1's 646 is exactly its own five files).
       # The customer-experience corrections (Phase 3D, 2026-11-23) added 3 error-contract tests for the chat's
       # file menu (a Premium account, a Free account and no account): 55 + 135 + 67 + 172 + 253 = 682.
+      # That pin then missed the Phase 4B and 4C.1 growth of the error-contract and homepage-handoff suites: the
+      # accepted Phase 4C.1 commit d845466 collects 732 here (`pytest --collect-only`). Phase 4C.2 adds 9
+      # error-contract tests for the signed-in greeting in the empty chat workspace: 741 (collected, not yet
+      # observed in a run of this workflow).
       - name: Require every focused test to have run
         run: |
           python - "$RUNNER_TEMP/anonymous-allowance-offline.xml" <<'PY'
@@ -167,6 +171,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 682, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 741, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the focused anonymous allowance verification did not run completely")
           PY

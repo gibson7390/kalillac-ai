@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261124-id4c1b"
-CSS_CACHE_KEY = "20261124-id4c1b"
+CACHE_KEY = "20261124-pz4c2a"
+CSS_CACHE_KEY = "20261124-pz4c2a"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -210,6 +210,11 @@ HIGHLIGHT_JS_SHA256 = "8ab71eb09c51f501e5e25157d9cff100e46cc29bcbfc744d0b746d451
 HIGHLIGHT_LICENSE_SHA256 = "6c081431591d9df696c82dc598fe1423765b8a299b200ed00b281afd0f64c490"
 VENDORED_HIGHLIGHT = {"frontend/vendor/highlight/highlight.min.js", "frontend/vendor/highlight/LICENSE"}
 
+# Phase 4C.2: the signed-in customer's greeting in the empty workspace.
+GREETING_SCENARIOS = ("spaces_greeting_1280x800", "spaces_greeting_long_360x640", "spaces_greeting_long_words_360x640",
+                      "spaces_greeting_markup", "spaces_greeting_override", "spaces_greeting_unavailable",
+                      "spaces_greeting_restored")
+
 SCENARIOS = (
     [f"code_{code}" for code in COPY]
     + list(GENERIC_FAILURES)
@@ -236,6 +241,7 @@ SCENARIOS = (
        "spaces_more_conversations", "reasoning_learn_more", "reasoning_learn_more_accounts",
        "reasoning_learn_more_360x640", "spaces_save_ambiguous", "spaces_reuse_reads_history",
        "reasoning_unoffered", "reasoning_premium_unstated", "reasoning_keyboard"]
+    + list(GREETING_SCENARIOS)
 )
 
 
@@ -2705,3 +2711,72 @@ def test_a_keyboard_alone_opens_and_closes_the_reasoning_explanation(tmp_path):
         end = state(dt, session)
         assert not end["open"] and end["focus"] == "mode-learn" and end["checked"] == ["quick"]
         assert harness.unexpected == []
+
+
+# --- Phase 4C.2: the signed-in customer's greeting ------------------------------------------------------------
+
+def test_a_signed_in_customer_is_greeted_by_name_above_the_question(browser_results):
+    result = scenario(browser_results, "spaces_greeting_1280x800")
+    for label, theme in (("named", "light"), ("named-dark", "dark")):
+        state = step(result, label)
+        assert (state["theme"], state["hidden"], state["text"], state["name"], state["elements"]) == \
+            (theme, False, "Hey there, FoxTrout!", "FoxTrout", 1), state
+        assert state["contrast"] >= 4.5 and state["isolated"] == "isolate" and state["inside"], state
+    # Asked once, after the Spaces answer showed an account, as a plain same-origin read.
+    assert result["meRequests"] == [{"url": "/api/account/me", "method": "GET", "credentials": "same-origin",
+                                     "cache": "no-store", "redirect": "error", "body": None}]
+    # Once the conversation starts the empty workspace (and its greeting) is gone, and the name is never sent.
+    assert step(result, "conversation")["emptyShown"] is False
+    sent = step(result, "sent")
+    assert "FoxTrout" not in sent["threadText"]
+    assert sent["assistants"][0]["text"].strip() == "An answer."
+    chat = [r for r in result["requests"] if r["url"] == "/api/chat"]
+    assert chat and all("FoxTrout" not in json.dumps(r) for r in result["requests"])
+
+
+@pytest.mark.parametrize("name", ["spaces_greeting_long_360x640", "spaces_greeting_long_words_360x640"])
+def test_a_long_name_wraps_inside_the_workspace_on_a_phone(browser_results, name):
+    state = step(scenario(browser_results, name), "long")
+    assert state["hidden"] is False and len(state["name"]) == 32
+    assert state["inside"] and state["pageFits"] and state["lines"] >= 1, state
+
+
+@pytest.mark.parametrize("name", ["spaces_greeting_markup", "spaces_greeting_override", "spaces_greeting_unavailable"])
+def test_an_unexpected_or_missing_name_greets_nobody(browser_results, name):
+    """A name the server would never give (markup, a direction override) or no answer: no greeting at all, nothing
+    rendered from it, and the workspace exactly as for anyone else."""
+    state = step(scenario(browser_results, name), "refused")
+    assert (state["hidden"], state["text"], state["images"], state["ran"], state["meRequests"]) == \
+        (True, "", 0, "undefined", 1), state
+
+
+def test_a_page_left_and_returned_to_forgets_the_name_at_once_and_asks_again(browser_results):
+    result = scenario(browser_results, "spaces_greeting_restored")
+    assert step(result, "first")["name"] == "FoxTrout"
+    assert step(result, "hidden-on-leaving")["value"] is True              # Gone before the page is cached.
+    at_once = step(result, "restored-at-once")
+    assert (at_once["hidden"], at_once["text"]) == (True, "")              # Before any answer: no name at all.
+    assert step(result, "restored-answered")["name"] == "NovaRaven"         # Whoever is signed in now.
+    gone = step(result, "signed-out-elsewhere")
+    assert (gone["hidden"], gone["text"], gone["meRequests"]) == (True, "", 3)
+    # Signed out: returning again asks nothing more.
+    assert step(result, "not-asked-again")["meRequests"] == 3
+
+
+def test_visitors_and_deployments_without_accounts_see_the_workspace_unchanged(browser_results):
+    for name in ("spaces_signed_out_accounts", "spaces_not_offered", "success", "accounts_offered", "spaces_create"):
+        result = scenario(browser_results, name)
+        assert result["meRequests"] == [], name
+    # A signed-in account with no name (a server without profiles): asked, and no greeting.
+    menu = scenario(browser_results, "spaces_account_menu")
+    assert len(menu["meRequests"]) == 1
+    markup = (FRONTEND / "index.html").read_text(encoding="utf-8")
+    assert '<p class="empty-greeting" id="empty-greeting" hidden></p>' in markup
+
+
+def test_the_greeting_code_renders_text_only_and_stores_nothing():
+    source = (FRONTEND / "app.js").read_text(encoding="utf-8")
+    block = source[source.index("function hideGreeting()"):source.index("if (ACCOUNTS_OFFERED) {\n    ERROR_OUTCOMES")]
+    assert "innerHTML" not in block and "insertAdjacentHTML" not in block
+    assert "textContent = name" in block and 'createElement("bdi")' in block
+    assert "Storage" not in block and "cookie" not in block

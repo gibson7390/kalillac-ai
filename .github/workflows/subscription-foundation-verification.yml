@@ -78,6 +78,7 @@ jobs:
           tests/test_billing_reconcile_tool.py
           tests/test_stripe_gateway.py
           tests/test_accounts.py
+          tests/test_account_profiles.py
           tests/test_login_rate_limit.py
           tests/test_account_recovery.py
           tests/test_recovery_rate_limit.py
@@ -108,7 +109,8 @@ jobs:
           --junitxml="$RUNNER_TEMP/subscription-foundation.xml"
 
       # A green run must mean every test executed: exactly the expected
-      # number collected (1583, from `pytest --collect-only` over the files; 1572 before the 11
+      # number collected (1680, from `pytest --collect-only` over the files: 1583 before the 97 account
+      # display-name tests of test_account_profiles.py (Phase 4C.2); 1572 before the 11
       # per-account provider-attempt tests (Codex F3); 1566 before the owner
       # report's 6 (O1); 1551 before the 15
       # refund-and-dispute tests of test_billing_cases.py were added
@@ -123,7 +125,7 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1583, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1680, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the subscription foundation verification did not run completely")
           PY
 
@@ -169,7 +171,8 @@ jobs:
 
       # 917 = the earlier 818 plus 99 measured on feat/file-assistant-v1: the unsafe-request guard's
       # parametrized cases now also cover the three /api/files mutations in its inventory. No earlier
-      # case was removed or weakened.
+      # case was removed or weakened. 950 (Phase 4C.2): the same parametrized cases for the one new account
+      # mutation, PUT /api/account/profile (33).
       - name: Require every Slice 3 security test
         run: |
           python - "$RUNNER_TEMP/slice-3-security.xml" <<'PY'
@@ -178,7 +181,7 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          assert totals == {"tests": 917, "skipped": 0, "failures": 0, "errors": 0}
+          assert totals == {"tests": 950, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       - name: Verify Linux protected registration files
@@ -547,6 +550,7 @@ jobs:
           tests/test_v1_premium_spaces_postgres.py
           tests/test_v1_premium_files_postgres.py
           tests/test_v1_file_allowance_postgres.py
+          tests/test_account_profiles_postgres.py
           --deselect tests/test_local_reset.py::test_as_root_an_ancestor_another_user_owns_is_refused_and_its_exchange_deletes_nothing
           -q -ra -p no:cacheprovider
           --junitxml="$RUNNER_TEMP/v1-02d-authority.xml"
@@ -565,7 +569,8 @@ jobs:
           # supervision, 2 for its real-model switch (off by default, held to the $3 test plan).
           # 796: tests/test_local_staging.py's simulated samples are generated in every format of the chat's file
           # menu (CSV and Markdown added: 2).
-          assert totals == {"tests": 796, "skipped": 0, "failures": 0, "errors": 0}
+          # 808: account display names on PostgreSQL (tests/test_account_profiles_postgres.py, 12; Phase 4C.2).
+          assert totals == {"tests": 808, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an

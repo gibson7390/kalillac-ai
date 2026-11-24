@@ -1527,6 +1527,86 @@
     }, function () { /* no plan is stated */ });
   }
 
+  /* --- The signed-in customer's greeting (Phase 4C.2) -------------------------------------------------
+     A signed-in account is greeted by its display name above the empty workspace's question ("Hey there,
+     FoxTrout!"). The name comes only from GET /api/account/me, asked once the Spaces answer shows an account,
+     and asked again when this page comes back from the back/forward cache or to the foreground (a sign-out,
+     another account or a new name may have happened in another tab meanwhile). It is shown as text, isolated
+     for direction, and kept only in this page: never stored, never sent anywhere, never part of a message.
+     Until the answer names the account, and for anyone not signed in, the workspace is exactly as before. */
+  var emptyGreeting = document.getElementById("empty-greeting");
+  var greetingAsked = 0;         // The latest question: an older answer is dropped.
+  var greetingAt = 0;            // When it was asked; a return to the foreground asks at most every 15 s.
+  var accountSignedIn = false;   // Whether the Spaces answer (or the latest account answer) showed an account.
+
+  function hideGreeting() {
+    if (!emptyGreeting) return;
+    emptyGreeting.hidden = true;
+    emptyGreeting.textContent = "";
+  }
+
+  // The server validated the name; this only refuses what could never be one (controls, direction overrides,
+  // markup characters), so nothing unexpected is ever shown.
+  function greetableName(value) {
+    return typeof value === "string" && value.length > 0 && value.length <= 64 &&
+      !/[\u0000-\u001f\u007f-\u009f\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069<>&"]/.test(value);
+  }
+
+  function showGreeting(name) {
+    if (!emptyGreeting) return;
+    var who = document.createElement("bdi");
+    who.className = "empty-greeting-name";
+    who.textContent = name;
+    emptyGreeting.textContent = "";
+    emptyGreeting.appendChild(document.createTextNode("Hey there, "));
+    emptyGreeting.appendChild(who);
+    emptyGreeting.appendChild(document.createTextNode("!"));
+    emptyGreeting.hidden = false;
+  }
+
+  function loadGreeting() {
+    if (!ACCOUNTS_OFFERED || !emptyGreeting) return;
+    var asked = ++greetingAsked;
+    greetingAt = Date.now();
+    fetch("/api/account/me", {
+      method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { Accept: "application/json" }
+    }).then(function (res) {
+      if (asked !== greetingAsked) return null;
+      if (res.status === 401) {          // Signed out (here or in another tab): no name stays on the page.
+        accountSignedIn = false;
+        hideGreeting();
+        return null;
+      }
+      return res.status === 200 ? res.json() : null;
+    }).then(function (data) {
+      if (asked !== greetingAsked || !data) return;
+      var name = data.user && data.user.display_name;
+      if (greetableName(name)) showGreeting(name);
+      else hideGreeting();
+    }, function () {
+      if (asked === greetingAsked) hideGreeting();
+    });
+  }
+
+  if (ACCOUNTS_OFFERED) {
+    // Leaving the page (into the back/forward cache, among others): the name is removed first, so a cached page
+    // never holds it and every answer still on its way is dropped. Coming back into view asks again.
+    var greetingLeft = false;
+    window.addEventListener("pagehide", function () {
+      greetingAsked += 1;
+      greetingLeft = true;
+      hideGreeting();
+    });
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState !== "visible" || !accountSignedIn) return;
+      if (greetingLeft || Date.now() - greetingAt > 15000) {
+        greetingLeft = false;
+        loadGreeting();
+      }
+    });
+  }
+
   if (ACCOUNTS_OFFERED) {
     ERROR_OUTCOMES.reasoning_mode_not_allowed = {
       message: "That reasoning mode isn't part of this account's plan. Account shows your plan.",
@@ -3808,7 +3888,11 @@
     spacesRequest("GET", "/api/spaces?limit=1").then(function (r) {
       if (signedInAnswer(r)) {
         showAccountMenu();
-        if (ACCOUNTS_OFFERED) loadAccountPlan();
+        if (ACCOUNTS_OFFERED) {
+          loadAccountPlan();
+          accountSignedIn = true;
+          loadGreeting();
+        }
       } else if (ACCOUNTS_OFFERED && r.status === 401) {
         showPlan("free");                 // Not signed in: the free, temporary chat.
       }

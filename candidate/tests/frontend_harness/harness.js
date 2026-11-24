@@ -125,7 +125,7 @@
     spaces_restore_refused: "&space=11111111-1111-4111-8111-111111111111&conversation=33333333-3333-4333-8333-333333333333",
     spaces_list_from_address: "&spaces=open"
   };
-  if (scenarioName === "spaces_account_menu" || ADDRESSES[scenarioName]) {
+  if (scenarioName === "spaces_account_menu" || ADDRESSES[scenarioName] || scenarioName.indexOf("spaces_greeting") === 0) {
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
   if (ADDRESSES[scenarioName]) {
@@ -310,7 +310,34 @@
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
 
+  // GET /api/account/me (Phase 4C.2: asked once the Spaces answer shows an account, for the greeting) is answered
+  // here too, and recorded on its own. By default the account has no name, so the workspace is as before; the
+  // greeting scenarios name it (a list answers the requests in turn, its last entry any later one).
+  var meRequests = [];
+  var ACCOUNT = { id: "0f0e0d0c-0b0a-4909-8807-060504030201", email: "member@example.test", created_at: "2026-03-14T09:30:00+00:00" };
+  function named(name) {
+    var user = { id: ACCOUNT.id, email: ACCOUNT.email, created_at: ACCOUNT.created_at };
+    if (name !== undefined) user.display_name = name;
+    return { status: 200, json: { user: user } };
+  }
+  var ME_ANSWERS = {
+    spaces_greeting_1280x800: named("FoxTrout"),
+    spaces_greeting_long_360x640: named("WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"),
+    spaces_greeting_long_words_360x640: named("Maximiliana Featherstonehaughs J"),
+    spaces_greeting_markup: named("<img src=x onerror=__g=1>"),
+    spaces_greeting_override: named("Fox" + String.fromCharCode(0x202e) + "Trout"),
+    spaces_greeting_unavailable: { status: 503, json: { error: "account_unavailable" } },
+    spaces_greeting_restored: [named("FoxTrout"), named("NovaRaven"), { status: 401, json: { error: "not_authenticated" } }]
+  };
+  var ME_ANSWER = ME_ANSWERS[scenarioName] || named(undefined);
+
   window.fetch = function (url, init) {
+    if (String(url) === "/api/account/me") {
+      meRequests.push({ url: String(url), method: init && init.method, credentials: init && init.credentials,
+                        cache: init && init.cache, redirect: init && init.redirect, body: init && init.body || null });
+      return respond(Array.isArray(ME_ANSWER)
+        ? ME_ANSWER[Math.min(meRequests.length, ME_ANSWER.length) - 1] : ME_ANSWER, null);
+    }
     if (String(url) === "/api/account/entitlements") {
       planRequests.push({ url: String(url), method: init && init.method });
       return respond(PLAN_ANSWER, null);
@@ -2439,6 +2466,86 @@
                contrast: Math.round((hi + 0.05) / (lo + 0.05) * 100) / 100 };
     }) });
   }
+  // The empty workspace's greeting (Phase 4C.2): what it says, as text, where it sits, and its contrast.
+  function greetingState(label) {
+    function parts(value) { return (value.match(/[\d.]+/g) || []).map(Number); }
+    function lum(c) {
+      var v = c.slice(0, 3).map(function (x) { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+      return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    }
+    var g = $("empty-greeting"), who = g ? g.querySelector("bdi") : null, empty = $("empty");
+    var state = { label: label, theme: document.documentElement.getAttribute("data-theme"), present: !!g,
+                  hidden: g ? g.hidden : null, text: g ? g.textContent : null, name: who ? who.textContent : null,
+                  elements: g ? g.querySelectorAll("*").length : null, emptyShown: !!(empty && empty.isConnected),
+                  images: document.querySelectorAll("#empty img").length, ran: typeof window.__g,
+                  pageFits: document.documentElement.scrollWidth <= window.innerWidth, meRequests: meRequests.length };
+    if (g && !g.hidden && empty && empty.isConnected) {
+      var box = g.getBoundingClientRect(), frame = empty.getBoundingClientRect(), colour = parts(getComputedStyle(g).color), back = null;
+      for (var e = g; e && !back; e = e.parentElement) {
+        var b = parts(getComputedStyle(e).backgroundColor);
+        if (b.length === 3 || b[3] === 1) back = b;
+      }
+      back = back || [255, 255, 255];
+      var hi = Math.max(lum(colour), lum(back)), lo = Math.min(lum(colour), lum(back));
+      state.inside = box.left >= frame.left - 0.5 && box.right <= frame.right + 0.5 && g.scrollWidth <= g.clientWidth + 1;
+      state.lines = Math.round(box.height / parseFloat(getComputedStyle(g).lineHeight));
+      state.contrast = Math.round((hi + 0.05) / (lo + 0.05) * 100) / 100;
+      state.fontWeight = getComputedStyle(g).fontWeight;
+      state.isolated = who ? getComputedStyle(who).unicodeBidi : null;
+    }
+    steps.push(state);
+  }
+  function settled() {
+    return wait(120);
+  }
+  SCENARIOS.spaces_greeting_1280x800 = async function (a) {
+    await settled();
+    greetingState("named");
+    await chooseAppearanceOption("dark");
+    greetingState("named-dark");
+    await chooseAppearanceOption("system");               // Nothing is left stored for the scenarios that follow.
+    a.respondWith(ok("An answer.", "s-1"));
+    await a.send("A question");
+    greetingState("conversation");
+    a.snap("sent");
+  };
+  SCENARIOS.spaces_greeting_long_360x640 = async function (a) {
+    await settled();
+    greetingState("long");
+    a.snap("end");
+  };
+  SCENARIOS.spaces_greeting_long_words_360x640 = SCENARIOS.spaces_greeting_long_360x640;
+  SCENARIOS.spaces_greeting_markup = async function (a) {
+    await settled();
+    greetingState("refused");
+    a.snap("end");
+  };
+  SCENARIOS.spaces_greeting_override = SCENARIOS.spaces_greeting_markup;
+  SCENARIOS.spaces_greeting_unavailable = SCENARIOS.spaces_greeting_markup;
+  // Leaving the page (into the back/forward cache) removes the name at once; coming back into view asks again
+  // (another account signed in meanwhile); after a sign-out elsewhere, no name stays and nothing more is asked.
+  function leaveAndReturn() {
+    window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+    var left = $("empty-greeting").hidden && $("empty-greeting").textContent === "";
+    document.dispatchEvent(new Event("visibilitychange"));
+    return left;
+  }
+  SCENARIOS.spaces_greeting_restored = async function (a) {
+    await settled();
+    greetingState("first");
+    var left = leaveAndReturn();
+    greetingState("restored-at-once");
+    steps.push({ label: "hidden-on-leaving", value: left });
+    await settled();
+    greetingState("restored-answered");
+    leaveAndReturn();
+    await settled();
+    greetingState("signed-out-elsewhere");
+    leaveAndReturn();
+    await settled();
+    greetingState("not-asked-again");
+    a.snap("end");
+  };
   function chooseAppearanceOption(choice) {
     document.querySelector('[data-appearance-choice="' + choice + '"]').click();
     return wait(60);
@@ -3226,6 +3333,7 @@
         requests: requests,
         modeRequests: modeRequests,
         planRequests: planRequests,
+        meRequests: meRequests,
         copied: copied,
         eraseTimers: eraseTimers.map(function (t) { return { cleared: t.cleared, fired: t.fired }; })
       };

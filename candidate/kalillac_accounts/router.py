@@ -57,6 +57,8 @@ from .rate_limit import (
 )
 from .tokens import hash_session_token, new_session_token
 from .password_work import PASSWORD_WORK_GATE, PasswordWorkBusy
+from .profile import ProfileAccess, ProfileBusy, ProfileUnavailable
+from .profile_names import validate_display_name
 from .registration_rate_limit import RegistrationRateLimiter
 
 
@@ -282,6 +284,7 @@ def build_account_router(
     registration_http=None,
     v1_security=None,
     v1_authority=None,
+    profiles: ProfileAccess | None = None,
 ) -> APIRouter:
     """Build the /api/account router.
 
@@ -302,6 +305,7 @@ def build_account_router(
     limiter = limiter or LoginRateLimiter()
     registration_limiter = registration_limiter if registration_limiter is not None else RegistrationRateLimiter()
     password_gate = password_gate if password_gate is not None else PASSWORD_WORK_GATE
+    profiles = profiles if profiles is not None else ProfileAccess(session_factory, v1_security)
     router = APIRouter(prefix="/api/account")
 
     def run_in_transaction(work: Callable[[Session], Any]) -> Any:
@@ -639,8 +643,24 @@ def build_account_router(
             return _error(503, "account_unavailable")
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
+    async def with_display_name(request: Request, response: Response) -> Response:
+        """The signed-in answer with the account's display name (Phase 4C.2): read by the profile's own
+        authorized read of the same session, and returned only when it belongs to the account just answered
+        (None when it cannot be had: the page then greets without a name). Any other answer is unchanged."""
+        if response.status_code != 200:
+            return response
+        from .auth import session_token_hash
+        payload = json.loads(response.body)
+        token_hash = session_token_hash(request.cookies, settings.cookie_name)
+        payload["user"]["display_name"] = (await profiles.current(token_hash, payload["user"]["id"])
+                                           if token_hash is not None else None)
+        return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+
     @router.get("/me")
     async def me(request: Request):
+        return await with_display_name(request, await account_read(request))
+
+    async def account_read(request: Request):
         if v1_security is not None:
             return await v1_read(request)
         token = request.cookies.get(settings.cookie_name)
@@ -709,6 +729,52 @@ def build_account_router(
             content=payload,
             headers={"Cache-Control": "no-store"},
         )
+
+    # --- Personalization (Phase 4C.2): the account's own display name ---------------------------------
+
+    def profile_refusal(error: BaseException) -> JSONResponse:
+        from .auth import RequestRejected
+        if isinstance(error, ProfileBusy):
+            response = _error(429, "too_many_operations")
+            response.headers["Retry-After"] = str(error.retry_after)
+            return response
+        if isinstance(error, RequestRejected):
+            return _error(error.status, error.code)
+        return _error(503, "account_unavailable")
+
+    @router.put("/profile")
+    async def update_profile(request: Request):
+        """Saves the signed-in account's display name: exactly {"display_name": <text>}, validated by
+        profile_names.validate_display_name. Only the name can change here; the account comes from the session."""
+        from .auth import RequestRejected, session_token_hash
+        body = await _read_exact_body(request, {"display_name"})
+        if isinstance(body, JSONResponse):
+            return body
+        name, problem = validate_display_name(body["display_name"])
+        if problem is not None:
+            return _error(422, problem)
+        token_hash = session_token_hash(request.cookies, settings.cookie_name)
+        if token_hash is None:
+            return _error(401, "not_authenticated")
+        try:
+            saved = await run_in_threadpool(profiles.save, token_hash, name)
+        except (RequestRejected, ProfileBusy, ProfileUnavailable) as error:
+            return profile_refusal(error)
+        return JSONResponse(content={"profile": {"display_name": saved}}, headers={"Cache-Control": "no-store"})
+
+    @router.get("/profile/suggestion")
+    async def profile_suggestion(request: Request):
+        """Another generated name for the signed-in account to consider. Nothing is stored: the customer saves
+        it, or not, through PUT /profile."""
+        from .auth import RequestRejected, session_token_hash
+        token_hash = session_token_hash(request.cookies, settings.cookie_name)
+        if token_hash is None:
+            return _error(401, "not_authenticated")
+        try:
+            suggestion = await profiles.suggestion(token_hash)
+        except (RequestRejected, ProfileBusy, ProfileUnavailable) as error:
+            return profile_refusal(error)
+        return JSONResponse(content={"suggestion": suggestion}, headers={"Cache-Control": "no-store"})
 
     # --- V1 mode (D3): every account-state change goes through a private authority as S ------------
 

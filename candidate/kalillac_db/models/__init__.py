@@ -14,6 +14,7 @@ from .message import Message
 from .space import Space
 from .space_file import SpaceFileOperation, SpaceMessageFile
 from .account_entitlement import AccountEntitlement
+from .account_profile import AccountProfile
 from .account_session import AccountSession
 from .account_email_verification_token import AccountEmailVerificationToken
 from .account_recovery_token import AccountRecoveryToken
@@ -32,6 +33,7 @@ __all__ = [
     "AccountBilling",
     "BillingCase",
     "AccountEntitlement",
+    "AccountProfile",
     "AccountSession",
     "AccountEmailVerificationToken",
     "AccountRecoveryToken",

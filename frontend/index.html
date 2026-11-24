@@ -10,9 +10,9 @@
   <title>Kalillac AI</title>
   <!-- Appearance (Light, Dark or System) is applied before anything is drawn: appearance.js sets data-theme on
        <html>. It stores nothing but that choice, and only when the customer makes one. -->
-  <script src="appearance.js?v=20261124-id4c1b"></script>
+  <script src="appearance.js?v=20261124-pz4c2a"></script>
   <link rel="stylesheet" href="vendor/katex/katex.min.css?v=0.18.4">
-  <link rel="stylesheet" href="app.css?v=20261124-id4c1b">
+  <link rel="stylesheet" href="app.css?v=20261124-pz4c2a">
 </head>
 <body>
   <!-- The chat workspace at /app/: reached directly, or from the homepage's
@@ -68,6 +68,9 @@
       <div class="thread" id="thread" aria-live="polite" aria-atomic="false">
 
         <div class="empty" id="empty">
+          <!-- A signed-in customer's greeting ("Hey there, FoxTrout!"): filled by app.js, as text, only once
+               GET /api/account/me has named the account; hidden for everyone else. -->
+          <p class="empty-greeting" id="empty-greeting" hidden></p>
           <h2 class="empty-title">What are you working on?</h2>
           <p class="empty-line">
             Bring a difficult question, a rough draft, broken code, or something current.
@@ -377,6 +380,6 @@
   <script src="vendor/katex/katex.min.js?v=0.18.4"></script>
   <script src="vendor/katex/contrib/auto-render.min.js?v=0.18.4"></script>
   <script src="vendor/highlight/highlight.min.js?v=11.12.0"></script>
-  <script src="app.js?v=20261124-id4c1b"></script>
+  <script src="app.js?v=20261124-pz4c2a"></script>
 </body>
 </html>

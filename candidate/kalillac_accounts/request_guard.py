@@ -73,6 +73,7 @@ INVENTORY: tuple[GuardedRoute, ...] = (
     _route("POST", "/api/account/recovery/confirm", "account"),
     _route("POST", "/api/account/email-verification/request", "account"),
     _route("POST", "/api/account/email-verification/confirm", "account"),
+    _route("PUT", "/api/account/profile", "account"),
     _route("POST", "/api/account/billing/checkout", "billing"),
     _route("POST", "/api/account/billing/portal", "billing"),
     _route("POST", "/api/spaces", "spaces"),

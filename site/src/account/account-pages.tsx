@@ -213,7 +213,7 @@ const NOTE_VERIFY: Note = {
 };
 const NOTE_OVERVIEW: Note = {
   title: 'Your account and temporary chat',
-  body: 'Your account currently holds your sign-in email, verification status, plan and billing settings. Temporary chat remains available, and you decide what becomes part of your account.',
+  body: 'Your account currently holds your sign-in email, display name, verification status, plan and billing settings. Temporary chat remains available, and you decide what becomes part of your account.',
 };
 
 /* After the first account page, each page's heading takes focus when it opens (the page changed without a load). */
@@ -369,6 +369,163 @@ function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending
           </button>
         </div>
       </div>
+    </dialog>
+  );
+}
+
+/* --- profile (Phase 4C.2) ------------------------------------------------------------------------------------
+   The display name is how Kalillac greets the customer. It is changed in a modal dialog (the native <dialog>:
+   focus trap, Escape, the inert page behind): the current name to start from, another generated name on request
+   (filled into the field, never saved by itself), then Save or Cancel. Cancel, Escape and the backdrop close it
+   without any request. The server decides what is valid (kalillac_accounts/profile_names.py); this only says
+   sooner what it would refuse. A name is always rendered as text, isolated for direction (<bdi>). */
+const ZWNJ = String.fromCharCode(0x200c);
+const ZWJ = String.fromCharCode(0x200d);
+const NAME_CHARACTERS = /^[\p{L}\p{M}\p{Nd} '’._-]+$/u;
+const NAME_PROBLEMS: Record<string, string> = {
+  display_name_required: 'Enter a display name.',
+  display_name_length: `Use ${api.DISPLAY_NAME_MAX} characters or fewer.`,
+  display_name_characters: 'Use letters, numbers and spaces. A hyphen, apostrophe, full stop or underscore can join words.',
+};
+
+function normalizedName(value: string): string {
+  return value.normalize('NFC').trim().split(' ').filter(Boolean).join(' ');
+}
+
+function nameProblem(value: string): string | null {
+  const name = normalizedName(value);
+  if (!name) return NAME_PROBLEMS.display_name_required;
+  if ([...name].length > api.DISPLAY_NAME_MAX) return NAME_PROBLEMS.display_name_length;
+  if (!NAME_CHARACTERS.test(name.split(ZWNJ).join('').split(ZWJ).join(''))) return NAME_PROBLEMS.display_name_characters;
+  return null;
+}
+
+function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
+  open: boolean; current: string | null; onClose: () => void; onSaved: (name: string) => void;
+  onSessionEnded: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const titleId = useId();
+  const textId = useId();
+  const fieldId = useId();
+  // Uncontrolled, as every field on these pages: React never mirrors what is typed into an attribute.
+  const [error, setError] = useState<string | null>(null);
+  const [problem, setProblem] = useState<NoticeData | null>(null);
+  const [status, setStatus] = useState('');
+  const save = usePendingGuard();
+  const suggest = usePendingGuard();
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    if (open && !element.open) {
+      // Every opening starts from the saved name, with nothing left over from a previous one.
+      if (input.current) input.current.value = current ?? '';
+      setError(null);
+      setProblem(null);
+      setStatus('');
+      element.showModal();
+      requestAnimationFrame(() => { input.current?.focus(); input.current?.select(); });
+    } else if (!open && element.open) {
+      element.close();
+    }
+  }, [open, current]);
+  const close = () => { if (!save.pending) onClose(); };
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    const value = input.current?.value ?? '';
+    const found = nameProblem(value);
+    if (found) {
+      setError(found);
+      input.current?.focus();
+      return;
+    }
+    void save.run(async () => {
+      const asked = currentSession().generation;
+      setProblem(null);
+      const result = await api.updateProfile(normalizedName(value));
+      // Signed out, or in as someone else, meanwhile: the answer belongs to a session this page no longer shows.
+      if (asked !== currentSession().generation) return;
+      if (result.ok) { onSaved(result.data); return; }
+      if (result.status === 401) { onSessionEnded(); return; }
+      if (result.status === 422 && result.code && NAME_PROBLEMS[result.code]) {
+        setError(NAME_PROBLEMS[result.code]);
+        input.current?.focus();
+        return;
+      }
+      setProblem(result.status === 429
+        ? { tone: 'error', title: 'Too many changes', body: waitPhrase(result.retryAfter) }
+        : { tone: 'error', title: 'Your profile couldn’t be saved.', body: 'Check your connection, then try again.' });
+    });
+  };
+
+  const requestSuggestion = () => void suggest.run(async () => {
+    if (save.pending) return;
+    const asked = currentSession().generation;
+    setProblem(null);
+    const result = await api.getNameSuggestion();
+    if (asked !== currentSession().generation) return;
+    if (result.ok) {
+      if (input.current) input.current.value = result.data;
+      setError(null);
+      setStatus(`Suggested name: ${result.data}. It isn’t saved until you choose Save.`);
+      input.current?.focus();
+      return;
+    }
+    if (result.status === 401) { onSessionEnded(); return; }
+    setProblem(result.status === 429
+      ? { tone: 'error', title: 'Too many suggestions', body: waitPhrase(result.retryAfter) }
+      : { tone: 'error', title: 'A suggestion couldn’t be loaded.', body: 'Check your connection, then try again.' });
+  });
+
+  return (
+    <dialog ref={dialog} className="k-dialog acct-profile-dialog" aria-labelledby={titleId} aria-describedby={textId}
+            data-testid="profile-dialog" onCancel={(event) => { event.preventDefault(); close(); }}
+            onClick={(event) => { if (event.target === dialog.current) close(); }}>
+      <form className="k-dialog-surface" onSubmit={submit} noValidate>
+        <span className="k-dialog-mark k-dialog-mark-profile" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" focusable="false">
+            <circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.9-3.6 3.7-5.5 7-5.5s6.1 1.9 7 5.5"/>
+          </svg>
+        </span>
+        <h2 className="k-dialog-title" id={titleId}>Update your profile</h2>
+        <p className="k-dialog-text" id={textId}>
+          Your display name is how Kalillac greets you. Only you see it, it isn’t used to sign in, and a real name is optional.
+        </p>
+        <div className="acct-field acct-profile-field">
+          <div className="acct-label-row">
+            <label htmlFor={fieldId}>Display name</label>
+            <span className="acct-hint" id={`${fieldId}-hint`}>Up to {api.DISPLAY_NAME_MAX} characters</span>
+          </div>
+          <div className="acct-input">
+            <input id={fieldId} ref={input} name="display_name" type="text" dir="auto"
+                   autoComplete="nickname" spellCheck={false} maxLength={api.DISPLAY_NAME_MAX * 2}
+                   aria-invalid={error ? true : undefined} aria-describedby={`${fieldId}-hint ${fieldId}-error`}
+                   onInput={() => { setError(null); setStatus(''); }}
+                   data-testid="input-display-name" />
+          </div>
+          <p className="acct-error" id={`${fieldId}-error`} data-testid="profile-name-error">{error ?? ''}</p>
+        </div>
+        <button type="button" className="acct-text-button acct-profile-suggest" onClick={requestSuggestion}
+                aria-disabled={save.pending || suggest.pending || undefined} data-testid="button-suggest-name">
+          {suggest.pending ? 'Suggesting…' : 'Suggest another name'}
+        </button>
+        <p className="acct-profile-status" role="status" data-testid="profile-suggestion-status">{status}</p>
+        {problem && (
+          <div className="k-dialog-error" role="alert" data-testid="profile-dialog-error">
+            <strong>{problem.title}</strong>{problem.body && <> {problem.body}</>}
+          </div>
+        )}
+        <div className="k-dialog-actions">
+          <button type="button" className="acct-button acct-button-secondary" onClick={close}
+                  aria-disabled={save.pending || undefined} data-testid="button-cancel-profile">Cancel</button>
+          <button type="submit" className="acct-button acct-button-primary" aria-disabled={save.pending || undefined}
+                  data-pending={save.pending || undefined} data-testid="button-save-profile">
+            {save.pending && <Spinner />}{save.pending ? 'Saving…' : 'Save'}
+          </button>
+        </div>
+      </form>
     </dialog>
   );
 }
@@ -951,7 +1108,11 @@ function checkoutReturnNotice(returned: CheckoutReturn, tier: api.Entitlements['
 
 function AccountOverviewPage() {
   const [, navigate] = useLocation();
-  const { session, reload } = useSession();
+  const { session, reload, setSession } = useSession();
+  // A saved display name replaces the one shown, for this same signed-in answer only.
+  const nameSaved = useCallback((name: string) => {
+    setSession(shown => shown.state === 'signed-in' ? { ...shown, user: { ...shown.user, display_name: name } } : shown);
+  }, [setSession]);
   // Read once, without side effects; the query is then removed so a reload or a shared address
   // does not repeat the notice.
   const [checkoutReturn] = useState(() => checkoutReturnFrom(window.location.search));
@@ -1017,7 +1178,7 @@ function AccountOverviewPage() {
                      onRetryPlan={() => void loadPlan()}
                      onRetryBilling={() => void loadBilling()} onSessionEnded={sessionEnded}
                      checkoutReturn={checkoutReturn} showBilling={showBilling}
-                     onRefreshPlan={() => { void loadPlan(); void loadBilling(); }} />;
+                     onRefreshPlan={() => { void loadPlan(); void loadBilling(); }} onNameSaved={nameSaved} />;
   }
 
   return (
@@ -1063,12 +1224,34 @@ function useAccountFiles(onSessionEnded: () => void) {
 }
 
 function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, onSessionEnded, checkoutReturn,
-                   showBilling = false, onRefreshPlan }: {
+                   showBilling = false, onRefreshPlan, onNameSaved }: {
   user: api.AccountUser; plan: Loadable<api.Entitlements>; billing: Loadable<api.BillingStatus>;
   security: api.AccountSecurity | null;
   onRetryPlan: () => void; onRetryBilling: () => void; onSessionEnded: () => void;
   checkoutReturn: CheckoutReturn; showBilling?: boolean; onRefreshPlan: () => void;
+  onNameSaved: (name: string) => void;
 }) {
+  const [editingProfile, setEditingProfile] = useState(false);
+  const profileButton = useRef<HTMLButtonElement>(null);
+  const [profileNotice, setProfileNotice] = useState<NoticeData | null>(null);
+  const [profileNoticeRef, focusProfileNotice] = useFocusOn<HTMLDivElement>();
+  const closeProfile = () => setEditingProfile(false);
+  // Once the dialog has closed (the page behind a modal dialog cannot take focus), focus returns to Update your
+  // profile, unless a save just put its notice there to read.
+  const profileWasOpen = useRef(false);
+  useEffect(() => {
+    if (editingProfile) { profileWasOpen.current = true; return; }
+    if (!profileWasOpen.current) return;
+    profileWasOpen.current = false;
+    if (!profileNotice) profileButton.current?.focus();
+  }, [editingProfile, profileNotice]);
+  const profileSaved = (name: string) => {
+    onNameSaved(name);
+    setEditingProfile(false);
+    setProfileNotice({ tone: 'success', title: 'Profile updated',
+      body: <>Kalillac will greet you as <bdi>{name}</bdi>.</> });
+    focusProfileNotice();
+  };
   const [, navigate] = useLocation();
   const { returnTarget } = useCustomerSession();
   const tabs: TabId[] = FILES_OFFERED ? ['overview', 'subscription', 'files', 'security'] : ['overview', 'subscription', 'security'];
@@ -1161,8 +1344,16 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
             <section className="acct-identity" aria-labelledby="acct-details-heading" data-tier={tier ?? undefined}>
               <h2 id="acct-details-heading" className="sr-only">Account details</h2>
               <div className="acct-identity-main">
+                <p className="acct-greeting" data-testid="account-greeting">
+                  {user.display_name
+                    ? <>Hey there, <bdi data-testid="account-display-name">{user.display_name}</bdi>!</>
+                    : 'Hey there!'}
+                </p>
                 <p className="acct-identity-email" data-testid="account-email">{user.email}</p>
                 {memberSince && <p className="acct-identity-meta">Member since <span data-testid="account-member-since">{memberSince}</span></p>}
+                <button type="button" ref={profileButton} className="acct-button acct-button-secondary acct-button-compact acct-profile-button"
+                        aria-haspopup="dialog" onClick={() => { setProfileNotice(null); setEditingProfile(true); }}
+                        data-testid="button-update-profile">Update your profile</button>
               </div>
               <p className="acct-plan" data-testid="account-plan">
                 {plan.state === 'ready' ? (plan.value.tier === 'paid'
@@ -1171,6 +1362,9 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
                     : <span className="acct-inline-problem">Couldn’t load your plan. <button type="button" className="acct-text-button" onClick={onRetryPlan}>Try again</button></span>}
               </p>
             </section>
+            {profileNotice && <Notice notice={profileNotice} focusRef={profileNoticeRef} />}
+            <ProfileDialog open={editingProfile} current={user.display_name} onClose={closeProfile}
+                           onSaved={profileSaved} onSessionEnded={onSessionEnded} />
 
             {user.email_verified !== undefined && (
               <section className="acct-section acct-section-row" aria-labelledby="acct-verification-heading">

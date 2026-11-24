@@ -483,6 +483,17 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
   padding: 24px 4px 8px;
 }
 
+/* A signed-in customer's greeting above the question (app.js fills it as text). A long name wraps. */
+.empty-greeting {
+  margin: 0 0 6px;
+  max-width: 100%;
+  color: #0057d5;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .empty-title {
   margin: 0 0 8px;
   color: var(--navy);
@@ -2735,6 +2746,7 @@ html[data-theme="dark"] .appearance-option:focus-visible { outline-color: #8cc0f
 :root[data-theme="dark"] .modes-dialog::backdrop, :root[data-theme="dark"] .appearance-dialog::backdrop { background: rgba(2, 5, 16, 0.7); }
 /* The empty state and its examples. */
 :root[data-theme="dark"] .empty-line { color: var(--muted); }
+:root[data-theme="dark"] .empty-greeting { color: #8cc0ff; }
 :root[data-theme="dark"] .hint, :root[data-theme="dark"] .starter-dock .empty-hints .hint { border-color: var(--line); background: var(--panel); color: var(--ink); box-shadow: var(--shadow-soft); }
 :root[data-theme="dark"] .hint-icon { background: var(--blue-soft); color: #8cc0ff; }
 :root[data-theme="dark"] .hint-learning .hint-icon { background: #0c2a2c; color: #5fd6c4; }

@@ -775,3 +775,29 @@
 :root[data-theme="dark"] .file-badge-image { border-color: #43357a; background: #1f1838; color: #c3b1f7; }
 :root[data-theme="dark"] .k-dialog::backdrop { background: rgba(2, 5, 16, .7); }
 :root[data-theme="dark"] .k-dialog-error { color: var(--k-error); }
+
+/* --- Personalization (Phase 4C.2): the greeting on the identity card, its profile button, the profile dialog ---- */
+.acct-greeting { margin: 0 0 4px; color: var(--k-ink); font-size: 22px; font-weight: 700; line-height: 1.25; letter-spacing: -.015em;
+  overflow-wrap: anywhere; }
+.acct-greeting + .acct-identity-email { font-size: 16px; font-weight: 600; }
+.acct-profile-button { margin-top: 14px; }
+.acct-identity[data-tier='paid'] .acct-greeting { color: #fff; }
+.acct-identity[data-tier='paid'] .acct-greeting + .acct-identity-email { color: #e3ebfb; }
+.acct-identity[data-tier='paid'] .acct-profile-button { border-color: rgba(255, 255, 255, .72); background: rgba(255, 255, 255, .04); color: #fff;
+  box-shadow: none; }
+.acct-identity[data-tier='paid'] .acct-profile-button:hover { border-color: #fff; background: rgba(255, 255, 255, .1); }
+.acct-identity[data-tier='paid'] .acct-profile-button:active { background: rgba(255, 255, 255, .16); }
+.acct-identity[data-tier='paid'] .acct-profile-button:focus-visible { outline-color: #fff; }
+.acct-identity + .acct-notice { margin-top: 16px; }
+.k-dialog-mark-profile { border-color: #cfdcf8; background: var(--k-surface-tint); color: var(--k-blue-ink); }
+.acct-profile-field { margin-top: 18px; }
+.acct-profile-field .acct-error { margin-bottom: 2px; }
+.acct-profile-suggest { min-height: 40px; }
+.acct-profile-status { min-height: 20px; margin: 2px 0 0; color: var(--k-ink-soft); font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.acct-profile-status:empty { min-height: 0; }
+:root[data-theme="dark"] .k-dialog-mark-profile { border-color: #2f4472; }
+:root[data-theme="dark"] .acct-identity[data-tier='paid'] .acct-profile-button { border-color: rgba(255, 255, 255, .72); background: rgba(255, 255, 255, .04); color: #fff; }
+:root[data-theme="dark"] .acct-identity[data-tier='paid'] .acct-profile-button:hover { border-color: #fff; background: rgba(255, 255, 255, .1); }
+@media (max-width: 640px) {
+  .acct-greeting { font-size: 20px; }
+}

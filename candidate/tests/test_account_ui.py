@@ -94,8 +94,11 @@ class FakeAccountApi:
         self.reset()
 
     def reset(self, *, enabled=True, non_json_404=False, signed_in=False, tier="free",
-              verification=None, billing=None, security=False, files=None):
+              verification=None, billing=None, security=False, files=None, display_name=None):
         with self.lock:
+            # The account's display name (Phase 4C.2); None: /me names none (a server without profiles).
+            self.display_name = display_name
+            self.suggestions = ["NovaRaven", "ArcticFalcon", "CopperBear"]
             self.enabled, self.non_json_404 = enabled, non_json_404
             self.password = PASSWORD
             self.sessions: set[str] = set()
@@ -133,6 +136,8 @@ class FakeAccountApi:
         user = {"id": USER_ID, "email": EMAIL, "created_at": CREATED_AT}
         if self.verified is not None:
             user["email_verified"] = self.verified
+        if self.display_name is not None:
+            user["display_name"] = self.display_name
         return {"user": user}
 
     def handle(self, method, path, headers, raw):
@@ -194,6 +199,26 @@ class FakeAccountApi:
             paid = self.tier == "paid"
             return 200, {"entitlements": {"tier": self.tier, "saved_mode_access": paid,
                                           "higher_usage_access": paid, "persistent_memory_access": False}}, {}
+        if (method, path) == ("PUT", "/api/account/profile"):
+            if not exact("display_name") or not isinstance(body["display_name"], str):
+                return 400, {"error": "invalid_body"}, {}
+            if not authed:
+                return unauth
+            name = " ".join(body["display_name"].split(" ")).strip()
+            if not name:
+                return 422, {"error": "display_name_required"}, {}
+            if len(name) > 32:
+                return 422, {"error": "display_name_length"}, {}
+            if any(ch in name for ch in '<>&"') or any(ord(ch) < 32 for ch in name):
+                return 422, {"error": "display_name_characters"}, {}
+            self.display_name = name
+            return 200, {"profile": {"display_name": name}}, {}
+        if (method, path) == ("GET", "/api/account/profile/suggestion"):
+            if not authed:
+                return unauth
+            suggestion = self.suggestions.pop(0)
+            self.suggestions.append(suggestion)
+            return 200, {"suggestion": suggestion}, {}
         if (method, path) == ("POST", "/api/account/recovery/request"):
             return (202, {"ok": True}, {}) if exact("email") else (400, {"error": "invalid_body"}, {})
         if (method, path) == ("POST", "/api/account/recovery/confirm"):
@@ -325,6 +350,12 @@ class AccountSite(Site):
                 site.http_paths.append("POST " + self.path)
                 if self.path.startswith("/api/"):
                     return self._api("POST")
+                self._reply(404, "text/plain", b"")
+
+            def do_PUT(self):
+                site.http_paths.append("PUT " + self.path)
+                if self.path.startswith("/api/"):
+                    return self._api("PUT")
                 self._reply(404, "text/plain", b"")
 
             def do_DELETE(self):
@@ -525,6 +556,8 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
         "/api/files",
         # What this deployment's plans include (the Premium page): public and read-only.
         "/api/plan",
+        # The account's display name (Phase 4C.2): saved, and another one suggested, for the session's account only.
+        "/api/account/profile", "/api/account/profile/suggestion",
     }
     assert "'checkout.stripe.com'" in api and "'billing.stripe.com'" in api
     for name, source in account_sources().items():
@@ -1622,7 +1655,7 @@ def assert_only_current_functionality(page):
     for claim in UNIMPLEMENTED_CLAIMS + RETIRED_CLAIMS:
         assert claim not in text, claim
     # The account describes only what the backend holds today.
-    assert "your account currently holds your sign-in email, verification status, plan and billing settings." in text
+    assert "your account currently holds your sign-in email, display name, verification status, plan and billing settings." in text
 
 
 @pytest.mark.parametrize("tier,label", [("paid", "Kalillac Premium"), ("free", "Free account")])
@@ -3241,3 +3274,294 @@ def test_the_document_preview_on_a_phone_turns_pages_without_selecting(page, pat
     finally:
         page.eval("getSelection().removeAllRanges();")
         page.resize(DESKTOP, False)
+
+
+# --- Phase 4C.2: the greeting and Update your profile ------------------------------------------------------------
+
+GREETING_READY = "document.querySelector('[data-testid=\"account-greeting\"]')"
+PROFILE_OPEN = "document.querySelector('[data-testid=\"profile-dialog\"]').open"
+PROFILE_CLOSED = "!document.querySelector('[data-testid=\"profile-dialog\"]').open"
+RTL_OVERRIDE = chr(0x202E)
+
+
+def account_overview(page, **reset):
+    page.site.api.reset(signed_in=True, **reset)
+    page.open("/account", ready=GREETING_READY)
+    page.wait_for("!document.querySelector('[data-testid=\"account-plan\"]').textContent.startsWith('Loading')")
+
+
+def greeting(page):
+    return page.eval("""const g = document.querySelector('[data-testid="account-greeting"]');
+      const who = g.querySelector('bdi');
+      return { text: g.textContent, name: who ? who.textContent : null, elements: g.querySelectorAll('*').length,
+               header: document.querySelector('header').textContent };""")
+
+
+def profile_dialog(page):
+    return page.eval("""const d = document.querySelector('[data-testid="profile-dialog"]');
+      const input = d.querySelector('[data-testid="input-display-name"]');
+      const error = document.getElementById(input.getAttribute('aria-describedby').split(' ')[1]);
+      let modal = null; try { modal = d.matches(':modal'); } catch (e) {}
+      return { open: d.open, modal, value: input.value, focused: document.activeElement === input,
+               invalid: input.getAttribute('aria-invalid'), error: error.textContent,
+               status: d.querySelector('[data-testid="profile-suggestion-status"]').textContent,
+               alert: d.querySelector('[data-testid="profile-dialog-error"]')?.textContent ?? null,
+               label: document.querySelector('label[for="' + input.id + '"]').textContent,
+               title: document.getElementById(d.getAttribute('aria-labelledby')).textContent };""")
+
+
+def open_profile(page):
+    page.click_selector("[data-testid='button-update-profile']")
+    page.wait_for(PROFILE_OPEN + " && document.activeElement === document.querySelector('[data-testid=\"input-display-name\"]')")
+
+
+def replace_name(page, value):
+    page.eval("const i = document.querySelector('[data-testid=\"input-display-name\"]'); i.focus(); i.select();")
+    if value:
+        page.dt.call("Input.insertText", {"text": value}, page.session)
+    else:
+        page.key("Backspace", "Backspace", 8)
+
+
+def profile_puts(page):
+    return api_calls(page, "/api/account/profile")
+
+
+@pytest.mark.parametrize("tier", ["free", "paid"])
+def test_the_account_greets_its_customer_by_name_on_free_and_premium(page, tier):
+    account_overview(page, tier=tier, display_name="FoxTrout")
+    state = greeting(page)
+    assert (state["text"], state["name"], state["elements"]) == ("Hey there, FoxTrout!", "FoxTrout", 1)
+    assert "FoxTrout" not in state["header"]                     # The header is unchanged: no name in it.
+    assert page.text("[data-testid='account-email']") == EMAIL
+    assert page.text("[data-testid='account-plan']") == ("Kalillac Premium" if tier == "paid" else "Free account")
+    assert page.eval("return document.body.textContent.split('FoxTrout').length - 1;") == 1
+    button = page.eval("""const b = document.querySelector('[data-testid="button-update-profile"]');
+      return [b.textContent, b.tagName, b.getAttribute('aria-haspopup')];""")
+    assert button == ["Update your profile", "BUTTON", "dialog"]
+
+
+@pytest.mark.parametrize("name", [None, "x" * 33, 42, ""])
+def test_without_a_usable_name_the_greeting_is_neutral(page, name):
+    page.site.api.reset(signed_in=True)
+    if name is not None:
+        page.site.api.display_name = name
+    page.open("/account", ready=GREETING_READY)
+    state = greeting(page)
+    assert (state["text"], state["name"]) == ("Hey there!", None)
+
+
+@pytest.mark.parametrize("name", ["<img src=x onerror=__p=1>", "Fox" + RTL_OVERRIDE + "Trout", "محمد"])
+def test_a_name_is_rendered_as_isolated_text_never_markup(page, name):
+    """The server refuses the first two; the page is safe even if one ever arrived."""
+    account_overview(page, display_name=name)
+    state = greeting(page)
+    assert state["name"] == name and state["elements"] == 1         # One <bdi>, holding text only.
+    assert page.eval("return [typeof window.__p, document.querySelectorAll('main img[src=\"x\"]').length];") == ["undefined", 0]
+    assert page.eval("return getComputedStyle(document.querySelector('[data-testid=\"account-greeting\"] bdi')).unicodeBidi;") == "isolate"
+
+
+def test_updating_the_profile_saves_only_the_name_and_greets_by_it_at_once(page):
+    account_overview(page, display_name="FoxTrout")
+    me_before = len(api_calls(page, "/api/account/me"))
+    open_profile(page)
+    state = profile_dialog(page)
+    assert (state["open"], state["modal"], state["value"], state["title"], state["label"]) == \
+        (True, True, "FoxTrout", "Update your profile", "Display name")
+    assert page.eval("const i = document.querySelector('[data-testid=\"input-display-name\"]'); return [i.selectionStart, i.selectionEnd];") == [0, 8]
+    replace_name(page, "  Ana   María ")
+    page.click_selector("[data-testid='button-save-profile']")
+    page.wait_for(PROFILE_CLOSED + " && document.querySelector('[data-testid=\"account-notice\"]')")
+    [call] = profile_puts(page)
+    assert (call["method"], call["body"], call["content_type"]) == ("PUT", {"display_name": "Ana María"}, "application/json")
+    assert call["cookie"] and call["fetch_site"] == "same-origin"
+    [fetched] = [f for f in page.fetches() if f["url"] == "/api/account/profile"]
+    assert (fetched["credentials"], fetched["cache"], fetched["redirect"], fetched["keys"]) == ("same-origin", "no-store", "error", ["display_name"])
+    assert greeting(page)["text"] == "Hey there, Ana María!"        # At once: no second account read.
+    assert len(api_calls(page, "/api/account/me")) == me_before
+    assert page.eval("return document.activeElement.dataset.testid;") == "account-notice"
+    assert page.text("[data-testid='account-notice']") == "Profile updated\nKalillac will greet you as Ana María."
+    assert page.eval("return localStorage.length + sessionStorage.length;") == 0
+    page.open("/account", ready=GREETING_READY)                       # A refresh keeps it.
+    assert greeting(page)["name"] == "Ana María"
+
+
+def test_a_suggestion_fills_the_field_and_saves_nothing_until_save(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    page.click_selector("[data-testid='button-suggest-name']")
+    page.wait_for("document.querySelector('[data-testid=\"input-display-name\"]').value === 'NovaRaven'")
+    state = profile_dialog(page)
+    assert state["status"] == "Suggested name: NovaRaven. It isn’t saved until you choose Save."
+    assert page.eval("return document.querySelector('[data-testid=\"profile-suggestion-status\"]').getAttribute('role');") == "status"
+    assert state["focused"] and profile_puts(page) == []
+    assert [c["method"] for c in api_calls(page, "/api/account/profile/suggestion")] == ["GET"]
+    assert greeting(page)["name"] == "FoxTrout"                        # Not replaced before confirmation.
+    page.click_selector("[data-testid='button-suggest-name']")
+    page.wait_for("document.querySelector('[data-testid=\"input-display-name\"]').value === 'ArcticFalcon'")
+    page.click_selector("[data-testid='button-cancel-profile']")
+    page.wait_for(PROFILE_CLOSED)
+    assert profile_puts(page) == [] and greeting(page)["name"] == "FoxTrout"
+    assert page.eval("return document.activeElement.dataset.testid;") == "button-update-profile"
+    page.click_selector("[data-testid='button-update-profile']")
+    page.wait_for(PROFILE_OPEN)
+    assert profile_dialog(page)["value"] == "FoxTrout" and profile_dialog(page)["status"] == ""
+    page.click_selector("[data-testid='button-suggest-name']")
+    page.wait_for("document.querySelector('[data-testid=\"input-display-name\"]').value === 'CopperBear'")
+    page.key("Enter", "Enter", 13, "\r")                               # Enter in the field saves the suggestion.
+    page.wait_for(PROFILE_CLOSED)
+    assert [c["body"] for c in profile_puts(page)] == [{"display_name": "CopperBear"}]
+    assert greeting(page)["name"] == "CopperBear"
+
+
+def test_escape_and_the_backdrop_close_without_saving_and_a_draft_is_not_kept(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    replace_name(page, "Unsaved Draft")
+    page.key("Escape", "Escape", 27)
+    page.wait_for(PROFILE_CLOSED)
+    assert page.eval("return document.activeElement.dataset.testid;") == "button-update-profile"
+    open_profile(page)
+    assert profile_dialog(page)["value"] == "FoxTrout"
+    replace_name(page, "Another Draft")
+    page.eval("const d = document.querySelector('[data-testid=\"profile-dialog\"]');"
+              "d.dispatchEvent(new MouseEvent('click', { bubbles: true }));")   # A press on the backdrop.
+    page.wait_for(PROFILE_CLOSED)
+    assert profile_puts(page) == [] and greeting(page)["name"] == "FoxTrout"
+
+
+@pytest.mark.parametrize("value,problem", [
+    ("", "Enter a display name."),
+    ("   ", "Enter a display name."),
+    ("A" * 33, "Use 32 characters or fewer."),
+    ("Fox<b>", "Use letters, numbers and spaces. A hyphen, apostrophe, full stop or underscore can join words."),
+    ("Fox🦊", "Use letters, numbers and spaces. A hyphen, apostrophe, full stop or underscore can join words."),
+])
+def test_an_invalid_name_is_explained_at_the_field_without_a_request(page, value, problem):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    replace_name(page, value)
+    page.click_selector("[data-testid='button-save-profile']")
+    page.wait_for("document.querySelector('[data-testid=\"profile-name-error\"]').textContent !== ''")
+    state = profile_dialog(page)
+    assert (state["error"], state["invalid"], state["focused"], state["open"]) == (problem, "true", True, True)
+    assert profile_puts(page) == []
+    page.dt.call("Input.insertText", {"text": "x"}, page.session)       # Typing clears the message.
+    page.wait_for("document.querySelector('[data-testid=\"profile-name-error\"]').textContent === ''")
+    assert profile_dialog(page)["invalid"] is None
+
+
+@pytest.mark.parametrize("status,body,headers,expected", [
+    (422, {"error": "display_name_characters"}, {}, ("field", "Use letters, numbers and spaces. A hyphen, apostrophe, full stop or underscore can join words.")),
+    (422, {"error": "display_name_length"}, {}, ("field", "Use 32 characters or fewer.")),
+    (429, {"error": "too_many_operations"}, {"Retry-After": "120"}, ("alert", "Too many changes Wait about 2 minutes, then try again.")),
+    (503, {"error": "account_unavailable"}, {}, ("alert", "Your profile couldn’t be saved. Check your connection, then try again.")),
+])
+def test_a_refused_save_is_explained_and_changes_nothing(page, status, body, headers, expected):
+    account_overview(page, display_name="FoxTrout")
+    page.site.api.override("PUT", "/api/account/profile", status, body, headers)
+    open_profile(page)
+    replace_name(page, "Nova Raven")
+    page.click_selector("[data-testid='button-save-profile']")
+    where, message = expected
+    if where == "field":
+        page.wait_for("document.querySelector('[data-testid=\"profile-name-error\"]').textContent !== ''")
+        assert (profile_dialog(page)["error"], profile_dialog(page)["focused"]) == (message, True)
+    else:
+        page.wait_for("document.querySelector('[data-testid=\"profile-dialog-error\"]')")
+        assert profile_dialog(page)["alert"] == message
+        assert page.eval("return document.querySelector('[data-testid=\"profile-dialog-error\"]').getAttribute('role');") == "alert"
+    assert profile_dialog(page)["open"] and greeting(page)["name"] == "FoxTrout"
+
+
+def test_a_save_after_the_session_ended_signs_in_again_and_shows_no_name(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    page.site.api.sessions.clear()                                    # Signed out elsewhere meanwhile.
+    replace_name(page, "Nova Raven")
+    page.click_selector("[data-testid='button-save-profile']")
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    assert "Your session has ended" in page.text()
+    assert "FoxTrout" not in page.eval("return document.body.textContent;")
+
+
+def test_signing_out_and_in_as_another_account_never_shows_the_previous_name(page):
+    account_overview(page, display_name="FoxTrout")
+    open_tab(page, "security")
+    page.click_selector("[data-testid='button-sign-out']")
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    assert "FoxTrout" not in page.eval("return document.body.textContent;")
+    page.site.api.display_name = "NovaRaven"                          # The next account to sign in here.
+    page.open("/account/sign-in?next=%2Faccount", ready="document.querySelector('#email')")
+    gate = page.site.api.hold("GET", "/api/account/me")
+    page.type_into("#email", EMAIL)
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    assert gate.arrived.wait(10)
+    assert "FoxTrout" not in page.eval("return document.body.textContent;")     # While the account loads.
+    assert page.eval("return document.querySelector('[data-testid=\"account-greeting\"]');") is None
+    gate.release()
+    page.wait_for("location.pathname === '/account' && " + GREETING_READY)
+    assert greeting(page)["name"] == "NovaRaven"
+    assert "FoxTrout" not in page.eval("return document.documentElement.outerHTML;")
+
+
+def test_the_profile_dialog_is_operable_by_keyboard_in_order(page):
+    account_overview(page, display_name="FoxTrout")
+    page.eval("document.querySelector('[data-testid=\"button-update-profile\"]').focus();")
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for(PROFILE_OPEN)
+    page.wait_for("document.activeElement === document.querySelector('[data-testid=\"input-display-name\"]')")
+    order = []
+    for _ in range(3):
+        page.key("Tab", "Tab", 9)
+        order.append(page.eval("return document.activeElement.dataset.testid;"))
+    assert order == ["button-suggest-name", "button-cancel-profile", "button-save-profile"]
+    page.key("Tab", "Tab", 9, shift=True)
+    assert page.eval("return document.activeElement.dataset.testid;") == "button-cancel-profile"
+    describedby = page.eval("return document.querySelector('[data-testid=\"input-display-name\"]').getAttribute('aria-describedby').split(' ').map(id => document.getElementById(id).textContent);")
+    assert describedby == ["Up to 32 characters", ""]
+    assert page.eval("return document.querySelector('[data-testid=\"profile-dialog\"]').getAttribute('aria-describedby') !== null;")
+    page.key("Escape", "Escape", 27)
+    page.wait_for(PROFILE_CLOSED)
+
+
+LONG_NAMES = ["W" * 32, "Maximiliana Featherstonehaughs Jr", "Wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwm"]
+
+
+@pytest.mark.parametrize("size,mobile", [(DESKTOP, False), (TABLET, True), (PHONE, True), (NARROW, True)])
+@pytest.mark.parametrize("tier", ["free", "paid"])
+def test_a_long_name_wraps_inside_the_card_on_every_width(page, size, mobile, tier):
+    page.resize(size, mobile)
+    try:
+        for name in LONG_NAMES:
+            name = name[:32]
+            account_overview(page, tier=tier, display_name=name)
+            box = page.eval("""const card = document.querySelector('.acct-identity'), g = document.querySelector('[data-testid="account-greeting"]');
+              const c = card.getBoundingClientRect(), r = g.getBoundingClientRect(), h = document.querySelector('header').getBoundingClientRect();
+              return { inside: r.left >= c.left - 0.5 && r.right <= c.right + 0.5, cardFits: g.scrollWidth <= g.clientWidth + 1,
+                       page: document.documentElement.scrollWidth <= innerWidth, header: h.width <= innerWidth };""")
+            assert box == {"inside": True, "cardFits": True, "page": True, "header": True}, (size, name, box)
+            assert greeting(page)["name"] == name
+    finally:
+        page.resize(DESKTOP, False)
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_the_greeting_and_the_profile_dialog_have_text_contrast_in_both_appearances(page, appearance):
+    device_scheme(page, appearance)
+    try:
+        account_overview(page, display_name="FoxTrout")
+        assert page.eval("return document.documentElement.getAttribute('data-theme');") == appearance
+        card = contrasts(page, [".acct-greeting", ".acct-identity-email", ".acct-identity-meta", ".acct-profile-button"])
+        assert len(card) >= 4 and all(ratio >= 4.5 for _, ratio in card), card
+        open_profile(page)
+        page.click_selector("[data-testid='button-suggest-name']")
+        page.wait_for("document.querySelector('[data-testid=\"profile-suggestion-status\"]').textContent !== ''")
+        dialog = contrasts(page, [".k-dialog-title", ".k-dialog-text", ".acct-profile-field label", ".acct-profile-field .acct-hint",
+                                  ".acct-profile-suggest", ".acct-profile-status", ".acct-profile-dialog .acct-button"])
+        assert len(dialog) >= 7 and all(ratio >= 4.5 for _, ratio in dialog), dialog
+        page.key("Escape", "Escape", 27)
+        page.wait_for(PROFILE_CLOSED)
+    finally:
+        device_scheme(page, "light")

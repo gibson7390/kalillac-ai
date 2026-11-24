@@ -440,3 +440,22 @@ excluded from the dark tokens) and it offers no control.
 the keyboard. Measure text contrast against the surface actually behind it; a ring or text over a gradient is
 measured from pixels, not assumed. Placeholders are pseudo-elements and names are computed by the browser: measure
 both from the browser, not from the markup.
+
+## 15. Personalization: the display name (Phase 4C.2)
+
+A signed-in customer is greeted by their display name: **"Hey there, FoxTrout!"** Only in two places, the account
+overview's identity card and the line above the empty chat workspace's question; never in the header, never in
+every response, and never for a visitor who is not signed in. While the account is loading, or when no name can be
+had, the greeting is neutral ("Hey there!" on the account page; nothing at all in the chat).
+
+- **Text, isolated.** A name is always rendered as text inside `<bdi>`, so a right-to-left name cannot reorder the
+  punctuation around it. Never `innerHTML`, never markup.
+- **Long names wrap.** Up to 32 characters, including unbroken ones (`overflow-wrap: anywhere`, a `min-width: 0`
+  parent): the card, the header and the page never scroll sideways, from 320 px up.
+- **Update your profile** is a compact secondary button on the identity card (on the Premium membership card, the
+  outlined white variant used on navy). It opens the standard dialog: the current name selected, "Suggest another
+  name" (fills the field, saves nothing), then Cancel and Save. Focus returns to the button, or to the success notice
+  after a save. Field errors sit under the field and the field takes focus; a failed request is the dialog's alert.
+- **Colour.** The account greeting uses the ink token (white on the membership card); the chat greeting uses the
+  text blue (`#0057d5`, `#8cc0ff` in Dark). Both measured at 4.5:1 or more in Light and Dark.
+- **Never stored in the browser**, never sent to a provider (candidate/ACCOUNT_PROFILES.md).

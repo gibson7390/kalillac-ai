@@ -310,7 +310,10 @@ def test_account_schema_holds_identity_only():
     # Spaces (default-off) are the one deliberate store of conversation
     # content: account-owned Spaces, their conversations and completed
     # messages. Every other table keeps the original identity-only rules below.
-    spaces_tables = {"kalillac.spaces", "kalillac.conversations", "kalillac.messages"}
+    spaces_tables = {"kalillac.spaces", "kalillac.conversations", "kalillac.messages",
+                     # Files in Space conversations (0027): references to the account's own stored files, and
+                     # the durable operation of one file send.
+                     "kalillac.space_message_files", "kalillac.space_file_operations"}
 
     assert set(Base.metadata.tables) - spaces_tables == {
         "kalillac.users",
@@ -320,6 +323,8 @@ def test_account_schema_holds_identity_only():
         "kalillac.account_recovery_tokens",
         "kalillac.account_email_verification_tokens",
         "kalillac.account_entitlements",
+        # The account's display name (0028), and nothing else.
+        "kalillac.account_profiles",
         "kalillac.account_usage_daily",
         "kalillac.account_usage_slots",
         "kalillac.provider_usage_pools",
@@ -428,16 +433,20 @@ def test_account_creation_creates_no_conversation_state(client, db):
         "account_billing",
         "stripe_webhook_events",
         "billing_cases",
+        # The display name (0028): the first account read (the /me above) names the account, from nothing about it.
+        "account_profiles",
         # Default-off Spaces tables exist in the schema...
         "spaces",
         "conversations",
         "messages",
+        "space_message_files",
+        "space_file_operations",
     }
     assert _count(db, User) == 1
     assert _count(db, AccountSession) == 1
     # ...and registering, signing in and reading /me put nothing in them.
-    from kalillac_db.models import Conversation, Message, Space
-    for model in (Space, Conversation, Message):
+    from kalillac_db.models import Conversation, Message, Space, SpaceFileOperation, SpaceMessageFile
+    for model in (Space, Conversation, Message, SpaceMessageFile, SpaceFileOperation):
         assert _count(db, model) == 0, model.__tablename__
     from kalillac_db.models import BillingCase
     assert _count(db, BillingCase) == 0                     # Accounts never create billing cases.
