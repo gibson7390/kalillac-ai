@@ -71,8 +71,8 @@ function errorCode(body: unknown): string | null {
     : null;
 }
 
-async function request(method: 'GET' | 'POST' | 'DELETE', path: string, body?: Record<string, unknown>):
-    Promise<{ response: Response; json: unknown; body: Body } | ApiError> {
+async function request(method: 'GET' | 'POST' | 'DELETE', path: string, body?: Record<string, unknown>,
+                       signal?: AbortSignal): Promise<{ response: Response; json: unknown; body: Body } | ApiError> {
   const init: RequestInit = {
     method,
     credentials: 'same-origin',
@@ -80,6 +80,8 @@ async function request(method: 'GET' | 'POST' | 'DELETE', path: string, body?: R
     redirect: 'error',
     headers: { Accept: 'application/json' },
   };
+  // A caller that no longer wants the answer may abort it (an aborted request reads as a failed one).
+  if (signal) init.signal = signal;
   if (body !== undefined) {
     init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
     init.body = JSON.stringify(body);
@@ -141,8 +143,8 @@ export type SessionResult =
    - 200 with a valid user: signed in; 401 with the documented code: signed out;
    - anything else, including a non-JSON 5xx proxy page, malformed JSON, an
      unexpected JSON shape and a network failure: a retryable error. */
-export async function getSession(): Promise<SessionResult> {
-  const result = await request('GET', '/api/account/me');
+export async function getSession(signal?: AbortSignal): Promise<SessionResult> {
+  const result = await request('GET', '/api/account/me', undefined, signal);
   if ('ok' in result) return { state: 'error' };
   const { response, body } = result;
   if (response.status === 404) return { state: 'unavailable' };
@@ -177,8 +179,8 @@ export function logout(): Promise<ApiResult<null>> {
   return acknowledge('POST', '/api/account/logout');
 }
 
-export async function getEntitlements(): Promise<ApiResult<Entitlements>> {
-  const result = await request('GET', '/api/account/entitlements');
+export async function getEntitlements(signal?: AbortSignal): Promise<ApiResult<Entitlements>> {
+  const result = await request('GET', '/api/account/entitlements', undefined, signal);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === 200 && isRecord(json) && isRecord(json.entitlements)) {

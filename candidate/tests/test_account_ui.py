@@ -767,6 +767,237 @@ def test_signing_out_from_the_homepage_and_an_expired_session_show_the_visitors_
     assert shown(page, "link-sign-in-nav") and home_state(page)["heroCreate"]
 
 
+# ---- account-state ownership (Phase 4B final corrections) -----------------------------------------------------
+# Codex reproduced late answers changing the page: a session answer after sign-out, account A's plan after account B,
+# a restore during a pending plan, and stale answers on returning to a public page. Here the two questions the public
+# pages ask (GET /api/account/me, GET /api/account/entitlements) are answered by a page-level double whose answers the
+# test releases one by one, in a chosen order -- deterministic, no sleeps deciding the order. An aborted request still
+# gets its late answer, so the page's correctness never depends on cancellation. Everything else uses the scripted
+# account server as before.
+
+ACCOUNT_DOUBLE = r"""(() => {
+  const real = window.fetch.bind(window);
+  const calls = window.__acct = [];
+  window.fetch = (url, init) => {
+    const path = String(url);
+    if (path !== '/api/account/me' && path !== '/api/account/entitlements') return real(url, init);
+    const call = { path, aborted: false, settled: false };
+    calls.push(call);
+    if (init && init.signal) init.signal.addEventListener('abort', () => { call.aborted = true; });
+    return new Promise((resolve, reject) => {
+      call.answer = (status, body) => { call.settled = true;
+        resolve(new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })); };
+      call.fail = () => { call.settled = true; reject(new TypeError('network')); };
+    });
+  };
+})();"""
+
+
+def me(email):
+    return 200, {"user": {"email": email, "created_at": "2026-11-01T00:00:00Z"}}
+
+
+NOT_SIGNED_IN = (401, {"error": "not_authenticated"})
+SERVER_ERROR = (500, {"error": "internal_error"})
+
+
+def plan(tier):
+    return 200, {"entitlements": {"tier": tier}}
+
+
+class AccountDouble:
+    def __init__(self, page):
+        self.page = page
+        self.ident = page.dt.call("Page.addScriptToEvaluateOnNewDocument", {"source": ACCOUNT_DOUBLE},
+                                  page.session)["identifier"]
+
+    def close(self):
+        self.page.dt.call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": self.ident}, self.page.session)
+
+    def calls(self):
+        return self.page.eval("return window.__acct.map(c => [c.path, c.settled, c.aborted]);")
+
+    def wait_for(self, count):
+        self.page.wait_for(f"window.__acct && window.__acct.length >= {count}")
+
+    def answer(self, index, reply):
+        status, body = reply
+        self.page.eval(f"window.__acct[{index}].answer({status}, {json.dumps(body)});"
+                       " await new Promise(r => setTimeout(r, 80)); return true;")
+
+    def fail(self, index):
+        self.page.eval(f"window.__acct[{index}].fail(); await new Promise(r => setTimeout(r, 80)); return true;")
+
+
+@pytest.fixture
+def double(page):
+    installed = AccountDouble(page)
+    yield installed
+    installed.close()
+
+
+def view(page):
+    return page.eval("""const q = s => document.querySelector(s);
+      const seen = id => { const e = q(`[data-testid="${id}"]`);
+        return !!e && e.offsetParent !== null && getComputedStyle(e).visibility !== 'hidden'; };
+      const lead = q('[data-testid="premium-lead"]');
+      return { signIn: seen('link-sign-in-nav'), account: seen('link-account-nav'), heroSpaces: seen('link-spaces-hero'),
+        heroCreate: seen('link-create-account-hero'), pending: !!q('[data-account-pending]'),
+        heading: lead && getComputedStyle(lead).visibility !== 'hidden' ? q('#premium-heading').textContent : null,
+        manage: seen('link-home-manage'), upgrade: seen('link-home-premium') ? q('[data-testid="link-home-premium"]').textContent.trim() : null,
+        yours: (q('[data-testid="plan-yours"]') || {closest: () => null}).closest('li')?.getAttribute('data-testid') || null,
+        draft: (q('#home-composer-input') || {}).value ?? null, path: location.pathname };""")
+
+
+HOMEPAGE = "document.querySelector('[data-testid=\"section-hero\"]')"
+RESTORE = "window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true})); return true;"
+
+
+def open_home(page):
+    page.site.accounts_mark = page.site.files_mark = True
+    page.open("/", ready=HOMEPAGE)
+
+
+def premium(page, double, first=0, email="a@example.test"):
+    """Answers the homepage's check (calls `first` and `first + 1`) as `email` on Premium."""
+    double.wait_for(first + 1)
+    double.answer(first, me(email))
+    double.wait_for(first + 2)
+    double.answer(first + 1, plan("paid"))
+    page.wait_for("document.querySelector('[data-testid=\"link-home-manage\"]')")
+
+
+def test_a_session_answer_that_arrives_after_sign_out_changes_nothing(page, double):
+    page.site.api.reset(signed_in=True)                      # A real session, so Sign out succeeds at the server.
+    open_home(page)
+    premium(page, double)
+    # Returning to a public page asks again (call 2); before it answers, the customer signs out.
+    page.click_selector("[data-testid='link-footer-privacy']")
+    double.wait_for(3)
+    page.click_selector("[data-testid='button-sign-out-nav']")
+    page.wait_for("location.pathname === '/account/sign-in'")
+    double.answer(2, me("a@example.test"))                  # The late answer says signed in.
+    state = view(page)
+    assert state["signIn"] and not state["account"], state
+    assert ("POST", "/api/account/logout") in [(c["method"], c["path"]) for c in api_calls(page)]
+
+
+@pytest.mark.parametrize("second", ["a@example.test", "b@example.test"])
+def test_a_plan_asked_for_one_session_is_never_applied_to_the_next(page, double, second):
+    """Restored from the back/forward cache while A's plan is pending: the old answer is dropped and the page is not
+    left unknown. With another account (B) the late Premium answer for A never shows; with the same account it is
+    still the new check's answer that counts."""
+    open_home(page)
+    double.wait_for(1)
+    double.answer(0, me("a@example.test"))
+    double.wait_for(2)                                       # A's plan: pending.
+    page.eval(RESTORE)
+    double.wait_for(3)
+    double.answer(2, me(second))
+    double.wait_for(4)                                       # The new session's plan: pending.
+    double.answer(1, plan("paid"))                           # A's late Premium answer.
+    state = view(page)
+    assert state["heading"] is None and not state["manage"] and state["yours"] is None, state
+    assert double.calls()[1][2] is True                      # It had been aborted, and was still ignored when it came.
+    double.answer(3, plan("free"))
+    page.wait_for("document.querySelector('[data-testid=\"plan-yours\"]')")
+    state = view(page)
+    assert state["yours"] == "plan-free" and state["upgrade"] == "Upgrade to Premium" and not state["manage"], state
+
+
+def test_an_earlier_check_that_answers_last_is_ignored(page, double):
+    open_home(page)
+    double.wait_for(1)                                       # Check 1: pending.
+    page.eval(RESTORE)
+    double.wait_for(2)                                       # Check 2.
+    double.answer(1, NOT_SIGNED_IN)
+    page.wait_for("!document.querySelector('[data-account-pending]')")
+    double.answer(0, me("a@example.test"))                   # Check 1 answers last: signed in.
+    state = view(page)
+    assert state["signIn"] and state["heroCreate"] and not state["heroSpaces"], state
+    assert [c[0] for c in double.calls()] == ["/api/account/me", "/api/account/me"]    # No plan was asked.
+
+
+def test_returning_to_a_public_page_rechecks_an_expired_session(page, double):
+    open_home(page)
+    premium(page, double)
+    page.click_selector("[data-testid='link-footer-privacy']")
+    double.wait_for(3)
+    double.answer(2, NOT_SIGNED_IN)                          # The session expired meanwhile.
+    page.click_selector("[data-testid='link-home-brand']")
+    double.wait_for(4)
+    double.answer(3, NOT_SIGNED_IN)
+    page.wait_for(HOMEPAGE + " && !document.querySelector('[data-account-pending]')")
+    state = view(page)
+    assert state["signIn"] and state["heroCreate"] and not state["manage"] and state["yours"] is None, state
+
+
+def test_returning_to_a_public_page_picks_up_a_changed_subscription(page, double):
+    open_home(page)
+    double.wait_for(1)
+    double.answer(0, me("a@example.test"))
+    double.wait_for(2)
+    double.answer(1, plan("free"))
+    page.wait_for("document.querySelector('[data-testid=\"plan-yours\"]')")
+    assert view(page)["yours"] == "plan-free"
+    page.click_selector("[data-testid='link-footer-privacy']")
+    double.wait_for(3)
+    double.answer(2, me("a@example.test"))
+    double.wait_for(4)
+    double.answer(3, plan("paid"))                           # Upgraded meanwhile (in another tab).
+    page.click_selector("[data-testid='link-home-brand']")
+    premium(page, double, first=4)
+    state = view(page)
+    assert state["heading"] == "You’re on Kalillac Premium" and state["yours"] == "plan-premium", state
+
+
+def test_a_failed_session_check_offers_sign_in_and_claims_nothing(page, double):
+    open_home(page)
+    double.wait_for(1)
+    double.fail(0)
+    page.wait_for("!document.querySelector('[data-account-pending]')")
+    state = view(page)
+    assert state["signIn"] and state["heroCreate"] and not state["account"] and not state["manage"], state
+    assert state["yours"] is None and len(double.calls()) == 1
+
+
+def test_a_failed_plan_check_claims_no_plan(page, double):
+    open_home(page)
+    double.wait_for(1)
+    double.answer(0, me("a@example.test"))
+    double.wait_for(2)
+    double.answer(1, SERVER_ERROR)
+    page.wait_for("!document.querySelector('[data-testid=\"premium-lead\"][data-account-pending]')")
+    state = view(page)
+    assert state["account"] and state["heroSpaces"] and state["heading"] == "Kalillac Premium", state
+    assert state["yours"] is None and not state["manage"] and state["upgrade"] == "See what Premium includes"
+
+
+def test_without_accounts_nothing_is_asked(page, double):
+    page.open("/", ready=HOMEPAGE)
+    time.sleep(1.0)
+    assert page.eval("return window.__acct.length;") == 0
+    assert view(page)["signIn"] is False and view(page)["pending"] is False
+
+
+def test_a_restore_keeps_the_unsent_homepage_draft(page, double):
+    open_home(page)
+    premium(page, double)
+    page.eval("""const i = document.getElementById('home-composer-input');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(i, 'My unsent draft');
+      i.dispatchEvent(new Event('input', {bubbles: true})); return true;""")
+    page.eval(RESTORE)
+    page.wait_for("!!document.querySelector('[data-account-pending]')")   # Nothing claimed while it asks again...
+    double.wait_for(3)
+    double.answer(2, me("a@example.test"))
+    double.wait_for(4)
+    double.answer(3, plan("free"))
+    page.wait_for("document.querySelector('[data-testid=\"plan-yours\"]')")
+    state = view(page)
+    assert state["draft"] == "My unsent draft" and state["yours"] == "plan-free" and state["path"] == "/", state
+    assert page.eval("return sessionStorage.length;") == 0     # The draft was neither sent nor handed to the chat.
+
+
 def test_when_the_server_cannot_say_the_page_offers_sign_in_and_claims_no_plan(page):
     page.site.accounts_mark = page.site.files_mark = True
     # Accounts are not mounted on this server although the page is marked: sign-in stays on offer.

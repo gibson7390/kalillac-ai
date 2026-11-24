@@ -224,10 +224,11 @@ h1,h2,h3,p { overflow-wrap: break-word; }
 .site-header-dark .site-nav a.nav-account, .site-header-dark .site-nav a.nav-chat { min-height: 42px; }
 .site-header-dark .mobile-nav-toggle { border-color: rgba(255,255,255,.32); background: transparent; color: #fff; }
 .site-header-dark .mobile-nav-toggle:hover { border-color: #fff; background: rgba(255,255,255,.08); }
-/* Focus rings (Phase 4B corrections): white on the navy and blue surfaces, where it has at least 7:1 against what is
-   next to it; everything on a light surface keeps the site's dark blue ring (#004dcc, at least 7:1 on white and the
-   pale panels) -- including the white sample sheet, the preview dialog and the header's white menu, which sit
-   inside dark sections in the document but are light themselves. */
+/* Focus rings (Phase 4B corrections): white on the navy and blue surfaces; everything on a light surface keeps the
+   site's dark blue ring (#004dcc) -- including the white sample sheet, the preview dialog and the header's white
+   menu, which sit inside dark sections in the document but are light themselves. Measured from the rendered pixels
+   (review folder, corrections/focus): at least 3.57:1 against the colours next to each ring, the lowest being white
+   on the brightest part of the blue closing band; most rings measure far higher. */
 .site-header-dark .site-header-inner :focus-visible, .home-shell .hero :focus-visible,
 .home-shell .m-premium-copy :focus-visible, .home-shell .m-trust-panel :focus-visible,
 .home-shell .m-closing-panel :focus-visible { outline-color: #ffffff; }

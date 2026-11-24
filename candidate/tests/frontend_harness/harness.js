@@ -106,7 +106,7 @@
 
   // Spaces scenarios: the page is marked as a Spaces deployment before app.js runs, and the one
   // question app.js then asks (may this account use Spaces?) is answered first.
-  if (scenarioName === "spaces_files_leave_temporary") {
+  if (scenarioName.indexOf("spaces_files_") === 0) {
     // Phase 4B corrections: also a files deployment, a Premium account; app.js asks about files first.
     document.documentElement.setAttribute("data-kalillac-files", "on");
     queue.push({ status: 200, json: { files: [], can_add: true } });
@@ -2119,6 +2119,258 @@
     await a.wait(60);
     composerState(a, "opened");
     a.snap("opened");
+  };
+
+  // ---- Phase 4B final corrections: Spaces transitions are serialized; composer selections are protected ----------
+
+  // What the transition machinery shows: the dialogs, the Space bar, the busy marks, and every request so far.
+  function transitionState(a, label) {
+    var chip = document.getElementById("file-format");
+    a.push({ label: label, leaveOpen: !!$("leave-dialog").open, spacesOpen: !!$("spaces-dialog").open,
+             barShown: !$("space-bar").hidden, barText: text($("space-bar")),
+             busy: $("spaces-dialog").getAttribute("aria-busy"),
+             startMarked: $("spaces-new-submit").getAttribute("aria-disabled"),
+             itemsMarked: Array.prototype.filter.call(document.querySelectorAll("#spaces-list .spaces-item"),
+               function (b) { return b.getAttribute("aria-disabled") === "true"; }).length,
+             status: text($("spaces-status")),
+             users: Array.prototype.map.call(document.querySelectorAll("#thread .msg-user .bubble"), text),
+             failedRows: document.querySelectorAll("#thread .msg-assistant .msg-error, #thread .failure-action, #thread .msg-assistant [data-outcome]").length,
+             attachments: Array.prototype.map.call(document.querySelectorAll("#attachments .attachment-name"), text),
+             format: chip && !chip.hidden ? text(chip) : null,
+             draft: $("composer-input").value,
+             dialogTitle: text($("leave-dialog-title")), dialogText: text($("leave-dialog-text")),
+             requests: requests.map(function (r) { return (r.method || "GET") + " " + r.url; }) });
+  }
+  function escapeDialog(id) {
+    // What the browser does on Escape: a cancel event, then (unless prevented) the dialog closes.
+    var dialog = $(id), event = new Event("cancel", { cancelable: true });
+    dialog.dispatchEvent(event);
+    if (!event.defaultPrevented && dialog.open) dialog.close();
+    return wait(60);
+  }
+  function twoConversations(a, empty) {
+    a.respondWith(
+      spacesList([{ id: SPACE_A, name: "Research", conversation_count: 2, updated_at: AT }]),
+      conversationsList(empty ? [] : [
+        { id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
+        { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]));
+  }
+  function conversationAnswer(id, title, words) {
+    return { status: 200, json: { conversation: { id: id, title: title }, next_before_seq: null, messages: [
+      savedMessage(1, "user", words + " question"), savedMessage(2, "assistant", words + " answer")] } };
+  }
+  function createdAnswer() {
+    return { status: 201, json: { conversation: { id: CONV_B, title: null, version: 1, message_count: 0 } } };
+  }
+  async function toResearch(a, empty) {
+    twoConversations(a, empty);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return text($("spaces-dialog-title")) === "Research"; }, "Research listed");
+    await a.wait(40);
+  }
+  function startNew() { $("spaces-new-name").value = ""; $("spaces-new").requestSubmit(); return wait(20); }
+
+  // 1. Rapid repeated Start (nothing temporary on screen): one creation request; the second Start is refused.
+  SCENARIOS.spaces_start_twice = async function (a) {
+    await a.wait(60);
+    await toResearch(a, true);
+    a.respondWith({ defer: "create" });
+    await startNew();
+    await startNew();
+    await startNew();
+    transitionState(a, "pending");
+    await a.settle("create", createdAnswer());
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    transitionState(a, "entered");
+    a.snap("entered");
+  };
+
+  // 2. Repeated confirmation while the creation is pending: the confirmation is not offered again, and the confirm
+  // button does nothing once its dialog has closed.
+  SCENARIOS.spaces_confirm_twice_while_creating = async function (a) {
+    await a.wait(60);
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    await toResearch(a, true);
+    a.respondWith({ defer: "create" });
+    await startNew();
+    transitionState(a, "asked");
+    $("leave-dialog-confirm").click();
+    await a.wait(20);
+    $("leave-dialog-confirm").click();
+    await startNew();
+    transitionState(a, "pending");
+    await a.settle("create", createdAnswer());
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    transitionState(a, "entered");
+    a.snap("entered");
+  };
+
+  // 3. Choosing another conversation while one is opening: refused (serialized), so only A is read and entered.
+  SCENARIOS.spaces_other_conversation_while_opening = async function (a) {
+    await a.wait(60);
+    await toResearch(a, false);
+    a.respondWith({ defer: "open-a" });
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(1);
+    await a.clickSpacesItem(0);
+    transitionState(a, "pending");
+    await a.settle("open-a", conversationAnswer(CONV_A, "Plan", "Plan"));
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    transitionState(a, "entered");
+    a.snap("entered");
+  };
+
+  // 4. A failed read: the failure is said, the temporary work stays, and the next choice works.
+  SCENARIOS.spaces_open_fails = async function (a) {
+    await a.wait(60);
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    a.type("An unsent draft");
+    await toResearch(a, false);
+    a.respondWith({ status: 500, json: { error: "internal_error" } });
+    await a.clickSpacesItem(1);
+    $("leave-dialog-confirm").click();
+    await a.wait(120);
+    transitionState(a, "failed");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.clickSpacesItem(0);
+    $("leave-dialog-confirm").click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    transitionState(a, "entered");
+    a.snap("entered");
+  };
+
+  // 5. A failed creation: the failure is said, the temporary work stays, and Start works again.
+  SCENARIOS.spaces_create_fails = async function (a) {
+    await a.wait(60);
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    a.type("An unsent draft");
+    await toResearch(a, true);
+    a.respondWith({ status: 500, json: { error: "internal_error" } });
+    await startNew();
+    $("leave-dialog-confirm").click();
+    await a.wait(120);
+    transitionState(a, "failed");
+    a.respondWith(createdAnswer());
+    await startNew();
+    $("leave-dialog-confirm").click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    transitionState(a, "entered");
+    a.snap("entered");
+  };
+
+  // 6. Closing the Spaces dialog while a read is pending abandons it: its answer, arriving later, enters nothing; the
+  // dialog opened again can choose and enter. Escape on the confirmation is Cancel.
+  SCENARIOS.spaces_close_while_opening = async function (a) {
+    await a.wait(60);
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    a.type("An unsent draft");
+    await toResearch(a, false);
+    await a.clickSpacesItem(0);
+    await escapeDialog("leave-dialog");
+    transitionState(a, "escaped");
+    // Rapid reopening of the confirmation, then confirming.
+    await a.clickSpacesItem(0);
+    $("leave-dialog-cancel").click();
+    a.respondWith({ defer: "open-a" });
+    await a.clickSpacesItem(0);
+    $("leave-dialog-confirm").click();
+    await a.wait(20);
+    transitionState(a, "pending");
+    await escapeDialog("spaces-dialog");
+    transitionState(a, "closed");
+    await a.settle("open-a", conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.wait(80);
+    transitionState(a, "late-answer");
+    twoConversations(a, false);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return text($("spaces-dialog-title")) === "Research"; }, "Research again");
+    await a.wait(40);
+    a.respondWith(conversationAnswer(CONV_B, "Budget", "Budget"));
+    await a.clickSpacesItem(1);
+    $("leave-dialog-confirm").click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    transitionState(a, "entered");
+    a.snap("entered");
+  };
+
+  // ---- composer selections: what needs confirming, what the confirmation says, what Cancel and confirm do --------
+  async function attach(a) {
+    a.respondWith({ status: 201, json: { file: { id: "CcCcCcCcCcCcCcCcCcCcCc", filename: "budget.xlsx", size: 9000,
+                                                 media_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } } });
+    await a.chooseFile("budget.xlsx", "PK fake workbook");
+    await until(function () { return document.querySelector("#attachments .attachment-name"); }, "attached");
+  }
+  async function chooseDocx(a) {
+    $("attach-btn").click();
+    await a.wait(30);
+    document.querySelector('.file-menu-item[data-format="docx"]').click();
+    await a.wait(30);
+  }
+  async function openPlan(a, confirmFirst) {
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.clickSpacesItem(0);
+    transitionState(a, "asked");
+    if (confirmFirst) {
+      $("leave-dialog-cancel").click();
+      await a.wait(60);
+      transitionState(a, "kept");
+      await a.clickSpacesItem(0);
+      $("leave-dialog-confirm").click();
+    }
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    await a.wait(40);
+    transitionState(a, "entered");
+    a.snap("entered");
+  }
+  SCENARIOS.spaces_files_select_nothing = async function (a) {
+    await a.wait(80);
+    await toResearch(a, false);
+    await openPlan(a, false);
+  };
+  SCENARIOS.spaces_files_select_draft = async function (a) {
+    await a.wait(80);
+    a.type("Only a draft");
+    await toResearch(a, false);
+    await openPlan(a, false);
+  };
+  SCENARIOS.spaces_files_select_attachment = async function (a) {
+    await a.wait(80);
+    await attach(a);
+    await toResearch(a, false);
+    await openPlan(a, true);
+  };
+  SCENARIOS.spaces_files_select_format = async function (a) {
+    await a.wait(80);
+    await chooseDocx(a);
+    await toResearch(a, false);
+    await openPlan(a, true);
+  };
+  SCENARIOS.spaces_files_select_everything = async function (a) {
+    await a.wait(80);
+    await attach(a);
+    await chooseDocx(a);
+    a.type("A draft with a file");
+    await toResearch(a, false);
+    await openPlan(a, true);
+  };
+  // A failed exchange is temporary work on screen too.
+  SCENARIOS.spaces_failed_exchange_leave = async function (a) {
+    await a.wait(60);
+    a.respondWith({ status: 500, json: { error: "internal_error" } });
+    await a.send("A question that fails");
+    await a.wait(120);
+    await toResearch(a, false);
+    await openPlan(a, true);
   };
 
   SCENARIOS.spaces_open_send_leave = async function (a) {

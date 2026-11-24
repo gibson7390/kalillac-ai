@@ -1,13 +1,20 @@
 /* What the site knows about the visitor's account, in this page's memory only.
 
    Nothing here makes a request or stores anything in the browser. Whoever asks the server reports the answer
-   here: the account pages (their own session check), and on the public pages customer-check.ts (Phase 4B
-   corrections), through the same account client and endpoints. The header and the homepage then offer a
-   signed-in customer the way around (Chat, My Spaces, Account, Sign out) instead of Sign in and Create account,
-   and do not offer Premium to a customer who has it. A full page load starts again from 'unknown', which shows
-   neither (nothing account-related is claimed before the server has answered). 'unresolved' means the server was
-   asked and could not say (a network or server failure): the page then offers sign-in, which is always safe.
-   None of this is authorization: the server decides on every request what an account may do.
+   here: the account pages (their own session check), and on the public pages customer-check.ts, through the same
+   account client and endpoints. The header and the homepage then offer a signed-in customer the way around (Chat,
+   My Spaces, Account, Sign out) instead of Sign in and Create account, and do not offer Premium to a customer who
+   has it. A full page load starts from 'unknown', which shows neither (nothing account-related is claimed before
+   the server has answered). 'unresolved' means the server was asked and could not say: the page then offers
+   sign-in, which is always safe. None of this is authorization: the server decides on every request what an
+   account may do.
+
+   Session generation (Phase 4B final corrections). Answers arrive asynchronously, so each one is tied to the
+   session it was asked about. `generation` changes whenever the session may have changed hands: a sign-in, a
+   sign-out, a different account in an answer, an answer that the session ended, and a page restored from the
+   back/forward cache. A caller notes the generation when it asks and reports its answer with it; an answer whose
+   generation has passed is dropped, so a late answer can never bring back a session that was signed out, or show
+   one account's plan for another.
 
    The chat workspace can send a customer here with the Space and conversation they were in
    (/account?space=<id>&conversation=<id>): that pair is kept here, checked, so the account pages and the
@@ -24,14 +31,17 @@ const CHAT = '/app/';
 
 let presence: Presence = 'unknown';
 let plan: Plan = 'unknown';
+let generation = 0;
+// Which account the signed-in session belongs to, as the server named it (compared, never shown or stored).
+let account: string | null = null;
 let returnTarget: ReturnTarget | null = null;
 let signOutHandler: (() => Promise<boolean>) | null = null;
 const listeners = new Set<() => void>();
-type Snapshot = { presence: Presence; plan: Plan; returnTarget: ReturnTarget | null };
-let snapshot: Snapshot = { presence, plan, returnTarget };
+type Snapshot = { presence: Presence; plan: Plan; generation: number; returnTarget: ReturnTarget | null };
+let snapshot: Snapshot = { presence, plan, generation, returnTarget };
 
 function changed() {
-  snapshot = { presence, plan, returnTarget };
+  snapshot = { presence, plan, generation, returnTarget };
   listeners.forEach((listener) => listener());
 }
 
@@ -44,28 +54,53 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-export function setPresence(next: Presence) {
-  if (next === presence) return;
+/* A new session generation: every answer asked about the previous one is now stale. */
+function nextGeneration(next: Presence, who: string | null) {
+  generation += 1;
   presence = next;
-  // A plan belongs to the account that was signed in: any other answer forgets it.
-  if (next !== 'signed-in') plan = 'unknown';
+  account = who;
+  plan = 'unknown';
   if (next === 'signed-out') returnTarget = null;
   changed();
 }
 
-export function setPlan(next: Plan) {
-  if (next === plan || presence !== 'signed-in') return;
-  plan = next;
-  changed();
+/* A session answer from GET /api/account/me, asked during generation `asked`. Returns whether it was applied.
+   An answer asked before the session last changed is dropped. The same signed-in account answering again keeps the
+   generation (and its plan); a different account, or any other answer than the current one, starts a new one. */
+export function reportSession(asked: number, answer: Presence, who: string | null = null): boolean {
+  if (asked !== generation) return false;
+  if (answer === 'signed-in' && presence === 'signed-in' && who !== null && who === account) return true;
+  if (answer !== 'signed-in' && answer === presence) return true;
+  nextGeneration(answer, answer === 'signed-in' ? who : null);
+  return true;
+}
+
+/* A sign-in that just succeeded (the account pages): a new session, whoever it is. */
+export function markSignedIn() {
+  nextGeneration('signed-in', null);
+}
+
+/* A sign-out that just succeeded, or a session the server ended: a new generation in every case. */
+export function markSignedOut() {
+  nextGeneration('signed-out', null);
+}
+
+/* A plan answer from GET /api/account/entitlements, asked during generation `asked`. Dropped unless that session is
+   still the signed-in one. */
+export function setPlan(asked: number, next: Plan): boolean {
+  if (asked !== generation || presence !== 'signed-in') return false;
+  if (next !== plan) {
+    plan = next;
+    changed();
+  }
+  return true;
 }
 
 /* A page restored from the back/forward cache may show an answer that is no longer true (the customer signed
-   out in the chat, or in another tab): it is forgotten, so it is asked again. */
+   out in the chat, or in another tab): it is forgotten, every answer still on its way is dropped, and it is asked
+   again. */
 export function forgetSession() {
-  if (presence === 'unknown' && plan === 'unknown') return;
-  presence = 'unknown';
-  plan = 'unknown';
-  changed();
+  nextGeneration('unknown', null);
 }
 
 export function useCustomerSession() {
@@ -102,6 +137,6 @@ export function registerSignOut(handler: () => Promise<boolean>) {
 export async function signOut(): Promise<boolean> {
   if (!signOutHandler) return false;
   const ok = await signOutHandler();
-  if (ok) setPresence('signed-out');
+  if (ok) markSignedOut();
   return ok;
 }

@@ -1,39 +1,51 @@
-/* The public pages' own question to the server (Phase 4B corrections): is this browser signed in, and on which
-   plan? Asked only where the deployment offers accounts, through the account pages' own client and the same two
-   endpoints the account pages and the chat use (GET /api/account/me, then GET /api/account/entitlements for a
-   signed-in account). The answer goes to customer-session.ts, where the header and the homepage read it.
+/* The public pages' own question to the server: is this browser signed in, and on which plan? Asked only where the
+   deployment offers accounts, through the account pages' own client and the same two endpoints the account pages and
+   the chat use (GET /api/account/me, then GET /api/account/entitlements for a signed-in account). The answers go to
+   customer-session.ts, where the header and the homepage read them.
+
+   Ownership (Phase 4B final corrections). Each check is one operation: starting a check supersedes the one before
+   (whose requests are aborted, and whose answers are ignored even if they arrive anyway), and each answer is
+   reported with the session generation it was asked in, so customer-session.ts drops it if the session changed
+   meanwhile (a sign-out, another account, a page restored from the back/forward cache). A public page checks every
+   time it is shown -- a load, an in-app return from another page, a restore -- so it never keeps using an old answer;
+   nothing polls.
 
    It decides only what the page offers (Sign in or My Spaces, Upgrade or Manage subscription). The server alone
    decides what an account may do: nothing here grants or withholds anything. */
 import { getEntitlements, getSession, logout } from '@/account/account-api';
-import { currentSession, forgetSession, registerSignOut, setPlan, setPresence } from '@/customer-session';
+import { currentSession, forgetSession, registerSignOut, reportSession, setPlan } from '@/customer-session';
 
-let pending: Promise<void> | null = null;
+let latest = 0;
+let controller: AbortController | null = null;
 
-async function ask(): Promise<void> {
-  if (currentSession().presence === 'unknown') {
-    const session = await getSession();
-    setPresence(session.state === 'signed-in' ? 'signed-in'
-      : session.state === 'signed-out' ? 'signed-out'
-      // Accounts are not mounted on this server, or the answer could not be read: sign-in stays on offer.
-      : 'unresolved');
-  }
+/* Asks who is signed in, and for a signed-in account its plan. The returned promise settles when this check is done
+   or has been superseded; only the latest check may change anything. */
+export async function checkCustomer(): Promise<void> {
+  const mine = ++latest;
+  controller?.abort();
+  const own = new AbortController();
+  controller = own;
+  const current = () => mine === latest;
+
+  const askedSession = currentSession().generation;
+  const session = await getSession(own.signal);
+  if (!current()) return;
+  reportSession(askedSession, session.state === 'signed-in' ? 'signed-in'
+    : session.state === 'signed-out' ? 'signed-out'
+    // Accounts are not mounted on this server, or the answer could not be read: sign-in stays on offer.
+    : 'unresolved', session.state === 'signed-in' ? session.user.email : null);
+
   const now = currentSession();
-  if (now.presence === 'signed-in' && now.plan === 'unknown') {
-    const plan = await getEntitlements();
-    // Asked again only if the customer is still signed in by the time it answers.
-    if (currentSession().presence === 'signed-in') setPlan(plan.ok ? plan.data.tier : 'unresolved');
-  }
+  if (now.presence !== 'signed-in') return;
+  // The plan belongs to the session as it is now; setPlan drops it if that session has changed by the time it comes.
+  const askedPlan = now.generation;
+  const plan = await getEntitlements(own.signal);
+  if (!current()) return;
+  setPlan(askedPlan, plan.ok ? plan.data.tier : 'unresolved');
 }
 
-/* Asks what is not yet known, once at a time; a page that already knows (the account pages asked) asks nothing
-   more, except for a signed-in account's plan. */
-export function checkCustomer(): Promise<void> {
-  if (!pending) pending = ask().finally(() => { pending = null; });
-  return pending;
-}
-
-/* A page shown again from the back/forward cache asks again: the customer may have signed out meanwhile. */
+/* A page shown again from the back/forward cache: what it showed may be out of date, and anything still being asked
+   belongs to the old showing. Both are dropped, and it asks again. */
 export function recheckOnRestore(event: PageTransitionEvent) {
   if (!event.persisted) return;
   forgetSession();

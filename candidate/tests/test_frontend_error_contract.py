@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261124-home4b2"
-CSS_CACHE_KEY = "20261124-home4b2"
+CACHE_KEY = "20261124-home4b3"
+CSS_CACHE_KEY = "20261124-home4b3"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -226,7 +226,8 @@ SCENARIOS = (
     + ["highlight_languages"]
     + list(FILE_SCENARIOS)
     + list(REASONING_SCENARIOS)
-    + ["spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
+    + ["spaces_open_send_leave", "spaces_leave_temporary", "spaces_files_leave_temporary",
+       "spaces_start_twice", "spaces_confirm_twice_while_creating", "spaces_other_conversation_while_opening", "spaces_open_fails", "spaces_create_fails", "spaces_close_while_opening", "spaces_files_select_nothing", "spaces_files_select_draft", "spaces_files_select_attachment", "spaces_files_select_format", "spaces_files_select_everything", "spaces_failed_exchange_leave", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
        "spaces_header_360x640", "spaces_manage", "spaces_earlier_messages", "spaces_with_modes",
        "spaces_conversations_edit", "spaces_manage_360x640", "spaces_account_menu", "spaces_restore_from_address",
        "spaces_restore_refused", "spaces_list_from_address", "spaces_no_empty_pile", "spaces_signed_out_accounts",
@@ -482,7 +483,7 @@ def test_every_scenario_completed(browser_results):
 def test_no_request_left_the_page(browser_results):
     for name, result in browser_results["results"].items():
         for request in result["requests"]:
-            if name.startswith(("files_offered", "files_edit_confirm", "files_summarize", "spaces_files_leave_temporary")) \
+            if name.startswith(("files_offered", "files_edit_confirm", "files_summarize", "spaces_files_")) \
                     and request["url"] == "/api/files":
                 continue                      # A files deployment's account probe and upload (tested below).
             if name.startswith("images_") and (request["url"] == "/api/files" or (
@@ -1226,9 +1227,10 @@ def test_the_space_confirmation_tells_the_truth_about_attachments_and_the_format
     result = scenario(browser_results, "spaces_files_leave_temporary")
     before, asked, kept, opened = (step(result, label) for label in ("before", "asked", "kept", "opened"))
     assert before["attachments"] == ["budget.xlsx"] and before["format"] and before["draft"] == "An unsent draft"
-    assert "The text you’ve typed stays in the message box" in asked["dialogText"]
-    assert "attached files and a chosen file format are cleared from it" in asked["dialogText"]
-    assert "Files already in your account aren’t deleted." in asked["dialogText"]
+    assert asked["dialogText"] == (
+        "Opening a Space conversation replaces the temporary conversation on this screen. It isn’t moved into the Space "
+        "or saved, and it can’t be reopened. Your attached file and the Word document format you chose will be cleared "
+        "from the message box. Files already in your account aren’t deleted. The text you’ve typed stays in the message box.")
     assert asked["leaveOpen"] and not asked["barShown"]
     for state in (asked, kept):
         assert state["users"] == ["A temporary question"], state
@@ -1240,6 +1242,127 @@ def test_the_space_confirmation_tells_the_truth_about_attachments_and_the_format
     # Nothing was deleted: no DELETE; the only file requests are the page's own probe on load and the upload.
     assert not any(r.startswith("DELETE") for r in opened["requests"]), opened["requests"]
     assert [r for r in opened["requests"] if "/api/files" in r] == ["GET /api/files", "POST /api/files"], opened["requests"]
+
+
+# ---- Phase 4B final corrections: serialized Space transitions (policy A) ---------------------------------------
+# One transition at a time, with its own operation: while it is pending no other conversation can be chosen, Start
+# and the confirmation are refused, and only its own answer can enter a Space -- unless the Spaces dialog was closed,
+# which abandons it. Overlapping transition requests cannot happen under this policy, so there is no second response
+# order to test; the request counts below prove it. Responses are scripted and released by name (deterministic).
+
+SPACES_BASE = f"/api/spaces/{SPACE_A}/conversations"
+
+
+def transition_steps(result):
+    return {s_["label"]: s_ for s_ in result["steps"] if "busy" in s_}
+
+
+def space_calls(state):
+    return [r for r in state["requests"] if r.startswith(("GET /api/spaces/", "POST /api/spaces/"))]
+
+
+def test_repeated_start_sends_one_creation_and_enters_it(browser_results):
+    states = transition_steps(scenario(browser_results, "spaces_start_twice"))
+    pending, entered = states["pending"], states["entered"]
+    # Three Starts while the first is pending: exactly one POST, and the dialog says it is busy.
+    assert space_calls(pending) == [f"GET {SPACES_BASE}?limit=50", f"POST {SPACES_BASE}"], pending["requests"]
+    assert pending["busy"] == "true" and pending["startMarked"] == "true" and pending["status"] == "Creating…"
+    assert entered["barShown"] and not entered["spacesOpen"] and entered["busy"] is None
+    assert space_calls(entered) == space_calls(pending)                      # Nothing more was asked.
+
+
+def test_confirming_again_while_creating_is_refused(browser_results):
+    states = transition_steps(scenario(browser_results, "spaces_confirm_twice_while_creating"))
+    asked, pending, entered = states["asked"], states["pending"], states["entered"]
+    assert asked["leaveOpen"] and asked["users"] == ["A temporary question"]
+    # Confirmed twice and Start pressed again while the creation is pending: one POST, no second confirmation.
+    assert not pending["leaveOpen"] and pending["busy"] == "true"
+    assert [r for r in pending["requests"] if r.startswith("POST /api/spaces/")] == [f"POST {SPACES_BASE}"]
+    assert pending["users"] == ["A temporary question"]                     # Still on screen until it is entered.
+    assert entered["barShown"] and [r for r in entered["requests"] if r.startswith("POST /api/spaces/")] == [
+        f"POST {SPACES_BASE}"]
+
+
+def test_another_conversation_cannot_be_chosen_while_one_is_opening(browser_results):
+    states = transition_steps(scenario(browser_results, "spaces_other_conversation_while_opening"))
+    pending, entered = states["pending"], states["entered"]
+    # A, then B, then A again while A's read is pending: only A is read (B's read is never sent).
+    assert space_calls(pending) == [f"GET {SPACES_BASE}?limit=50", f"GET {SPACES_BASE}/{CONV_A}?limit=100"]
+    assert pending["itemsMarked"] == 2 and pending["busy"] == "true" and pending["status"] == "Opening…"
+    assert entered["barShown"] and entered["users"] == ["Plan question"] and "Plan" in entered["barText"]
+    assert space_calls(entered) == space_calls(pending)
+
+
+@pytest.mark.parametrize("name,failed_call,retry_call", [
+    ("spaces_open_fails", f"GET {SPACES_BASE}/{CONV_B}?limit=100", f"GET {SPACES_BASE}/{CONV_A}?limit=100"),
+    ("spaces_create_fails", f"POST {SPACES_BASE}", f"POST {SPACES_BASE}"),
+])
+def test_a_failed_transition_keeps_the_temporary_work_and_the_next_one_works(browser_results, name, failed_call, retry_call):
+    states = transition_steps(scenario(browser_results, name))
+    failed, entered = states["failed"], states["entered"]
+    assert failed["status"] in ("Kalillac couldn't load your Spaces. Please try again.",
+                                "Kalillac couldn't create that. Please check the name and try again.")
+    assert failed["users"] == ["A temporary question"] and failed["draft"] == "An unsent draft"
+    assert not failed["barShown"] and failed["busy"] is None and failed["startMarked"] is None   # The operation ended.
+    assert space_calls(failed)[-1] == failed_call and space_calls(failed).count(failed_call) == 1
+    assert entered["barShown"] and entered["draft"] == "An unsent draft"
+    assert space_calls(entered)[len(space_calls(failed)):] == [retry_call]
+
+
+def test_closing_the_spaces_dialog_abandons_a_pending_read(browser_results):
+    states = transition_steps(scenario(browser_results, "spaces_close_while_opening"))
+    escaped, pending, closed, late, entered = (states[k] for k in ("escaped", "pending", "closed", "late-answer", "entered"))
+    # Escape on the confirmation is Cancel: nothing was read and the temporary work is on screen.
+    assert not escaped["leaveOpen"] and escaped["spacesOpen"] and space_calls(escaped) == [f"GET {SPACES_BASE}?limit=50"]
+    assert escaped["users"] == ["A temporary question"] and escaped["draft"] == "An unsent draft"
+    # After cancelling and quickly reopening the confirmation, the confirmed read is pending...
+    assert pending["busy"] == "true" and space_calls(pending)[-1] == f"GET {SPACES_BASE}/{CONV_A}?limit=100"
+    # ... the Spaces dialog closes (Escape): the operation is abandoned...
+    assert not closed["spacesOpen"] and closed["busy"] is None and not closed["barShown"]
+    # ... and its answer, arriving afterwards, enters nothing: the temporary conversation and draft are untouched.
+    assert not late["barShown"] and late["users"] == ["A temporary question"] and late["draft"] == "An unsent draft"
+    # Opened again, the dialog chooses and enters another conversation normally (one read for it).
+    assert entered["barShown"] and entered["users"] == ["Budget question"]
+    assert space_calls(entered)[-1] == f"GET {SPACES_BASE}/{CONV_B}?limit=100"
+    assert sum(1 for r in space_calls(entered) if "/conversations/" in r) == 2
+
+
+# ---- composer selections (Codex: an attachment or a chosen format was cleared without confirmation) ------------
+
+@pytest.mark.parametrize("name,asks,title,text", [
+    ("spaces_files_select_nothing", False, None, None),
+    ("spaces_files_select_draft", False, None, None),
+    ("spaces_files_select_attachment", True, "Clear your file selections?",
+     "Your attached file will be cleared from the message box. Files already in your account aren’t deleted."),
+    ("spaces_files_select_format", True, "Clear your file selections?",
+     "The Word document format you chose will be cleared from the message box. Files already in your account aren’t deleted."),
+    ("spaces_files_select_everything", True, "Clear your file selections?",
+     "Your attached file and the Word document format you chose will be cleared from the message box. Files already "
+     "in your account aren’t deleted. The text you’ve typed stays in the message box."),
+    ("spaces_failed_exchange_leave", True, "Leave this temporary conversation?",
+     "Opening a Space conversation replaces the temporary conversation on this screen. It isn’t moved into the Space "
+     "or saved, and it can’t be reopened. The text you’ve typed stays in the message box."),
+])
+def test_what_a_transition_would_clear_is_confirmed_and_kept_on_cancel(browser_results, name, asks, title, text):
+    states = transition_steps(scenario(browser_results, name))
+    entered = states["entered"]
+    if not asks:
+        # Nothing would be lost (an empty chat, or a draft, which is kept): no confirmation; the draft stays.
+        assert "kept" not in states and entered["barShown"]
+        assert entered["draft"] == ("Only a draft" if name.endswith("draft") else "")
+        return
+    asked, kept = states["asked"], states["kept"]
+    assert asked["leaveOpen"] and (asked["dialogTitle"], asked["dialogText"]) == (title, text), asked
+    # Cancel keeps everything: the conversation, the draft, the attachment and the format; nothing was read.
+    for key in ("users", "attachments", "format", "draft"):
+        assert kept[key] == asked[key], (key, kept)
+    assert not kept["barShown"] and not any("/conversations/" in r for r in space_calls(kept))
+    # Confirmed: the Space conversation opens, the typed text stays, attachments and format are cleared, and no file is
+    # deleted (no DELETE; the only file requests are the page's own probe and the upload).
+    assert entered["barShown"] and entered["users"] == ["Plan question"] and entered["draft"] == asked["draft"]
+    assert entered["attachments"] == [] and entered["format"] is None
+    assert not any(r.startswith("DELETE") for r in entered["requests"])
+    assert [r for r in entered["requests"] if "/api/files" in r] in ([], ["GET /api/files"], ["GET /api/files", "POST /api/files"])
 
 
 def test_a_saved_conversation_opens_sends_with_a_key_and_leaves(browser_results):
@@ -2366,10 +2489,15 @@ def test_a_reused_conversation_shows_what_the_server_holds_now(browser_results):
 def test_reuse_is_the_only_empty_fast_path_left_for_created_conversations():
     source = APP_JS.read_text(encoding="utf-8")
     create = source[source.index("function createInSpaces"):source.index("function openSpaceConversation")]
-    assert create.count("openSpaceConversation(") == 2
+    # Reusing an empty conversation reads it like any other; the only entry without a read follows a 201 for a
+    # conversation this page created, and only for the pending transition that created it (Phase 4B final corrections).
+    assert create.count("openSpaceConversation(") == 1
     assert "openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true);" in create
-    # The only entry without a read follows a 201 for a conversation this page created.
-    assert create.count(", false, true);") == 1 and create.index("r.status !== 201") < create.index(", false, true);")
+    entry = "enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, []);"
+    assert create.count("enterSpace(") == 1 and entry in create
+    part = create[create.index("var op = beginTransition();"):]
+    assert part.index('spacesRequest("POST", spaceUrl(') < part.index(
+        "if (!endTransition(op) || inFlight || !spacesDialog.open) return;") < part.index("r.status !== 201") < part.index(entry)
     # Phase 4B: reusing or creating a conversation is confirmed first when a temporary conversation is on screen,
     # before anything is asked of the server (the trailing true says the caller has already confirmed).
     assert create.index("confirmLeavingTemporary(function () {") < create.index('spacesRequest("POST", spaceUrl(')

@@ -524,7 +524,7 @@ def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
         files = trust["trust-files"][1]
         assert files == ("Files you upload and documents Kalillac creates are available in your account for 30 days, "
                          "including files from temporary conversations. You can delete them sooner in My Files; after "
-                         "that, a scheduled cleanup removes them from storage."), files
+                         "the availability period ends, a scheduled cleanup removes them from storage."), files
         assert "stored in your account for 30 days" not in structure["pageText"]
     providers = trust["trust-providers"][1]
     assert "OpenAI generates answers" in providers and "Brave or Tavily" in providers

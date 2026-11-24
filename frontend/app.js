@@ -3146,8 +3146,10 @@
     }
     // Replacing a temporary conversation on screen is confirmed first (confirmLeavingTemporary), before the
     // server creates or reuses anything: Cancel leaves the screen, the draft and the Space exactly as they were.
+    // While a transition is pending, Start is refused (no second request, no second confirmation).
+    if (transition) return;
     confirmLeavingTemporary(function () {
-      if (spacesView !== view) return;
+      if (spacesView !== view || transition) return;
       if (!value && view.conversations) {
         var empty = view.conversations.filter(function (c) {
           return c.message_count === 0 && (!c.title || c.title === DEFAULT_TITLE);
@@ -3160,9 +3162,12 @@
           return;
         }
       }
+      var op = beginTransition();
+      if (!op) return;
       setSpacesStatus("Creating…");
       spacesRequest("POST", spaceUrl(view.space.id, "/conversations"), value ? { title: value } : {}).then(function (r) {
-        if (spacesView !== view) return;
+        // Abandoned (the dialog closed): nothing is entered; a conversation the server created stays in its Space.
+        if (!endTransition(op) || inFlight || !spacesDialog.open) return;
         var c = r.data && r.data.conversation;
         if (r.status !== 201 || !c || !SPACE_ID_RE.test(c.id)) {
           setSpacesStatus(COPY_SPACES_CREATE_FAILED);
@@ -3170,29 +3175,81 @@
         }
         spacesNewName.value = "";
         // A new conversation has no messages: it opens without another request.
-        openSpaceConversation(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, false, true);
+        enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, []);
       }, function () {
-        if (spacesView === view) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
+        if (endTransition(op)) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
       });
   
     });
   }
 
+  /* Entering a Space conversation (Phase 4B final corrections) is one operation at a time: transitions are serialized.
+     An operation is begun once the customer has confirmed (or nothing needed confirming), before its request, and has
+     its own identity. While it is pending, no other conversation can be chosen, Start is refused, and the
+     confirmation is not offered again; the Spaces dialog says it is busy. Only the pending operation's own answer
+     may enter a Space, and only while it is still the pending one: closing the Spaces dialog (Close or Escape)
+     abandons it, so its answer, whenever it comes, changes nothing. A conversation the server has already created
+     stays in that Space's list (a request cannot be taken back). A failed answer ends the operation with the failure
+     message and leaves the temporary conversation, the draft and the composer's selections as they were. This guards
+     this page only; it is not a promise that the server creates each conversation exactly once. */
+  var transition = null;
+  var transitionSeq = 0;
+
+  function setTransitionBusy(on) {
+    if (on) spacesDialog.setAttribute("aria-busy", "true");
+    else spacesDialog.removeAttribute("aria-busy");
+    // Marked, not disabled, so a focused control keeps its focus; the operation itself refuses a second request.
+    Array.prototype.forEach.call(spacesList.querySelectorAll(".spaces-item"), function (item) {
+      if (on) item.setAttribute("aria-disabled", "true");
+      else item.removeAttribute("aria-disabled");
+    });
+    if (on) spacesNewSubmit.setAttribute("aria-disabled", "true");
+    else spacesNewSubmit.removeAttribute("aria-disabled");
+  }
+
+  function beginTransition() {
+    if (transition) return null;
+    transition = { id: ++transitionSeq };
+    setTransitionBusy(true);
+    return transition;
+  }
+
+  function ownsTransition(op) {
+    return !!op && transition === op;
+  }
+
+  function endTransition(op) {
+    if (!ownsTransition(op)) return false;
+    transition = null;
+    setTransitionBusy(false);
+    return true;
+  }
+
+  function abandonTransition() {
+    if (!transition) return;
+    transition = null;
+    setTransitionBusy(false);
+  }
+
   function openSpaceConversation(space, conversation, load, confirmed) {
-    if (inFlight) return;
+    if (inFlight || transition) return;
     if (!confirmed) {
       confirmLeavingTemporary(function () { openSpaceConversation(space, conversation, load, true); });
       return;
     }
-    var view = spacesView;
+    var op = beginTransition();
+    if (!op) return;
     if (!load) {
+      endTransition(op);
       enterSpace(space, conversation, []);
       return;
     }
     setSpacesStatus("Opening…");
     spacesRequest("GET", spaceUrl(space.id, "/conversations/" + conversation.id + "?limit=" + SPACE_MESSAGES_MAX))
       .then(function (r) {
-        if (spacesView !== view || inFlight) return;
+        // An answer for an operation that is no longer the pending one (abandoned, or ended), or that arrives once the
+        // Spaces dialog has closed by any route, changes nothing.
+        if (!endTransition(op) || inFlight || !spacesDialog.open) return;
         if (r.status !== 200 || !r.data || !Array.isArray(r.data.messages)) {
           setSpacesStatus(COPY_SPACES_FAILED);
           return;
@@ -3204,11 +3261,12 @@
         }
         enterSpace(space, conversation, r.data.messages, earlierCursor(r.data.next_before_seq));
       }, function () {
-        if (spacesView === view) setSpacesStatus(COPY_SPACES_FAILED);
+        if (endTransition(op)) setSpacesStatus(COPY_SPACES_FAILED);
       });
   }
 
   function closeSpacesDialog() {
+    abandonTransition();
     spacesView = null;
     if (spacesDialog.open) {
       if (typeof spacesDialog.close === "function") spacesDialog.close();
@@ -3509,17 +3567,49 @@
   var leaveConfirm = document.getElementById("leave-dialog-confirm");
   var leaveCancel = document.getElementById("leave-dialog-cancel");
   var leavePending = null;
-  var LEAVE_CONFIRM_FALLBACK = "Leave this temporary conversation? Opening a Space conversation replaces it on " +
-                               "this screen. It isn’t moved into the Space or saved, and it can’t be reopened. " +
-                               "Your typed text stays; attached files and a chosen file format are cleared from " +
-                               "the message box (files already in your account aren’t deleted).";
 
+  function hasConversationOnScreen() {
+    return TURNS.length > 0 || !!failedExchange || !!thread.querySelector(".msg");
+  }
+
+  /* What opening a Space conversation would discard (enterSpace): the temporary conversation on screen, and the
+     composer's selections -- attached files and a chosen document format -- which it clears from the message box.
+     Typed text is kept, so a draft alone needs no confirmation. */
   function hasTemporaryConversation() {
-    return !SPACE && (TURNS.length > 0 || !!failedExchange || !!thread.querySelector(".msg"));
+    return !SPACE && (hasConversationOnScreen() || ATTACHED.length > 0 || !!FILE_FORMAT);
+  }
+
+  // The confirmation says exactly what this transition will do with what is on screen now.
+  function describeLeaving() {
+    var parts = [];
+    if (hasConversationOnScreen()) {
+      parts.push("Opening a Space conversation replaces the temporary conversation on this screen. It isn’t moved " +
+                 "into the Space or saved, and it can’t be reopened.");
+    }
+    var cleared = [];
+    if (ATTACHED.length === 1) cleared.push("your attached file");
+    else if (ATTACHED.length > 1) cleared.push("your " + ATTACHED.length + " attached files");
+    if (FILE_FORMAT) cleared.push("the " + FILE_FORMATS[FILE_FORMAT].name + " format you chose");
+    if (cleared.length) {
+      var list = cleared.join(" and ");
+      parts.push(list.charAt(0).toUpperCase() + list.slice(1) + " will be cleared from the message box. " +
+                 "Files already in your account aren’t deleted.");
+    }
+    if (input.value.trim()) parts.push("The text you’ve typed stays in the message box.");
+    return {
+      title: hasConversationOnScreen() ? "Leave this temporary conversation?" : "Clear your file selections?",
+      text: parts.join(" ")
+    };
   }
 
   function confirmLeavingTemporary(proceed) {
+    if (transition) return;
     if (!hasTemporaryConversation()) { proceed(); return; }
+    var leaving = describeLeaving();
+    var leaveTitle = document.getElementById("leave-dialog-title");
+    var leaveText = document.getElementById("leave-dialog-text");
+    if (leaveTitle) leaveTitle.textContent = leaving.title;
+    if (leaveText) leaveText.textContent = leaving.text;
     if (leaveDialog && leaveConfirm && leaveCancel && typeof leaveDialog.showModal === "function") {
       try {
         leavePending = proceed;
@@ -3530,7 +3620,7 @@
         leavePending = null;   // Fall through to the browser's own confirmation.
       }
     }
-    if (window.confirm(LEAVE_CONFIRM_FALLBACK)) proceed();
+    if (window.confirm(leaving.title + " " + leaving.text)) proceed();
   }
 
   if (leaveDialog && leaveConfirm && leaveCancel) {
@@ -3697,10 +3787,14 @@
     spacesList.addEventListener("keydown", onSpacesListKey);
     if (spacesEditToggle) spacesEditToggle.addEventListener("click", toggleConversationEditing);
     spacesClose.addEventListener("click", closeSpacesDialog);
+    // Escape closes the dialog; its cancel event comes first and at once, so a pending transition is abandoned before
+    // any answer can arrive (the close event that follows is asynchronous).
+    spacesDialog.addEventListener("cancel", abandonTransition);
     spacesDialog.addEventListener("close", function () {
       // The close event arrives after the dialog closed; when it was opened again meanwhile, this late
       // event belongs to the earlier opening and must not end the new one.
       if (spacesDialog.open) return;
+      abandonTransition();
       spacesView = null;
       if (spacesBtn) spacesBtn.focus();
     });

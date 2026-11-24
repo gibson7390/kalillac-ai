@@ -141,7 +141,7 @@ export function TrustSection({ offer }: { offer: Offer }) {
     ...(offer.accounts ? [{ key: 'spaces', icon: Layers, title: 'Saved Spaces, with an account',
       text: 'Conversations you start in a Space are saved to your account until you delete them.' }] : []),
     ...(offer.files ? [{ key: 'files', icon: FolderOpen, title: 'Your files, available for 30 days',
-      text: 'Files you upload and documents Kalillac creates are available in your account for 30 days, including files from temporary conversations. You can delete them sooner in My Files; after that, a scheduled cleanup removes them from storage.' }] : []),
+      text: 'Files you upload and documents Kalillac creates are available in your account for 30 days, including files from temporary conversations. You can delete them sooner in My Files; after the availability period ends, a scheduled cleanup removes them from storage.' }] : []),
     { key: 'providers', icon: ShieldCheck, title: 'Who processes what',
       text: <>OpenAI generates answers{offer.files ? ', including from files you attach' : ''}. When a search is needed, relevant query text goes to Brave or Tavily. Each handles what it receives under its own policies.</> },
   ];

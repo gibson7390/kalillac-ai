@@ -18,7 +18,7 @@ import NotFound from '@/pages/not-found';
 import * as api from './account-api';
 import * as registrationApi from './registration-api';
 import { ACCOUNT_PATHS, CHAT_PATH, signInDestination, signInFor } from './account-routes';
-import { chatHref, registerSignOut, setPresence, takeArrival, useCustomerSession } from '@/customer-session';
+import { chatHref, currentSession, markSignedIn, markSignedOut, registerSignOut, reportSession, takeArrival, useCustomerSession } from '@/customer-session';
 import './account.css';
 
 /* --- page-lifetime memory ---------------------------------------------------- */
@@ -153,9 +153,12 @@ function useSession() {
   const alive = useRef(true);
   const load = useCallback(async () => {
     setSession({ state: 'loading' });
+    // The header learns the answer too (memory only), tied to the session generation it was asked in, so an answer
+    // overtaken by a sign-in or sign-out is dropped (customer-session.ts).
+    const asked = currentSession().generation;
     const result = await api.getSession();
-    // The header learns the answer too (memory only), so it offers a signed-in customer the way around.
-    setPresence(result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved');
+    reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
+      result.state === 'signed-in' ? result.user.email : null);
     if (alive.current) setSession(result);
   }, []);
   useEffect(() => {
@@ -464,7 +467,7 @@ function SignInPage() {
       if (result.ok) {
         if (passwordRef.current) passwordRef.current.value = '';
         memory.email = '';
-        setPresence('signed-in');
+        markSignedIn();
         goOn(false);
         return;
       }
@@ -954,7 +957,7 @@ function AccountOverviewPage() {
   const [security, setSecurity] = useState<Loadable<api.AccountSecurity>>({ state: 'loading' });
 
   const sessionEnded = useCallback(() => {
-    setPresence('signed-out');
+    markSignedOut();
     carryNotice(SESSION_ENDED);
     navigate(signInFor(ACCOUNT_PATHS.overview), { replace: true });
   }, [navigate]);
@@ -1103,7 +1106,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   const doSignOut = () => void signOut.run(async () => {
     const result = await api.logout();
     if (result.ok) {
-      setPresence('signed-out');
+      markSignedOut();
       carryNotice(SIGNED_OUT);
       navigate(ACCOUNT_PATHS.signIn);
       return;
