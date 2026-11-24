@@ -2179,8 +2179,12 @@ def test_sign_in_and_premium_text_contrast_in_both_appearances(page, appearance)
         assert len(form) >= 8 and all(ratio >= 4.5 for _, ratio in form), form
         page.open("/account/premium", ready=PREMIUM_READY)
         premium = contrasts(page, [".premium-h2", ".premium-feature strong", ".premium-feature-text", ".premium-table tbody th",
-                                   ".premium-table td", ".premium-footnote", ".m-sample h4", ".m-sample p", ".m-gallery-note"])
+                                   ".premium-table td", ".premium-footnote", ".m-sample h3", ".m-sample p", ".m-gallery-note"])
         assert len(premium) >= 20 and all(ratio >= 4.5 for _, ratio in premium), premium
+        # One h1, and no heading level skipped on the way down (the sample titles sit directly under their section).
+        levels = page.eval("return [...document.querySelectorAll('main h1, main h2, main h3, main h4')]"
+                           ".filter(h => !h.closest('dialog')).map(h => Number(h.tagName[1]));")
+        assert levels.count(1) == 1 and all(b - a <= 1 for a, b in zip(levels, levels[1:])), levels
     finally:
         device_scheme(page, "light")
 

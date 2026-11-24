@@ -523,7 +523,7 @@
 .acct-focus .acct-aside-note { position: static; }
 .acct-focus .acct-aside h2 { color: #fff; font-size: 18px; font-weight: 700; line-height: 1.3; letter-spacing: -.015em; }
 .acct-focus .acct-aside h2::before { width: 28px; margin-bottom: 18px; background: #5aa2ff; }
-.acct-focus .acct-aside p { margin-top: 10px; color: #c9d5ee; font-size: 14.5px; line-height: 1.65; }
+.acct-focus .acct-aside p { margin-top: 10px; color: #dbe4f6; font-size: 14.5px; line-height: 1.65; }
 .acct-field label { color: var(--k-ink); font-size: 14px; font-weight: 600; }
 .acct-input input { min-height: 52px; border-radius: 10px; border-color: var(--k-line-strong); background: var(--k-surface); color: var(--k-ink); }
 .acct-input input:hover { border-color: #8faad6; }
@@ -655,7 +655,11 @@
 @media (max-width: 899px) {
   .acct-focus { padding: 44px 0 56px; }
   .acct-focus .acct-surface { grid-template-columns: minmax(0, 1fr); }
-  .acct-focus .acct-aside { padding: 26px 44px 30px; border-top: 0; }
+  /* Stacked under the form, the note spans the panel: the blue light sits past the corner, away from the text
+     (measured from pixels: the paragraph stays above 4.5:1). */
+  .acct-focus .acct-aside { padding: 26px 44px 30px; border-top: 0;
+    background: radial-gradient(circle at 100% 135%, #0b5cf0 0, #0a44c2 14%, rgba(10, 68, 194, 0) 46%),
+                linear-gradient(160deg, #061233 0%, #0a1f5a 62%, #0c2a78 100%); }
   .acct-focus .acct-aside::before, .acct-focus .acct-aside::after { width: 420px; right: -150px; bottom: -330px; }
   .acct-focus .acct-aside::after { width: 560px; right: -220px; bottom: -420px; }
   .acct-focus .acct-aside h2::before { display: block; }

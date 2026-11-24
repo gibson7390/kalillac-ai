@@ -2212,7 +2212,7 @@ function PremiumPage() {
           )}
           {premiumFiles && FILES_OFFERED && (
             <section className="premium-section premium-samples" aria-labelledby="premium-samples-heading" data-testid="premium-samples">
-              <SampleGallery heading={<h2 id="premium-samples-heading" className="m-gallery-title">See what Kalillac can create</h2>} />
+              <SampleGallery titleAs="h3" heading={<h2 id="premium-samples-heading" className="m-gallery-title">See what Kalillac can create</h2>} />
             </section>
           )}
           {rows.length > 0 && (

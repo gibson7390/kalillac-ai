@@ -134,7 +134,7 @@ function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose:
 }
 
 /* The gallery: each sample with a real page, what it shows, a larger preview and the download. */
-export function SampleGallery({ heading }: { heading: ReactNode }) {
+export function SampleGallery({ heading, titleAs: Title = 'h4' }: { heading: ReactNode; titleAs?: 'h3' | 'h4' }) {
   const [open, setOpen] = useState<SampleFile | null>(null);
   const opener = useRef<HTMLButtonElement | null>(null);
   return (
@@ -157,7 +157,7 @@ export function SampleGallery({ heading }: { heading: ReactNode }) {
               </button>
               <div className="m-sample-body">
                 <span className="m-sample-format"><FormatBadge sample={sample} size="sm" />{sample.format}</span>
-                <h4>{copy.title}</h4>
+                <Title>{copy.title}</Title>
                 <p>{copy.summary}</p>
                 <a className="m-sample-download" href={sample.href} download data-testid={`sample-download-${sample.key}`}
                   aria-label={`Download the ${copy.kind}, ${sample.format}, ${fileSize(sample.bytes)}`}>

@@ -635,7 +635,8 @@ html:focus-within { scroll-behavior: auto; }
 .appearance-cards .appearance-label { font-size: 14.5px; font-weight: 600; }
 .appearance-cards .appearance-option[aria-checked="true"] .appearance-label svg { color: var(--k-blue-ink); }
 .appearance-hint { color: var(--k-ink-muted); font-size: 13px; line-height: 1.4; }
-.site-shell .appearance-cards .appearance-option:focus-visible { outline-offset: 3px; }
+/* Clear of the chosen card's own blue edge, so the ring reads as a separate line. */
+.site-shell .appearance-cards .appearance-option:focus-visible { outline-offset: 4px; }
 /* A small picture of the interface in each appearance: the navy bar, a surface, the blue action. */
 .appearance-preview { position: relative; display: block; height: 70px; border-radius: 9px; border: 1px solid #d5deed; background: #eef2f9; overflow: hidden; }
 .appearance-preview i { position: absolute; display: block; }
@@ -660,6 +661,11 @@ html:focus-within { scroll-behavior: auto; }
 .doc-lede { color: #c9d5ee; }
 .site-shell .doc-head :focus-visible { outline-color: #fff; }
 .doc-toc { top: calc(var(--k-header-h) + 24px); max-height: calc(100vh - var(--k-header-h) - 48px); }
+/* The list scrolls, which would clip a ring drawn outside its links: the ring is drawn inside them. */
+.site-shell .doc-toc a:focus-visible { outline-offset: -3px; }
+/* Sample titles where the gallery sits directly under a page section (the Premium page). */
+.m-sample h3 { margin: 10px 0 4px; color: var(--k-ink); font-size: 15.5px; font-weight: 700; line-height: 1.3; }
+@media (max-width: 720px) { .m-sample h3 { margin-top: 6px; } }
 :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc h2 { color: var(--k-ink-muted); }
 :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc a { color: var(--k-ink-soft); }
 :root[data-theme="dark"] .site-shell:not(.home-shell) .doc-toc a::before { color: #7486a8; }
