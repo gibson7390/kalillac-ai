@@ -2031,6 +2031,45 @@
   };
 
   // The account may use Spaces: open a saved conversation, send in it, leave it.
+  // Phase 4B: a temporary conversation is on screen when a Space conversation is chosen (an existing one, or a new
+  // one). The page asks first, with Cancel focused; Cancel keeps the conversation and the draft and asks the server
+  // nothing; confirming opens the Space conversation, and the draft stays in the message box.
+  function leaveState(a, label) {
+    var dialog = $("leave-dialog");
+    a.push({ label: label, leaveOpen: !!(dialog && dialog.open),
+             focus: document.activeElement ? document.activeElement.id || null : null,
+             spacesOpen: !!$("spaces-dialog").open, barShown: !$("space-bar").hidden,
+             users: Array.prototype.map.call(document.querySelectorAll("#thread .msg-user .bubble"), text),
+             composer: $("composer-input").value, requestCount: requests.length });
+  }
+  SCENARIOS.spaces_leave_temporary = async function (a) {
+    await a.wait(60);
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    a.type("An unsent draft");
+    openResearchPlan(a);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    leaveState(a, "asked");
+    $("leave-dialog-cancel").click();
+    await a.wait(60);
+    leaveState(a, "kept");
+    await a.createInSpaces("");
+    leaveState(a, "asked-new");
+    $("leave-dialog-cancel").click();
+    await a.wait(60);
+    leaveState(a, "kept-new");
+    await a.clickSpacesItem(0);
+    $("leave-dialog-confirm").click();
+    // The Space conversation is read from the (scripted) server first: wait for it, not for a fixed pause.
+    await until(function () { return !$("space-bar").hidden; }, "space conversation opened");
+    await a.wait(60);
+    leaveState(a, "opened");
+    a.snap("opened");
+  };
+
   SCENARIOS.spaces_open_send_leave = async function (a) {
     await a.wait(60);
     a.spaces("loaded");

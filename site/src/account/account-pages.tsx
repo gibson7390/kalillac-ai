@@ -1182,7 +1182,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
 
             <ul className="dash-cards" aria-label="Your account at a glance">
               <li className="dash-card" data-testid="summary-subscription">
-                <span className="dash-card-label">Subscription</span>
+                <span className="dash-card-label"><span className="dash-card-icon dash-card-icon-plan"><svg {...PREMIUM_ICON_PROPS}><path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></span>Subscription</span>
                 <span className="dash-card-value">{tier === 'paid' ? 'Kalillac Premium' : tier === 'free' ? 'Free' : '…'}</span>
                 <span className="dash-card-meta">
                   {tier === 'paid' ? (periodEnd ? `Current billing period ends ${periodEnd}.` : 'Your plan and billing.')
@@ -1193,7 +1193,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
               </li>
               {FILES_OFFERED && (
                 <li className="dash-card" data-testid="summary-files">
-                  <span className="dash-card-label">My Files</span>
+                  <span className="dash-card-label"><span className="dash-card-icon"><svg {...PREMIUM_ICON_PROPS}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>My Files</span>
                   <span className="dash-card-value">
                     {fileCount === null ? '…' : fileCount === 0 ? 'No files' : `${fileCount} ${fileCount === 1 ? 'file' : 'files'}`}
                   </span>
@@ -1206,7 +1206,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
                 </li>
               )}
               <li className="dash-card" data-testid="summary-security">
-                <span className="dash-card-label">Security</span>
+                <span className="dash-card-label"><span className="dash-card-icon"><svg {...PREMIUM_ICON_PROPS}><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6z"/><path d="m9 12 2 2 4-4"/></svg></span>Security</span>
                 <span className="dash-card-value">Your sign-in</span>
                 <span className="dash-card-meta">{securityItems.length > 1
                   ? `${securityItems.slice(0, -1).join(', ')} and ${securityItems[securityItems.length - 1]}.` : 'Sign out of this browser.'}</span>

@@ -279,10 +279,12 @@ def test_header_privacy_uses_the_menu_on_phones_and_closes_it(navigation):
         assert run["usedMenu"] is (navigation["viewport"] == "mobile") and run["menuOpen"] is False, run
 
 
-def test_product_bookmark_reaches_the_tools_section(navigation):
+def test_product_bookmark_reaches_the_composer_and_its_examples(navigation):
+    # Phase 4B: #product (Features) is the real message box with its four examples, which replaced the old
+    # "Powerful tools" grid that repeated the same four categories.
     legacy = navigation["legacyProduct"]
     assert legacy["path"] == "/" and legacy["hash"] == "#product"
-    assert legacy["heading"] == "Powerful tools for real work."
+    assert legacy["heading"] == "What are you working on?"
     assert legacy["scrollY"] > 0 and abs(legacy["sectionTop"] - SECTION_SCROLL_MARGIN) <= 2, legacy
 
 
@@ -323,7 +325,7 @@ def test_scroll_reset_is_centralized_in_the_router():
     assert "popstate" not in app and "scrollRestoration" not in app
     # The logo and Privacy are in-app page links governed by this handler;
     # Product and How it works use native section anchors.
-    header = app[app.index("function SiteHeader()"):app.index("function SiteFooter()")]
+    header = app[app.index("function SiteHeader("):app.index("function SiteFooter()")]
     assert header.count('<Link href="/" ') == 1                 # header logo only
     assert header.count('<Link href="/privacy" ') == 2          # Privacy, mobile Privacy
     assert header.count('href="/#product"') == 2 and 'href="/#privacy"' not in header

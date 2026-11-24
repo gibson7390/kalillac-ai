@@ -3144,36 +3144,46 @@
       });
       return;
     }
-    if (!value && view.conversations) {
-      var empty = view.conversations.filter(function (c) {
-        return c.message_count === 0 && (!c.title || c.title === DEFAULT_TITLE);
-      })[0];
-      if (empty) {
-        // It was empty when this list was read. It may not be now (another tab, another device): it is
-        // opened like any existing conversation, with what the server holds. Only a conversation this page
-        // has just created is entered without a read.
-        openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true);
-        return;
-      }
-    }
-    setSpacesStatus("Creating…");
-    spacesRequest("POST", spaceUrl(view.space.id, "/conversations"), value ? { title: value } : {}).then(function (r) {
+    // Replacing a temporary conversation on screen is confirmed first (confirmLeavingTemporary), before the
+    // server creates or reuses anything: Cancel leaves the screen, the draft and the Space exactly as they were.
+    confirmLeavingTemporary(function () {
       if (spacesView !== view) return;
-      var c = r.data && r.data.conversation;
-      if (r.status !== 201 || !c || !SPACE_ID_RE.test(c.id)) {
-        setSpacesStatus(COPY_SPACES_CREATE_FAILED);
-        return;
+      if (!value && view.conversations) {
+        var empty = view.conversations.filter(function (c) {
+          return c.message_count === 0 && (!c.title || c.title === DEFAULT_TITLE);
+        })[0];
+        if (empty) {
+          // It was empty when this list was read. It may not be now (another tab, another device): it is
+          // opened like any existing conversation, with what the server holds. Only a conversation this page
+          // has just created is entered without a read.
+          openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true);
+          return;
+        }
       }
-      spacesNewName.value = "";
-      // A new conversation has no messages: it opens without another request.
-      openSpaceConversation(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, false);
-    }, function () {
-      if (spacesView === view) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
+      setSpacesStatus("Creating…");
+      spacesRequest("POST", spaceUrl(view.space.id, "/conversations"), value ? { title: value } : {}).then(function (r) {
+        if (spacesView !== view) return;
+        var c = r.data && r.data.conversation;
+        if (r.status !== 201 || !c || !SPACE_ID_RE.test(c.id)) {
+          setSpacesStatus(COPY_SPACES_CREATE_FAILED);
+          return;
+        }
+        spacesNewName.value = "";
+        // A new conversation has no messages: it opens without another request.
+        openSpaceConversation(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, false, true);
+      }, function () {
+        if (spacesView === view) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
+      });
+  
     });
   }
 
-  function openSpaceConversation(space, conversation, load) {
+  function openSpaceConversation(space, conversation, load, confirmed) {
     if (inFlight) return;
+    if (!confirmed) {
+      confirmLeavingTemporary(function () { openSpaceConversation(space, conversation, load, true); });
+      return;
+    }
     var view = spacesView;
     if (!load) {
       enterSpace(space, conversation, []);
@@ -3487,6 +3497,53 @@
     }, function () {
       if (button && SPACE === open) button.disabled = false;
     });
+  }
+
+  /* Opening a Space conversation replaces the temporary conversation on screen, which can't be reopened afterwards.
+     While one is on screen the customer confirms first, in a dialog whose default is Cancel; Cancel keeps the
+     conversation and the draft exactly as they are, and nothing is moved into the Space. A draft alone is not asked
+     about: it stays in the message box either way and is sent only if the customer presses Send. */
+  var leaveDialog = document.getElementById("leave-dialog");
+  var leaveConfirm = document.getElementById("leave-dialog-confirm");
+  var leaveCancel = document.getElementById("leave-dialog-cancel");
+  var leavePending = null;
+  var LEAVE_CONFIRM_FALLBACK = "Leave this temporary conversation? Opening a Space conversation replaces it on " +
+                               "this screen. It isn’t moved into the Space or saved, and it can’t be reopened.";
+
+  function hasTemporaryConversation() {
+    return !SPACE && (TURNS.length > 0 || !!failedExchange || !!thread.querySelector(".msg"));
+  }
+
+  function confirmLeavingTemporary(proceed) {
+    if (!hasTemporaryConversation()) { proceed(); return; }
+    if (leaveDialog && leaveConfirm && leaveCancel && typeof leaveDialog.showModal === "function") {
+      try {
+        leavePending = proceed;
+        if (!leaveDialog.open) leaveDialog.showModal();
+        leaveCancel.focus();   // the safe choice has focus first
+        return;
+      } catch (e) {
+        leavePending = null;   // Fall through to the browser's own confirmation.
+      }
+    }
+    if (window.confirm(LEAVE_CONFIRM_FALLBACK)) proceed();
+  }
+
+  if (leaveDialog && leaveConfirm && leaveCancel) {
+    // Only a confirmation made while the dialog is open proceeds, and only once.
+    leaveConfirm.addEventListener("click", function () {
+      if (!leaveDialog.open) return;
+      var proceed = leavePending;
+      leavePending = null;
+      leaveDialog.close();
+      if (proceed) proceed();
+    });
+    leaveCancel.addEventListener("click", function () {
+      leavePending = null;
+      if (leaveDialog.open) leaveDialog.close();
+    });
+    // Escape, or any other way the dialog closes, is Cancel.
+    leaveDialog.addEventListener("close", function () { leavePending = null; });
   }
 
   function enterSpace(space, conversation, messages, earlier) {

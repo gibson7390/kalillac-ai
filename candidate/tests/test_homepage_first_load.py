@@ -177,9 +177,10 @@ def test_first_screen_layout_has_no_overflow_and_a_complete_desktop_composer(fir
         assert control["height"] >= 36
     if first_load["phone"]:
         pytest.skip("phones reach the workspace through the CTA")
-    # Side by side on the first desktop screen: the whole composer panel is in view.
-    assert panel["top"] >= first_load["header"]["bottom"] and panel["bottom"] <= height, panel
-    assert first_load["cta"]["right"] <= panel["left"]
+    # Phase 4B: the composer rises over the hero's lower edge, below the primary action, and its message box is
+    # whole on the first desktop screen.
+    assert shell["top"] >= first_load["header"]["bottom"] and shell["bottom"] <= height, shell
+    assert first_load["cta"]["bottom"] <= panel["top"]
 
 
 APP_FRAME_RECORDER = r"""
@@ -266,7 +267,7 @@ def test_framing_protection_is_untouched_and_ci_requires_the_exact_focused_resul
 
 
 PERMITTED_SKIPS = ("phones reach the workspace through the CTA",
-                   "the side-by-side first screen applies at 1440 x 900 and wider", "reduced-motion viewport only")
+                   "the composed first screen applies at 1440 x 900 and wider", "reduced-motion viewport only")
 
 
 def focused_result_checker() -> str:

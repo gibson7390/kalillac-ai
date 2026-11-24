@@ -543,7 +543,7 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
 def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_accounts():
     app = APP_TSX.read_text(encoding="utf-8")
     home = app[app.index("function HomePage()"):app.index("type DocSectionProps")]
-    header = app[app.index("function SiteHeader()"):app.index("function SiteFooter()")]
+    header = app[app.index("function SiteHeader("):app.index("function SiteFooter()")]
     footer = app[app.index("function SiteFooter()"):app.index("function prefersReducedMotion()")]
     # The deployment's mark is the only switch, read once from the page's <html> element (no request).
     assert app.count("const ACCOUNTS_OFFERED = document.documentElement.getAttribute('data-kalillac-accounts') === 'on';") == 1
@@ -551,16 +551,17 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
         assert "/account" not in part                               # Paths come from ACCOUNT_PATHS only.
     assert "ACCOUNT_PATHS" not in footer and "ACCOUNTS_OFFERED" not in footer
     # Every account link in the header and on the homepage sits inside an ACCOUNTS_OFFERED block.
-    for part, expected in ((header, 4), (home, 2)):
+    for part, expected in ((header, 4), (home, 1)):
         assert len(re.findall(r"<Link href=\{ACCOUNT_PATHS\.(?:signIn|create)\}", part)) == expected
         guarded = sum(block.count("<Link href={ACCOUNT_PATHS.") for block in
                       re.findall(r"\{ACCOUNTS_OFFERED && (<>.*?</>|<p .*?</p>)\}", part, re.S))
         assert guarded == expected
-    # The homepage names what an account and Premium add (and links to the Premium page) only inside that switch.
-    band = app[app.index('{ACCOUNTS_OFFERED && <div className="account-band"'):app.index("function PrivacyPromise()")]
-    assert app.count("<Link href={ACCOUNT_PATHS.premium}") == 1 and "<Link href={ACCOUNT_PATHS.premium}" in band
-    assert app.count("accountFeatures.filter(") == 1 and "accountFeatures.filter(" in band
-    assert "feature => !feature.files || FILES_OFFERED" in band
+    # The homepage names what an account and Premium add (and links to the Premium page) only inside that switch:
+    # the Premium section renders only with accounts, and what it says about files only with files as well
+    # (site/src/home/home-sections.tsx reads both from OFFER, built here from the page's own marks).
+    assert "{ACCOUNTS_OFFERED && <PremiumSection offer={OFFER}/>}" in home
+    assert "const OFFER: Offer = { accounts: ACCOUNTS_OFFERED, files: ACCOUNTS_OFFERED && FILES_OFFERED," in app
+    assert app.count("ACCOUNT_PATHS.premium") == 1 and "premiumHref: ACCOUNT_PATHS.premium" in app
     # A signed-in customer's header exists only on an accounts deployment, once an account page has asked.
     assert "const signedIn = ACCOUNTS_OFFERED && presence === 'signed-in';" in app
     assert "lazy(() => import('@/account/account-pages'))" in app
@@ -581,8 +582,8 @@ def test_built_account_entry_is_noindex_and_outside_the_sitemap():
 # --- homepage account navigation (only where the deployment offers accounts) ---------------------------------
 
 HERO = "document.querySelector('[data-testid=\"section-hero\"]')"
-ENTRY_IDS = ("link-sign-in-nav", "link-create-account-nav", "link-sign-in-hero", "link-create-account-hero",
-             "link-mobile-sign-in", "link-mobile-create-account")
+ENTRY_IDS = ("link-sign-in-nav", "link-create-account-nav", "link-create-account-hero", "link-create-account-closing",
+             "link-mobile-sign-in", "link-mobile-create-account", "link-premium-nav", "link-home-premium")
 
 
 def shown(page, testid):
@@ -655,10 +656,15 @@ def test_the_header_offers_sign_in_and_create_account_on_desktop_and_tablet(page
     logo, how = shown(page, "link-home-brand"), shown(page, "link-how-nav")
     assert sign_in and create and no_overflow(page), size
     # In reading order after the other links, side by side on the header's line, inside the viewport.
-    assert logo[2] < how[0] < how[2] <= sign_in[0] < sign_in[2] <= create[0] and create[2] <= size[0]
+    assert logo[2] < sign_in[0] < sign_in[2] <= create[0] and create[2] <= size[0]
     assert abs((sign_in[1] + sign_in[3]) / 2 - (create[1] + create[3]) / 2) < 2
     assert sign_in[3] - sign_in[1] >= 44 and create[3] - create[1] >= 40
-    assert page.eval("return document.querySelector('[data-testid=\"button-mobile-menu\"]').offsetParent;") is None
+    menu = page.eval("return document.querySelector('[data-testid=\"button-mobile-menu\"]').offsetParent !== null;")
+    if size[0] > 1120:
+        assert how and how[2] <= sign_in[0] and not menu
+    else:
+        # Phase 4B, tablets: the section links move into the menu so the header never wraps (Codex finding).
+        assert how is None and menu
     follow(page, "link-sign-in-nav", "/account/sign-in", SIGN_IN_READY)
     assert page.eval("return document.title;") == "Sign in — Kalillac AI"
     page.eval("history.back();")
@@ -684,8 +690,8 @@ def test_the_phone_menu_offers_sign_in_and_create_account(page, size):
         page.eval("await Promise.all(document.querySelector('#mobile-site-menu').getAnimations().map(a => a.finished));")
         items = page.eval("return [...document.querySelectorAll('#mobile-site-menu a')].map(a => [a.textContent.trim(),"
                           " Math.round(a.getBoundingClientRect().height), a.getBoundingClientRect().right]);")
-        assert [label for label, _, _ in items] == ["Open chat", "Features", "Privacy", "How it works", "Sign in",
-                                                    "Create account"]
+        assert [label for label, _, _ in items] == ["Open chat", "Features", "Privacy", "How it works", "Premium",
+                                                    "Sign in", "Create account"]
         assert all(height >= 44 and right <= size[0] for _, height, right in items), items
         follow(page, testid, path, ready)
         assert page.eval("return document.querySelector('#mobile-site-menu');") is None    # The menu closed.
@@ -693,21 +699,22 @@ def test_the_phone_menu_offers_sign_in_and_create_account(page, size):
 
 @pytest.mark.parametrize("size,mobile", [(DESKTOP, False), (TABLET, True), (PHONE, True), (NARROW, True)])
 def test_the_hero_offers_account_access_beside_the_private_session(page, size, mobile):
+    """Phase 4B (the owner-approved reference): Create an account is the outlined action beside Start a private
+    session, which stays the hero's primary action; Sign in is in the header (and the phone menu)."""
     page.site.accounts_mark = True
     page.resize(size, mobile)
     page.open("/", ready=HERO)
-    start = shown(page, "button-start-session")
-    line, sign_in, create = shown(page, "hero-account"), shown(page, "link-sign-in-hero"), shown(page, "link-create-account-hero")
-    assert start and line and sign_in and create and no_overflow(page), size
-    assert page.text("[data-testid='hero-account']").replace("\n", " ") == "Have an account? Sign in · Create one"
-    # Directly under the private session, which stays the primary action.
-    assert 0 <= line[1] - start[3] <= 24 and line[2] <= size[0]
-    assert sign_in[3] - sign_in[1] >= 44 and create[3] - create[1] >= 44
+    start, create = shown(page, "button-start-session"), shown(page, "link-create-account-hero")
+    assert start and create and no_overflow(page), size
+    assert page.text("[data-testid='link-create-account-hero']") == "Create an account"
     assert page.text("[data-testid='button-start-session']") == "Start a private session"
+    if size[0] > 720:
+        assert start[2] <= create[0] and abs(start[1] - create[1]) < 2          # Beside it, on the same row.
+    else:
+        assert 0 <= create[1] - start[3] <= 24 and create[2] <= size[0]        # Directly under it on phones.
+    assert create[3] - create[1] >= 44
+    assert page.eval("return document.querySelector('[data-testid=\"link-sign-in-hero\"]');") is None
     follow(page, "link-create-account-hero", "/account/create", CREATE_READY)
-    page.eval("history.back();")
-    page.wait_for(HERO + " && location.pathname === '/'")
-    follow(page, "link-sign-in-hero", "/account/sign-in", SIGN_IN_READY)
 
 
 # --- homepage and availability ------------------------------------------------------------------------------

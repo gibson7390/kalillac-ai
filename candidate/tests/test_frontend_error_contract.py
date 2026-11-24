@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261123-design4a"
-CSS_CACHE_KEY = "20261123-design4a"
+CACHE_KEY = "20261124-home4b"
+CSS_CACHE_KEY = "20261124-home4b"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -226,7 +226,7 @@ SCENARIOS = (
     + ["highlight_languages"]
     + list(FILE_SCENARIOS)
     + list(REASONING_SCENARIOS)
-    + ["spaces_open_send_leave", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
+    + ["spaces_open_send_leave", "spaces_leave_temporary", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
        "spaces_header_360x640", "spaces_manage", "spaces_earlier_messages", "spaces_with_modes",
        "spaces_conversations_edit", "spaces_manage_360x640", "spaces_account_menu", "spaces_restore_from_address",
        "spaces_restore_refused", "spaces_list_from_address", "spaces_no_empty_pile", "spaces_signed_out_accounts",
@@ -971,8 +971,11 @@ def test_daily_limit_markup_is_fixed_accessible_copy():
     markup = daily_limit_markup()
     page = INDEX_HTML.read_text(encoding="utf-8")
 
-    # Exactly four native dialogs: this one, the End & erase confirmation, Spaces and the reasoning modes.
-    assert page.count("<dialog") == 4
+    # Exactly five native dialogs: this one, the End & erase confirmation, Spaces, the reasoning modes and (Phase 4B)
+    # the confirmation before a Space conversation replaces a temporary one.
+    assert page.count("<dialog") == 5
+    assert page.count('<dialog class="erase-dialog leave-dialog" id="leave-dialog" aria-labelledby="leave-dialog-title" '
+                      'aria-describedby="leave-dialog-text">') == 1
     assert page.count('<dialog class="spaces-dialog" id="spaces-dialog"') == 1
     assert page.count('<dialog class="modes-dialog" id="modes-dialog" aria-labelledby="modes-dialog-title">') == 1
     assert page.count('<dialog class="erase-dialog" id="erase-dialog"') == 1
@@ -1187,6 +1190,32 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 
 def spaces_requests(result):
     return [(r["method"] or "GET", r["url"], r["body"]) for r in result["requests"]]
+
+
+def test_choosing_a_space_conversation_over_a_temporary_one_asks_first(browser_results):
+    """Phase 4B: opening a Space conversation replaces the temporary conversation on screen, which can't be reopened.
+    The page asks first (Cancel focused); Cancel keeps the conversation and the draft and asks the server nothing,
+    for an existing conversation and for a new one; confirming opens it, and the draft stays in the box."""
+    result = scenario(browser_results, "spaces_leave_temporary")
+    temporary, draft = ["A temporary question"], "An unsent draft"
+    for label in ("asked", "asked-new"):
+        asked = step(result, label)
+        assert asked["leaveOpen"] and asked["focus"] == "leave-dialog-cancel" and asked["spacesOpen"], asked
+        assert asked["users"] == temporary and asked["composer"] == draft and not asked["barShown"], asked
+    for label in ("kept", "kept-new"):
+        kept = step(result, label)
+        assert not kept["leaveOpen"] and kept["spacesOpen"] and not kept["barShown"], kept
+        assert kept["users"] == temporary and kept["composer"] == draft, kept
+    # Cancel asked the server nothing: no conversation read and no conversation created.
+    assert step(result, "kept-new")["requestCount"] == step(result, "asked")["requestCount"]
+    opened = step(result, "opened")
+    assert not opened["leaveOpen"] and not opened["spacesOpen"] and opened["barShown"], opened
+    assert opened["users"] == ["Earlier question"] and opened["composer"] == draft, opened
+    calls = spaces_requests(result)
+    assert [(method, url) for method, url, _ in calls if url.startswith("/api/spaces")] == [
+        ("GET", "/api/spaces?limit=1"), ("GET", "/api/spaces?limit=50"),
+        ("GET", f"/api/spaces/{SPACE_A}/conversations?limit=50"),
+        ("GET", f"/api/spaces/{SPACE_A}/conversations/{CONV_A}?limit=100")]
 
 
 def test_a_saved_conversation_opens_sends_with_a_key_and_leaves(browser_results):
@@ -2314,9 +2343,12 @@ def test_reuse_is_the_only_empty_fast_path_left_for_created_conversations():
     source = APP_JS.read_text(encoding="utf-8")
     create = source[source.index("function createInSpaces"):source.index("function openSpaceConversation")]
     assert create.count("openSpaceConversation(") == 2
-    assert "openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true);" in create
+    assert "openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true);" in create
     # The only entry without a read follows a 201 for a conversation this page created.
-    assert create.count(", false);") == 1 and create.index("r.status !== 201") < create.index(", false);")
+    assert create.count(", false, true);") == 1 and create.index("r.status !== 201") < create.index(", false, true);")
+    # Phase 4B: reusing or creating a conversation is confirmed first when a temporary conversation is on screen,
+    # before anything is asked of the server (the trailing true says the caller has already confirmed).
+    assert create.index("confirmLeavingTemporary(function () {") < create.index('spacesRequest("POST", spaceUrl(')
 
 
 @pytest.mark.parametrize("name", ["reasoning_unoffered", "reasoning_premium_unstated"])

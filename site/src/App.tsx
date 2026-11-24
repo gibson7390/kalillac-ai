@@ -1,6 +1,6 @@
 import { type ReactNode, type RefObject, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ArrowRight, ArrowUp, CircleSlash, Clock, Code2, FileText, Lightbulb, Menu, MessageSquare, PenLine, Search, ShieldCheck, Smartphone, Sparkles, UserRound, X, type LucideIcon } from 'lucide-react';
+import { ArrowRight, ArrowUp, Clock, Menu, ShieldCheck, UserRound, X, Zap } from 'lucide-react';
 import { type AroundNavHandler, Link, Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
 import { ErrorBoundary } from '@/components/error-boundary';
 import NotFound from '@/pages/not-found';
@@ -8,12 +8,16 @@ import { updatePublicMetadata } from '@/public-identity';
 import { ACCOUNT_PATHS, isAccountPath, updateAccountMetadata } from '@/account/account-routes';
 import { SPACES_HREF, chatHref, signOut, useCustomerSession } from '@/customer-session';
 import { SocialLinks } from '@/social-links';
+import { DocumentStack } from '@/home/document-showcase';
+import { ClosingAction, HowItWorks, type Offer, PremiumSection, TrustSection } from '@/home/home-sections';
 
 // Account pages load only on /account routes: the homepage, Privacy and Terms
 // never request their code or styles.
 const AccountPages = lazy(() => import('@/account/account-pages'));
 
 const brandLogoUrl = '/assets/kalillac-ai-logo.png';
+// The same logo for dark backgrounds (the homepage's navy header): its navy turned white, its blue unchanged.
+const brandLogoReversedUrl = '/assets/kalillac-ai-logo-reversed.png';
 
 // A deployment that offers accounts says so with an attribute on each page's <html> element
 // (data-kalillac-accounts="on", written by deploy/staging/build_webroot.py), exactly as it flags the chat
@@ -54,7 +58,7 @@ function useCustomerNav(close: () => void) {
   return { signedIn, chat: chatHref(returnTarget), leave, signingOut };
 }
 
-function SiteHeader() {
+function SiteHeader({ tone = 'light' }: { tone?: 'light' | 'dark' }) {
   const [open, setOpen] = useState(false);
   const toggle = useRef<HTMLButtonElement>(null);
   // Styling hook only: the header marks the current page's own link.
@@ -73,10 +77,10 @@ function SiteHeader() {
     return () => document.removeEventListener('keydown', escape);
   }, [open]);
   return (
-    <header className="site-header" data-route={location.slice(1) || 'home'} data-customer={customer.signedIn ? 'signed-in' : undefined}>
+    <header className={`site-header${tone === 'dark' ? ' site-header-dark' : ''}${ACCOUNTS_OFFERED && !customer.signedIn ? ' site-header-full' : ''}`} data-route={location.slice(1) || 'home'} data-customer={customer.signedIn ? 'signed-in' : undefined}>
       <div className="container-wide site-header-inner">
         <Link href="/" className="brand" data-testid="link-home-brand" onClick={close} aria-label="Kalillac AI home">
-          <img className="brand-logo" src={brandLogoUrl} alt="Kalillac AI" />
+          <img className="brand-logo" src={tone === 'dark' ? brandLogoReversedUrl : brandLogoUrl} width={688} height={255} alt="Kalillac AI" />
         </Link>
         <nav className="site-nav" aria-label="Site navigation">
           {customer.signedIn ? <>
@@ -88,6 +92,7 @@ function SiteHeader() {
           <a href="/#product" className="nav-link" data-testid="link-product-nav">Features</a>
           <Link href="/privacy" className="nav-link" data-testid="link-privacy-nav">Privacy</Link>
           <a href="/#how-it-works" className="nav-link" data-testid="link-how-nav">How it works</a>
+          {ACCOUNTS_OFFERED && <><a href="/#premium" className="nav-link" data-testid="link-premium-nav">Premium</a></>}
           <a href={CHAT_PATH} className="nav-chat nav-open-chat" data-testid="link-open-chat-nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 0 1-11.6 7.1L4 20l1-4.2A8 8 0 1 1 20 12z"/></svg>Open chat</a>
           </>}
           {ACCOUNTS_OFFERED && <>
@@ -111,6 +116,7 @@ function SiteHeader() {
           <a href="/#product" onClick={close} data-testid="link-mobile-product">Features</a>
           <Link href="/privacy" onClick={close} data-testid="link-mobile-privacy">Privacy</Link>
           <a href="/#how-it-works" onClick={close} data-testid="link-mobile-how">How it works</a>
+          {ACCOUNTS_OFFERED && <><a href="/#premium" onClick={close} data-testid="link-mobile-premium">Premium</a></>}
           </>}
           {ACCOUNTS_OFFERED && <>
             {!customer.signedIn && <Link href={ACCOUNT_PATHS.signIn} onClick={close} className="mobile-menu-account" data-testid="link-mobile-sign-in">Sign in</Link>}
@@ -122,11 +128,15 @@ function SiteHeader() {
   );
 }
 
+/* The company that owns Kalillac AI, as the owner approved it for the footer (Phase 4B). Named once, here. */
+const COMPANY = 'Aroge Tech LLC';
+
 function SiteFooter() {
   return (
     <footer className="site-footer">
       <div className="container-wide footer-inner">
-        <div className="footer-brand"><Link href="/" className="brand" data-testid="link-footer-home"><img className="brand-logo" src={brandLogoUrl} alt="Kalillac AI" /></Link><p>A more private, helpful internet.</p></div>
+        <div className="footer-brand"><Link href="/" className="brand" data-testid="link-footer-home"><img className="brand-logo" src={brandLogoUrl} width={2059} height={763} alt="Kalillac AI" /></Link>
+          <p className="footer-company" data-testid="footer-company"><span className="footer-company-name">{COMPANY}</span><span>A more private, helpful internet.</span></p></div>
         <nav className="footer-links" aria-label="Footer navigation">
           <a href={CHAT_PATH} data-testid="link-footer-chat">Open chat</a>
           <a href="/#product" data-testid="link-footer-product">Features</a>
@@ -136,7 +146,7 @@ function SiteFooter() {
         </nav>
         <SocialLinks />
       </div>
-      <div className="container-wide footer-bottom"><span>&copy; 2026 Kalillac AI &middot; Adults 18+</span><span>Kalillac can make mistakes. Verify important information.</span></div>
+      <div className="container-wide footer-bottom"><span data-testid="footer-copyright">&copy; 2026 {COMPANY}. All rights reserved. &middot; Adults 18+</span><span>Kalillac can make mistakes. Verify important information.</span></div>
     </footer>
   );
 }
@@ -659,141 +669,14 @@ function focusComposer(slot: HTMLElement | null, input: HTMLTextAreaElement | nu
   input.focus({ preventScroll: true });
 }
 
-/* Meaningful flow content is HTML; arrows are decorative. */
-function FlowMarkers() { return <ArrowRight className="flow-arrow" size={22} aria-hidden="true"/>; }
+/* What this deployment offers the homepage's sections (home/home-sections.tsx): its own marks, read above. */
+const OFFER: Offer = { accounts: ACCOUNTS_OFFERED, files: ACCOUNTS_OFFERED && FILES_OFFERED,
+  premiumHref: ACCOUNT_PATHS.premium, createHref: ACCOUNT_PATHS.create, chatHref: CHAT_PATH };
 
-const tools: { title: string; description: string; kind: string; icon: LucideIcon }[] = [
-  { title: 'Research the current web', description: 'Find current information, with sources. Brave is the primary search provider; Tavily may provide a bounded fallback or follow-up when eligible.', kind: 'research', icon: Search },
-  { title: 'Write and revise', description: 'Draft, edit and improve your writing. Get clearer, stronger versions and useful feedback.', kind: 'writing', icon: PenLine },
-  { title: 'Code and debug', description: 'Build, debug and explain code in plain language, across multiple languages.', kind: 'code', icon: Code2 },
-  { title: 'Learn anything', description: 'Get clear, step-by-step explanations of complex topics, from everyday questions to advanced concepts.', kind: 'learning', icon: Lightbulb },
-];
-
-/* What an account adds, and what Kalillac Premium adds, by name. Shown only where the deployment offers accounts
-   (and, for files, files): a page without them names none of it. Plan details and limits are on the Premium page,
-   which reads them from the server; nothing here states an amount or a limit. */
-const accountFeatures: { key: string; title: string; plan: 'Account' | 'Premium'; text: string; files?: boolean }[] = [
-  { key: 'spaces', title: 'Spaces', plan: 'Account',
-    text: 'Keep a project’s conversations together, saved to your account. Each Space can have its own instructions.' },
-  { key: 'deep', title: 'Deep reasoning', plan: 'Premium',
-    text: 'More reasoning effort for demanding work: complex programming, mathematical reasoning and multi-step analysis.' },
-  { key: 'create', title: 'Create documents', plan: 'Premium', files: true,
-    text: 'Ask for a document and Kalillac creates it for you to download: Word, Excel, PowerPoint and PDF.' },
-  { key: 'files', title: 'Work with your files', plan: 'Premium', files: true,
-    text: 'Attach supported documents to a message and ask Kalillac to summarize, analyze or revise them.' },
-];
-
-function PowerfulTools() {
-  return <section className="tools-section" id="product" aria-labelledby="tools-heading" data-testid="section-tools">
-    <div className="container-wide">
-      <div className="section-intro"><div><span className="eyebrow">GET MORE DONE</span><h2 id="tools-heading">Powerful tools for real work.</h2></div><p>A private, flexible workspace for research, writing, coding, and learning—with real-time information when you need it.</p></div>
-      <div className="tools-grid">{tools.map(({ kind, title, description, icon: Icon }) => <article className="tool-card" key={kind}>
-        <span className="tool-icon" aria-hidden="true"><Icon size={21} strokeWidth={1.9}/></span><h3>{title}</h3><p>{description}</p>
-        <p className="tool-example"><span>Example</span>{starters.find(starter => starter.kind === kind)?.example}</p>
-      </article>)}</div>
-      {ACCOUNTS_OFFERED && <div className="account-band" data-testid="home-account-features">
-        <div className="account-band-copy"><h3>More with a Kalillac account</h3>
-          <p>Temporary chat needs no account. An account keeps the work you choose to save, and Kalillac Premium adds more reasoning effort and real files.</p>
-          <Link href={ACCOUNT_PATHS.premium} className="text-link" data-testid="link-home-premium">See what Premium includes <ArrowRight size={16} aria-hidden="true" /></Link></div>
-        <ul className="account-list">{accountFeatures.filter(feature => !feature.files || FILES_OFFERED).map(feature => <li key={feature.key} data-testid={`home-feature-${feature.key}`}>
-          <strong>{feature.title}<span className={`plan-tag${feature.plan === 'Premium' ? ' plan-tag-premium' : ''}`}>{feature.plan === 'Premium' ? 'Premium' : 'Free and Premium'}</span></strong><p>{feature.text}</p></li>)}</ul>
-      </div>}
-    </div>
-  </section>;
-}
-
-function PrivacyPromise() {
-  const promises = [
-    { title: 'No account required', icon: UserRound, text: 'Start a session without an account. The current product does not offer permanent account chat history.' },
-    { title: 'Temporary sessions', icon: Clock, text: 'Your active conversation uses temporary server memory for context, including the facts you ask Kalillac to remember.' },
-    { title: 'Clear provider disclosure', icon: ShieldCheck, text: 'OpenAI generates model answers. Relevant query text goes to the search provider used when search is needed.' },
-    { title: 'Session inaccessible after refresh', icon: CircleSlash, text: "Refreshing or leaving ends this browser's access. It does not immediately delete the server-memory entry." },
-  ];
-  return <section className="promise-section" aria-labelledby="promise-heading" data-testid="section-promise"><div className="container-wide promise-panel">
-    <span className="eyebrow">OUR PRIVACY PROMISE</span><h2 id="promise-heading">Your conversation stays temporary.</h2>
-    <p className="promise-qualification">This refers to facts you ask Kalillac to remember. Current conversation context is also held temporarily; this is not a promise of complete anonymity or no third-party processing.</p>
-    <div className="promise-grid">{promises.map(({ title, icon: Icon, text }) => <div className="promise-item" key={title}><span className="promise-icon" aria-hidden="true"><Icon size={19} strokeWidth={1.9}/></span><div><h3>{title}</h3><p>{text}</p></div></div>)}</div>
-  </div></section>;
-}
-
-function PrivacyFlow() {
-  const stages = [
-    { title: '1. You ask', icon: UserRound, text: 'Bring a question, idea, or problem. No account or profile is required.' },
-    { title: '2. Temporary session', icon: FileText, text: 'Kalillac keeps current conversation context in temporary server memory. There is no permanent account chat history.' },
-    { title: '3. Answer or search', icon: Sparkles, text: 'OpenAI generates model answers. Brave is primary search; Tavily may provide one bounded fallback or native evidence follow-up when eligible.' },
-    { title: '4. You move on', icon: CircleSlash, text: "Refreshing or leaving ends this browser's access to the conversation. That is not immediate deletion from the server." },
-  ];
-  return <section className="flow-section" id="how-it-works" aria-labelledby="flow-heading" data-testid="section-flow"><div className="container-wide flow-panel">
-    <div className="section-intro flow-intro"><div><span className="eyebrow eyebrow-on-dark">HOW IT WORKS</span><h2 id="flow-heading">Your conversation has boundaries.</h2></div><p>Kalillac uses AI from OpenAI and can search the current web when needed. Your conversation stays in a temporary session and isn't saved to an account.</p></div>
-    <ol className="flow-stages" aria-labelledby="flow-heading" data-testid="flow-summary">{stages.map(({ title, icon: Icon, text }, index) => <li className="flow-stage" data-stage={index + 1} key={title}><span className="flow-stage-icon" aria-hidden="true"><Icon size={20} strokeWidth={1.9}/></span><div><h3>{title}</h3><p>{text}</p></div>{index < 3 && <FlowMarkers/>}</li>)}</ol>
-    <div className="provider-rail"><span className="provider-badge"><Search size={18} aria-hidden="true"/><span><strong>Brave</strong><small>Primary search provider</small></span></span><ArrowRight size={20} aria-hidden="true"/><span className="provider-badge"><Sparkles size={18} aria-hidden="true"/><span><strong>Tavily</strong><small>Fallback or follow-up when eligible</small></span></span></div>
-    <p className="flow-policy">Search is used only when needed. A usable Brave response does not automatically trigger Tavily fallback. Tavily may supply one bounded fallback after an eligible Brave failure or, in native routing, one later model-requested evidence follow-up after insufficient Brave results, if Tavily has not already been attempted. Search fallback is not model fallback; there is no automatic alternate generation model. Retrieved evidence can be supplied to OpenAI for the answer.</p>
-    <p className="flow-note" data-testid="flow-memory-note"><strong>Temporary session data can remain in server memory until capacity limits or a restart clear it.</strong>{' '}Ending this browser's access is not the same as deleting it from the server.</p>
-  </div></section>;
-}
-
-type TranscriptTurn = { speaker: 'you' | 'kalillac'; text: string };
-
-/* One real Kalillac session, shown in two phases. Text is verbatim from the
-   session; the final response is excerpted (see the disclosure below). */
-const MEMORY_SAME_SESSION: TranscriptTurn[] = [
-  { speaker: 'you', text: 'Remember for me that my business name is Kalillac AI.' },
-  { speaker: 'kalillac', text: 'I’ll remember that your business name is Kalillac AI for this conversation.' },
-  { speaker: 'you', text: 'What is my business name?' },
-  { speaker: 'kalillac', text: 'Your business name is Kalillac AI.' },
-];
-
-const MEMORY_AFTER_REFRESH: TranscriptTurn[] = [
-  { speaker: 'you', text: 'Do you remember me telling you what my business name was?' },
-  { speaker: 'kalillac', text: 'No. I don’t see your business name in the current session, so I can’t recover it.' },
-];
-
-
-function Transcript({ turns, labelledBy }: { turns: TranscriptTurn[]; labelledBy: string }) {
-  return <ol className="memory-transcript" aria-labelledby={labelledBy}>{turns.map((turn, index) => <li key={index} className={`memory-msg memory-msg-${turn.speaker}`}>
-    {turn.speaker === 'kalillac' && <span className="memory-avatar" aria-hidden="true"><MessageSquare size={20}/></span>}
-    <div className="memory-bubble"><span className="memory-speaker">{turn.speaker === 'you' ? 'You' : 'Kalillac'}<span className="sr-only">:</span></span><p>{turn.text}</p></div>
-  </li>)}</ol>;
-}
-
-function MemoryDemonstration() {
-  return <section className="demos-section" id="temporary-memory" aria-labelledby="memory-heading" data-testid="section-demos"><div className="container-wide">
-    <div className="section-intro demos-intro"><div><span className="eyebrow">SEE IT IN ACTION</span><h2 id="memory-heading">Temporary memory you can test yourself.</h2></div><p>Kalillac can remember information during your active conversation. Refreshing starts a new browser session that cannot reopen the previous conversation.</p></div>
-    <ol className="memory-phases"><li className="memory-phase memory-phase-during" data-testid="memory-phase-during"><h3 className="memory-phase-label" id="memory-phase-during-label"><span aria-hidden="true">1</span> DURING THE SAME SESSION</h3><Transcript turns={MEMORY_SAME_SESSION} labelledBy="memory-phase-during-label"/></li><li className="memory-phase memory-phase-after" data-testid="memory-phase-after"><h3 className="memory-phase-label" id="memory-phase-after-label"><span aria-hidden="true">2</span> AFTER REFRESHING</h3><Transcript turns={MEMORY_AFTER_REFRESH} labelledBy="memory-phase-after-label"/></li></ol>
-    <p className="memory-explain" data-testid="memory-explain">Refreshing ends that browser’s access to the previous temporary conversation. The old session data may remain temporarily in server memory until capacity limits or a restart clear it, but the refreshed browser cannot retrieve it.</p>
-    <p className="memory-disclosure" data-testid="memory-disclosure">Real Kalillac session example. The final response was excerpted, and formatting was condensed for display.</p>
-  </div></section>;
-}
-
-function SessionExplanation() {
-  return (
-    <section className="explain-section" id="privacy" aria-labelledby="explain-heading" data-testid="section-explain">
-      <div className="container-wide">
-        <h2 id="explain-heading" className="sr-only">Your session and providers in plain language</h2>
-        <div className="explain-grid">
-          <div className="explain-block" data-testid="explain-session">
-            <span className="explain-icon" aria-hidden="true"><Clock size={19} strokeWidth={1.9}/></span><div><h3>Your temporary session</h3>
-            <p>Kalillac doesn’t require an account and doesn’t offer permanent chat history. Your conversation lasts for the active temporary session. Refreshing or leaving the page ends your browser’s access to it. Temporary session data can remain in server memory until capacity limits or a restart clear it.</p></div>
-          </div>
-          <div className="explain-block" data-testid="explain-providers">
-            <span className="explain-icon" aria-hidden="true"><ShieldCheck size={19} strokeWidth={1.9}/></span><div><h3>Who processes what</h3>
-            <p>OpenAI generates model answers. Brave is the primary search provider when search is needed. Tavily may supply one bounded fallback after an eligible Brave failure or, in native routing, one later model-requested evidence follow-up after insufficient Brave results, if Tavily has not already been attempted. A usable Brave response does not automatically trigger Tavily fallback. Search fallback is not model fallback; there is no automatic alternate generation model. Relevant query text goes to whichever search provider is used; retrieved evidence can be supplied to OpenAI for the answer. OpenAI, Brave and Tavily process what they receive under their own policies.</p></div>
-          </div>
-        </div>
-        <Link href="/privacy" className="text-link explain-link" data-testid="link-full-privacy">Read the full Privacy page <ArrowRight size={16} aria-hidden="true" /></Link>
-      </div>
-    </section>
-  );
-}
-
-
-function MobileAppSection() {
-  return <section className="mobile-app-section" aria-labelledby="mobile-app-title" data-testid="section-mobile-app"><div className="container-wide mobile-app-panel">
-    <div className="app-copy"><span className="eyebrow">COMING SOON</span><h2 id="mobile-app-title">Kalillac AI app in development.</h2><p>Take Kalillac with you. A native mobile app is in progress, bringing the same private, flexible experience to your phone.</p></div>
-    <div className="development-badge"><span aria-hidden="true"><Smartphone size={21} strokeWidth={1.9}/></span><div><strong>Mobile app in progress</strong><p>No release date announced.</p></div></div>
-  </div></section>;
-}
-
+/* The homepage, one customer journey: what Kalillac is and a way to start (the hero), the real message box with
+   its examples, what Premium makes (genuine sample documents) and the three ways to use Kalillac, how it works,
+   one plain privacy section, and a closing action. A deployment with files shows its sample documents as the
+   hero's centrepiece; one without them has no document to show, so its hero is the statement alone. */
 function HomePage() {
   const slotRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -804,15 +687,42 @@ function HomePage() {
     if (id === 'chat') { startSession(); return; }
     document.getElementById(id)?.scrollIntoView();
   }, [startSession]);
-  return <div className="site-shell"><SiteHeader/><main>
-    <section className="hero" aria-labelledby="hero-title" data-testid="section-hero"><div className="container-wide hero-stage">
-      <div className="hero-copy"><span className="eyebrow">PRIVATE BY DESIGN</span><h1 id="hero-title"><span className="h1-phrase">Think clearly.</span>{' '}<span className="h1-phrase">Write well.</span>{' '}<span className="h1-phrase">Build and debug.</span>{' '}<span className="h1-phrase h1-accent"><span>Search the</span>{' '}<span>current web.</span></span></h1><p className="hero-description">Work through difficult questions, draft and revise writing, explain and repair code, or research current information with sources—without creating an account or building a permanent chat history.</p>
-        <button type="button" className="primary-link hero-action" onClick={startSession} data-testid="button-start-session">Start a private session <ArrowRight size={18} aria-hidden="true"/></button>
-        {ACCOUNTS_OFFERED && <p className="hero-account" data-testid="hero-account">Have an account?{' '}<Link href={ACCOUNT_PATHS.signIn} data-testid="link-sign-in-hero">Sign in</Link><span aria-hidden="true">·</span><Link href={ACCOUNT_PATHS.create} data-testid="link-create-account-hero">Create one</Link></p>}
-        <p className="hero-under-note"><span className="trust-item"><Clock size={16} aria-hidden="true"/> Temporary sessions</span><span className="trust-item"><CircleSlash size={16} aria-hidden="true"/> No account required</span><Link href="/privacy" className="note-link trust-item"><ShieldCheck size={16} aria-hidden="true"/> Clear provider disclosure</Link></p>
-      </div><div className="hero-workspace"><HomeComposer slotRef={slotRef} inputRef={inputRef}/></div>
-    </div></section>
-    <PowerfulTools/><PrivacyPromise/><PrivacyFlow/><MemoryDemonstration/><SessionExplanation/><MobileAppSection/>
+  return <div className="site-shell home-shell" data-showcase={OFFER.files ? 'documents' : 'statement'}><SiteHeader tone="dark"/><main>
+    <section className="hero" aria-labelledby="hero-title" data-testid="section-hero">
+      <div className="hero-backdrop" aria-hidden="true">
+        <svg className="hero-lines" viewBox="0 0 1440 640" preserveAspectRatio="xMidYMid slice" focusable="false">
+          <path className="hero-line hero-line-1" d="M-40 690 C 300 640, 560 660, 860 560 S 1320 300, 1500 330"/>
+          <path className="hero-line hero-line-2" d="M-40 740 C 340 690, 620 720, 920 610 S 1340 380, 1500 410"/>
+          <path className="hero-line hero-line-3" d="M560 -40 C 760 160, 1040 120, 1500 40"/>
+          <circle className="hero-node" cx="860" cy="560" r="3"/><circle className="hero-node" cx="1180" cy="330" r="2.5"/>
+        </svg>
+      </div>
+      <div className="container-wide hero-stage">
+        <div className="hero-copy">
+          <span className="eyebrow eyebrow-on-dark">A private AI assistant</span>
+          <h1 id="hero-title">{OFFER.files
+            ? <><span className="h1-phrase">Research. Write. Code.</span>{' '}<span className="h1-phrase">Create Documents.</span>{' '}</>
+            : <><span className="h1-phrase">Research. Write.</span>{' '}<span className="h1-phrase">Code. Learn.</span>{' '}</>}
+            <span className="h1-phrase h1-accent">All in One Place.</span></h1>
+          <p className="hero-description">{OFFER.files
+            ? 'Kalillac AI helps you get real work done with capable AI, current web research and professional documents, from quick answers to in-depth projects.'
+            : 'Kalillac AI helps you work through difficult questions, draft and revise writing, explain and repair code, and research current information with sources.'}</p>
+          <div className="hero-actions">
+            <button type="button" className="primary-link hero-action" onClick={startSession} data-testid="button-start-session">Start a private session <ArrowRight size={18} aria-hidden="true"/></button>
+            {ACCOUNTS_OFFERED && <><Link href={ACCOUNT_PATHS.create} className="m-button m-button-outline hero-create" data-testid="link-create-account-hero"><UserRound size={18} aria-hidden="true"/>Create an account</Link></>}
+          </div>
+          <p className="hero-under-note"><span className="trust-item"><Zap size={16} aria-hidden="true"/> No account required</span><span className="trust-item"><Clock size={16} aria-hidden="true"/> Temporary chat</span><Link href="/privacy" className="note-link trust-item"><ShieldCheck size={16} aria-hidden="true"/> Clear provider disclosure</Link></p>
+        </div>
+        {OFFER.files && <div className="hero-visual"><DocumentStack/></div>}
+      </div>
+    </section>
+    <section className="m-entry" id="product" aria-label="Start a conversation" data-testid="section-entry">
+      <div className="container-wide"><HomeComposer slotRef={slotRef} inputRef={inputRef}/></div>
+    </section>
+    {ACCOUNTS_OFFERED && <PremiumSection offer={OFFER}/>}
+    <HowItWorks offer={OFFER}/>
+    <TrustSection offer={OFFER}/>
+    <ClosingAction offer={OFFER}/>
   </main><SiteFooter/></div>;
 }
 
@@ -876,7 +786,7 @@ const privacyToc: [string, string][] = [
 
 function PrivacyPage() {
   return <DocLayout title="Privacy" toc={privacyToc} updated="Last updated: November 6, 2026" lede={<><p className="doc-lede">This page describes how information is handled when you use Kalillac AI at <span className="mono">kalillac.ai</span>, including the chat application.</p><p className="doc-lede">Kalillac is an AI assistant for questions, research, writing, coding, learning, and answers that may use the current web. No account or paid subscription is currently offered. This page describes the service as it is designed now. It is not a promise that the service is anonymous, that data is never stored at any layer, or that the service will never change.</p></>}>
-    <DocSection id="overview" title="Information Kalillac processes"><p>To answer a message, the application handles:</p><ul><li><strong>The message you type.</strong> Currently limited to 4,000 characters.</li><li><strong>Recent turns of the open conversation.</strong> The chat interface holds the current thread in page memory and sends recent turns with each request so the assistant has context.</li><li><strong>A session identifier.</strong> The server generates an opaque identifier and uses it as the key for a temporary session entry. The chat interface keeps that identifier in page memory. It is not an account.</li><li><strong>Facts you explicitly ask Kalillac to remember during the session.</strong> Those facts are stored as short entries in that temporary session entry.</li><li><strong>Timestamps of recent web searches in the session.</strong> Used only to enforce the current limit of five searches per ten minutes.</li><li><strong>A daily allowance cookie, when the anonymous daily allowance is active.</strong> A random visitor value used only to apply the free daily limit, as described in <a href="#visitor-cookie">Daily allowance cookie</a>.</li></ul><p>Kalillac does not ask for your name, email address, phone number, or account details. The current service has no file upload and does not read documents from your device.</p><p>The systems that deliver the site, including the web server, the operating system, the hosting provider, and Cloudflare, also process ordinary request data such as IP address, date and time, and user agent.</p></DocSection>
+    <DocSection id="overview" title="Information Kalillac processes"><p>To answer a message, the application handles:</p><ul><li><strong>The message you type.</strong> Currently limited to 4,000 characters.</li><li><strong>Recent turns of the open conversation.</strong> The chat interface holds the current thread in page memory and sends recent turns with each request so the assistant has context.</li><li><strong>A session identifier.</strong> The server generates an opaque identifier and uses it as the key for a temporary session entry. The chat interface keeps that identifier in page memory. It is not an account.</li><li><strong>Facts you explicitly ask Kalillac to remember during the session.</strong> Those facts are stored as short entries in that temporary session entry.</li><li><strong>Timestamps of recent web searches in the session.</strong> Used only to enforce the current limit of five searches per ten minutes.</li><li><strong>A daily allowance cookie, when the anonymous daily allowance is active.</strong> A random visitor value used only to apply the free daily limit, as described in <a href="#visitor-cookie">Daily allowance cookie</a>.</li></ul><p>Kalillac does not ask for your name, email address, phone number, or account details.{FILES_OFFERED ? <> A signed-in Kalillac Premium customer can attach supported files to a message and ask Kalillac to create documents. Those files are stored in that customer’s account, not in the temporary session: each stays available for 30 days, even when the conversation was temporary, and can be deleted sooner from the account’s My Files. When Kalillac works with a file, the relevant content of that file is sent to OpenAI.</> : ' The current service has no file upload and does not read documents from your device.'}</p><p>The systems that deliver the site, including the web server, the operating system, the hosting provider, and Cloudflare, also process ordinary request data such as IP address, date and time, and user agent.</p></DocSection>
     <DocSection id="not-persisted" title="What Kalillac does not save"><p>Kalillac does not save chat transcripts as persistent conversations in its own application database. In its own application, Kalillac does not:</p><ul><li>store chat history across visits</li><li>keep a user profile tied to you</li><li>keep search results in a Kalillac database after using them to write an answer</li></ul><p>Those statements describe Kalillac’s own application. They do not mean that no copy, log, or metadata can exist anywhere else. OpenAI, Brave, Tavily, Cloudflare, and DigitalOcean handle what they receive under their own policies.</p></DocSection>
     <DocSection id="session-state" title="Temporary session state"><p>Kalillac’s session state is an entry in the memory of the running application process. It is not written to a database.</p><p>The entry holds two things:</p><ol><li>memory facts from that session</li><li>timestamps of recent searches in that session</li></ol><p>The application keeps at most 200 session entries at once and at most 50 memory entries per session. When a new session arrives and the store is full, the oldest entry is removed.</p><h3>How this state ends</h3><ul><li>Refreshing or closing the page removes the browser’s access to that session. The chat interface does not keep the thread in saved browser storage, and a new page starts a new, empty session that cannot read the previous entry.</li><li>That does not promise immediate deletion of the server-memory entry. Active-session context may remain in server memory until eviction or service restart.</li><li>The chat’s <strong>End &amp; erase</strong> control ends a conversation on demand. It clears the conversation, the session identifier and any unsent draft from the page, and asks Kalillac to remove that session’s temporary server-memory entry. When that request reaches Kalillac, it removes the entry it holds for that session and asks any response still being prepared for it to stop. If the page cannot confirm this, it says so and offers to retry. Stopping is best effort: an AI or search provider may keep processing what it already received.</li><li>End &amp; erase does not retract information already sent to OpenAI, Brave or Tavily. It does not erase daily allowance records, account or billing records, or operational and security logs kept by Kalillac, Cloudflare or DigitalOcean, and it is not a secure wipe of server memory.</li><li>When the application process restarts, the in-memory store is gone, because it existed only in that process.</li></ul></DocSection>
     <DocSection id="isolation" title="Session isolation"><p>Each session is stored under its own identifier. A request looks up only the matching entry. There is no shared conversation buffer and no cross-session lookup, so one visitor’s memory entries are not read into another visitor’s context.</p><p>Capacity is shared. With a limit of 200 sessions, heavy traffic can evict older sessions sooner. That affects when state disappears, not who can read it.</p></DocSection>

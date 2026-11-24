@@ -266,99 +266,100 @@ const rect = el => { const b = el.getBoundingClientRect();
           height: b.height}; };
 const visible = el => { const s = getComputedStyle(el), b = el.getBoundingClientRect();
   return s.display !== 'none' && s.visibility !== 'hidden' && b.width > 0 && b.height > 0; };
+const words = el => el ? el.textContent.replace(/\s+/g, ' ').trim() : null;
 const panel = q('[data-testid="home-composer"]').getBoundingClientRect(), shell = q('.hc-shell').getBoundingClientRect();
-const svgs = qa('.flow-svg').filter(visible);
-const svg = svgs[0];
+const send = q('[data-testid="button-home-send"]').getBoundingClientRect();
 const alpha = c => { const m = c.match(/rgba?\(([^)]+)\)/); if (!m) return 0; const p = m[1].split(',');
   return p.length > 3 ? parseFloat(p[3]) : 1; };
-const order = ['section-hero', 'section-tools', 'section-promise', 'section-flow', 'section-demos', 'section-explain', 'section-mobile-app']
-  .map(id => q(`[data-testid="${id}"]`));
+const ORDER = ['section-hero', 'section-entry', 'section-premium', 'section-how', 'section-trust', 'section-closing'];
+const present = ORDER.map(id => q(`[data-testid="${id}"]`)).filter(Boolean);
+// Wait for the hero's document pages (eager images) to finish loading.
+for (let i = 0; i < 200 && qa('[data-testid="hero-documents"] img').some(img => !img.complete); i++) {
+  await new Promise(r => setTimeout(r, 25));
+}
 return {
   innerWidth, innerHeight, dpr: devicePixelRatio,
   docScrollWidth: document.documentElement.scrollWidth, bodyScrollWidth: document.body.scrollWidth,
-  h1s: qa('h1').map(h => h.textContent.replace(/\s+/g, ' ').trim()),
+  pageHeight: document.documentElement.scrollHeight,
+  showcase: q('.home-shell').getAttribute('data-showcase'),
+  h1s: qa('h1').map(h => words(h)),
   heroEyebrow: (() => { const e = q('.hero .eyebrow'); return [e.tagName, e.textContent]; })(),
-  // Filled calls to action outside the composer (its own Send is a control, not a CTA).
+  // Filled calls to action (a solid, non-white background) outside the composer, where each one sits.
   filled: qa('a, button').filter(visible).filter(e => !e.closest('.home-composer'))
     .filter(e => alpha(getComputedStyle(e).backgroundColor) > 0.5
       && getComputedStyle(e).backgroundColor !== 'rgb(255, 255, 255)')
-    .map(e => e.textContent.trim()),
+    .map(e => [words(e), (e.closest('section, header') || {}).getAttribute ? (e.closest('section') ?
+      e.closest('section').getAttribute('data-testid') : 'header') : null]),
   navLinks: qa('.site-nav a').filter(visible).map(a => [a.textContent.trim(), a.getAttribute('href')]),
-  composerTopInViewport: Math.round(shell.top), composerBottomInViewport: Math.round(shell.bottom),
-  panelBottomInViewport: Math.round(panel.bottom), iframes: qa('iframe').length,
-  sectionsInOrder: order.every((el, i) => el && (i === 0 ||
-    (order[i - 1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))),
-  footerLast: !!q('.site-footer') && !!(order[6].compareDocumentPosition(q('.site-footer')) & Node.DOCUMENT_POSITION_FOLLOWING),
-  sectionTops: order.map(el => Math.round(rect(el).top)),
-  visibleSvgs: svgs.map(s => s.getAttribute('data-testid')),
-  svg: svg ? {
-    role: svg.getAttribute('role'),
-    title: (svg.querySelector('title') || {}).textContent, titleId: (svg.querySelector('title') || {}).id,
-    labelledby: svg.getAttribute('aria-labelledby'), describedby: svg.getAttribute('aria-describedby'),
-    desc: (svg.querySelector('desc') || {}).textContent, descId: (svg.querySelector('desc') || {}).id,
-    stages: [...svg.querySelectorAll('.flow-stage')].map(g => [g.getAttribute('data-stage'),
-      [...g.querySelectorAll('text')].map(t => t.textContent).join(' ')]),
-    text: [...svg.querySelectorAll('text')].map(t => t.textContent).join(' '),
-    searchPaths: [...svg.querySelectorAll('.flow-path-search')].map(p => [getComputedStyle(p).strokeDasharray,
-      getComputedStyle(p).stroke]),
-    answerPaths: [...svg.querySelectorAll('.flow-path')].map(p => getComputedStyle(p).strokeDasharray),
-    rect: rect(svg), minTextHeight: Math.min(...[...svg.querySelectorAll('text')].map(t => t.getBoundingClientRect().height)),
-    overflowsPanel: rect(svg).right > rect(q('.flow-panel')).right + 1 || rect(svg).left < rect(q('.flow-panel')).left - 1,
-  } : null,
-  summary: qa('[data-testid="flow-summary"] li').map(li => li.textContent.replace(/\s+/g, ' ').trim()),
-  note: (() => { const n = q('[data-testid="flow-memory-note"]'); return { text: n.textContent.replace(/\s+/g, ' ').trim(),
-    rect: rect(n), visible: visible(n), fontSize: parseFloat(getComputedStyle(n).fontSize) }; })(),
-  flowHeading: [q('#how-it-works h2').textContent.trim(), q('#how-it-works .eyebrow').textContent.trim()],
-  demosHeading: q('#temporary-memory h2').textContent.trim(),
-  flowHTML: {tag: q('[data-testid="flow-summary"]').tagName, labelledby: q('[data-testid="flow-summary"]').getAttribute('aria-labelledby'), stages: qa('.flow-stage').map(e => [e.dataset.stage, e.querySelector('h3').textContent, e.querySelector('p').textContent]), rect: rect(q('.flow-stages')), columns: getComputedStyle(q('.flow-stages')).gridTemplateColumns.split(' ').length, svgText: qa('.flow-panel svg text').length, minTextSize: Math.min(...qa('.flow-stage p').map(e => parseFloat(getComputedStyle(e).fontSize)))},
-  tools: qa('.tool-card h3').map(e => e.textContent),
-  promise: { heading: q('#promise-heading').textContent, text: q('.promise-panel').textContent, count: qa('.promise-item').length },
-  memory: (() => { const s = q('[data-testid="section-demos"]'), phases = [...s.querySelectorAll('.memory-phase')];
-    return { id: s.id, tag: s.tagName, labelledby: s.getAttribute('aria-labelledby'), headingId: s.querySelector('h2').id,
-      eyebrow: s.querySelector('.eyebrow').innerText.trim(), intro: s.querySelector('.demos-intro p').textContent.trim(),
-      phasesListTag: phases.length ? phases[0].parentElement.tagName : null,
-      phases: phases.map(ph => { const h = ph.querySelector('h3'), list = ph.querySelector('.memory-transcript');
-        return { tag: ph.tagName, label: h.textContent.replace(/\s+/g, ' ').trim(), labelTag: h.tagName, labelId: h.id, listTag: list.tagName,
-                 listLabelledby: list.getAttribute('aria-labelledby'), rect: rect(ph),
-                 turns: [...list.children].map(m => [m.tagName, m.className, m.querySelector('.memory-speaker').textContent.trim(),
-                                                     m.querySelector('p').textContent.trim()]) }; }),
-      explain: q('[data-testid="memory-explain"]').textContent.trim(),
-      disclosure: q('[data-testid="memory-disclosure"]').textContent.trim(),
-      overflowing: [...s.querySelectorAll('*')].filter(e => { const b = e.getBoundingClientRect();
-        return b.width > 0 && (b.right > innerWidth + 1 || b.left < -1); }).length,
-      text: s.innerText.replace(/\s+/g, ' ') }; })(),
-  explainBlocks: qa('[data-testid="section-explain"] .explain-block').map(b => [b.getAttribute('data-testid'),
-    b.querySelector('h3').textContent.trim(), b.textContent.replace(/\s+/g, ' ').trim()]),
-  privacyLink: (q('[data-testid="link-full-privacy"]') || {}).getAttribute
-    ? q('[data-testid="link-full-privacy"]').getAttribute('href') : null,
-  mobileApp: q('[data-testid="section-mobile-app"]').innerText.replace(/\s+/g, ' '),
+  menuToggle: visible(q('[data-testid="button-mobile-menu"]')),
+  shellTopInViewport: Math.round(shell.top), shellBottomInViewport: Math.round(shell.bottom),
+  sendBottomInViewport: Math.round(send.bottom), panelBottomInViewport: Math.round(panel.bottom),
+  headerBottom: Math.round(q('.site-header').getBoundingClientRect().bottom), iframes: qa('iframe').length,
+  sections: present.map(el => el.getAttribute('data-testid')),
+  sectionsInOrder: present.every((el, i) => i === 0 ||
+    (present[i - 1].compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)),
+  footerLast: !!(present[present.length - 1].compareDocumentPosition(q('.site-footer')) & Node.DOCUMENT_POSITION_FOLLOWING),
+  sectionTops: present.map(el => Math.round(rect(el).top)),
+  removed: ['section-tools', 'section-promise', 'section-flow', 'section-demos', 'section-explain', 'section-mobile-app',
+            'home-account-features', 'flow-summary', 'memory-explain'].filter(id => q(`[data-testid="${id}"]`)),
+  heroDocs: qa('[data-testid="hero-documents"] img').map(img => ({ loaded: img.complete && img.naturalWidth > 0,
+    width: img.getAttribute('width'), height: img.getAttribute('height'), loading: img.loading })),
+  heroDocsLabel: (q('[data-testid="hero-documents"]') || {getAttribute: () => null}).getAttribute('aria-label'),
+  heroDocsInHero: (() => { const d = q('[data-testid="hero-documents"]'); if (!d) return null;
+    const a = d.getBoundingClientRect(), h = q('[data-testid="section-hero"]').getBoundingClientRect();
+    return a.top >= h.top - 1 && a.bottom <= h.bottom + 1 && a.left >= -1 && a.right <= innerWidth + 1; })(),
+  samples: qa('[data-testid="sample-gallery"] li').map(li => ({
+    testid: li.getAttribute('data-testid'), title: words(li.querySelector('h4')),
+    preview: li.querySelector('button').getAttribute('aria-label'),
+    download: [li.querySelector('a[download]').getAttribute('href'), li.querySelector('a[download]').hasAttribute('download'),
+               li.querySelector('a[download]').getAttribute('aria-label')],
+    image: (img => [img.getAttribute('width'), img.getAttribute('height'), img.loading])(li.querySelector('img')) })),
+  galleryLine: words(q('.m-gallery-line')), provenance: words(q('[data-testid="sample-provenance"]')),
+  premiumLink: (q('[data-testid="link-home-premium"]') || {getAttribute: () => null}).getAttribute('href'),
+  plans: qa('[data-testid="plan-comparison"] li[data-testid^="plan-"]').map(li => [li.getAttribute('data-testid'), words(li)]),
+  steps: qa('.m-step').map(li => words(li.querySelector('h3'))),
+  trust: qa('[data-testid="section-trust"] li').map(li => [li.getAttribute('data-testid'), words(li.querySelector('h3')),
+    words(li.querySelector('p'))]),
+  privacySections: qa('section').filter(s => s.textContent.includes('Temporary session data can remain in server memory')).length,
+  privacyLink: (q('[data-testid="link-full-privacy"]') || {getAttribute: () => null}).getAttribute('href'),
+  closing: qa('[data-testid="section-closing"] a').map(a => [words(a), a.getAttribute('href')]),
+  footer: words(q('[data-testid="footer-copyright"]')), company: words(q('[data-testid="footer-company"]')),
+  imagesWithoutSize: qa('main img').filter(img => !img.getAttribute('width') || !img.getAttribute('height')).length,
   pageText: document.body.innerText.replace(/\s+/g, ' '),
   animations: document.getAnimations().filter(a => a.playState === 'running').length,
   path: location.pathname, href: location.href,
 };
 """
 
-# name: (size, phone, reduced motion, real browser zoom percent or None).
+# name: (size, phone, reduced motion, real browser zoom percent or None, deployment marks).
+# The launch configuration (accounts and files) is the owner-approved composition, at every required viewport; a
+# deployment without them (no account, no files, so no Premium and no documents) is checked at three.
+LAUNCH = ("accounts", "files")
 STRUCTURE_VIEWPORTS = {
-    "1920x1080": ((1920, 1080), False, False, None),
-    "1440x900": ((1440, 900), False, False, None),
-    "1440x900-reduced-motion": ((1440, 900), False, True, None),
-    "1024x768": ((1024, 768), False, False, None),
-    "1024x1366": ((1024, 1366), False, False, None),
-    "320x844": ((320, 844), True, False, None),
-    "390x844": ((390, 844), True, False, None),
-    "360x800": ((360, 800), True, False, None),
+    "1920x1080": ((1920, 1080), False, False, None, LAUNCH),
+    "1440x900": ((1440, 900), False, False, None, LAUNCH),
+    "1440x900-reduced-motion": ((1440, 900), False, True, None, LAUNCH),
+    "1024x768": ((1024, 768), False, False, None, LAUNCH),
+    "1024x1366": ((1024, 1366), False, False, None, LAUNCH),
+    "768x1024": ((768, 1024), True, False, None, LAUNCH),
+    "320x844": ((320, 844), True, False, None, LAUNCH),
+    "390x844": ((390, 844), True, False, None, LAUNCH),
+    "360x800": ((360, 800), True, False, None, LAUNCH),
     # A 1440 x 900 browser window at the browser's own 200% page zoom (no emulation).
-    "1440x900-window-zoom200": ((1440, 900), False, False, 200),
+    "1440x900-window-zoom200": ((1440, 900), False, False, 200, LAUNCH),
+    "1440x900-without-accounts": ((1440, 900), False, False, None, ()),
+    "390x844-without-accounts": ((390, 844), True, False, None, ()),
+    "320x844-without-accounts": ((320, 844), True, False, None, ()),
 }
 
 
 @pytest.fixture(scope="module", params=list(STRUCTURE_VIEWPORTS))
 def structure(request, tmp_path_factory):
     browser = require_browser_and_build()
-    size, mobile, reduced, zoom = STRUCTURE_VIEWPORTS[request.param]
+    size, mobile, reduced, zoom, marks = STRUCTURE_VIEWPORTS[request.param]
     profile = tmp_path_factory.mktemp(f"edge-structure-{request.param}")
     site = Site()
+    site.marks = marks
 
     with site.http:
         with browser_page(browser, profile, size, mobile, reduced_motion=reduced,
@@ -371,23 +372,61 @@ def structure(request, tmp_path_factory):
                                       if path.startswith("/app/") or path.startswith("/api/") or "POST" in path])
 
     shutil.rmtree(profile, ignore_errors=True)
-    result.update(name=request.param, size=size, mobile=mobile, reduced=reduced, zoom=zoom)
+    result.update(name=request.param, size=size, mobile=mobile, reduced=reduced, zoom=zoom, launch=bool(marks))
     return result
 
 
-def test_structure_has_one_h1_and_one_filled_call_to_action(structure):
-    assert structure["h1s"] == ["Think clearly. Write well. Build and debug. Search the current web."]
-    assert structure["heroEyebrow"] == ["SPAN", "PRIVATE BY DESIGN"]
-    assert [t.replace("\u00a0", " ") for t in structure["filled"]] == ["Start a private session"], structure["filled"]
-    if not structure["mobile"] and structure["innerWidth"] >= 1024:
+def test_structure_has_one_h1_and_one_primary_action_in_the_hero(structure):
+    launch = structure["launch"]
+    assert structure["showcase"] == ("documents" if launch else "statement")
+    assert structure["h1s"] == ["Research. Write. Code. Create Documents. All in One Place." if launch
+                                else "Research. Write. Code. Learn. All in One Place."]
+    assert structure["heroEyebrow"] == ["SPAN", "A private AI assistant"]
+    filled = [[label.replace(" ", " "), where] for label, where in structure["filled"]]
+    # The hero has exactly one filled action. Beyond it, only the owner-approved reference's own filled actions:
+    # Create account in the navy header and See what Premium includes in the Premium showcase (launch only).
+    assert [label for label, where in filled if where == "section-hero"] == ["Start a private session"], filled
+    allowed = {("Start a private session", "section-hero"), ("Create account", "header"),
+               ("See what Premium includes", "section-premium")}
+    assert all(tuple(item) in allowed for item in filled), filled
+    if not launch:
+        assert filled == [["Start a private session", "section-hero"]], filled
+    width = structure["innerWidth"]
+    if not structure["mobile"] and width >= 1121 and launch:
+        assert structure["navLinks"] == [["Features", "/#product"], ["Privacy", "/privacy"],
+                                         ["How it works", "/#how-it-works"], ["Premium", "/#premium"],
+                                         ["Open chat", "/app/"], ["Sign in", "/account/sign-in"],
+                                         ["Create account", "/account/create"]]
+        assert not structure["menuToggle"]
+    elif 721 <= width <= 1120 and launch:
+        # Tablets: the section links move into the menu, so the header never wraps or crowds.
+        assert structure["navLinks"] == [["Open chat", "/app/"], ["Sign in", "/account/sign-in"],
+                                         ["Create account", "/account/create"]], structure["navLinks"]
+        assert structure["menuToggle"]
+    elif not launch and width >= 1024:
         assert structure["navLinks"] == [["Features", "/#product"], ["Privacy", "/privacy"],
                                          ["How it works", "/#how-it-works"], ["Open chat", "/app/"]]
 
 
 def test_structure_sections_are_in_the_required_order(structure):
+    expected = ["section-hero", "section-entry", "section-premium", "section-how", "section-trust", "section-closing"]
+    if not structure["launch"]:
+        expected.remove("section-premium")
+    assert structure["sections"] == expected
     assert structure["sectionsInOrder"] and structure["footerLast"]
     tops = structure["sectionTops"]
     assert tops == sorted(tops), tops
+
+
+def test_the_previous_repetitive_sections_are_gone(structure):
+    # Phase 4B replaced the old composition: the four-capability grid (the starters already name them), the privacy
+    # promise, the four-stage flow, the memory transcript, the two explanation columns and the paused mobile app.
+    assert structure["removed"] == [], structure["removed"]
+    page = structure["pageText"].lower()
+    for gone in ("kalillac ai app in development", "mobile app in progress", "temporary memory you can test yourself",
+                 "your conversation has boundaries", "your conversation stays temporary", "powerful tools for real work",
+                 "remember for me that my business name"):
+        assert gone not in page, gone
 
 
 def test_structure_has_no_horizontal_overflow(structure):
@@ -400,124 +439,104 @@ def test_structure_has_no_horizontal_overflow(structure):
     assert structure["docScrollWidth"] <= width and structure["bodyScrollWidth"] <= width
 
 
-def test_structure_desktop_first_screen_shows_the_complete_composer(structure):
+def test_structure_desktop_first_screen_shows_the_working_message_box(structure):
     if structure["innerWidth"] < 1440:
-        pytest.skip("the side-by-side first screen applies at 1440 x 900 and wider")
-    assert structure["composerBottomInViewport"] <= structure["innerHeight"], structure
-    assert structure["panelBottomInViewport"] <= structure["innerHeight"], structure
+        pytest.skip("the composed first screen applies at 1440 x 900 and wider")
+    # The real message box and its Send button are on the first screen, just over the hero's edge.
+    assert structure["shellTopInViewport"] >= structure["headerBottom"], structure
+    assert structure["shellBottomInViewport"] <= structure["innerHeight"], structure
+    assert structure["sendBottomInViewport"] <= structure["innerHeight"], structure
     assert structure["iframes"] == 0
 
 
-def test_privacy_diagram_has_four_stages_and_an_accessible_name(structure):
-    flow = structure["flowHTML"]
-    assert flow["tag"] == "OL" and flow["labelledby"] == "flow-heading"
-    assert flow["svgText"] == 0
-    stages = flow["stages"]
-    assert [stage[0] for stage in stages] == ["1", "2", "3", "4"]
-    assert [stage[1] for stage in stages] == ["1. You ask", "2. Temporary session", "3. Answer or search", "4. You move on"]
-    assert "No account or profile is required" in stages[0][2]
-    assert "temporary server memory" in stages[1][2]
-    assert all(p in stages[2][2] for p in ("OpenAI", "Brave", "Tavily", "eligible"))
-    assert "not immediate deletion" in stages[3][2]
-    assert flow["columns"] == (4 if structure["innerWidth"] > 1100 else 2 if structure["innerWidth"] > 720 else 1)
-    assert flow["rect"]["left"] >= 0 and flow["rect"]["right"] <= structure["innerWidth"]
-    assert flow["minTextSize"] >= 13
+def test_the_hero_shows_real_document_pages_where_files_are_offered(structure):
+    if not structure["launch"]:
+        assert structure["heroDocs"] == [] and structure["heroDocsLabel"] is None
+        return
+    docs = structure["heroDocs"]
+    assert len(docs) == 5 and all(d["loaded"] for d in docs), docs          # Word, Excel, two slides, PDF.
+    assert all(d["width"] and d["height"] and d["loading"] == "auto" for d in docs), docs
+    assert structure["heroDocsInHero"] is True
+    assert "made by Kalillac’s document engines" in structure["heroDocsLabel"]
 
 
-def test_privacy_diagram_has_a_semantic_summary_and_the_memory_sentence_beneath(structure):
-    assert structure["flowHeading"] == ["Your conversation has boundaries.", "HOW IT WORKS"]
-    summary = structure["summary"]
-    assert len(summary) == 4 and all(p in summary[2] for p in ("OpenAI", "Brave", "Tavily", "eligible"))
-    note = structure["note"]
-    assert note["visible"] and note["text"].startswith(MEMORY_SENTENCE)
-    assert note["rect"]["top"] >= structure["flowHTML"]["rect"]["bottom"]
-    assert note["fontSize"] >= 14
+def test_the_premium_showcase_offers_the_four_genuine_samples(structure):
+    if not structure["launch"]:
+        assert structure["samples"] == [] and structure["premiumLink"] is None
+        assert "Premium" not in structure["pageText"]
+        return
+    samples = structure["samples"]
+    assert [s["testid"] for s in samples] == ["sample-word", "sample-excel", "sample-powerpoint", "sample-pdf"]
+    assert [s["title"] for s in samples] == ["Website Development Proposal", "Small Business Operating Budget",
+                                             "Understanding Artificial Intelligence", "Cybersecurity Risk Assessment"]
+    assert [s["download"][0] for s in samples] == [
+        "/samples/kalillac-sample-website-proposal.docx", "/samples/kalillac-sample-operating-budget.xlsx",
+        "/samples/kalillac-sample-understanding-ai.pptx", "/samples/kalillac-sample-cybersecurity-assessment.pdf"]
+    for sample in samples:
+        href, downloadable, label = sample["download"]
+        assert downloadable and label.startswith("Download the ") and (" KB" in label or " MB" in label), sample
+        assert sample["preview"].startswith("Preview the "), sample
+        assert sample["image"][0] and sample["image"][1] and sample["image"][2] == "lazy", sample
+    # Labelled for what they are: engine outputs from prepared specifications, never a live answer to a prompt.
+    assert structure["galleryLine"] == "Sample outputs from Kalillac’s document-generation engines."
+    assert "prepared specifications" in structure["provenance"] and "fictional businesses" in structure["provenance"]
+    assert "Microsoft Office renderings of the same files" in structure["provenance"]
+    assert structure["premiumLink"] == "/account/premium"
+    page = structure["pageText"]
+    for invented in ("$", "/month", "per month", "Pricing", "free trial", "unlimited"):
+        assert invented not in page, invented
 
 
-MEMORY_TRANSCRIPT = {
-    "1 DURING THE SAME SESSION": [
-        ("you", "Remember for me that my business name is Kalillac AI."),
-        ("kalillac", "I’ll remember that your business name is Kalillac AI for this conversation."),
-        ("you", "What is my business name?"),
-        ("kalillac", "Your business name is Kalillac AI."),
-    ],
-    "2 AFTER REFRESHING": [
-        ("you", "Do you remember me telling you what my business name was?"),
-        ("kalillac", "No. I don’t see your business name in the current session, so I can’t recover it."),
-    ],
-}
-REMOVED_DEMONSTRATION_TEXT = (
-    "See Kalillac at work.", "Illustrative examples of the kinds of help you can ask for.",
-    "01 · Think", "02 · Write", "03 · Build and debug", "04 · Search the current web",
-    "Turn a tangled question into a clear way to decide.", "Clearer writing that still sounds like you.",
-    "See why it breaks, then fix it.", "Current answers with their sources in view.",
-    "Searched the current web", "Project repository", "Release notes", "Issue tracker",
-    "def add_tag(tag, tags=[])",
-)
+def test_the_three_ways_to_use_kalillac_are_accurate(structure):
+    if not structure["launch"]:
+        assert structure["plans"] == []
+        return
+    plans = dict(structure["plans"])
+    assert list(plans) == ["plan-none", "plan-free", "plan-premium"]
+    assert plans["plan-none"].startswith("Without an account") and "Temporary chat" in plans["plan-none"]
+    # Spaces belong to every signed-in account (no paid gate): never presented as Premium-only.
+    assert "Spaces that save conversations by project" in plans["plan-free"]
+    assert "Temporary chat whenever you want it" in plans["plan-free"]
+    assert "Create Word, Excel, PowerPoint and PDF files" in plans["plan-premium"]
+    assert "Create Word" not in plans["plan-free"] and "Upload" not in plans["plan-free"]
 
 
-def test_memory_demonstration_replaces_the_four_handcrafted_cards(structure):
-    memory = structure["memory"]
-
-    # The memory section has its own bookmark; #product now reaches the tools.
-    assert memory["id"] == "temporary-memory" and memory["tag"] == "SECTION"
-    assert memory["labelledby"] == memory["headingId"] == "memory-heading"
-    assert memory["eyebrow"] == "SEE IT IN ACTION"
-    assert structure["demosHeading"] == "Temporary memory you can test yourself."
-    assert memory["intro"] == ("Kalillac can remember information during your active conversation. Refreshing starts "
-                               "a new browser session that cannot reopen the previous conversation.")
-    # Two chronological phases, each a labelled, ordered transcript of user and Kalillac turns.
-    assert memory["phasesListTag"] == "OL"
-    assert [p["label"] for p in memory["phases"]] == list(MEMORY_TRANSCRIPT)
-    for phase in memory["phases"]:
-        assert phase["tag"] == "LI" and phase["labelTag"] == "H3" and phase["listTag"] == "OL"
-        assert phase["listLabelledby"] == phase["labelId"]
-        expected = MEMORY_TRANSCRIPT[phase["label"]]
-        assert [(t[0], t[2], t[3]) for t in phase["turns"]] == [
-            ("LI", "You:" if who == "you" else "Kalillac:", text) for who, text in expected]
-        assert [t[1] for t in phase["turns"]] == [f"memory-msg memory-msg-{who}" for who, _ in expected]
-    # The accurate server-memory caveat and the excerpt disclosure.
-    assert memory["explain"] == (
-        "Refreshing ends that browser’s access to the previous temporary conversation. The old session data may "
-        "remain temporarily in server memory until capacity limits or a restart clear it, but the refreshed browser "
-        "cannot retrieve it.")
-    assert memory["disclosure"] == ("Real Kalillac session example. The final response was excerpted, and formatting "
-                                    "was condensed for display.")
-    # The handcrafted cards and their generic sources are gone from the whole page.
-    page = structure["pageText"].lower()
-    for removed in REMOVED_DEMONSTRATION_TEXT:
-        assert removed.lower() not in page, removed
-    # Chronology: side by side on wide screens, phase 1 above phase 2 when stacked.
-    first, second = (p["rect"] for p in memory["phases"])
-    if structure["innerWidth"] > 720:
-        assert second["left"] >= first["right"] and abs(second["top"] - first["top"]) <= 1
-    else:
-        assert second["top"] >= first["bottom"]
-    assert memory["overflowing"] == 0
+def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
+    trust = {key: (title, text) for key, title, text in structure["trust"]}
+    assert list(trust) == (["trust-temporary", "trust-spaces", "trust-files", "trust-providers"] if structure["launch"]
+                           else ["trust-temporary", "trust-providers"])
+    title, text = trust["trust-temporary"]
+    assert title == ("Temporary chat, with or without an account" if structure["launch"] else "Temporary chat, no account needed")
+    assert "isn’t saved to an account" in text and "not immediate deletion" in text and MEMORY_SENTENCE in text
+    if structure["launch"]:
+        assert trust["trust-spaces"][1] == "Conversations you start in a Space are saved to your account until you delete them."
+        assert "30 days" in trust["trust-files"][1] and "even from a temporary chat" in trust["trust-files"][1]
+    providers = trust["trust-providers"][1]
+    assert "OpenAI generates answers" in providers and "Brave or Tavily" in providers
+    assert structure["privacySections"] == 1 and structure["privacyLink"] == "/privacy"
 
 
-def test_explanation_has_exactly_two_blocks_with_the_required_meaning(structure):
-    blocks = structure["explainBlocks"]
-    assert [b[:2] for b in blocks] == [["explain-session", "Your temporary session"],
-                                       ["explain-providers", "Who processes what"]]
-    session, providers = blocks[0][2], blocks[1][2]
-    for phrase in ("doesn\u2019t require an account", "permanent chat history", "temporary session",
-                   "Refreshing or leaving the page ends", MEMORY_SENTENCE):
-        assert phrase.replace("\u2019", "'") in session.replace("\u2019", "'"), phrase
-    assert "OpenAI generates model answers." in providers and "Brave is the primary search provider" in providers and "Tavily may supply one bounded fallback" in providers
-    assert structure["privacyLink"] == "/privacy"
+def test_how_it_works_and_the_closing_action(structure):
+    assert structure["steps"] == ["Ask anything", "Kalillac works on it", "Use the result"]
+    closing = structure["closing"]
+    assert closing[0] == ["Open chat", "/app/"]
+    assert closing[1:] == ([["Create an account", "/account/create"]] if structure["launch"] else [])
 
 
-def test_mobile_app_section_follows_the_explanation(structure):
-    assert "Kalillac AI app in development." in structure["mobileApp"]
-    assert "No release date announced" in structure["mobileApp"]
-    assert structure["sectionTops"][6] > structure["sectionTops"][5]
+def test_the_footer_names_the_company(structure):
+    assert structure["footer"] == "© 2026 Aroge Tech LLC. All rights reserved. · Adults 18+"
+    assert structure["company"].startswith("Aroge Tech LLC")
+
+
+def test_every_image_reserves_its_space(structure):
+    assert structure["imagesWithoutSize"] == 0
 
 
 def test_page_makes_no_absolute_privacy_claims(structure):
     text = structure["pageText"].lower()
     for claim in FORBIDDEN_CLAIMS:
         assert not makes_claim(text, claim), claim
+    assert "anonymous" not in text
 
 
 def test_structure_loads_without_sending_or_navigating(structure):
@@ -867,19 +886,43 @@ def test_example_prompts_only_fill_the_composer_in_source():
     assert "send(" not in handler and ".submit" not in handler and "requestSubmit" not in handler
 
 
-def test_privacy_diagram_source_makes_no_absolute_claims_and_respects_reduced_motion():
+HOME_SOURCES = (SITE / "src" / "home" / "home-sections.tsx", SITE / "src" / "home" / "document-showcase.tsx")
+
+
+def test_homepage_source_makes_no_absolute_claims_and_respects_reduced_motion():
     app = APP_TSX.read_text(encoding="utf-8")
     css = SITE_CSS.read_text(encoding="utf-8")
-    # The homepage's own sections (the Privacy and Terms pages are separate routes).
-    home = app[app.index("function FlowMarkers"):app.index("function DocSection(")].lower()
-
+    # The homepage's own composition (App.tsx) and its sections (site/src/home); Privacy and Terms are separate routes.
+    home = (app[app.index("const OFFER: Offer"):app.index("type DocSectionProps")] +
+            "".join(path.read_text(encoding="utf-8") for path in HOME_SOURCES)).lower()
     for claim in FORBIDDEN_CLAIMS:
         assert not makes_claim(home, claim), claim
     for icon in ("padlock", "lock-icon", "<lock", "lockkeyhole"):
         assert icon not in home, icon
-    assert home.count(MEMORY_SENTENCE.lower()) >= 2     # beneath the diagram and in the explanation
+    assert "anonymous" not in home and "anonymity" not in home
+    # The server-memory caveat is stated once, in the one privacy section.
+    assert home.count(MEMORY_SENTENCE.lower()) == 1
     assert css.count("@media (prefers-reduced-motion: reduce)") >= 1
     assert re.search(r"@media \(prefers-reduced-motion: no-preference\) \{[^}]*animation", css)
+    # No continuous motion on the homepage: its decoration is still, so nothing needs to pause.
+    marketing = css[css.index("/* ---------------- Homepage: the marketing layer"):css.index("/* Footer: the brand")]
+    assert "animation" not in marketing and "@keyframes" not in marketing
+
+
+def test_sample_documents_on_the_page_are_the_published_files():
+    """Each sample the homepage offers is published byte for byte as the manifest records it, with its previews."""
+    import hashlib
+    manifest = (SITE / "src" / "home" / "sample-manifest.ts").read_text(encoding="utf-8")
+    entries = re.findall(r"href: '(/samples/[^']+)', bytes: (\d+),.*?sha256: '([0-9a-f]{64})',", manifest, re.S)
+    assert len(entries) == 4, entries
+    for href, size, digest in entries:
+        data = (SITE / "public" / href.lstrip("/")).read_bytes()
+        assert len(data) == int(size) and hashlib.sha256(data).hexdigest() == digest, href
+    for src in re.findall(r"src: '(/samples/previews/[^']+)'", manifest):
+        assert (SITE / "public" / src.lstrip("/")).is_file(), src
+    published = {p.relative_to(SITE / "public").as_posix() for p in (SITE / "public" / "samples").rglob("*") if p.is_file()}
+    referenced = {href.lstrip("/") for href, _, _ in entries} | {src.lstrip("/") for src in re.findall(r"src: '(/samples/[^']+)'", manifest)}
+    assert published == referenced, published ^ referenced
 
 
 def test_css_keeps_the_header_sticky_and_decorations_inert():
@@ -931,6 +974,11 @@ def test_app_frontend_and_site_dependencies_are_untouched():
         "site/vite.config.ts", "site/index.html",
         "site/deployment-preserve-live-assets.txt",
     }
+    # Phase 4B adds static files only, no dependency or build change: the reversed logo for the navy header and the
+    # sample documents with their previews (each verified by test_sample_documents_on_the_page_are_the_published_files).
+    added = {n for n in names if n.startswith("site/public/samples/") or n == "site/public/assets/kalillac-ai-logo-reversed.png"}
+    assert "site/public/assets/kalillac-ai-logo-reversed.png" in added
+    names = [n for n in names if n not in added]
     assert set(names) == approved, names
     for name in approved:
         baseline = subprocess.check_output(
@@ -967,18 +1015,6 @@ def test_app_frontend_and_site_dependencies_are_untouched():
 
     package = json.loads((SITE / "package.json").read_text(encoding="utf-8"))
     assert set(package["dependencies"]) == {"lucide-react", "react", "react-dom", "wouter"}
-
-
-def test_tools_and_privacy_promise_match_pre_subscription_scope(structure):
-    assert structure["tools"] == list(TASK_LABELS)
-    promise = structure["promise"]
-    assert promise["heading"] == "Your conversation stays temporary."
-    assert promise["count"] == 4
-    assert "Current conversation context is also held temporarily" in promise["text"]
-    assert "does not immediately delete" in promise["text"]
-    assert "not a promise of complete anonymity or no third-party processing" in promise["text"]
-    for label in ("Pricing", "Sign in", "Create account", "Upgrade", "Checkout", "Buy Me a Coffee"):
-        assert label not in structure["pageText"]
 
 
 # ---- End & erase: discoverable and operable everywhere the chat appears --------------------------
@@ -1366,14 +1402,16 @@ def run_home_scenario(page: Page, reduced: bool) -> dict:
 
 
 @pytest.fixture(scope="module", params=[
-    ("desktop", False), ("desktop", True), ("mobile", False), ("mobile", True),
-], ids=["desktop", "desktop-reduced-motion", "mobile", "mobile-reduced-motion"])
+    ("desktop", False, ()), ("desktop", True, ()), ("mobile", False, ()), ("mobile", True, ()),
+    ("desktop", False, ("accounts", "files")),
+], ids=["desktop", "desktop-reduced-motion", "mobile", "mobile-reduced-motion", "desktop-launch"])
 def homepage(request, tmp_path_factory):
     browser = require_browser_and_build()
-    viewport, reduced = request.param
-    profile = tmp_path_factory.mktemp(f"edge-home-{viewport}-{int(reduced)}")
+    viewport, reduced, marks = request.param
+    profile = tmp_path_factory.mktemp(f"edge-home-{viewport}-{int(reduced)}-{len(marks)}")
     site = Site()
     site.child_passive = True
+    site.marks = marks
 
     with site.http:
         with browser_page(browser, profile, VIEWPORTS[viewport], viewport == "mobile",
@@ -1398,20 +1436,21 @@ def test_lands_at_the_top_with_the_header_visible_and_no_horizontal_overflow(hom
 
 def test_eyebrow_is_editorial_text_with_a_short_blue_rule(homepage):
     eyebrow = homepage["landing"]["eyebrow"]
-    assert eyebrow["tag"] == "SPAN" and eyebrow["text"] == "PRIVATE BY DESIGN"
+    assert eyebrow["tag"] == "SPAN" and eyebrow["text"] == "A private AI assistant"
     assert eyebrow["background"] == "rgba(0, 0, 0, 0)" and eyebrow["radius"] == "0px"
     assert eyebrow["ruleContent"] == '""' and eyebrow["ruleWidth"] == 28 and eyebrow["ruleHeight"] == 2
-    assert eyebrow["ruleColor"] == "rgb(0, 105, 255)"
+    assert eyebrow["ruleColor"] == "rgb(77, 163, 255)"                       # On the navy hero (Phase 4B).
 
 
 def test_complete_composer_is_visible_on_the_first_desktop_screen(homepage):
     landing = homepage["landing"]
     if homepage["viewport"] != "desktop":
-        pytest.skip("the side-by-side first screen applies at 1440 x 900 and wider")
-    panel = landing["panel"]
-    assert panel["top"] >= landing["header"]["bottom"] and panel["bottom"] <= landing["innerHeight"], panel
-    for card in landing["cards"]:
-        assert card["bottom"] <= landing["innerHeight"]
+        pytest.skip("the composed first screen applies at 1440 x 900 and wider")
+    # The working message box -- the field, Clear draft and Send -- is whole on the first screen.
+    shell = landing["shell"]
+    assert shell["top"] >= landing["header"]["bottom"] and shell["bottom"] <= landing["innerHeight"], shell
+    for control in (landing["send"], landing["clear"]):
+        assert control["bottom"] <= landing["innerHeight"], control
 
 
 def test_composer_is_a_real_accessible_message_box_with_truthful_controls(homepage):
@@ -1583,15 +1622,12 @@ def real_zoom(tmp_path_factory):
                 page.eval(f"window.scrollTo(0, {y}); await window.__hx.wait(30); return true;")
                 for item in page.eval(ZOOM_CLIPPING):
                     r["clipped"].setdefault(item, y)
-            r["diagram"] = page.eval("""const flow = document.querySelector('.flow-stages');
-              const panel = document.querySelector('.flow-panel').getBoundingClientRect(), b = flow.getBoundingClientRect();
-              const note = document.querySelector('[data-testid="flow-memory-note"]'), n = note.getBoundingClientRect();
-              return { testid: 'flow-html-stages', left: b.left, right: b.right,
-                       columns: getComputedStyle(flow).gridTemplateColumns.split(' ').length,
-                       panel: [panel.left, panel.right], innerWidth,
-                       texts: [...flow.querySelectorAll('h3, p')].map(x => { const t = x.getBoundingClientRect();
-                         return [x.textContent, t.left, t.right, t.height]; }),
-                       note: note.textContent.trim(), noteRight: n.right };""")
+            r["trust"] = page.eval("""const panel = document.querySelector('.m-trust-panel').getBoundingClientRect();
+              const items = [...document.querySelectorAll('[data-testid="section-trust"] li')];
+              return { panel: [panel.left, panel.right], innerWidth,
+                       columns: getComputedStyle(document.querySelector('.m-trust-list')).gridTemplateColumns.split(' ').length,
+                       texts: items.flatMap(li => [...li.querySelectorAll('h3, p')]).map(x => { const t = x.getBoundingClientRect();
+                         return [x.textContent, t.left, t.right, parseFloat(getComputedStyle(x).fontSize)]; }) };""")
             page.eval("window.scrollTo(0, 0); window.__hx.blurAll(); return true;")
 
             # Keyboard only: Tab to the primary action; every focus ring must show.
@@ -1681,15 +1717,14 @@ def test_real_zoom_composer_hands_off_and_the_chat_stays_usable(real_zoom):
     assert after["shell"]["bottom"] <= after["innerHeight"] + 1 and after["shell"]["right"] <= after["innerWidth"] + 1
 
 
-def test_real_zoom_privacy_diagram_stays_readable(real_zoom):
-    d = real_zoom["diagram"]
-    assert d["testid"] == "flow-html-stages" and d["columns"] == 1                       # the vertical layout
-    assert d["panel"][0] - 1 <= d["left"] and d["right"] <= d["panel"][1] + 1 <= d["innerWidth"] + 2
-    for text, left, right, height in d["texts"]:
-        assert d["panel"][0] - 1 <= left and right <= d["panel"][1] + 1, text
-        assert height >= 11, (text, height)
-    assert d["note"].startswith(MEMORY_SENTENCE)
-    assert d["noteRight"] <= d["innerWidth"] + 1
+def test_real_zoom_privacy_section_stays_readable(real_zoom):
+    t = real_zoom["trust"]
+    assert t["columns"] == 1                                                 # one column at 200%
+    assert t["panel"][0] >= 0 and t["panel"][1] <= t["innerWidth"] + 1
+    for text, left, right, size in t["texts"]:
+        assert t["panel"][0] - 1 <= left and right <= t["panel"][1] + 1, text
+        assert size >= 13, (text, size)
+    assert any(MEMORY_SENTENCE in text for text, *_ in t["texts"])
 
 
 # --- the /app/ workspace: header, empty state and composer (direct visit) --------------------------
@@ -1790,7 +1825,7 @@ def app_composer(direct_app):
 
 def test_cta_code_uses_reduced_motion_and_prevent_scroll():
     app = APP_TSX.read_text(encoding="utf-8")
-    focus = app[app.index("function focusComposer("):app.index("/* Meaningful flow content")]
+    focus = app[app.index("function focusComposer("):app.index("/* What this deployment offers the homepage")]
     assert "behavior: prefersReducedMotion() ? 'auto' : 'smooth'," in focus
     assert "input.focus({ preventScroll: true });" in focus
     assert "location" not in focus and "navigate" not in focus

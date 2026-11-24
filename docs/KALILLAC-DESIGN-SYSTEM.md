@@ -2,13 +2,24 @@
 
 **Technical precision. Premium craftsmanship. Effortless usability.**
 
-This document describes the design system as it is implemented in Phase 4A, on three experiences: the homepage,
-the chat workspace, and the account dashboard with My Files. Everything here exists in the code. Later phases
-extend the same rules to the remaining pages; they do not introduce a second system.
+This document describes the design system as it is implemented: Phase 4A on the chat workspace and the account
+dashboard with My Files, and Phase 4B on the homepage. Everything here exists in the code.
+
+The system has **two layers that share one identity**:
+
+| Layer | Where | Character |
+| --- | --- | --- |
+| **Application workspace** | The chat (`/app/`), the account pages, Privacy and Terms | Restrained, comfortable, consistent; built for long use and focused on the task |
+| **Marketing website** | The homepage (`.home-shell`) | Visually compelling, expressive and differentiated; built to show what the product does |
+
+Both layers share the identity colours, the type family, the file-format colours, focus, accessibility and voice.
+The marketing layer adds its own display scale, navy-and-blue surfaces, light, depth and section compositions
+(section 12). Sections 1–11 are the workspace layer and the shared foundations; where the marketing layer
+departs from them, section 12 says so.
 
 Kalillac AI is a product of Aroge Tech LLC.
 
-## 1. Principles
+## 1. Principles (application workspace)
 
 1. **Quiet surfaces, precise edges.** White and near-white surfaces, one-pixel hairlines, restrained shadows.
    Depth says what is above what; it is never decoration.
@@ -20,8 +31,9 @@ Kalillac AI is a product of Aroge Tech LLC.
    product does not do.
 6. **The same at every size.** A layout is recomposed for a phone, not shrunk.
 
-What the system avoids: glows and neon, glass effects, large gradients, device mock-ups, floating ornament, 3D
-graphics, and animation that competes with the customer's work.
+What the workspace layer avoids: glows and neon, glass effects, large gradients, device mock-ups, floating ornament,
+3D graphics, and animation that competes with the customer's work. (The marketing layer uses navy fields, blue light,
+perspective and depth on purpose: section 12.)
 
 ## 2. Where it lives
 
@@ -97,8 +109,9 @@ to a much heavier face on Windows), so nothing else is used.
 
 | Role | Size | Weight | Line height | Tracking |
 | --- | --- | --- | --- | --- |
-| Display (homepage h1) | `clamp(32px, 3vw, 42px)` | 700 | 1.12 | -0.03em |
-| Section heading (h2) | `clamp(26px, 2.3vw, 32px)` | 700 | 1.15 | -0.025em |
+| Display, marketing (homepage h1, `--m-h1`) | `clamp(40px, 3.4vw, 50px)`; `clamp(30px, 9vw, 42px)` on phones | 700 | 1.04 | -0.035em |
+| Section heading, marketing (`--m-h2`) | `clamp(28px, 2.5vw, 38px)` | 700 | 1.1 | -0.03em |
+| Section heading, workspace (h2) | `clamp(26px, 2.3vw, 32px)` | 700 | 1.15 | -0.025em |
 | Page title (account) | `clamp(30px, 2.7vw, 38px)` | 700 | 1.08 | -0.04em |
 | Panel and card heading (h3) | 17px | 600 | 1.3 | -0.01em |
 | Dialog title | 20px | 700 | 1.25 | -0.015em |
@@ -113,8 +126,8 @@ to a much heavier face on Windows), so nothing else is used.
 
 **Measure.** Running text is held to 44–62 characters (`max-width` in `ch`); legal prose to about 75.
 
-**Headings** wrap in balanced lines (`text-wrap: balance`). The homepage headline gives each capability its own
-line.
+**Headings** wrap in balanced lines (`text-wrap: balance`). The homepage headline is three phrases, one to a line
+on wide screens: "Research. Write. Code." / "Create Documents." / "All in One Place.", the last in blue.
 
 **Errors and status** are sentences, in 13–14px, weight 600 for an error under a field. An error says what
 happened and what to do next.
@@ -136,8 +149,9 @@ A 4px base. In practice: 4, 8, 12, 16, 20, 24, 28, 32, 40, 48 and the section sc
 **Breakpoints:** 1100px (four columns become two), 899px (two-column heroes and the dashboard become one), 720px
 (phone layout), 440px and 350px (narrow phones).
 
-**Section introduction.** An eyebrow and a heading on the left, one supporting sentence on the right; stacked
-below 899px. Used by every homepage section.
+**Section introduction (workspace).** An eyebrow and a heading on the left, one supporting sentence on the right;
+stacked below 899px. The homepage does not use one repeated introduction: each of its sections has its own
+composition (section 12).
 
 **Density.** Related content is grouped under one hairline rather than boxed separately. A page does not leave
 a full screen of empty field between two sections, and empty space is never filled with ornament.
@@ -296,3 +310,52 @@ Rules:
 2. Reuse a component before adding one. If a page needs a variant, add it to the component's family here.
 3. Keep `data-testid` hooks stable: tests and tools find elements by them.
 4. Check every change at 1440 × 900, 768 × 1024 and 390 × 844, with the keyboard, and with reduced motion.
+5. A homepage change is checked against the owner-approved reference as well (section 12), in real browser
+   screenshots, not only by the tests.
+
+## 12. The marketing layer (homepage)
+
+The homepage is one customer argument, and each section has one job and its own composition:
+
+| Section | Job | Composition |
+| --- | --- | --- |
+| Header | Way in and way around | Navy bar, the reversed logo, Features / Privacy / How it works / Premium, outlined Open chat, Sign in, filled Create account |
+| Hero | What Kalillac is, and a way to start | Navy field with blue light and fine flowing lines; the three-phrase headline, one primary action (Start a private session), an outlined Create an account, three trust statements; genuine document pages fanned in perspective on the right |
+| Composer | Start now | The real message box, raised over the hero's lower edge: the box on the left, the four examples on the right |
+| Premium | What Premium makes | Navy panel: what Premium adds and one filled action above; the four genuine sample documents on a white sheet below, each with a preview and a download; then the three ways to use Kalillac |
+| How it works | Three steps | A short introduction beside three step cards joined by arrows |
+| Privacy | What is kept, where, for how long | One navy panel: the promise and the Privacy Policy link on the left; temporary chat, Spaces, files and providers on the right |
+| Closing | Act | A bright blue band: Open chat (light) and Create an account (outlined) |
+
+**Tokens** (on `.home-shell`, so nothing else changes): `--m-navy-0…3` (#040a1f, #071233, #0b1c4a, #10286b),
+`--m-blue`, `--m-blue-2`, `--m-blue-3` (#0069ff, #2f80ff, #5aa2ff), text on navy `--m-on-dark` / `-2` / `-3`
+(#f4f7ff, #c9d5ee, #a9b8d8; at least 7:1 on the navy fields), `--m-h1`, `--m-h2`, `--m-section`
+(`clamp(56px, 6.2vw, 96px)`), `--m-overlap` (72px, 44px on phones), `--m-radius` (22px), `--m-panel-shadow`.
+The marketing container is `min(1200px, 100% - 80px)`, 16px gutters on phones.
+
+**Light and depth.** Radial blue light inside navy fields, one blurred highlight under the hero's documents, and a
+few thin SVG curves; panels have 20–26px corners and one long, soft shadow. Text never sits on a gradient it has
+not been measured against; the filled blue button stays flat (4.7:1).
+
+**Product evidence, never invention.** The documents in the hero and the Premium showcase are genuine outputs of
+Kalillac's document engines (`site/public/samples/`, generated with their previews and `site/src/home/sample-manifest.ts`
+by the Phase 4B review folder's `make_samples.py`). They are labelled as sample outputs from prepared
+specifications with fictional businesses; every preview is a rendering of exactly the file offered for download.
+No illustration, statistic, price or testimonial stands in for something the product does not do.
+
+**Format colours** are the account's My Files family, filled: Word #1b4fbf, Excel #17693d, PowerPoint #a8470f,
+PDF #a8261c (white text, at least 4.5:1).
+
+**Filled actions.** The hero has one (Start a private session). The reference's header (Create account) and the
+Premium panel (See what Premium includes) each have their own; nothing else is filled.
+
+**Deployments.** With accounts and files, the hero shows the documents and the headline says "Create Documents".
+Without files there is nothing to make, so the hero is the statement alone (centred) and its second line is
+"Code. Learn."; without accounts there is no Premium section, no Premium link and no account entry.
+
+**Motion.** None continuous: the homepage's light and lines are still. Hover lifts are 2px at most; under reduced
+motion every transition is instant.
+
+**Tablets.** Between 721px and 1120px, on an accounts deployment, the header keeps the logo, Open chat, Sign in,
+Create account and the menu; the section links move into the menu.
+

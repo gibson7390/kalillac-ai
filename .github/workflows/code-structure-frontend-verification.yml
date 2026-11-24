@@ -169,7 +169,7 @@ jobs:
           print(totals)
           allowed = (
               "phones reach the workspace through the CTA",
-              "the side-by-side first screen applies at 1440 x 900 and wider",
+              "the composed first screen applies at 1440 x 900 and wider",
               "reduced-motion viewport only",
           )
           counted = {"tests": 0, "passed": 0, "skipped": 0, "failures": 0, "errors": 0}
@@ -194,7 +194,13 @@ jobs:
           # Phase 4A (design system): +3 error-contract tests (the three Space file-send codes now have fixed
           # copy) and +4 account tests (the tabbed dashboard, the Overview's summary, the delete confirmation
           # dialog's keyboard behaviour, a failed deletion): 2001 -> 2008.
-          expected = {"tests": 2008, "passed": 1989, "skipped": 19, "failures": 0, "errors": 0}
+          # Phase 4B (the owner-approved homepage): the structure suite runs at 13 viewports in two deployment
+          # variants (was 9) with the old composition's diagram, transcript, explanation and mobile-app tests
+          # replaced by the new sections' tests; the homepage suite adds a launch-configuration run; +1 sample
+          # provenance test; +1 error-contract test (the confirmation before a Space replaces a temporary
+          # conversation): 2008 -> 2104, of them 26 per-viewport skips (12 reduced-motion-only, 11 below the
+          # 1440 px first screen, 3 phone layout checks).
+          expected = {"tests": 2104, "passed": 2078, "skipped": 26, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

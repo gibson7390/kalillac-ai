@@ -151,6 +151,11 @@ CONTENT_TYPES = {
     ".js": "text/javascript", ".css": "text/css", ".html": "text/html; charset=utf-8",
     ".png": "image/png", ".svg": "image/svg+xml", ".txt": "text/plain",
     ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf",
+    # The homepage's sample documents and their previews (site/public/samples, Phase 4B).
+    ".webp": "image/webp", ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
 
@@ -181,10 +186,20 @@ class Site:
         self.app_prelude = ""
         # When set, /app/ runs app.js twice in the one document: repeated initialization.
         self.app_script_twice = False
+        # The deployment marks the site's own pages carry, as a release (deploy/staging/build_webroot.py) writes
+        # them: () for a deployment without accounts, ("accounts", "files") for the launch configuration.
+        self.marks: tuple[str, ...] = ()
         self.http = LoopbackServer(self.route)
 
     def site_page(self) -> bytes:
-        return (SITE_DIST / "index.html").read_bytes()
+        return self.marked((SITE_DIST / "index.html").read_bytes())
+
+    def marked(self, page: bytes) -> bytes:
+        if not self.marks:
+            return page
+        assert page.count(b'<html lang="en">') == 1
+        return page.replace(b'<html lang="en">', b'<html lang="en"' + b"".join(
+            b' data-kalillac-%s="on"' % mark.encode() for mark in self.marks) + b">", 1)
 
     def chat_page(self) -> bytes:
         page = INDEX_HTML.read_text(encoding="utf-8")
@@ -203,7 +218,7 @@ class Site:
         path = raw_path.split("?", 1)[0]
 
         if path in ("/", "/privacy", "/terms"):
-            page = self.site_page() if path == "/" else (SITE_DIST / (path.lstrip("/") + ".html")).read_bytes()
+            page = self.site_page() if path == "/" else self.marked((SITE_DIST / (path.lstrip("/") + ".html")).read_bytes())
             return 200, "text/html; charset=utf-8", page
         if path == "/app/":
             if self.app_delay:
@@ -612,29 +627,35 @@ def test_site_contains_no_duplicate_chat_or_replit_leftovers():
     assert "PORT" not in (SITE / "vite.config.ts").read_text(encoding="utf-8")
 
 
-HERO_H1 = "Think clearly. Write well. Build and debug. Search the current web."
-HERO_COPY = ("Work through difficult questions, draft and revise writing, explain and repair code, or "
-             "research current information with sources—without creating an account or building a "
-             "permanent chat history.")
+# The owner-approved Phase 4B hero (the reference's headline). A deployment with files says what it makes; one without
+# files has no document to make, so its second line names learning instead (App.tsx, HomePage).
+HERO_H1 = "Research. Write. Code. Create Documents. All in One Place."
+HERO_H1_WITHOUT_FILES = "Research. Write. Code. Learn. All in One Place."
+HERO_COPY = ("Kalillac AI helps you get real work done with capable AI, current web research and professional "
+             "documents, from quick answers to in-depth projects.")
+HERO_COPY_WITHOUT_FILES = ("Kalillac AI helps you work through difficult questions, draft and revise writing, explain "
+                           "and repair code, and research current information with sources.")
 
 
 def test_homepage_copy_and_navigation():
     app = APP_TSX.read_text(encoding="utf-8")
     home = app[app.index("function HomePage()"):app.index("type DocSectionProps")]
-    text = re.sub(r"\{' '\}", " ", home)
-    text = re.sub(r"<[^>]+>", "", text)
 
-    # Exactly one hero h1, with the exact wording; PRIVATE BY DESIGN is an eyebrow.
-    assert home.count("<h1") == 1 and HERO_H1 in text
-    assert '<span className="eyebrow">PRIVATE BY DESIGN</span>' in home
-    assert not re.search(r"<h[1-6][^>]*>\s*PRIVATE BY DESIGN", app)
-    assert HERO_COPY in text
+    # Exactly one hero h1, with both owner-approved wordings; the eyebrow is a span, never a heading.
+    assert home.count("<h1") == 1
+    for phrase in ("Research. Write. Code.", "Create Documents.", "Research. Write.", "Code. Learn.", "All in One Place."):
+        assert f'<span className="h1-phrase">{phrase}</span>' in home or f'h1-accent">{phrase}</span>' in home, phrase
+    assert "OFFER.files" in home[:home.index("</h1>")]
+    assert '<span className="eyebrow eyebrow-on-dark">A private AI assistant</span>' in home
+    assert not re.search(r"<h[1-6][^>]*>\s*A private AI assistant", app)
+    assert HERO_COPY in home and HERO_COPY_WITHOUT_FILES in home
     assert ">Start a private session <ArrowRight" in home
-    assert ('<span className="trust-item"><Clock size={16} aria-hidden="true"/> Temporary sessions</span>' in home
-            and '<span className="trust-item"><CircleSlash size={16} aria-hidden="true"/> No account required</span>' in home
-            and "Clear provider disclosure</Link>" in home)
+    for trust in ('<Zap size={16} aria-hidden="true"/> No account required</span>',
+                  '<Clock size={16} aria-hidden="true"/> Temporary chat</span>',
+                  'Clear provider disclosure</Link>'):
+        assert trust in home, trust
     # Restrained navigation: no second filled button in the header.
-    header = app[app.index("function SiteHeader()"):app.index("function SiteFooter()")]
+    header = app[app.index("function SiteHeader("):app.index("function SiteFooter()")]
     # Features and How it works are native homepage section anchors; Privacy
     # opens its full page through an in-app link; Open chat (outlined, not filled) opens the chat itself.
     for item in ('<a href="/#product" className="nav-link" data-testid="link-product-nav">Features</a>',
@@ -647,7 +668,10 @@ def test_homepage_copy_and_navigation():
                  '<a href="/#how-it-works" onClick={close} data-testid="link-mobile-how">How it works</a>'):
         assert item in header, item
     assert header.count('href="/#product"') == 2 and 'href="/#privacy"' not in header
+    assert '{ACCOUNTS_OFFERED && <><a href="/#premium" className="nav-link" data-testid="link-premium-nav">Premium</a></>}' in header
+    assert '{ACCOUNTS_OFFERED && <><a href="/#premium" onClick={close} data-testid="link-mobile-premium">Premium</a></>}' in header
     assert "Try Kalillac" not in app and "nav-cta" not in app
+    # One primary action in the hero: Start a private session is the only primary-link button.
     assert app.count('className="primary-link') == 1
     for unfinished in ("Pricing", "Sign up", "Log in"):
         assert unfinished not in app, unfinished

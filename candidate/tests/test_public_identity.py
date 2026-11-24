@@ -204,9 +204,14 @@ def test_contact_address_is_exactly_the_two_legal_contact_links():
     for page in ("privacy", "terms"):
         assert source.count(link % page) == 1, page
     assert source.count("arogetech") == 4 and source.count("mailto:") == 2
-    # No formation claim: the operator's legal form is not stated anywhere public.
+    # The company that owns Kalillac AI, as the owner approved it for the footer (Phase 4B): named once, in one
+    # constant that only the footer reads, and nowhere else in the public pages' sources.
+    assert source.count("const COMPANY = 'Aroge Tech LLC';") == 1
+    footer = source[source.index("function SiteFooter()"):source.index("function prefersReducedMotion()")]
+    assert source.count("{COMPANY}") == footer.count("{COMPANY}") == 2
     for path in public_source_files():
-        assert not re.search(r"\bLLC\b|Aroge Tech", path.read_text(encoding="utf-8")), path
+        found = len(re.findall(r"\bLLC\b|Aroge Tech", path.read_text(encoding="utf-8")))
+        assert found == (2 if path == SITE / "src/App.tsx" else 0), (path, found)   # "Aroge Tech" and "LLC", once
     # The approved accuracy notice stays in the footer and beneath the chat composer.
     assert source.count(f"<span>{ACCURACY_NOTICE}</span>") == 1
     assert (REPO / "frontend/index.html").read_text(encoding="utf-8").count(ACCURACY_NOTICE) == 1
