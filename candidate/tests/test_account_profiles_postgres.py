@@ -7,6 +7,7 @@ The fixture is test_v1_login_postgres's world (the head, V1 prepared). Every acc
 synthetic."""
 from __future__ import annotations
 
+import hashlib
 import threading
 import uuid
 
@@ -202,7 +203,7 @@ def test_the_database_refuses_an_empty_or_overlong_name_and_cascades_with_its_ac
 
 # --- V1 routes --------------------------------------------------------------------------------------------------
 
-def test_an_email_first_account_is_named_on_its_first_sign_in_and_keeps_the_name(world):
+def test_an_email_first_account_is_named_at_its_first_sign_in_and_keeps_the_name(world):
     w = world
     registration = RegistrationAuthority(w.factory, w.ring, w.gateway, "https://registration.invalid/account/create/confirm",
                                          role=w.names["registration"], production=False, limits=w.limits,
@@ -214,6 +215,7 @@ def test_an_email_first_account_is_named_on_its_first_sign_in_and_keeps_the_name
         user = c.scalar(text("SELECT id FROM kalillac.users WHERE email=:e"), {"e": email})
     assert user is not None and user not in profiles(w)            # The authority wrote identity only.
     token = signed_in(w, email)
+    assert user in profiles(w)                                     # Named by the sign-in, before any read.
     answer = me(w, token)
     assert answer.status_code == 200
     name = answer.json()["user"]["display_name"]
@@ -299,16 +301,34 @@ def _together(count, work):
     return results
 
 
-def test_concurrent_first_reads_assign_exactly_one_name(world):
+def test_reading_the_account_never_writes_even_without_a_name(world):
+    """GET /me is one authorized read in V1 (V1-01's contract): an account without a name is answered with
+    display_name null, concurrently or not, and nothing is inserted."""
     w = world
     user, email = customer(w)
-    token = signed_in(w, email)
-    answers = _together(8, lambda i: me(w, token))
-    assert [a.status_code for a in answers] == [200] * 8
-    names = {a.json()["user"]["display_name"] for a in answers}
-    assert len(names) == 1 and profiles(w)[user] in names
+    tokens = [signed_in(w, email) for _ in range(3)]
+    admin_sql(w, "DELETE FROM kalillac.account_profiles WHERE user_id=:u", u=user)
+    answers = _together(6, lambda i: me(w, tokens[i % 3]))
+    assert [a.status_code for a in answers] == [200] * 6
+    assert {a.json()["user"]["display_name"] for a in answers} == {None}
+    assert user not in profiles(w)
+
+
+def test_concurrent_sign_ins_assign_exactly_one_name(world):
+    """Eight sessions of one account, each naming it at once: exactly one name is stored, and every session
+    reads that name."""
+    from kalillac_accounts.profile import ProfileAccess
+    w = world
+    user, email = customer(w)
+    tokens = [signed_in(w, email) for _ in range(8)]
+    admin_sql(w, "DELETE FROM kalillac.account_profiles WHERE user_id=:u", u=user)
+    access = ProfileAccess(lambda: w.runtime_factory, w.security)
+    _together(8, lambda i: access.assign_at_sign_in(hashlib.sha256(tokens[i].encode()).hexdigest()))
     with w.admin_engine.connect() as c:
         assert c.scalar(text("SELECT count(*) FROM kalillac.account_profiles WHERE user_id=:u"), {"u": user}) == 1
+    stored = profiles(w)[user]
+    assert validate_display_name(stored) == (stored, None)
+    assert {me(w, t).json()["user"]["display_name"] for t in tokens} == {stored}
 
 
 def test_concurrent_saves_leave_exactly_one_of_them(world):

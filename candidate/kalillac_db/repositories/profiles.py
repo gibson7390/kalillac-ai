@@ -2,7 +2,7 @@
 
 Every function takes the account id from its caller, which has already authorized the request's own session in
 the same transaction; nothing here accepts an id from a request. Writes are single statements keyed by the
-account (INSERT ... ON CONFLICT on the primary key), so two concurrent first reads assign exactly one name and
+account (INSERT ... ON CONFLICT on the primary key), so two concurrent sign-ins assign exactly one name and
 two concurrent saves leave exactly one of them, never a mixture or a duplicate row.
 """
 from __future__ import annotations
@@ -26,6 +26,18 @@ def _insert(session: Session):
 
 def read_display_name(session: Session, user_id: uuid.UUID) -> str | None:
     return session.scalar(select(AccountProfile.display_name).where(AccountProfile.user_id == user_id))
+
+
+def read_display_name_if_present(session: Session, user_id: uuid.UUID) -> str | None:
+    """For GET /me, inside its one authorized read: the name, or None, including on a database still below 0028
+    (the account is then greeted without a name). Reads only; a missing table is detected by a catalog lookup,
+    never by a failing statement, so the read's transaction stays usable."""
+    from sqlalchemy import inspect, text
+    if session.get_bind().dialect.name == "postgresql":
+        present = session.scalar(text("SELECT to_regclass('kalillac.account_profiles') IS NOT NULL"))
+    else:
+        present = inspect(session.connection()).has_table("account_profiles", schema="kalillac")
+    return read_display_name(session, user_id) if present else None
 
 
 def assign_display_name(session: Session, user_id: uuid.UUID, name: str, now: datetime) -> str:

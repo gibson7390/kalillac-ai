@@ -160,7 +160,7 @@ def test_pre0011_off_mode_preserves_success_and_no_store(legacy_db, path, verifi
     assert response.headers["cache-control"] == "no-store"
     if path == "me":
         assert response.json()["user"]["email"] == "synthetic@example.test"
-        assert set(response.json()["user"]) == ({"id","email","created_at","email_verified"} if verification else {"id","email","created_at"})
+        assert set(response.json()["user"]) == ({"id","email","created_at","email_verified","display_name"} if verification else {"id","email","created_at","display_name"})
         if verification:assert response.json()["user"]["email_verified"] is False
     else:assert response.json() == {"entitlements":{"tier":"free","saved_mode_access":False,"higher_usage_access":False,"persistent_memory_access":False}}
 
@@ -188,6 +188,7 @@ def test_on_route_preserves_success_contract_and_passes_only_digest(legacy_db, p
     if path=="me":
         expected={"id":str(USER),"email":"synthetic@example.test","created_at":NOW.isoformat()}
         if verification:expected["email_verified"]=True
+        expected["display_name"]=None    # Phase 4C.2: read in the same single authorized read; none stored here.
         assert response.json()=={"user":expected}
     else:assert response.json()=={"entitlements":{"tier":"free","saved_mode_access":False,"higher_usage_access":False,"persistent_memory_access":False}}
 

@@ -59,6 +59,7 @@ from .tokens import hash_session_token, new_session_token
 from .password_work import PASSWORD_WORK_GATE, PasswordWorkBusy
 from .profile import ProfileAccess, ProfileBusy, ProfileUnavailable
 from .profile_names import validate_display_name
+from kalillac_db.repositories.profiles import read_display_name_if_present
 from .registration_rate_limit import RegistrationRateLimiter
 
 
@@ -499,6 +500,7 @@ def build_account_router(
             return _error(401, "invalid_credentials")
 
         limiter.record_success(limit_keys)
+        await run_in_threadpool(profiles.assign_at_sign_in, hash_session_token(token))
 
         response = JSONResponse(
             content=payload,
@@ -587,6 +589,7 @@ def build_account_router(
             return _error(503, "account_unavailable")
 
         limiter.record_success(limit_keys)
+        await run_in_threadpool(profiles.assign_at_sign_in, hash_session_token(token))
         response = JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
         set_session_cookie(response, token)
         return response
@@ -633,6 +636,8 @@ def build_account_router(
             result = _user_json(account)
             if settings.email_verification_enabled:
                 result["user"]["email_verified"] = True
+            # The display name (Phase 4C.2), in this same read: a SELECT, never a write.
+            result["user"]["display_name"] = read_display_name_if_present(session, account.id)
             return result
 
         try:
@@ -643,24 +648,8 @@ def build_account_router(
             return _error(503, "account_unavailable")
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
-    async def with_display_name(request: Request, response: Response) -> Response:
-        """The signed-in answer with the account's display name (Phase 4C.2): read by the profile's own
-        authorized read of the same session, and returned only when it belongs to the account just answered
-        (None when it cannot be had: the page then greets without a name). Any other answer is unchanged."""
-        if response.status_code != 200:
-            return response
-        from .auth import session_token_hash
-        payload = json.loads(response.body)
-        token_hash = session_token_hash(request.cookies, settings.cookie_name)
-        payload["user"]["display_name"] = (await profiles.current(token_hash, payload["user"]["id"])
-                                           if token_hash is not None else None)
-        return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
-
     @router.get("/me")
     async def me(request: Request):
-        return await with_display_name(request, await account_read(request))
-
-    async def account_read(request: Request):
         if v1_security is not None:
             return await v1_read(request)
         token = request.cookies.get(settings.cookie_name)
@@ -682,6 +671,9 @@ def build_account_router(
             if settings.email_verification_enabled:
                 # A boolean only; the verification time is never exposed.
                 payload["user"]["email_verified"] = user.email_verified_at is not None
+
+            # The display name (Phase 4C.2), in this same transaction, read only.
+            payload["user"]["display_name"] = read_display_name_if_present(session, user.id)
 
             return payload
 

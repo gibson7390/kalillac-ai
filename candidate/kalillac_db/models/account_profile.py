@@ -2,8 +2,8 @@
 
 Kept apart from users, as entitlements are: users carries identity and the V1 security state, whose grants are
 pinned exactly, and the registration authority may write nothing but identity. One row per account, created with
-a generated name by the migration (accounts that existed then) or on the account's first signed-in account read
-(every account since, whichever way it registered), and changed only by the customer, through the account's own
+a generated name by the migration (accounts that existed then) or at the account's first sign-in (every
+account since, whichever way it registered), and changed only by the customer, through the account's own
 session. Deleting the account deletes it.
 
 The display name is not unique and never identifies, finds or authorizes an account.

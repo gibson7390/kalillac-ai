@@ -851,6 +851,7 @@ def test_account_and_entitlement_endpoints_unchanged(client):
         "id",
         "email",
         "created_at",
+        "display_name",       # Phase 4C.2: how the account is greeted; no usage data.
     }
     assert client.get("/api/account/entitlements").json() == {
         "entitlements": {

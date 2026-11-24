@@ -42,7 +42,12 @@ def test_only_approved_account_tables_exist():
         "kalillac.spaces",
         "kalillac.conversations",
         "kalillac.messages",
+        # Files in Space conversations (0027): references to the account's own files, and file-send operations.
+        "kalillac.space_message_files",
+        "kalillac.space_file_operations",
         "kalillac.users",
+        # The account's display name (0028), and nothing else.
+        "kalillac.account_profiles",
         "kalillac.account_registration_intents",
         "kalillac.account_registration_activation",
         "kalillac.account_sessions",

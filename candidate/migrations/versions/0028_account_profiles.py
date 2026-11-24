@@ -16,15 +16,15 @@ Additive on upgrade. No existing table, column, row, grant, trigger or function 
     entitlements, billing, usage, Spaces, conversations, messages and files are not touched.
   * The runtime role gets SELECT, INSERT and UPDATE on the new table, and nothing else: it reads a signed-in
     account's name, assigns one to an account that has none yet (every account registered after this revision,
-    named on its first signed-in account read: registration itself is unchanged, and the registration authority
-    may write nothing but identity) and saves the customer's change. No DELETE: a profile goes only with its account, by the cascade. The registration role and the V1
+    named at its first sign-in: registration itself is unchanged, and the registration authority may write
+    nothing but identity) and saves the customer's change. No DELETE: a profile goes only with its account, by the cascade. The registration role and the V1
     security roles get nothing. There is no trigger, function, view or default privilege, so the V1
     account-security catalog (whose classifier refuses any new trigger or function in the schema) and the
     registration role's exact privileges are unchanged.
 
 Concurrency: the backfill names only accounts without a profile, in the migration's own transaction; an account
-registered while it runs (a running release has no code that writes this table) is named on its first signed-in
-account read, by an insert that does nothing if a name exists. Either way exactly one name is stored.
+registered while it runs (a running release has no code that writes this table) is named at its first sign-in
+under this release, by an insert that does nothing if a name exists. Either way exactly one name is stored.
 
 Downgrade drops the table. It is NOT lossless: every display name is discarded, including the names customers
 chose. Upgrading again names every account afresh with new generated names; a customer's choice cannot be

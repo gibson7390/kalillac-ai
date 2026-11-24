@@ -32,12 +32,16 @@ registration role's exact privileges and the operator transition all accept the 
 ### When an account receives its name
 
 * **Accounts that existed before 0028**: the migration names every one of them, in its own transaction.
-* **Every account since**, however it registered: on its first signed-in account read (`GET /api/account/me`,
-  which the account pages and the chat make right after sign-in), by `INSERT ... ON CONFLICT DO NOTHING` followed
-  by a read. Registration itself is unchanged: the registration authority (role A) may write nothing but identity,
-  and that boundary is checked at startup, so it is not given rights on a new table.
+* **Every account since**, however it registered: at its first sign-in. Once `POST /api/account/login` has a
+  session (from the V1 issuance authority, or the legacy path), it names the account in its own transaction under
+  that new session's authorization, by `INSERT ... ON CONFLICT DO NOTHING`. Registration itself is unchanged: the
+  registration authority (role A) may write nothing but identity, and that boundary is checked at startup, so it
+  is not given rights on a new table. If naming fails, the sign-in still succeeds, and the next sign-in names it.
+* **`GET /api/account/me` never writes.** It reads the name inside its one existing authorized read (V1-01's
+  contract: exactly one authorized read, SELECT only), and answers `null` for an account without one.
 
-Once stored, a name is never regenerated: sign-in, refresh and session renewal only read it.
+Once stored, a name is never regenerated: sign-in only fills in a missing name; refresh and session renewal only
+read it.
 
 ## Generation
 
@@ -88,7 +92,8 @@ direction-override or markup character, even though the server never stores one.
   signed-in-user lookup and the account lock.
 * Abuse: at most 10 saves and 60 suggestions per account in any 10 minutes (in this process, as the sign-in limiter;
   the application runs one worker). Saving the name an account already has writes nothing.
-* A failure of the profile read never fails `/me`: the name is `null` and the page greets neutrally ("Hey there!").
+* `/me` checks the table exists (a catalog lookup) before reading, so a database below 0028 answers `null`; the
+  page then greets neutrally ("Hey there!").
 
 ## Privacy
 

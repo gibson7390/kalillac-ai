@@ -267,15 +267,15 @@ def _account_state(db, email="person@example.com"):
                 entitlement.tier, entitlement.source, entitlement.expires_at)
 
 
-def test_a_new_account_is_named_on_its_first_account_read_and_keeps_that_name(client, db):
+def test_a_new_account_is_named_at_its_first_sign_in_and_keeps_that_name(client, db):
     assert client.post("/api/account/register", json={"email": "Person@Example.com", "password": PASSWORD}).status_code == 201
     assert _stored(db) is None                                       # Registration itself is unchanged.
     token = client.post("/api/account/login", json={"email": "person@example.com", "password": PASSWORD}).cookies[COOKIE]
-    first = client.get("/api/account/me", headers=_as(token))
-    assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
-    name, _ = _stored(db)                                            # Stored by that first read.
+    name, _ = _stored(db)                                            # Named by the sign-in.
     assert validate_display_name(name) == (name, None)
     assert "person" not in name.lower() and "example" not in name.lower()
+    first = client.get("/api/account/me", headers=_as(token))
+    assert first.status_code == 200 and first.headers["cache-control"] == "no-store"
     assert first.json()["user"]["display_name"] == name
     assert set(first.json()["user"]) == {"id", "email", "created_at", "display_name"}
     for _ in range(3):                                               # A refresh, and another sign-in.
@@ -286,13 +286,19 @@ def test_a_new_account_is_named_on_its_first_account_read_and_keeps_that_name(cl
         assert session.scalar(select(func.count()).select_from(AccountProfile)) == 1
 
 
-def test_an_account_without_a_name_is_named_once_on_its_first_account_read(client, db):
-    token = _signed_in(client, read=False)
-    assert _stored(db) is None
-    named = client.get("/api/account/me", headers=_as(token)).json()["user"]["display_name"]
+def test_reading_the_account_never_writes_and_a_later_sign_in_names_an_unnamed_account(client, db):
+    token = _signed_in(client)
+    with db() as session, session.begin():
+        session.query(AccountProfile).delete()                       # As if naming had failed at that sign-in.
+    for _ in range(2):
+        response = client.get("/api/account/me", headers=_as(token))
+        assert response.status_code == 200 and response.json()["user"]["display_name"] is None
+    assert _stored(db) is None                                       # GET /me is a read: it assigns nothing.
+    again = client.post("/api/account/login", json={"email": "person@example.com", "password": PASSWORD}).cookies[COOKIE]
+    named = _stored(db)[0]
     assert validate_display_name(named) == (named, None)
-    assert _stored(db)[0] == named
-    assert client.get("/api/account/me", headers=_as(token)).json()["user"]["display_name"] == named
+    for t in (token, again):
+        assert client.get("/api/account/me", headers=_as(t)).json()["user"]["display_name"] == named
 
 
 def test_signed_out_and_anonymous_answers_are_unchanged(client):
@@ -442,20 +448,18 @@ def test_a_name_never_reaches_the_logs(client, db, capsys):
     assert "Zebulon" not in out.out + out.err
 
 
-def test_a_profile_failure_never_fails_the_account_read(client, db, capsys):
+def test_a_database_below_0028_still_signs_in_and_reads_the_account_without_a_name(client, db, capsys):
+    """New code on an unmigrated database: sign-in and /me work as before (no name), a save is refused as
+    unavailable, and nothing else fails."""
+    from sqlalchemy import text
+    with db() as session, session.begin():
+        session.execute(text("DROP TABLE kalillac.account_profiles"))
     token = _signed_in(client)
-
-    class Broken:
-        async def current(self, *args):
-            raise RuntimeError("boom")
-    api = FastAPI()
-    access = ProfileAccess(lambda: db)
-    access._read = Broken().current                                   # The profile read fails outright.
-    api.include_router(build_account_router(session_factory=lambda: db, settings=SETTINGS, profiles=access))
-    with TestClient(api, base_url="https://testserver") as other:
-        response = other.get("/api/account/me", headers=_as(token))
+    response = client.get("/api/account/me", headers=_as(token))
     assert response.status_code == 200 and response.json()["user"]["display_name"] is None
-    assert capsys.readouterr().out.strip().splitlines()[-1] == "ACCOUNT_PROFILE_UNAVAILABLE"
+    saved = client.put("/api/account/profile", headers=_as(token), json={"display_name": "NovaRaven"})
+    assert (saved.status_code, saved.json()) == (503, {"error": "account_unavailable"})
+    assert "ACCOUNT_PROFILE_UNAVAILABLE" in capsys.readouterr().out
 
 
 # --- privacy: the profile stays out of the chat and its providers ---------------------------------------------

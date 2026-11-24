@@ -150,27 +150,17 @@ class ProfileAccess:
 
     # --- operations ---------------------------------------------------------------------------------------------
 
-    async def current(self, token_hash: str, account: str) -> str | None:
-        """The signed-in account's name, assigning a generated one if it has none yet; None if it cannot be had
-        (the account page then greets without a name). `account` is the id the caller's own authorized read
-        just returned: a different answer (the session changed hands in between) is never returned."""
-        from kalillac_db.repositories.profiles import assign_display_name, read_display_name
-        from starlette.concurrency import run_in_threadpool
+    def assign_at_sign_in(self, token_hash: str) -> None:
+        """Gives the account of a session that has just been issued a generated name, if it has none yet (every
+        account registered since 0028: registration itself writes identity only). Its own transaction, under the
+        new session's authorization; GET /me stays a read. Never fails the sign-in: a failure prints one fixed
+        line, and the account is greeted without a name until a later sign-in names it. Synchronous."""
+        from kalillac_db.repositories.profiles import assign_display_name
         try:
-            found = await self._read(token_hash, lambda session, account_id: (account_id, read_display_name(session, account_id)))
-            if type(found) is tuple and len(found) == 2 and found[1] is None:
-                found = await run_in_threadpool(self._authorized, token_hash, lambda session, account_id: (
-                    account_id, assign_display_name(session, account_id, self.generate(), self.clock())))
-        except (RequestRejected, ProfileBusy, ProfileUnavailable):
-            return None
+            self._authorized(token_hash, lambda session, account_id: assign_display_name(
+                session, account_id, self.generate(), self.clock()))
         except Exception:
-            # A greeting is never worth failing the account read for.
             print(UNAVAILABLE_LINE)
-            return None
-        if not (type(found) is tuple and len(found) == 2):
-            return None
-        account_id, name = found
-        return name if str(account_id) == account and type(name) is str else None
 
     def save(self, token_hash: str, name: str) -> str:
         """Stores a validated name for the session's account and returns it. Synchronous (run in a thread)."""

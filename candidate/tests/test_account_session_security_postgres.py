@@ -297,7 +297,8 @@ def test_real_route_success_and_no_database_mutation(world,path,verification):
     assert set(statements)<={"SET","SELECT"}
     if path=="me":
         assert response.json()["user"]["id"]==str(w.uid)
-        assert set(response.json()["user"])==({"id","email","created_at","email_verified"} if verification else {"id","email","created_at"})
+        # Phase 4C.2: the display name, read in this same single authorized read (SELECT only, checked above).
+        assert set(response.json()["user"])==({"id","email","created_at","email_verified","display_name"} if verification else {"id","email","created_at","display_name"})
     else:assert response.json()=={"entitlements":{"tier":"free","saved_mode_access":False,"higher_usage_access":False,"persistent_memory_access":False}}
     with w.runtime_factory() as s:
         after=s.execute(text("SELECT row_to_json(u) FROM kalillac.users u")).all(),s.execute(text("SELECT row_to_json(a) FROM kalillac.account_sessions a")).all()

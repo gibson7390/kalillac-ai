@@ -275,7 +275,7 @@ def test_me_response_is_unchanged(client, db):
 
     user = client.get("/api/account/me").json()["user"]
 
-    assert set(user) == {"id", "email", "created_at"}
+    assert set(user) == {"id", "email", "created_at", "display_name"}   # The display name (Phase 4C.2); no plan.
 
 
 # --- no self-promotion ---------------------------------------------------------

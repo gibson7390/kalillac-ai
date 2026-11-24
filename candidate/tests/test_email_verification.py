@@ -467,12 +467,12 @@ def test_me_exposes_only_a_boolean_and_only_when_enabled(db, gateway):
         client.cookies.set(COOKIE, cookie)
         user = client.get("/api/account/me").json()["user"]
         assert user == {"id": str(user_id), "email": EMAIL, "created_at": user["created_at"],
-                        "email_verified": True}
+                        "email_verified": True, "display_name": None}     # No sign-in here has named it.
         assert "verified_at" not in json.dumps(user) and "2030" not in json.dumps(user)
     disabled = AccountSettings(cookie_secure=True, trust_cloudflare_client_ip=True)
     with client_for(db, gateway, settings=disabled) as client:
         client.cookies.set(COOKIE, cookie)
-        assert set(client.get("/api/account/me").json()["user"]) == {"id", "email", "created_at"}
+        assert set(client.get("/api/account/me").json()["user"]) == {"id", "email", "created_at", "display_name"}
 
 
 def test_registration_and_login_remain_open_to_unverified_accounts(db, client):

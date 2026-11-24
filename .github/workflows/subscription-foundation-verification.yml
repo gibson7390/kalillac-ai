@@ -569,8 +569,8 @@ jobs:
           # supervision, 2 for its real-model switch (off by default, held to the $3 test plan).
           # 796: tests/test_local_staging.py's simulated samples are generated in every format of the chat's file
           # menu (CSV and Markdown added: 2).
-          # 808: account display names on PostgreSQL (tests/test_account_profiles_postgres.py, 12; Phase 4C.2).
-          assert totals == {"tests": 808, "skipped": 0, "failures": 0, "errors": 0}
+          # 809: account display names on PostgreSQL (tests/test_account_profiles_postgres.py, 13; Phase 4C.2).
+          assert totals == {"tests": 809, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an
