@@ -54,12 +54,16 @@ SessionFactoryProvider = Callable[[], sessionmaker[Session] | None]
 
 async def _v1_account_id(v1_security: Any, token_hash: str) -> uuid.UUID | None:
     """The V1-authorized account id, or None for any refusal (anonymous for the meter). An unavailable
-    authorization raises, and the caller logs its class."""
+    authorization raises, and the caller logs its class. A request that expected another account
+    (X-Kalillac-Account, 409 account_changed) is never metered as anonymous: that refusal propagates."""
     from .auth import RequestRejected
+    from .expected_account import ACCOUNT_CHANGED
 
     try:
         account_id = await v1_security.read_async(token_hash, lambda session, account: account.id)
-    except RequestRejected:
+    except RequestRejected as refused:
+        if refused.code == ACCOUNT_CHANGED:
+            raise
         return None
 
     return account_id if type(account_id) is uuid.UUID else None
@@ -124,6 +128,10 @@ class UsageMeter:
 
             return await run_in_threadpool(self._lookup_account_id, token_hash)
         except Exception as exc:
+            from .auth import RequestRejected
+            from .expected_account import ACCOUNT_CHANGED
+            if isinstance(exc, RequestRejected) and exc.code == ACCOUNT_CHANGED:
+                raise                       # Another account than the request expects: refused, never anonymous.
             print(f"WARN: USAGE_METER_IDENTITY_FAILED {type(exc).__name__}")
             return None
 
@@ -135,6 +143,9 @@ class UsageMeter:
 
         with factory() as session, session.begin():
             user = get_signed_in_user(session, token_hash, self._clock())
+            if user is not None:
+                from .expected_account import refuse_unexpected_account
+                refuse_unexpected_account(user.id)      # Never metered for an account the request did not expect.
             return user.id if user is not None else None
 
     def background_for_chat(

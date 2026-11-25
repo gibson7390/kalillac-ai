@@ -161,6 +161,33 @@ def test_simulated_stripe_events_verify_with_stripes_own_code_and_parse_into_the
         sim.complete_checkout("cs_test_sim_1")                     # Paid once only.
 
 
+def test_status_lists_the_demo_accounts_without_their_passwords(tmp_path, monkeypatch):
+    """Routine diagnostic output (`status`, which the 8060 stage also prints on import) never contains a password:
+    each demo account's address and plan only, and a line of any other shape is left out, not echoed (Phase 4C.2
+    credential hygiene). The passwords stay in the owner-only file seed() writes."""
+    import secrets
+    import local_staging as ls
+    password = "local-" + secrets.token_urlsafe(12)                     # Synthetic, made for this test only.
+    other = "local-" + secrets.token_urlsafe(12)
+    (tmp_path / "local.json").write_text(json.dumps({"release_sha": "0" * 40, "deployment": "kalillac-local-staging"}))
+    (tmp_path / "demo-accounts.txt").write_text(
+        f"    free@example.test   password: {password}   plan after setup: free\n"
+        f"    premium@example.test   password: {other}   plan after setup: paid\n"
+        f"    an unexpected line naming {password}\n")
+    monkeypatch.setattr(ls, "ROOT", tmp_path)
+    monkeypatch.setattr(ls, "paths", lambda: {"secrets": tmp_path / "secrets"})
+    monkeypatch.setattr(ls, "provider_keys", lambda p: ({}, ["openai", "stripe"]))
+    monkeypatch.setattr(ls, "_running", lambda p, name: True)
+    said = []
+    monkeypatch.setattr(ls, "say", said.append)
+    ls.status(None)
+    out = "\n".join(said)
+    assert password not in out and other not in out and "password:" not in out
+    assert "free@example.test   plan after setup: free" in out
+    assert "premium@example.test   plan after setup: paid" in out
+    assert "(one line not shown)" in out and str(tmp_path / "demo-accounts.txt") in out
+
+
 def test_the_application_never_references_local_staging():
     for path in CANDIDATE.rglob("*.py"):
         parts = path.relative_to(CANDIDATE).parts

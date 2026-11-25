@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261128-ad4c2f"
-CSS_CACHE_KEY = "20261128-ad4c2f"
+CACHE_KEY = "20261129-cb4c2h"
+CSS_CACHE_KEY = "20261129-cb4c2h"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -98,6 +98,9 @@ COPY = {
     # End & erase: a chat request for an ended session, and the end endpoint's
     # content-type refusal (never expected from /api/chat; mapped so it is fixed copy).
     "session_ended": "This conversation was ended. Your next message starts a new one.",
+    # Phase 4C.2 chat account binding: the session is not the account the page named (normally the account check
+    # starts instead; this copy is for a refusal already overtaken by a newer account answer).
+    "account_changed": "The account signed in here changed, so this message wasn't sent.",
     # A signed-in account's own daily limit, and an account V1 refuses (accounts deployments).
     "daily_limit_reached": ACCOUNT_DAILY_LIMIT,
     "account_processing_limit_reached": ACCOUNT_PROCESSING_LIMIT,
@@ -125,7 +128,7 @@ COPY = {
 NO_RETRY = {"empty_message", "message_too_long", "history_too_long", "processing_limit_reached",
             DAILY_LIMIT_CODE, "session_ended", "reasoning_mode_not_allowed", "files_require_premium",
             "not_authenticated", "file_not_found", "daily_limit_reached", "account_processing_limit_reached",
-            "account_unavailable", "operation_recovery_blocked",
+            "account_unavailable", "operation_recovery_blocked", "account_changed",
             "too_many_images", "image_unavailable"}
 
 # Text that must never reach the page: raw response fields, HTML error pages,

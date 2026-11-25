@@ -126,6 +126,14 @@ class UsageQuota:
                 if user is None:
                     raise QuotaIdentityInvalid()
                 user_id = user.id
+            # A request naming another account than its session's (X-Kalillac-Account) reserves nothing: refused
+            # here, in the same transaction, before the account lock or any slot (expected_account.py).
+            from .auth import RequestRejected
+            from .expected_account import refuse_unexpected_account
+            try:
+                refuse_unexpected_account(user_id)
+            except RequestRejected as refused:
+                raise QuotaAccountRefused(refused.status, refused.code) from None
             lock_account(session, user_id)
             now = self._now(session)
             limit = self._limit(session, user_id, now)

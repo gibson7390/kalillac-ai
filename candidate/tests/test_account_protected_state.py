@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 import shutil
 import time
 import uuid
@@ -2028,6 +2029,17 @@ def test_every_account_read_and_action_names_its_account():
         assert arguments.split(",")[-1].strip() == "account", (name, arguments)      # The account is passed on.
     assert "const result = await accountCall(start);" in source
     assert re.findall(r"go\((?:checkout|portal), api\.(\w+)\)", source) == ["startCheckout", "openBillingPortal"]
+    # Checkout and the billing portal are never called directly (restored from the rule this one replaced).
+    assert not re.search(r"(?<!\w)api\.(startCheckout|openBillingPortal)\(", source)
+    # Stronger than the awaited-call rule above: EVERY call of the account client on these pages, awaited or not
+    # (`void api.x().then(...)` was how an unbound read once slipped through), is made through accountCall, or is one
+    # of the calls made before any account is shown, the header's Sign out, a URL builder or the public plan facts.
+    every = Counter(re.findall(r"(?<![\w.])api\.(\w+)\(", source))
+    unbound = every - Counter(name for name, _ in bound)
+    assert set(unbound) <= {"getSession", "login", "register", "requestRecovery", "confirmRecovery",
+                            "confirmVerification", "logout", "fileDownloadPath", "getPlanFacts",
+                            "getPremiumCapabilities"}, unbound
+    assert unbound["logout"] == 1 and unbound["getPremiumCapabilities"] == 1, unbound
     assert "api.getPremiumCapabilities(FILES_OFFERED, asked.account)" in source
     assert "protectedCall" not in source
     assert source.count("useEffect(() => onAccountWithdrawal(") == 2

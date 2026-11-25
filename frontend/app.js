@@ -1033,6 +1033,11 @@
     daily_limit_reached: OUTCOME_ACCOUNT_DAILY_LIMIT,
     account_processing_limit_reached: OUTCOME_ACCOUNT_PROCESSING_LIMIT,
     session_ended: OUTCOME_SESSION_ENDED,
+    // The browser's session is not the account this page shows (another window signed in or out). A current
+    // refusal starts the account check instead (accountChanged); this text is for one already overtaken. No Retry.
+    account_changed: {
+      message: "The account signed in here changed, so this message wasn't sent.", kind: "error", action: null
+    },
     // The account itself was refused (V1 account security): no Retry.
     account_unavailable: { message: "This account isn’t available right now.", kind: "error", action: null },
     unsupported_media_type: { message: COPY_UNREADABLE, kind: "error", action: "retry" },
@@ -1647,23 +1652,93 @@
     return new Promise(function () {});
   }
 
+  /* Account binding (Phase 4C.2 chat account binding). Every account-associated request names whom this page shows
+     (X-Kalillac-Account): the account id the latest answer established, or "anonymous" for a page that shows no
+     account. The server compares it with the session the request actually presents and refuses another one (409
+     account_changed) before any work: an anonymous draft or file never becomes a signed-in account's, and one
+     account's message never runs for another, because another window signed in or out meanwhile. The name only
+     narrows what the session may do; it never signs anyone in. Before the first answer (the page's own first
+     questions) nothing is named. Kept in this page's memory only: never stored, never in an address. */
+  var ACCOUNT_HEADER = "X-Kalillac-Account";
+  var ACCOUNT_CHANGED = "account_changed";
+
+  function expectedAccount() {
+    if (!ACCOUNTS_OFFERED) return null;
+    if (accountOwner === ACCOUNT_SIGNED_OUT) return "anonymous";
+    if (typeof accountOwner === "string" && accountOwner.indexOf("account:") === 0) return accountOwner.slice(8);
+    return null;
+  }
+
+  // The request's headers, with the account it is made for when there is one.
+  function boundHeaders(headers, expected) {
+    var bound = {};
+    for (var name in headers || {}) {
+      if (Object.prototype.hasOwnProperty.call(headers, name)) bound[name] = headers[name];
+    }
+    if (expected !== null) bound[ACCOUNT_HEADER] = expected;
+    return bound;
+  }
+
+  // Whether an answer to a request that named its account says that account is no longer the browser's.
+  function accountChangedAnswer(status, data) {
+    return status === 409 && !!data && data.error === ACCOUNT_CHANGED;
+  }
+
+  /* The server says the browser's session is no longer this page's account (or no longer none). As after a notice:
+     everything of the account leaves the page at once (a message being answered is stopped, never sent again),
+     nothing more is sent for it, and the server is asked again who is signed in. Only that answer decides: the same
+     account (or still none) gets back what it had here, exactly as it was and unsent; anything else replaces the
+     page. Nothing is retried or carried to another account. */
+  function accountChanged() {
+    if (accountReplacing || !ACCOUNTS_OFFERED) return;
+    withholdAccountContent();
+    askAccount();
+  }
+
   // A request made for the signed-in account. Its answer (status, type and body, read as text or a blob) is used
-  // only if no authentication change happened since it was asked; otherwise it never settles.
-  function accountRequest(url, init, as) {
+  // only if no authentication change happened since it was asked; otherwise it never settles. It names the account
+  // it is made for (unbound: the account question itself), and a current account_changed answer starts the account
+  // check instead of reaching the caller.
+  function accountRequest(url, init, as, unbound) {
     // Nothing that changes anything is sent while the account is being confirmed (covered, or withheld), however
     // it was triggered: the controls that lead here are closed or hidden then, and this rule does not rest on that.
     // Reading goes on (the question itself, and reading a saved conversation again for the same account).
     if (accountWithheld() && init && init.method && init.method !== "GET") {
       return Promise.reject(new Error("account not confirmed"));
     }
+    var expected = unbound ? null : expectedAccount();
+    if (expected !== null) {
+      var named = {};
+      for (var key in init) {
+        if (Object.prototype.hasOwnProperty.call(init, key)) named[key] = init[key];
+      }
+      named.headers = boundHeaders(init.headers, expected);
+      init = named;
+    }
     var asked = authGeneration;
+    var question = accountAsked;
     var current = function () { return asked === authGeneration; };
     return fetch(url, init).then(function (res) {
       if (!current()) return never();
+      var type = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (expected !== null && res.status === 409) {
+        return res.text().then(function (text) {
+          if (!current()) return never();
+          // Only a request made since the latest account question may start a new one: an older refusal was
+          // already overtaken by that question's answer (latest wins), and reaches its caller as an ordinary failure.
+          if (accountChangedAnswer(res.status, parseJson(text)) && question === accountAsked) {
+            accountChanged();
+            return never();
+          }
+          return { status: res.status, ok: res.ok, type: type, body: as === "blob" ? new Blob([text]) : text };
+        }, function (err) {
+          if (!current()) return never();
+          throw err;
+        });
+      }
       return (as === "blob" ? res.blob() : res.text()).then(function (body) {
         if (!current()) return never();
-        return { status: res.status, ok: res.ok, type: (res.headers.get("Content-Type") || "").toLowerCase(),
-                 body: body };
+        return { status: res.status, ok: res.ok, type: type, body: body };
       }, function (err) {
         if (!current()) return never();
         throw err;
@@ -1695,7 +1770,7 @@
     accountRequest("/api/account/me", {
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { Accept: "application/json" }
-    }, "text").then(function (r) {
+    }, "text", true).then(function (r) {
       var owner = ownerFrom(r);
       accountAnswered(owner, owner !== null && owner !== ACCOUNT_SIGNED_OUT ? parseJson(r.body) : null, asked, question);
     }, function () {
@@ -2718,6 +2793,13 @@
       if (exchange.epoch !== conversationEpoch) return;   // erased meanwhile
       var data = parseJson(body);
 
+      if (exchange.expected !== null && accountChangedAnswer(res.status, data) &&
+          exchange.authAsked === authGeneration && exchange.accountQuestion === accountAsked) {
+        // Not this page's account any more: the message is stopped, never re-sent. (A refusal overtaken by a newer
+        // account question only fails, below: that question's answer decides.)
+        accountChanged();
+        return;
+      }
       if (!res.ok) {
         failExchange(exchange, outcomeForResponse(res.status, data));
         return;
@@ -2786,9 +2868,13 @@
     // the browser attach same-origin cookies (the server's HttpOnly daily
     // allowance cookie, when that feature is on); this script never reads or
     // writes cookies.
+    // The account (or "anonymous") this message is for: the server refuses it for any other (accountChanged).
+    exchange.authAsked = authGeneration;
+    exchange.accountQuestion = accountAsked;
+    exchange.expected = expectedAccount();        // Named in the request just below (same value).
     return fetch("/api/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: boundHeaders({ "Content-Type": "application/json" }, expectedAccount()),
       body: JSON.stringify(payload),
       signal: controller.signal
     })
@@ -4247,9 +4333,12 @@
     controller = new AbortController();
     var stale = function () { return exchange.epoch !== conversationEpoch || SPACE !== open; };
 
+    exchange.authAsked = authGeneration;
+    exchange.accountQuestion = accountAsked;
+    exchange.expected = expectedAccount();        // Named in the request just below (same value).
     return fetch(spaceUrl(open.space.id, "/conversations/" + open.conversation.id + "/messages"), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: boundHeaders({ "Content-Type": "application/json" }, expectedAccount()),
       body: JSON.stringify(spaceBody),
       signal: controller.signal
     })
@@ -4258,6 +4347,13 @@
         return res.text().then(function (body) {
           if (stale()) return;
           var data = parseJson(body);
+          if (exchange.expected !== null && accountChangedAnswer(res.status, data) &&
+              exchange.authAsked === authGeneration && exchange.accountQuestion === accountAsked) {
+            // Not this page's account any more: nothing was saved, nothing is re-sent. (A refusal overtaken by a
+            // newer account question only fails, below: that question's answer decides.)
+            accountChanged();
+            return;
+          }
           if (!res.ok) {
             setSaveState(unconfirmedSaveState(exchange, res.status, data));
             failExchange(exchange, outcomeForResponse(res.status, data));

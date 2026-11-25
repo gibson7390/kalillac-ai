@@ -121,6 +121,7 @@ jobs:
           tests/test_account_ui.py
           tests/test_account_cross_window.py
           tests/test_account_protected_state.py
+          tests/test_chat_account_binding.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
           -v -rA -p no:cacheprovider
@@ -244,7 +245,11 @@ jobs:
           # to the account context and the server's expected-account contract, in either order, with and without
           # the contract and the notice; the Premium page; stale actions) and -1 (its source-rule test replaced by
           # a stricter one): 2387 -> 2401.
-          expected = {"tests": 2401, "passed": 2372, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 chat account binding: test_chat_account_binding.py, 9 (every account-associated chat request
+          # names its account; Spaces list, temporary and Space messages and an attachment after an unobserved
+          # switch; anonymous to signed in; a refusal overtaken by a newer answer; the rule in the source), and
+          # test_frontend_error_contract.py +1 (the account_changed fixed copy): 2401 -> 2411.
+          expected = {"tests": 2411, "passed": 2382, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

@@ -262,7 +262,9 @@ def test_passwords_are_printed_only_by_the_credentials_command():
     for name in ("quiet_status", "status", "setup", "start", "supervise"):
         assert "demo-accounts" not in ast.unparse(_function(name)), name
     assert "demo-accounts" in ast.unparse(_function("credentials"))
-    assert "ls.status = quiet_status" in source                # Local staging's own status prints the file.
+    # The preview's quieter status replaces local staging's (which lists the accounts without passwords since Phase
+    # 4C.2's credential hygiene correction; test_local_staging.py).
+    assert "ls.status = quiet_status" in source
 
 
 # --- real GPT-6 Luna for an authorized test: off by default, and never above the $3 plan ---------------------------

@@ -15497,6 +15497,58 @@ def _budget_error(status, code):
     return JSONResponse(status_code=status, content={"error": code}, headers=_NO_STORE)
 
 
+# --- The chat's expected account (Phase 4C.2 chat account binding) ----------------------------------------------------
+# The chat names the account it shows with every account-associated request (X-Kalillac-Account: <id>), or that it
+# shows none ("anonymous"); kalillac_accounts/expected_account.py. A request whose session is not that account is
+# refused (409 account_changed) before any quota, provider, file or Space work, and a request that expects an account
+# is never served anonymously instead (401). Without the header nothing changes. The header never authenticates.
+def _account_changed(defect):
+    """A refusal raised because the request expected another account (or none): answered 409, never anonymous."""
+    if globals().get("_account_settings") is None:
+        return False
+    from kalillac_accounts.auth import RequestRejected
+    from kalillac_accounts.expected_account import ACCOUNT_CHANGED
+    return isinstance(defect, RequestRejected) and defect.code == ACCOUNT_CHANGED
+
+
+def _expectation_clock():
+    """The time the legacy expectation check judges a session by (replaceable in tests, as the meter's clock is)."""
+    return datetime.now(timezone.utc)
+
+
+async def _chat_expectation_refusal(request):
+    """The refusal response for a chat request whose expected account cannot be met, decided before any chat work,
+    or None. In V1 mode a live session is compared inside the request's own authorized read (verified_account in the
+    route), so this adds no read; it only refuses at once a request that expects an account and presents no session.
+    In legacy account mode it is the request's one session read, made only when the header is present."""
+    settings = globals().get("_account_settings")
+    if settings is None:
+        return None                       # Accounts off: there is no account to expect (and no page sends one).
+    from kalillac_accounts.expected_account import expected_account, expects_an_account
+    if expected_account() is None:
+        return None
+    if not request.cookies.get(settings.cookie_name):
+        return _budget_error(401, "not_authenticated") if expects_an_account() else None
+    if _v1_account_security is not None:
+        return None
+    from kalillac_accounts.paid_access import legacy_expectation_refusal
+    from kalillac_db.engine import get_session_factory as _expectation_factory
+    refused = await run_in_threadpool(legacy_expectation_refusal, request, settings.cookie_name,
+                                      _expectation_factory, _expectation_clock())
+    return None if refused is None else _budget_error(*refused)
+
+
+async def _chat_verified_account(request):
+    """V1 mode: (the request's verified account or None, None), or (None, the refusal response) when the request's
+    expected account is not met (kalillac_accounts.paid_access.verified_account)."""
+    from kalillac_accounts.auth import RequestRejected
+    from kalillac_accounts.paid_access import verified_account as _verified_account
+    try:
+        return await _verified_account(request, _v1_account_security, _account_settings.cookie_name), None
+    except RequestRejected as refused:
+        return None, _budget_error(refused.status, refused.code)
+
+
 def _cancelled_response():
     # The client is gone (or the request was cancelled), so this response
     # is normally never read. 499 is the conventional "client closed
@@ -16140,10 +16192,14 @@ async def api_chat_reasoning_modes(request: _FastAPIRequest):
     config = reasoning_modes.CONFIG
     if config is None:
         return Response(status_code=404, headers=_NO_STORE)
+    refusal = await _chat_expectation_refusal(request)
+    if refusal is not None:
+        return refusal
     verified = None
     if _v1_account_security is not None:
-        from kalillac_accounts.paid_access import verified_account as _verified_account
-        verified = await _verified_account(request, _v1_account_security, _account_settings.cookie_name)
+        verified, refusal = await _chat_verified_account(request)
+        if refusal is not None:
+            return refusal
     allowed = config.allowed(verified is not None and verified.paid)
     return JSONResponse(
         content={
@@ -16204,7 +16260,11 @@ async def api_plan():
 @api.post("/api/chat")
 async def api_chat(request: _FastAPIRequest):
     """Typed/no-store boundary; optional account or anonymous leases wrap the
-    same pipeline. At most one quota request is active per request."""
+    same pipeline. At most one quota request is active per request. A request whose expected account
+    (X-Kalillac-Account) cannot be met is refused first, before any quota or visitor cookie."""
+    refusal = await _chat_expectation_refusal(request)
+    if refusal is not None:
+        return refusal
     return await _run_chat_request(request, _api_chat_response)
 
 
@@ -16276,6 +16336,10 @@ async def _run_chat_request(request, produce, reply_chars=_chat_reply_chars, ano
             response = _cancelled_response()
         elif (state is not None or visit is not None) and isinstance(defect, RequestDeadlineExceeded):
             response = _budget_error(504, "request_timeout")
+        elif _account_changed(defect):
+            # The request expected another account than its session's (X-Kalillac-Account): refused, never
+            # counted or served as anonymous.
+            response = _budget_error(409, "account_changed")
         else:
             print(f"ERROR: CHAT_ROUTE_UNEXPECTED {type(defect).__name__}")
             response = JSONResponse(status_code=500, content={"error": "internal_error"})
@@ -16349,8 +16413,11 @@ async def _api_chat_response(request):
     # V1 off, or any refusal, nothing is paid.
     _verified = None
     if _v1_account_security is not None:
-        from kalillac_accounts.paid_access import verified_account as _verified_account
-        _verified = await _verified_account(request, _v1_account_security, _account_settings.cookie_name)
+        # With X-Kalillac-Account, this same read refuses another account (409) or a missing session (401) before
+        # any work: a mismatch is never treated as anonymous or free.
+        _verified, refusal = await _chat_verified_account(request)
+        if refusal is not None:
+            return refusal
     _verified_token = _verified_account_context.set(_verified)
 
     # The request's reasoning mode, refused here before any work, quota or
@@ -16891,8 +16958,10 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
         return _budget_error(503, "service_unavailable")
     verified = None
     if _v1_account_security is not None:
-        from kalillac_accounts.paid_access import verified_account as _verified_space_account
-        verified = await _verified_space_account(request, _v1_account_security, _account_settings.cookie_name)
+        # The Spaces router has already refused another expected account; a refusal here is answered, never free.
+        verified, refusal = await _chat_verified_account(request)
+        if refusal is not None:
+            return refusal
         if verified is not None and verified.account_id != user_id:
             verified = None
     try:

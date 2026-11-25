@@ -921,7 +921,25 @@ def status(args):
     say(f"  simulated providers: {simulated or 'none'}  (real keys: {p['secrets']}/provider-keys.env, stripe.env)")
     demo = ROOT / "demo-accounts.txt"
     if demo.is_file():
-        say("  synthetic demo accounts:\n" + demo.read_text())
+        say("  synthetic demo accounts (passwords are never printed here: they are in "
+            f"{demo}, readable by its owner only):\n" + demo_accounts_summary(demo.read_text()))
+
+
+# A demo account line as seed() writes it: "    <email>   password: <password>   plan after setup: <tier>".
+_DEMO_LINE = re.compile(r"^\s*(\S+@\S+)\s+password:\s+\S+\s+plan after setup:\s+(\S+)\s*$")
+
+
+def demo_accounts_summary(text):
+    """The demo accounts for routine output (status, logs): each address and its plan, never a password. A line
+    that does not have the expected shape is left out entirely rather than echoed."""
+    lines = []
+    for line in text.splitlines():
+        found = _DEMO_LINE.match(line)
+        if found:
+            lines.append(f"    {found.group(1)}   plan after setup: {found.group(2)}")
+        elif line.strip():
+            lines.append("    (one line not shown)")
+    return "\n".join(lines) + ("\n" if lines else "")
 
 
 # --- demo accounts, Spaces ----------------------------------------------------------------------------

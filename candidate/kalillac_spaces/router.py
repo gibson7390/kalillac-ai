@@ -352,7 +352,18 @@ def build_spaces_router(
         if v1_security is not None:
             auth = await v1_authorize(token_hash, budget)
         else:
-            auth = await run(lambda session: resolve_account(session, token_hash, clock()), budget)
+            def legacy(session):
+                found = resolve_account(session, token_hash, clock())
+                if found is not None:
+                    # Another account than the request expects (X-Kalillac-Account): refused before any work, as
+                    # V1's read refuses it (kalillac_accounts/expected_account.py).
+                    from kalillac_accounts.expected_account import refuse_unexpected_account
+                    try:
+                        refuse_unexpected_account(found.user_id)
+                    except RequestRejected as refused:
+                        raise _Failure(_error(refused.status, refused.code)) from None
+                return found
+            auth = await run(legacy, budget)
         denied = access(auth)
         if denied is not None:
             raise _Failure(denied)

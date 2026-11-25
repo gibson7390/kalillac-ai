@@ -161,8 +161,12 @@ class FakeAccountApi:
             # Decided on arrival, as the server decides when it resolves the session (a hold only delays the answer).
             changed = (expected is not None and self.enforce_expected and session in self.sessions
                        and expected != self.owner_of(session))
+            # An account is expected and no live session is presented: 401, never served anonymously instead (the
+            # chat's routes would otherwise be). "anonymous" without a session is anonymous, as without the header.
+            unmet = (expected is not None and self.enforce_expected and expected != "anonymous"
+                     and session not in self.sessions)
             self.calls.append({"method": method, "path": path, "body": body, "expected": expected,
-                               "refused": changed,
+                               "refused": changed, "unmet": unmet,
                                "content_type": headers.get("Content-Type"),
                                "cookie": bool(session), "origin": headers.get("Origin"),
                                "fetch_site": headers.get("Sec-Fetch-Site"),
@@ -175,10 +179,14 @@ class FakeAccountApi:
             assert gate.released.wait(10), "a held request was never released"
             if changed:
                 return 409, {"error": "account_changed"}, {}
+            if unmet:
+                return 401, {"error": "not_authenticated"}, {}
             if gate.response:
                 return gate.response
         if changed:
             return 409, {"error": "account_changed"}, {}
+        if unmet:
+            return 401, {"error": "not_authenticated"}, {}
         with self.lock:
             if not self.enabled:
                 return (404, None, {}) if self.non_json_404 else (404, {"detail": "Not Found"}, {})
