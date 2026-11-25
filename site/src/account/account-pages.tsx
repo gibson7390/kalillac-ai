@@ -151,13 +151,24 @@ function useCredential(onLaterCredential: (credential: Credential) => void) {
 
 type SessionState = api.SessionResult | { state: 'loading' };
 
+/* Phase 4C.2 fail-closed correction: while the page confirms the account after a return to view or a restore from
+   the back/forward cache, nothing the account owns is rendered, reachable or read out (account.css hides the account
+   pages' content under this mark and shows that the account is being checked). */
+function coverAccount(on: boolean) {
+  if (on) document.documentElement.setAttribute('data-account-check', 'pending');
+  else document.documentElement.removeAttribute('data-account-check');
+}
+
 function useSession() {
   const [session, setSession] = useState<SessionState>({ state: 'loading' });
+  const shown = useRef<SessionState>(session);
+  shown.current = session;
   const alive = useRef(true);
   // Only the latest check may change anything: a newer one, or another window's sign-in or sign-out, supersedes it.
   const latest = useRef(0);
   const load = useCallback(async () => {
     const mine = ++latest.current;
+    coverAccount(false);
     setSession({ state: 'loading' });
     // The header learns the answer too (memory only), tied to the session generation it was asked in, so an answer
     // overtaken by a sign-in or sign-out is dropped (customer-session.ts).
@@ -173,8 +184,45 @@ function useSession() {
     void load();
     // Another window signed in or out (auth-signal.ts): nothing this page shows about the account stays, any answer
     // still on its way is dropped, and the page asks the server again; only that answer is shown.
-    const stop = onAuthChange(() => { latest.current += 1; setSession({ state: 'loading' }); }, () => void load());
-    return () => { alive.current = false; stop(); };
+    const stop = onAuthChange(() => { latest.current += 1; coverAccount(false); setSession({ state: 'loading' }); },
+                              () => void load());
+    // Back into view, or restored from the back/forward cache (also in a browser that cannot hear the notice): what
+    // the page shows is covered at once and shown again only if the server names the same account. Another account
+    // reads everything again; signed out, unavailable, a failure or an unexpected answer leaves the page's neutral
+    // state (sign-in, or the page's Try again), never the earlier account's details.
+    let wasHidden = document.visibilityState === 'hidden';
+    const recheck = async () => {
+      const before = shown.current;
+      if (before.state !== 'signed-in') return;
+      const mine = ++latest.current;
+      coverAccount(true);
+      const asked = currentSession().generation;
+      const result = await api.getSession();
+      if (mine !== latest.current) return;           // Superseded: the newer check decides (and uncovers).
+      reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
+        result.state === 'signed-in' ? result.user.email : null);
+      coverAccount(false);
+      if (!alive.current) return;
+      if (result.state === 'signed-in' && result.user.email === before.user.email) return;
+      if (result.state === 'signed-in') { void load(); return; }
+      setSession(result);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') { wasHidden = true; return; }
+      if (!wasHidden) return;
+      wasHidden = false;
+      void recheck();
+    };
+    const onShow = (event: PageTransitionEvent) => { if (event.persisted) void recheck(); };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onShow);
+    return () => {
+      alive.current = false;
+      stop();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onShow);
+      coverAccount(false);
+    };
   }, [load]);
   return { session, reload: load, setSession };
 }
@@ -248,6 +296,7 @@ function AccountLayout({ title, lede, children, note, wide = false }:
               <h1 className="acct-title" id="acct-title" ref={heading} tabIndex={-1}>{title}</h1>
               {lede && <p className="acct-lede">{lede}</p>}
             </div>
+            <p className="acct-check" role="status">Checking which account is signed in…</p>
             <div className="acct-body">{children}</div>
           </div>
           {!wide && (
@@ -2323,6 +2372,7 @@ function PremiumPage() {
     return () => { alive = false; };
   }, []);
   useEffect(() => {
+    setTier(null);                       // A plan shown belongs to the session it was read for, never the next one.
     if (session.state !== 'signed-in') return;
     let alive = true;
     void api.getEntitlements().then((result) => { if (alive && result.ok) setTier(result.data.tier); });

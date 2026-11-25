@@ -1604,6 +1604,13 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
 }
 .account-check-retry[hidden] { display: none; }
 .account-check-retry:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+/* While the page confirms the account after a return to view (Phase 4C.2 fail-closed correction): nothing the account
+   owns is rendered, reachable or read out (the conversation, the Space bar, the composer with its draft and
+   attachments, the plan). */
+:root[data-account-check="pending"] #conversation,
+:root[data-account-check="pending"] #space-bar,
+:root[data-account-check="pending"] #composer,
+:root[data-account-check="pending"] #app-plan { visibility: hidden; }
 
 /* ---------------- Example prompts: placement ----------------
    After the composer (placed there by app.js) until the first message: four

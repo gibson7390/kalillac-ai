@@ -801,3 +801,13 @@
 @media (max-width: 640px) {
   .acct-greeting { font-size: 20px; }
 }
+
+/* Phase 4C.2 fail-closed correction: while the page confirms which account is signed in (after a return to view or a
+   restore from the back/forward cache), nothing the account owns is rendered, reachable or read out; a quiet line
+   says what is happening. */
+.acct-check { display: none; }
+:root[data-account-check="pending"] .acct-check {
+  display: flex; align-items: center; min-height: 48px; margin: 0; color: var(--acct-muted); font-size: 15px;
+}
+:root[data-account-check="pending"] .acct-body,
+:root[data-account-check="pending"] .premium-status { visibility: hidden; }

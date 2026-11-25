@@ -232,7 +232,10 @@ jobs:
           # everywhere and deletion; the same account confirmed again; failed checks; overlapping answers; drafts and
           # attachments; the account page's plan and billing; back/forward, the back/forward cache and a browser
           # without the notice): 2324 -> 2347.
-          expected = {"tests": 2347, "passed": 2318, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 fail-closed correction: +14 tests in test_account_protected_state.py (a return to view while the
+          # check is pending, after 401, 503, a network failure, malformed or id-less answers, and recovery under the
+          # same or another account, in the chat and on the account page, without BroadcastChannel): 2347 -> 2361.
+          expected = {"tests": 2361, "passed": 2332, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

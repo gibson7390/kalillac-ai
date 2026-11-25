@@ -917,7 +917,7 @@
     actionBtn.title = busy ? "Stop" : "Send";
     actionBtn.disabled = false;                 // Stop must stay clickable
     if (!busy) syncSendEnabled();
-    input.readOnly = busy || !hasAuthority() || !!accountHeld;   // readOnly, not disabled, so the
+    input.readOnly = busy || !hasAuthority() || accountWithheld();   // readOnly, not disabled, so the
                                                                  // iOS keyboard does not dismiss
     syncEraseEnabled();
   }
@@ -925,7 +925,7 @@
   function syncSendEnabled() {
     syncEraseEnabled();
     if (inFlight) return;
-    if (!hasAuthority() || accountHeld) {
+    if (!hasAuthority() || accountWithheld()) {
       actionBtn.disabled = true;
       return;
     }
@@ -1627,6 +1627,10 @@
   var accountOwner = null;       // Whose content this page shows: "account:<id>", ACCOUNT_SIGNED_OUT, or null (unknown).
   var accountHeld = null;        // While the account is being confirmed: what left the page, and whose it was.
   var accountReplacing = false;  // Another account: the page is being replaced; nothing more happens here.
+  var accountCovered = false;    // Back in view: nothing protected is shown until the server names the account again.
+  var accountAsked = 0;          // Questions asked so far (askAccount); a cover is lifted only by a later one's answer.
+  var accountCoveredFrom = 0;    // The first question asked after the cover.
+  var accountCoverStatus = null; // Shows "Checking" if the answer takes a moment (no flash on a quick return).
   var accountCheckTimer = null;
   var activeExchange = null;     // The message being answered, if any (set when its request starts).
   var accountCheck = document.getElementById("account-check");
@@ -1674,24 +1678,44 @@
     if (!ACCOUNTS_OFFERED || accountReplacing) return;
     forgetGreeting();
     var asked = greetingGeneration;
+    var question = ++accountAsked;
     accountRequest("/api/account/me", {
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { Accept: "application/json" }
     }, "text").then(function (r) {
       var owner = ownerFrom(r);
-      accountAnswered(owner, owner !== null && owner !== ACCOUNT_SIGNED_OUT ? parseJson(r.body) : null, asked);
+      accountAnswered(owner, owner !== null && owner !== ACCOUNT_SIGNED_OUT ? parseJson(r.body) : null, asked, question);
     }, function () {
-      accountAnswered(null, null, asked);
+      accountAnswered(null, null, asked, question);
     });
   }
 
-  function accountAnswered(owner, data, asked) {
+  function accountAnswered(owner, data, asked, question) {
     if (accountReplacing) return;
+    // Covered: only an answer to a question asked since the return decides; an earlier one may predate a change.
+    if (accountCovered && !accountHeld && question < accountCoveredFrom) return;
     if (owner === ACCOUNT_SIGNED_OUT) accountSignedIn = false;     // No more questions until a change is heard.
     else if (owner !== null) accountSignedIn = true;
     if (accountHeld) {
       settleWithheld(owner, data, asked);
       return;
+    }
+    if (accountCovered) {
+      if (owner === null) {
+        // The account could not be established: nothing of what was shown stays on the page (withheld, as after a
+        // notice), and the page says so, with Try again. Only the same account's answer brings it back.
+        withholdAccountContent();
+        uncoverAccountContent();
+        showAccountCheck(ACCOUNT_UNCONFIRMED, true);
+        return;
+      }
+      if (accountOwner === null || owner !== accountOwner) {
+        withholdAccountContent();
+        uncoverAccountContent();
+        replacePage();
+        return;
+      }
+      uncoverAccountContent();       // The same account, confirmed now: what it had on screen is shown again.
     }
     if (owner !== null && accountOwner !== null && owner !== accountOwner) {
       // Another account than the one whose content is shown (a change this page was not told about).
@@ -1715,6 +1739,45 @@
     accountCheck.hidden = true;
     if (accountCheckText) accountCheckText.textContent = "";
     if (accountCheckRetry) accountCheckRetry.hidden = true;
+  }
+
+  /* A return to view (in every browser, so also one that cannot hear the notice): until the server names the account
+     again, nothing protected is rendered, reachable or read out (app.css hides it under this mark), dialogs and menus
+     close, and the composer is locked. A message being answered goes on (a return is not a known change). The answer
+     decides: the same account uncovers; another account, signed out or an account never established withholds and
+     replaces the page; no reliable answer withholds everything (as after a notice) and offers Try again. */
+  function coverAccountContent() {
+    if (accountCovered || accountHeld || accountReplacing) return;
+    accountCovered = true;
+    accountCoveredFrom = accountAsked + 1;
+    document.documentElement.setAttribute("data-account-check", "pending");
+    leavePending = null;
+    if (leaveDialog && leaveDialog.open && typeof leaveDialog.close === "function") leaveDialog.close();
+    if (eraseDialog && eraseDialog.open && typeof eraseDialog.close === "function") eraseDialog.close();
+    if (spacesDialog) closeSpacesDialog();
+    closeFileMenu(false);
+    input.readOnly = true;
+    syncSendEnabled();
+    if (accountCoverStatus !== null) clearTimeout(accountCoverStatus);
+    accountCoverStatus = setTimeout(function () {
+      accountCoverStatus = null;
+      if (accountCovered && !accountHeld) showAccountCheck(ACCOUNT_CHECKING, false);
+    }, 400);
+  }
+
+  function uncoverAccountContent() {
+    if (!accountCovered) return;
+    accountCovered = false;
+    if (accountCoverStatus !== null) clearTimeout(accountCoverStatus);
+    accountCoverStatus = null;
+    document.documentElement.removeAttribute("data-account-check");
+    if (!accountHeld) hideAccountCheck();
+    input.readOnly = inFlight || !hasAuthority() || !!accountHeld;
+    syncSendEnabled();
+  }
+
+  function accountWithheld() {
+    return !!accountHeld || accountCovered;
   }
 
   // Everything protected leaves the page at once, and every account answer still on its way is dropped.
@@ -1784,6 +1847,7 @@
     while (thread.firstChild) held.nodes.appendChild(thread.firstChild);
 
     accountHeld = held;
+    uncoverAccountContent();                         // Off the page now, so no longer merely covered.
     showEmptyState();                                // Neutral: no greeting while the account is confirmed.
     if (ACCOUNTS_OFFERED && appPlan) appPlan.textContent = "Adults 18+";
     syncAccountLinks();
@@ -1943,12 +2007,14 @@
       }
       var returned = wasHidden;
       wasHidden = false;
-      // Withheld: the account is confirmed now. The empty workspace: its greeting is asked again, as before. A
-      // conversation on screen after a real return to view: whose it is is asked again (in every browser, so also
-      // in one that cannot hear the notice), and another account's answer withdraws it.
+      // Withheld: the account is confirmed now. A signed-in page back in view after being hidden: covered at once,
+      // and asked whose it is (in every browser, so also in one that cannot hear the notice). Otherwise the empty
+      // workspace's greeting is asked again, as before.
       if (accountHeld) askAccountNow();
-      else if (emptyState && emptyState.parentNode) loadGreeting();
-      else if (returned && accountSignedIn) askAccount();
+      else if (returned && accountSignedIn) {
+        coverAccountContent();
+        askAccountNow();
+      } else if (emptyState && emptyState.parentNode) loadGreeting();
     });
   }
 
@@ -2235,7 +2301,7 @@
   }
 
   function uploadFile(file) {
-    if (accountHeld || ATTACHED.length >= 5) return;
+    if (accountWithheld() || ATTACHED.length >= 5) return;
     if (file.size > MAX_UPLOAD_BYTES) {
       showAttachStatus(UPLOAD_REFUSALS.file_too_large);
       return;
@@ -2362,7 +2428,7 @@
   }
 
   function openFileMenu() {
-    if (!fileMenu || !fileMenu.hidden || accountHeld) return;
+    if (!fileMenu || !fileMenu.hidden || accountWithheld()) return;
     renderFileMenu();
     fileMenu.hidden = false;
     // Just above the composer's box, starting at the +, and always inside the composer's column.
@@ -2656,7 +2722,7 @@
 
   function requestReply(exchange) {
     if (!hasAuthority()) return Promise.resolve();   // never a request without authority
-    if (accountHeld) return Promise.resolve();       // nor while the signed-in account is being confirmed
+    if (accountWithheld()) return Promise.resolve(); // nor while the signed-in account is being confirmed
     if (SPACE) return requestSpaceReply(exchange);
     exchange.epoch = conversationEpoch;
     activeExchange = exchange;
@@ -2756,7 +2822,7 @@
   }
 
   function sendText(text, fixed) {
-    if (accountHeld) {                 // Nothing is sent while the signed-in account is being confirmed.
+    if (accountWithheld()) {           // Nothing is sent while the signed-in account is being confirmed.
       if (fixed) pendingConfirmation = null;
       return;
     }
@@ -3716,7 +3782,7 @@
   }
 
   function openSpacesDialog(space) {
-    if (inFlight || accountHeld) return;
+    if (inFlight || accountWithheld()) return;
     if (spacesSearchInput) spacesSearchInput.value = "";     // Each opening starts with every Space listed.
     // While a temporary conversation is on screen, the dialog says plainly that opening a Space conversation
     // replaces it (and does not save it): nothing on this screen is moved into a Space.
@@ -4739,7 +4805,7 @@
 
     hints[h].addEventListener("click", function () {
       if (!hasAuthority()) return;     // it would replace a message kept for copying
-      if (accountHeld) return;         // the composer is locked while the account is confirmed
+      if (accountWithheld()) return;   // the composer is locked while the account is confirmed
       stopHintGuide();
 
       input.value = this.getAttribute("data-prompt") || "";

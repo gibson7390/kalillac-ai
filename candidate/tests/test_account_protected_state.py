@@ -707,3 +707,205 @@ def test_the_notice_is_only_the_generic_word(windows):
     assert_bob_only(*after_switch(a))
     settle(listener)
     assert listener.eval("return window.__heard;") == [SIGNAL, SIGNAL]
+
+
+# --- returning to a page: fail closed (Phase 4C.2 final fail-closed correction) -------------------------------------
+# A browser without the notice learns of a change only when the page comes back into view (emulated: its visibility
+# is reported hidden, then visible). What Alice owned must not be shown while that check is pending, nor after it
+# fails; only the server naming Alice again brings it back. "Shown" here is what a person can see or reach: the
+# rendered text, and the values and labels of rendered elements (a covered page keeps its content, unrendered).
+SHOWN_MARKS = ("zephyr", "alice private", "2031")
+FIND_SHOWN = """(() => {
+  const rendered = (e) => !e.checkVisibility || e.checkVisibility({visibilityProperty: true});
+  const values = [...document.querySelectorAll('input, textarea')].filter(rendered).map((e) => e.value);
+  const labels = [...document.querySelectorAll('[title], [aria-label], a[download]')].filter(rendered).flatMap(
+    (e) => [e.getAttribute('title') || '', e.getAttribute('aria-label') || '', e.getAttribute('download') || '']);
+  const found = [];
+  for (const text of [document.title, document.body.innerText, ...values, ...labels]) {
+    const low = text.toLowerCase();
+    for (const mark of MARKS) {
+      const at = low.indexOf(mark);
+      if (at >= 0) found.push(text.slice(Math.max(0, at - 40), at + 40).replace(/\\s+/g, ' ').trim());
+    }
+  }
+  return [...new Set(found)];
+})()""".replace("MARKS", json.dumps(list(SHOWN_MARKS)))
+
+
+def alice_shown(window):
+    for _ in range(60):
+        try:
+            return window.eval(f"return {FIND_SHOWN};")
+        except RuntimeError:
+            time.sleep(0.1)
+    raise AssertionError("the window never settled on a document")
+
+
+def return_to_view(window):
+    window.eval("""let state = 'hidden';
+      Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => state});
+      document.dispatchEvent(new Event('visibilitychange'));
+      state = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      return true;""")
+
+
+FAILED_ME = {"unavailable": (503, {"error": "account_unavailable"}, {}),
+             "malformed": (200, Raw("application/json", b"{not json"), {}),
+             "no-id": (200, {"user": {"email": BOB["email"], "created_at": "2026-03-14T09:30:00+00:00"}}, {})}
+
+
+def offline(window, on):
+    window.dt.call("Network.emulateNetworkConditions", {"offline": on, "latency": 0, "downloadThroughput": -1,
+                                                        "uploadThroughput": -1}, window.session)
+
+
+def chat_without_channel(open_window):
+    a, b = two_windows(open_window, chat_scripts=(NO_CHANNEL, FETCH_RECORDER))
+    open_alice_conversation(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    return a, b
+
+
+def withheld_with_retry(a):
+    a.wait_for("!document.getElementById('account-check').hidden && !document.getElementById('account-check-retry').hidden")
+    assert a.eval("return document.getElementById('composer-input').readOnly;") is True
+
+
+def test_returning_while_the_check_is_pending_shows_nothing_of_the_earlier_account(windows):
+    open_window, site = windows
+    a, b = chat_without_channel(open_window)
+    switch_to_bob(b)
+    held = site.api.chat_answer(hold=True)
+    return_to_view(a)
+    assert held.arrived.wait(10)
+    pending = alice_shown(a)
+    held.release()
+    before, after = after_switch(a)
+    assert pending == [], pending                            # Nothing while the server had not answered.
+    assert_bob_only(before, after)
+
+
+@pytest.mark.parametrize("answer", ["unauthorized", "unavailable", "network", "malformed", "no-id"])
+def test_a_failed_check_on_return_after_a_change_leaves_nothing_of_the_earlier_account(windows, answer):
+    open_window, site = windows
+    a, b = chat_without_channel(open_window)
+    if answer == "unauthorized":
+        sign_out(b)                                          # Signed out elsewhere: the server answers 401.
+    else:
+        switch_to_bob(b)
+    if answer == "network":
+        offline(a, True)
+    elif answer in FAILED_ME:
+        site.api.chat_answer(FAILED_ME[answer])
+    try:
+        return_to_view(a)
+        settle(a, 1.2)
+        seen = observe(a)
+        assert seen["alice"] == [] and alice_shown(a) == [], seen
+        if answer == "unauthorized":
+            assert seen["greeting"] == {"hidden": True, "text": ""}, seen
+        else:
+            withheld_with_retry(a)
+    finally:
+        if answer == "network":
+            offline(a, False)
+    if answer != "unauthorized":
+        # Try again: the server now names Bob. Nothing of Alice's comes back.
+        a.click_selector("#account-check-retry")
+        assert_bob_only(*after_switch(a))
+        assert composer(a) == ""
+    assert site.api.sent == []
+
+
+def test_after_a_failed_check_the_original_account_gets_its_content_back(windows):
+    open_window, site = windows
+    a, b = chat_without_channel(open_window)
+    site.api.chat_answer(FAILED_ME["unavailable"])
+    return_to_view(a)
+    withheld_with_retry(a)
+    assert alice_seen(a) == []                               # Off the page, not merely hidden.
+    a.click_selector("#account-check-retry")
+    shown(a, A["messages"][1]["content"])                    # Read again from the server, for Alice.
+    assert composer(a) == "Alice Zephyr draft"
+    assert site.api.sent == []
+
+
+def test_a_return_confirmed_for_the_same_account_shows_everything_again(windows):
+    open_window, site = windows
+    a, b = chat_without_channel(open_window)
+    return_to_view(a)
+    shown(a, A["messages"][1]["content"])
+    a.wait_for("document.getElementById('account-check').hidden")
+    assert composer(a) == "Alice Zephyr draft"
+    assert a.eval("return document.getElementById('composer-input').readOnly;") is False
+    assert site.api.sent == []
+
+
+# The account pages, in a browser without the notice.
+ACCOUNT_READY = "document.querySelector('[data-testid=\"account-greeting\"]')"
+BOB_ON_ACCOUNT_PAGE = "document.querySelector('[data-testid=\"account-greeting\"]')?.textContent === 'Hey there, Bob Current!'"
+
+
+def account_page_without_channel(open_window):
+    b = open_window()
+    sign_in(b, ALICE)
+    a = open_window(scripts=(NO_CHANNEL, FETCH_RECORDER))
+    a.open("/account", ready=ACCOUNT_READY)
+    a.wait_for("document.body.innerText.includes('2031')")   # Alice's renewal date: her billing is shown.
+    return a, b
+
+
+def test_the_account_page_shows_nothing_while_its_check_on_return_is_pending(windows):
+    open_window, site = windows
+    a, b = account_page_without_channel(open_window)
+    switch_to_bob(b)
+    held = site.api.hold("GET", "/api/account/me")
+    return_to_view(a)
+    assert held.arrived.wait(10)
+    pending = alice_shown(a)
+    held.release()
+    a.wait_for(BOB_ON_ACCOUNT_PAGE)
+    settle(a, 1.0)
+    assert pending == [], pending
+    assert alice_shown(a) == []
+
+
+@pytest.mark.parametrize("answer", ["unauthorized", "unavailable", "network", "malformed"])
+def test_a_failed_check_on_return_leaves_the_account_page_neutral_and_recoverable(windows, answer):
+    open_window, site = windows
+    a, b = account_page_without_channel(open_window)
+    if answer == "unauthorized":
+        sign_out(b)
+    else:
+        switch_to_bob(b)
+    if answer == "network":
+        offline(a, True)
+    elif answer in FAILED_ME:
+        site.api.hold("GET", "/api/account/me", response=FAILED_ME[answer]).release()
+    try:
+        return_to_view(a)
+        settle(a, 1.2)
+        assert alice_shown(a) == []
+        if answer == "unauthorized":
+            a.wait_for("location.pathname === '/account/sign-in'")
+        else:
+            a.wait_for("document.querySelector('[data-testid=\"account-unreachable\"]')")
+    finally:
+        if answer == "network":
+            offline(a, False)
+    if answer != "unauthorized":
+        a.eval("[...document.querySelectorAll('[data-testid=\"account-unreachable\"] button')]"
+               ".find((b) => b.textContent.trim() === 'Try again').click(); return true;")
+        a.wait_for(BOB_ON_ACCOUNT_PAGE)
+        settle(a, 1.0)
+        assert alice_shown(a) == []
+
+
+def test_a_return_confirmed_for_the_same_account_keeps_the_account_page(windows):
+    open_window, site = windows
+    a, b = account_page_without_channel(open_window)
+    return_to_view(a)
+    settle(a, 0.8)
+    a.wait_for("document.body.innerText.includes('2031')")
+    assert a.eval("return document.querySelector('[data-testid=\"account-greeting\"]').textContent;") == HI_ALICE
