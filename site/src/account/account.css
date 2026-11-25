@@ -811,3 +811,10 @@
 }
 :root[data-account-check="pending"] .acct-body,
 :root[data-account-check="pending"] .premium-status { visibility: hidden; }
+/* Focus rests on the status line while the account is checked (it is read out; it needs no ring). */
+.acct-check:focus { outline: none; }
+/* A modal dialog is in the browser's top layer, where the rule above does not reach it (the browser shows it whatever
+   its page looks like). The account pages close their dialogs when a check begins (account-pages.tsx, the account
+   check); this is only the second line: a dialog that were still open would not be shown or reachable either. */
+:root[data-account-check="pending"] dialog.k-dialog,
+:root[data-account-check="pending"] dialog.k-dialog::backdrop { visibility: hidden; }

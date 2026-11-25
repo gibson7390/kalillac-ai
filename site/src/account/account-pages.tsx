@@ -12,7 +12,7 @@
    - Nothing is written to browser storage or cookies, and the only state
      carried between pages (a notice, the email just registered) lives in
      memory for this page load. */
-import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useRef, useState } from 'react';
+import { type FormEvent, type KeyboardEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Redirect, useLocation } from 'wouter';
 import NotFound from '@/pages/not-found';
 import * as api from './account-api';
@@ -151,12 +151,93 @@ function useCredential(onLaterCredential: (credential: Credential) => void) {
 
 type SessionState = api.SessionResult | { state: 'loading' };
 
-/* Phase 4C.2 fail-closed correction: while the page confirms the account after a return to view or a restore from
-   the back/forward cache, nothing the account owns is rendered, reachable or read out (account.css hides the account
-   pages' content under this mark and shows that the account is being checked). */
-function coverAccount(on: boolean) {
-  if (on) document.documentElement.setAttribute('data-account-check', 'pending');
-  else document.documentElement.removeAttribute('data-account-check');
+/* --- the account check (Phase 4C.2 fail-closed and dialog corrections) --------------------------------------------
+   While a page confirms which account is signed in (after a return to view, a restore from the back/forward cache
+   or another window's sign-in or sign-out), the account it showed is not established. Until the server has answered:
+
+     * nothing the account owns is rendered, reachable or read out: account.css hides the pages' content under the
+       mark below and says that the account is being checked;
+     * every account dialog is closed at once, here, not by the style sheet: a modal dialog lives in the browser's
+       top layer and stays visible, focusable and announced whatever its page looks like. Each dialog registers how
+       to withdraw itself (onAccountWithdrawal): it closes, forgets what was typed or chosen in it, and drops every
+       answer it was waiting for;
+     * focus leaves the covered content for the status line;
+     * no protected action sends a request (protectedCall), however it was triggered: this is a rule of the code,
+       not of what is visible. An answer to a request sent before the check began is not used either: it was
+       asked for an account this page may no longer show.
+
+   The same account confirmed: the page is shown again as it was, with its dialogs closed. Anything else (another
+   account, signed out, no reliable answer): the page is replaced by what belongs to that answer, and the cover is
+   lifted only once that has rendered, so the earlier account is never on screen again in between. */
+const accountCheck = {
+  epoch: 0,                          // Advances whenever the account shown stops being established.
+  owners: new Set<object>(),         // The session checks in progress; the cover stays while there is one.
+};
+const accountWithdrawals = new Set<() => void>();
+let focusBeforeCheck: HTMLElement | null = null;   // Where focus belongs if the same account is confirmed.
+let dialogWithdrawn = false;
+const COVERED_CONTENT = '.acct-body, .premium-status';
+
+function accountCheckPending(): boolean {
+  return accountCheck.owners.size > 0;
+}
+
+/* A dialog (or anything else outside the covered content) registers how it withdraws itself. */
+function onAccountWithdrawal(withdraw: () => void): () => void {
+  accountWithdrawals.add(withdraw);
+  return () => { accountWithdrawals.delete(withdraw); };
+}
+
+/* A dialog that was open when the check began says where focus belongs once the page is shown again (the control
+   that opened it). */
+function dialogWithdrawnFrom(opener: HTMLElement | null) {
+  dialogWithdrawn = true;
+  if (!focusBeforeCheck && opener) focusBeforeCheck = opener;
+}
+
+/* What was asked or shown for the account until now no longer counts (a new session read, a notice). */
+function supersedeAccountWork() {
+  accountCheck.epoch += 1;
+}
+
+function beginAccountCheck(owner: object) {
+  supersedeAccountWork();
+  accountCheck.owners.add(owner);
+  dialogWithdrawn = false;
+  accountWithdrawals.forEach((withdraw) => withdraw());       // Dialogs close now, in this same task.
+  document.documentElement.setAttribute('data-account-check', 'pending');
+  // Focus does not stay on something that is no longer shown: from a dialog that has just closed, or from the
+  // covered page (where a closed dialog returns it), it moves to the status line, which says what is happening.
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const covered = !!active && !!active.closest(COVERED_CONTENT);
+  if (covered && !focusBeforeCheck) focusBeforeCheck = active;
+  if (covered || dialogWithdrawn) {
+    const status = document.querySelector<HTMLElement>('.acct-check');
+    if (status) status.focus({ preventScroll: true });
+    else if (covered && active) active.blur();
+  }
+}
+
+/* `same`: the server named the account the page already showed, so focus may go back where it was. */
+function endAccountCheck(owner: object, same: boolean) {
+  if (!accountCheck.owners.delete(owner) || accountCheck.owners.size > 0) return;
+  document.documentElement.removeAttribute('data-account-check');
+  const back = focusBeforeCheck;
+  focusBeforeCheck = null;
+  const active = document.activeElement;
+  if (same && back && back.isConnected && (!active || active === document.body || active.classList.contains('acct-check'))) {
+    back.focus({ preventScroll: true });
+  }
+}
+
+/* A protected action's request. Never sent while the account is being confirmed; and an answer that arrives after
+   a confirmation began (or after the session was read again) is not used: null in both cases, and the caller does
+   nothing. The server still decides, on every request, what the session it receives may do. */
+async function protectedCall<T>(call: () => Promise<api.ApiResult<T>>): Promise<api.ApiResult<T> | null> {
+  if (accountCheckPending()) return null;
+  const epoch = accountCheck.epoch;
+  const result = await call();
+  return epoch === accountCheck.epoch ? result : null;
 }
 
 function useSession() {
@@ -166,10 +247,23 @@ function useSession() {
   const alive = useRef(true);
   // Only the latest check may change anything: a newer one, or another window's sign-in or sign-out, supersedes it.
   const latest = useRef(0);
+  // This page's part in the account check (several pages' checks may overlap; the cover stays while any is open).
+  const owner = useRef<object>({}).current;
+  // What replaces covered content is rendered first; only then is the cover lifted (before the browser paints).
+  const uncoverOnRender = useRef(false);
+  useLayoutEffect(() => {
+    if (!uncoverOnRender.current) return;
+    uncoverOnRender.current = false;
+    endAccountCheck(owner, false);
+  }, [session, owner]);
+  const replace = useCallback((next: SessionState) => {
+    uncoverOnRender.current = true;
+    setSession(next);                  // Always a new object, so this always renders (and then uncovers).
+  }, []);
   const load = useCallback(async () => {
     const mine = ++latest.current;
-    coverAccount(false);
-    setSession({ state: 'loading' });
+    supersedeAccountWork();
+    replace({ state: 'loading' });
     // The header learns the answer too (memory only), tied to the session generation it was asked in, so an answer
     // overtaken by a sign-in or sign-out is dropped (customer-session.ts).
     const asked = currentSession().generation;
@@ -178,34 +272,48 @@ function useSession() {
     reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
       result.state === 'signed-in' ? result.user.email : null);
     if (alive.current) setSession(result);
-  }, []);
+  }, [replace]);
   useEffect(() => {
     alive.current = true;
     void load();
     // Another window signed in or out (auth-signal.ts): nothing this page shows about the account stays, any answer
-    // still on its way is dropped, and the page asks the server again; only that answer is shown.
-    const stop = onAuthChange(() => { latest.current += 1; coverAccount(false); setSession({ state: 'loading' }); },
-                              () => void load());
+    // still on its way is dropped, and the page asks the server again; only that answer is shown. An account's page
+    // is covered and its dialogs closed in this same task, before the page has rendered anything else.
+    const stop = onAuthChange(() => {
+      latest.current += 1;
+      if (shown.current.state === 'signed-in') beginAccountCheck(owner);
+      else supersedeAccountWork();
+      replace({ state: 'loading' });
+    }, () => void load());
     // Back into view, or restored from the back/forward cache (also in a browser that cannot hear the notice): what
     // the page shows is covered at once and shown again only if the server names the same account. Another account
     // reads everything again; signed out, unavailable, a failure or an unexpected answer leaves the page's neutral
-    // state (sign-in, or the page's Try again), never the earlier account's details.
+    // state (sign-in, or the page's Try again), never the earlier account's details. Every such check supersedes the
+    // ones before it: only the latest answer is used.
     let wasHidden = document.visibilityState === 'hidden';
     const recheck = async () => {
       const before = shown.current;
       if (before.state !== 'signed-in') return;
       const mine = ++latest.current;
-      coverAccount(true);
+      beginAccountCheck(owner);
       const asked = currentSession().generation;
       const result = await api.getSession();
       if (mine !== latest.current) return;           // Superseded: the newer check decides (and uncovers).
       reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
         result.state === 'signed-in' ? result.user.email : null);
-      coverAccount(false);
-      if (!alive.current) return;
-      if (result.state === 'signed-in' && result.user.email === before.user.email) return;
+      if (!alive.current) return;                    // Left meanwhile: leaving lifted the cover.
+      if (result.state === 'signed-in' && result.user.email === before.user.email) {
+        endAccountCheck(owner, true);
+        // The same account: its page as it was. Its name is the server's (a save may have been answered meanwhile).
+        const name = result.user.display_name;
+        if (name !== before.user.display_name) {
+          setSession((now) => now.state === 'signed-in' && now.user.email === before.user.email
+            ? { ...now, user: { ...now.user, display_name: name } } : now);
+        }
+        return;
+      }
       if (result.state === 'signed-in') { void load(); return; }
-      setSession(result);
+      replace(result);
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') { wasHidden = true; return; }
@@ -221,9 +329,9 @@ function useSession() {
       stop();
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pageshow', onShow);
-      coverAccount(false);
+      endAccountCheck(owner, false);
     };
-  }, [load]);
+  }, [load, replace, owner]);
   return { session, reload: load, setSession };
 }
 
@@ -296,7 +404,7 @@ function AccountLayout({ title, lede, children, note, wide = false }:
               <h1 className="acct-title" id="acct-title" ref={heading} tabIndex={-1}>{title}</h1>
               {lede && <p className="acct-lede">{lede}</p>}
             </div>
-            <p className="acct-check" role="status">Checking which account is signed in…</p>
+            <p className="acct-check" role="status" tabIndex={-1}>Checking which account is signed in…</p>
             <div className="acct-body">{children}</div>
           </div>
           {!wide && (
@@ -382,24 +490,48 @@ function SubmitButton({ pending, idle, busy }: { pending: boolean; idle: string;
   );
 }
 
+/* The control that has focus as a dialog opens (the one that opened it), if any. */
+function focusedControl(): HTMLElement | null {
+  const active = document.activeElement;
+  return active instanceof HTMLElement && active !== document.body ? active : null;
+}
+
 /* A destructive action is confirmed in a modal dialog (the design system's standard). The native <dialog>
    supplies the focus trap, Escape and the inert page behind it; focus starts on Cancel, the safe choice, and
    returns to the control that opened the dialog when it closes. Opening it does nothing: only the confirm
-   button acts, once (its pending guard is the caller's). */
-function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending, error, onConfirm, onCancel, testid }: {
+   button acts, once (its pending guard is the caller's).
+
+   When the account is being confirmed (the account check, above) the dialog withdraws itself at once: it closes,
+   whatever it was waiting for, and `onWithdraw` lets its owner forget what it was about. It does not open, and its
+   buttons do nothing, while that confirmation is unresolved. */
+function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending, error, onConfirm, onCancel, onWithdraw, testid }: {
   open: boolean; title: string; children: ReactNode; confirmLabel: string; busyLabel: string; pending: boolean;
-  error: NoticeData | null; onConfirm: () => void; onCancel: () => void; testid: string;
+  error: NoticeData | null; onConfirm: () => void; onCancel: () => void; onWithdraw: () => void; testid: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const textId = useId();
+  const opener = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
-    if (open && !element.open) element.showModal();
-    else if (!open && element.open) element.close();
+    if (open && !element.open) {
+      if (accountCheckPending()) return;
+      opener.current = focusedControl();
+      element.showModal();
+    } else if (!open && element.open) element.close();
   }, [open]);
+  const withdrawn = useRef(onWithdraw);
+  withdrawn.current = onWithdraw;
+  useEffect(() => onAccountWithdrawal(() => {
+    if (dialog.current?.open) {
+      dialog.current.close();
+      dialogWithdrawnFrom(opener.current);
+    }
+    withdrawn.current();
+  }), []);
   const cancel = () => { if (!pending) onCancel(); };
+  const confirm = () => { if (!accountCheckPending()) onConfirm(); };
   return (
     <dialog ref={dialog} className="k-dialog" aria-labelledby={titleId} aria-describedby={textId} data-testid={testid}
             onCancel={(event) => { event.preventDefault(); cancel(); }}
@@ -420,7 +552,7 @@ function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending
         <div className="k-dialog-actions">
           <button type="button" className="acct-button acct-button-secondary" onClick={cancel}
                   aria-disabled={pending || undefined} data-testid="button-cancel-delete-file">Cancel</button>
-          <button type="button" className="acct-button acct-button-destructive" onClick={onConfirm}
+          <button type="button" className="acct-button acct-button-destructive" onClick={confirm}
                   aria-disabled={pending || undefined} data-testid="button-confirm-delete-file">
             {pending && <Spinner />}{pending ? busyLabel : confirmLabel}
           </button>
@@ -457,9 +589,9 @@ function nameProblem(value: string): string | null {
   return null;
 }
 
-function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
+function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded, opener }: {
   open: boolean; current: string | null; onClose: () => void; onSaved: (name: string) => void;
-  onSessionEnded: () => void;
+  onSessionEnded: () => void; opener: RefObject<HTMLElement | null>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -486,10 +618,29 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
     setSuggesting(false);
   }, []);
   useEffect(() => () => { opening.current += 1; suggestionAsked.current += 1; }, []);
+  // The account is being confirmed (the account check, above): the dialog withdraws itself at once. It closes even
+  // while a save is pending; the name typed or suggested in it is forgotten; and no answer to a save or a suggestion
+  // asked from it is used (each belongs to the opening that has just ended). Nothing typed here for one account can
+  // be shown to, or saved for, another: every opening starts again from the name the server gave for the session.
+  const closed = useRef(onClose);
+  closed.current = onClose;
+  useEffect(() => onAccountWithdrawal(() => {
+    opening.current += 1;
+    fieldRevision.current += 1;
+    dropSuggestion();
+    const element = dialog.current;
+    if (element?.open) {
+      element.close();
+      dialogWithdrawnFrom(opener.current);
+    }
+    if (input.current) input.current.value = '';
+    closed.current();
+  }), [dropSuggestion, opener]);
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
     if (open && !element.open) {
+      if (accountCheckPending()) return;                 // Never opened while the account is being confirmed.
       opening.current += 1;
       dropSuggestion();
       // Every opening starts from the saved name, with nothing left over from a previous one.
@@ -512,6 +663,7 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (accountCheckPending()) return;                   // The account is being confirmed: nothing is saved.
     const value = input.current?.value ?? '';
     const found = nameProblem(value);
     if (found) {
@@ -524,9 +676,10 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
       const asked = currentSession().generation;
       const openedAs = opening.current;
       setProblem(null);
-      const result = await api.updateProfile(normalizedName(value));
-      // Signed out, or in as someone else, meanwhile: the answer belongs to a session this page no longer shows.
-      if (asked !== currentSession().generation || openedAs !== opening.current) return;
+      const result = await protectedCall(() => api.updateProfile(normalizedName(value)));
+      // Signed out, or in as someone else, meanwhile, or the account was confirmed again since: the answer belongs
+      // to a session, or to an opening of this dialog, that this page no longer shows.
+      if (!result || asked !== currentSession().generation || openedAs !== opening.current) return;
       if (result.ok) { onSaved(result.data); return; }
       if (result.status === 401) { onSessionEnded(); return; }
       if (result.status === 422 && result.code && NAME_PROBLEMS[result.code]) {
@@ -541,15 +694,16 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
   };
 
   const requestSuggestion = async () => {
-    if (save.pending || suggestionPending.current) return;
+    if (save.pending || suggestionPending.current || accountCheckPending()) return;
     const ticket = ++suggestionAsked.current;
     const asked = { opening: opening.current, revision: fieldRevision.current, session: currentSession().generation };
     suggestionPending.current = ticket;
     setSuggesting(true);
     setProblem(null);
-    const result = await api.getNameSuggestion();
-    // Only the answer to the latest request, for this opening, an untouched field and the same session.
-    if (ticket !== suggestionAsked.current || suggestionPending.current !== ticket || asked.opening !== opening.current
+    const result = await protectedCall(() => api.getNameSuggestion());
+    // Only the answer to the latest request, for this opening, an untouched field and the same session, with no
+    // confirmation of the account begun since it was asked.
+    if (!result || ticket !== suggestionAsked.current || suggestionPending.current !== ticket || asked.opening !== opening.current
         || asked.revision !== fieldRevision.current || asked.session !== currentSession().generation) return;
     suggestionPending.current = 0;
     setSuggesting(false);
@@ -1390,7 +1544,8 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   };
 
   const requestVerification = () => void verify.run(async () => {
-    const result = await api.requestVerification();
+    const result = await protectedCall(() => api.requestVerification());
+    if (!result) return;
     if (result.ok) {
       setVerification({ tone: 'success', title: 'Verification email requested',
         body: 'If it can be delivered, a link will arrive at your account address shortly. It expires after 24 hours.' });
@@ -1402,7 +1557,8 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   });
 
   const doSignOut = () => void signOut.run(async () => {
-    const result = await api.logout();
+    const result = await protectedCall(() => api.logout());
+    if (!result) return;
     if (result.ok) {
       markSignedOut();
       carryNotice(SIGNED_OUT);
@@ -1457,7 +1613,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
                 <p className="acct-identity-email" data-testid="account-email">{user.email}</p>
                 {memberSince && <p className="acct-identity-meta">Member since <span data-testid="account-member-since">{memberSince}</span></p>}
                 <button type="button" ref={profileButton} className="acct-button acct-button-secondary acct-button-compact acct-profile-button"
-                        aria-haspopup="dialog" onClick={() => { setProfileNotice(null); setEditingProfile(true); }}
+                        aria-haspopup="dialog" onClick={() => { if (accountCheckPending()) return; setProfileNotice(null); setEditingProfile(true); }}
                         data-testid="button-update-profile">Update your profile</button>
               </div>
               <p className="acct-plan" data-testid="account-plan">
@@ -1468,7 +1624,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
               </p>
             </section>
             {profileNotice && <Notice notice={profileNotice} focusRef={profileNoticeRef} />}
-            <ProfileDialog open={editingProfile} current={user.display_name} onClose={closeProfile}
+            <ProfileDialog open={editingProfile} current={user.display_name} onClose={closeProfile} opener={profileButton}
                            onSaved={profileSaved} onSessionEnded={onSessionEnded} />
 
             {user.email_verified !== undefined && (
@@ -1708,12 +1864,18 @@ function FilesSection({ files, setFiles, load, onSessionEnded }: {
   const [noticeRef, focusNotice] = useFocusOn<HTMLDivElement>();
   const remove = usePendingGuard();
 
-  const ask = (file: api.StoredFile) => { setNotice(null); setProblem(null); setTarget(file); setOpen(true); };
+  const ask = (file: api.StoredFile) => {
+    if (accountCheckPending()) return;
+    setNotice(null); setProblem(null); setTarget(file); setOpen(true);
+  };
   const cancel = () => { setOpen(false); setProblem(null); };
+  // The account is being confirmed: the confirmation is closed and the file it named is forgotten.
+  const withdraw = () => { setOpen(false); setProblem(null); setTarget(null); };
 
   const deleteFile = (file: api.StoredFile) => void remove.run(async () => {
     setProblem(null);
-    const result = await api.deleteFile(file.id);
+    const result = await protectedCall(() => api.deleteFile(file.id));
+    if (!result) return;
     if (result.ok || result.status === 404) {   // Gone either way: it is no longer in the account.
       setOpen(false);
       setFiles((current) => current.state === 'ready'
@@ -1794,7 +1956,7 @@ function FilesSection({ files, setFiles, load, onSessionEnded }: {
       )}
       <ConfirmDialog open={open} title="Permanently delete this file?" confirmLabel="Delete file" busyLabel="Deleting…"
                      pending={remove.pending} error={problem} testid="dialog-delete-file"
-                     onConfirm={() => { if (target) deleteFile(target); }} onCancel={cancel}>
+                     onConfirm={() => { if (target) deleteFile(target); }} onCancel={cancel} onWithdraw={withdraw}>
         <p className="k-dialog-file" data-testid="dialog-delete-file-name">{target?.filename}</p>
         <p>This removes the file from your account. It can’t be undone.</p>
       </ConfirmDialog>
@@ -1827,7 +1989,8 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
 
   const signOutOthers = () => void others.run(async () => {
     setNotice(null);
-    const result = await api.revokeOtherSessions();
+    const result = await protectedCall(() => api.revokeOtherSessions());
+    if (!result) return;
     if (result.ok) {
       setNotice({ tone: 'success', title: 'Other sessions were signed out', body: 'This browser stays signed in.' });
     } else if (result.status === 401) { onSessionEnded(); return; }
@@ -1837,7 +2000,8 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
 
   const signOutEverywhere = () => void everywhere.run(async () => {
     setNotice(null);
-    const result = await api.revokeAllSessions();
+    const result = await protectedCall(() => api.revokeAllSessions());
+    if (!result) return;
     if (result.ok) {
       carryNotice({ tone: 'info', title: 'You’re signed out everywhere', body: 'Sign in again to continue.' });
       navigate(ACCOUNT_PATHS.signIn);
@@ -1894,7 +2058,8 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
         focusFirstInvalid([[currentProblem, current], [nextProblem, next]]);
         return;
       }
-      const result = await api.changePassword(currentValue, nextValue);
+      const result = await protectedCall(() => api.changePassword(currentValue, nextValue));
+      if (!result) return;
       if (result.ok) {
         if (current.current) current.current.value = '';
         if (next.current) next.current.value = '';
@@ -1962,7 +2127,8 @@ function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnd
       setPasswordError(problem);
       setNotice(null);
       if (problem) { password.current?.focus(); return; }
-      const result = await api.requestAccountDeletion(value);
+      const result = await protectedCall(() => api.requestAccountDeletion(value));
+      if (!result) return;
       if (result.ok) {
         carryNotice({ tone: 'info', title: 'Your deletion request was received',
           body: 'This account is signed out everywhere and can no longer be used to sign in.' });
@@ -2057,7 +2223,10 @@ function BillingSection({ status, tier, emailVerified, onSessionEnded, checkoutR
   const go = (guard: ReturnType<typeof usePendingGuard>, start: () => Promise<api.ApiResult<string>>) =>
     () => void guard.run(async () => {
       setNotice(null);
-      const result = await start();
+      // Never started while the account is being confirmed, and a Stripe page opened for an account is never
+      // followed once that account stopped being established (protectedCall).
+      const result = await protectedCall(start);
+      if (!result) return;
       if (result.ok) { window.location.assign(result.data); return; }
       if (result.status === 401) { onSessionEnded(); return; }
       setNotice((result.code && CHECKOUT_MESSAGES[result.code]) || UNREACHABLE);

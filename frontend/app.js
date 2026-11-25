@@ -1618,6 +1618,12 @@
              not confirm the account, with Try again.
        * On a return to view (all browsers, so also those without the notice) a signed-in page asks again; an
          answer naming another account than the one whose content is shown withdraws it the same way.
+       * Only the latest question decides (Phase 4C.2 response-ordering correction). Every question about the
+         account supersedes all earlier ones from the moment it is asked, whatever the page shows then (covered,
+         withheld, a restoration under way): an earlier question's answer does nothing, whenever it arrives and
+         whatever it says. What an answer starts (reading a saved conversation again, giving back a draft) belongs
+         to that question and is abandoned as soon as a newer one is asked. A latest answer that could not establish
+         the account leaves nothing of an account on the page.
      The notice establishes nothing and grants nothing: only the server's answer does. Nothing here is stored or
      sent anywhere; the account's id is compared in this page's memory only. */
   var ACCOUNT_SIGNED_OUT = "signed-out";
@@ -1628,7 +1634,7 @@
   var accountHeld = null;        // While the account is being confirmed: what left the page, and whose it was.
   var accountReplacing = false;  // Another account: the page is being replaced; nothing more happens here.
   var accountCovered = false;    // Back in view: nothing protected is shown until the server names the account again.
-  var accountAsked = 0;          // Questions asked so far (askAccount); a cover is lifted only by a later one's answer.
+  var accountAsked = 0;          // The latest question's number (askAccount): only its answer may change anything.
   var accountCoveredFrom = 0;    // The first question asked after the cover.
   var accountCoverStatus = null; // Shows "Checking" if the answer takes a moment (no flash on a quick return).
   var accountCheckTimer = null;
@@ -1644,6 +1650,12 @@
   // A request made for the signed-in account. Its answer (status, type and body, read as text or a blob) is used
   // only if no authentication change happened since it was asked; otherwise it never settles.
   function accountRequest(url, init, as) {
+    // Nothing that changes anything is sent while the account is being confirmed (covered, or withheld), however
+    // it was triggered: the controls that lead here are closed or hidden then, and this rule does not rest on that.
+    // Reading goes on (the question itself, and reading a saved conversation again for the same account).
+    if (accountWithheld() && init && init.method && init.method !== "GET") {
+      return Promise.reject(new Error("account not confirmed"));
+    }
     var asked = authGeneration;
     var current = function () { return asked === authGeneration; };
     return fetch(url, init).then(function (res) {
@@ -1673,7 +1685,8 @@
   }
 
   // The one question about who is signed in. Its answer establishes whose content this page shows, decides what
-  // happens to withheld content, and greets the account on the empty workspace.
+  // happens to withheld content, and greets the account on the empty workspace. Asking supersedes every earlier
+  // question at once: from here on only this one's answer (or a later one's) can change anything.
   function askAccount() {
     if (!ACCOUNTS_OFFERED || accountReplacing) return;
     forgetGreeting();
@@ -1692,12 +1705,15 @@
 
   function accountAnswered(owner, data, asked, question) {
     if (accountReplacing) return;
+    // Superseded: a newer question has been asked since this one. Its answer, successful or not, early or late,
+    // changes nothing: it uncovers nothing, restores nothing, unlocks nothing and establishes nobody.
+    if (question !== accountAsked) return;
     // Covered: only an answer to a question asked since the return decides; an earlier one may predate a change.
     if (accountCovered && !accountHeld && question < accountCoveredFrom) return;
     if (owner === ACCOUNT_SIGNED_OUT) accountSignedIn = false;     // No more questions until a change is heard.
     else if (owner !== null) accountSignedIn = true;
     if (accountHeld) {
-      settleWithheld(owner, data, asked);
+      settleWithheld(owner, data, asked, question);
       return;
     }
     if (accountCovered) {
@@ -1716,6 +1732,13 @@
         return;
       }
       uncoverAccountContent();       // The same account, confirmed now: what it had on screen is shown again.
+    }
+    if (owner === null && accountOwner !== null && accountOwner !== ACCOUNT_SIGNED_OUT) {
+      // The latest question could not establish the account while an account's content is on the page (asked
+      // without a cover: a new empty workspace, the Spaces answer): the same as on a return. Nothing of it stays.
+      withholdAccountContent();
+      showAccountCheck(ACCOUNT_UNCONFIRMED, true);
+      return;
     }
     if (owner !== null && accountOwner !== null && owner !== accountOwner) {
       // Another account than the one whose content is shown (a change this page was not told about).
@@ -1864,7 +1887,8 @@
     window.location.replace("/app/");
   }
 
-  function settleWithheld(owner, data, asked) {
+  // Called only with the latest question's answer (accountAnswered). What it starts stays bound to that question.
+  function settleWithheld(owner, data, asked, question) {
     var held = accountHeld;
     if (owner === null) {                            // Not established: nothing comes back.
       showAccountCheck(ACCOUNT_UNCONFIRMED, true);
@@ -1891,7 +1915,9 @@
     var space = held.space.space;
     var conversation = held.space.conversation;
     var reopened = function (s, c) {
-      if (accountHeld !== held) return;
+      // The re-read belongs to the question that authorized it. A newer question (a return to view, Try again, the
+      // check after a notice) supersedes it: these answers then restore nothing, and the newer answer starts over.
+      if (accountHeld !== held || question !== accountAsked || accountReplacing) return;
       var fresh = s && s.status === 200 && s.data && s.data.space;
       var saved = c && c.status === 200 && c.data;
       if (fresh && fresh.id === space.id && validName(fresh.name, SPACE_NAME_MAX) && saved &&
@@ -3838,7 +3864,7 @@
      title yet; the Space's conversation list can name it. A failure opens the Space's list and says so. */
   function newConversationInSpace() {
     var open = SPACE;
-    if (!open || inFlight || spaceNew.disabled) return;
+    if (!open || inFlight || spaceNew.disabled || accountWithheld()) return;
     // The open conversation is still empty: it already is a new conversation.
     if (TURNS.length === 0 && !failedExchange && !thread.querySelector(".msg")) {
       input.focus();
@@ -4182,7 +4208,7 @@
   }
 
   function leaveSpace() {
-    if (!SPACE || inFlight) return;
+    if (!SPACE || inFlight || accountWithheld()) return;   // Nothing changes while the account is being confirmed.
     var restore = SPACE.restore;
     SPACE = null;
     spaceBar.hidden = true;
