@@ -66,6 +66,16 @@ ALICE_LINK = f"/app/?space={A['space']['id']}&conversation={A['conversation']['i
 SPACE_PATH = f"/api/spaces/{A['space']['id']}"
 CONVERSATION_PATH = f"{SPACE_PATH}/conversations/{A['conversation']['id']}"
 ALICE_UPLOAD = file_entry("aliceUploadZephyr00001", "alice-zephyr-upload.pdf")
+# Alice is on Premium with a subscription renewing in 2031; Bob is on Free, with no billing.
+ALICE_BILLING = {"subscription_status": "active", "cancel_at_period_end": False,
+                 "current_period_end": "2031-07-19T00:00:00+00:00", "portal_available": True}
+
+
+def entitlements(paid):
+    return 200, {"entitlements": {"tier": "paid" if paid else "free", "saved_mode_access": paid,
+                                  "higher_usage_access": paid, "persistent_memory_access": False}}, {}
+
+
 ALICE_ME = (200, {"user": {"id": str(uuid.uuid5(uuid.NAMESPACE_URL, ALICE["email"])), "email": ALICE["email"],
                            "created_at": "2026-03-14T09:30:00+00:00", "display_name": ALICE["name"]}}, {})
 
@@ -82,6 +92,11 @@ class SpacesTwoAccountApi(TwoAccountApi):
     def default(self, method, path, body, authed, session):
         unauth = (401, {"error": "not_authenticated"}, {})
         mine = self.data[self.current["email"]] if authed else None
+        alice = self.current["email"] == ALICE["email"]
+        if (method, path) == ("GET", "/api/account/entitlements") and authed:
+            return entitlements(paid=alice)
+        if (method, path) == ("GET", "/api/account/billing") and authed:
+            return (200, {"billing": ALICE_BILLING}, {}) if alice else (404, {"detail": "Not Found"}, {})
         if path.startswith("/api/spaces"):
             if not authed:
                 return unauth
@@ -471,9 +486,12 @@ def test_signing_out_everywhere_or_deleting_the_account_withdraws_everything(win
     a.type_into("#composer-input", "Alice Zephyr draft")
     b.open("/account", ready="document.querySelector('[data-testid=\"account-greeting\"]')")
     open_tab(b, "security")
+    # The Security section's actions appear once the server has said which it offers.
     if change == "sign-out-everywhere":
+        b.wait_for("document.querySelector(\"[data-testid='button-revoke-all']\")")
         b.click_selector("[data-testid='button-revoke-all']")
     else:
+        b.wait_for("document.querySelector(\"[data-testid='button-open-deletion']\")")
         b.click_selector("[data-testid='button-open-deletion']")
         b.wait_for("document.activeElement?.id === 'deletion-current-password'")
         b.type_into("#deletion-current-password", PASSWORD)
@@ -593,6 +611,36 @@ def test_drafts_and_attachments_stay_with_their_account(windows):
     assert composer(a) == ""
     assert a.eval("return document.querySelectorAll('#attachments li').length;") == 0
     assert site.api.sent == []                               # Never sent, saved or carried into Bob's account.
+
+
+def test_the_account_page_never_shows_an_earlier_accounts_plan_or_billing(windows):
+    """The account pages too: A's dashboard asked for Alice's plan and billing (held). B signs Alice out and Bob in
+    quickly (both notices at once, as from a fast sign-out and sign-in), so A goes straight from Alice to Bob. Alice's
+    answers, released afterwards, must not appear on Bob's dashboard."""
+    open_window, site = windows
+    b = open_window()
+    sign_in(b, ALICE)
+    b.open("/privacy", ready="document.querySelector('main')")
+    plan = site.api.hold("GET", "/api/account/entitlements", response=entitlements(paid=True))
+    billing = site.api.hold("GET", "/api/account/billing", response=(200, {"billing": ALICE_BILLING}, {}))
+    a = open_window()
+    a.open("/account", ready="document.querySelector('[data-testid=\"account-greeting\"]')")
+    assert plan.arrived.wait(10) and billing.arrived.wait(10)
+    b.eval(f"""await fetch('/api/account/logout', {{method: 'POST'}});
+      await fetch('/api/account/login', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{email: {json.dumps(BOB['email'])}, password: {json.dumps(BOB['password'])}}})}});
+      const c = new BroadcastChannel('kalillac-account');
+      c.postMessage('auth-changed');
+      c.postMessage('auth-changed');
+      return true;""")
+    a.wait_for("document.querySelector('[data-testid=\"account-greeting\"]')?.textContent === 'Hey there, Bob Current!'")
+    a.wait_for("document.querySelector('[data-testid=\"account-plan\"]')?.textContent.includes('Free')")
+    plan.release()
+    billing.release()
+    settle(a, 1.2)
+    shown = a.eval("return document.body.innerText;")
+    assert "Kalillac Premium" not in a.eval("return document.querySelector('[data-testid=\"account-plan\"]').textContent;")
+    assert "2031" not in shown and "Alice" not in shown, shown[:400]
 
 
 # --- navigation and visibility --------------------------------------------------------------------------------------

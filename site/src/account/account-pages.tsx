@@ -1172,17 +1172,24 @@ function AccountOverviewPage() {
     navigate(signInFor(ACCOUNT_PATHS.overview), { replace: true });
   }, [navigate]);
 
+  /* Phase 4C.2 protected-state correction: every answer below belongs to the session it was asked in (the session
+     generation, which a sign-in or sign-out in this or another window advances). An answer about an earlier session
+     is dropped; the section offers Try again instead (a change of account reads everything again anyway). */
   const loadPlan = useCallback(async () => {
+    const asked = currentSession().generation;
     setPlan({ state: 'loading' });
     const result = await api.getEntitlements();
+    if (asked !== currentSession().generation) { setPlan({ state: 'error' }); return; }
     if (result.ok) setPlan({ state: 'ready', value: result.data });
     else if (result.status === 401) sessionEnded();
     else setPlan({ state: 'error' });
   }, [sessionEnded]);
 
   const loadBilling = useCallback(async () => {
+    const asked = currentSession().generation;
     setBilling({ state: 'loading' });
     const result = await api.getBilling();
+    if (asked !== currentSession().generation) { setBilling({ state: 'error' }); return; }
     if (result.ok) setBilling({ state: 'ready', value: result.data });
     else if (result.status === 404) setBilling({ state: 'unavailable' });
     else if (result.status === 401) sessionEnded();
@@ -1191,13 +1198,21 @@ function AccountOverviewPage() {
 
   // Offered only where the server provides them; anything but a clear answer shows none.
   const loadSecurity = useCallback(async () => {
+    const asked = currentSession().generation;
     const result = await api.getAccountSecurity();
+    if (asked !== currentSession().generation) return;
     if (result.ok) setSecurity({ state: 'ready', value: result.data });
     else if (result.status === 401) sessionEnded();
     else setSecurity({ state: 'unavailable' });
   }, [sessionEnded]);
 
   useEffect(() => {
+    // Not (or no longer) a confirmed signed-in session: what was loaded for one is forgotten, never shown again.
+    if (session.state !== 'signed-in') {
+      setPlan({ state: 'loading' });
+      setBilling({ state: 'loading' });
+      setSecurity({ state: 'loading' });
+    }
     if (session.state === 'signed-out') {
       navigate(signInFor(ACCOUNT_PATHS.overview + (showBilling ? '?show=billing' : '')), { replace: true });
     }
@@ -1252,8 +1267,10 @@ function useAccountFiles(onSessionEnded: () => void) {
   const ended = useRef(onSessionEnded);
   ended.current = onSessionEnded;
   const load = useCallback(async () => {
+    const asked = currentSession().generation;       // An answer about an earlier session is dropped (see above).
     setFiles({ state: 'loading' });
     const result = await api.listFiles();
+    if (asked !== currentSession().generation) { setFiles({ state: 'error' }); return; }
     if (result.ok) setFiles({ state: 'ready', value: result.data });
     else if (result.status === 401) ended.current();
     else setFiles({ state: 'error' });
