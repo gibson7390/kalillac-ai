@@ -8,6 +8,7 @@ import { updatePublicMetadata } from '@/public-identity';
 import { ACCOUNT_PATHS, isAccountPath, updateAccountMetadata } from '@/account/account-routes';
 import { SPACES_HREF, chatHref, signOut, useCustomerSession } from '@/customer-session';
 import { checkCustomer, recheckOnRestore } from '@/customer-check';
+import { onAuthChange } from '@/auth-signal';
 import { AppearanceControl } from '@/appearance-control';
 import { SocialLinks } from '@/social-links';
 import { DocumentStack } from '@/home/document-showcase';
@@ -686,7 +687,9 @@ function useCustomerCheck() {
     if (!ACCOUNTS_OFFERED) return;
     void checkCustomer();
     window.addEventListener('pageshow', recheckOnRestore);
-    return () => window.removeEventListener('pageshow', recheckOnRestore);
+    // Another window signed in or out: customer-session.ts has already forgotten the answer; ask again.
+    const stop = onAuthChange(() => {}, () => void checkCustomer());
+    return () => { window.removeEventListener('pageshow', recheckOnRestore); stop(); };
   }, []);
 }
 

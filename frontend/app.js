@@ -1604,6 +1604,42 @@
     });
   }
 
+  /* Another window of this browser signs in or out (Phase 4C.2 final correction). The account pages and this chat
+     send one generic word, "auth-changed", on a same-origin BroadcastChannel once the server has confirmed a sign-in
+     or sign-out (site/src/auth-signal.ts). It carries nothing about the account and is never stored. Hearing it, the
+     name goes at once and every question still on its way is forgotten; then, after a short quiet moment (a burst of
+     notices asks once), this page asks the server, which alone decides: the name is shown only from that fresh,
+     well-formed signed-in answer. The notice itself establishes nothing, this page never repeats it, and anything but
+     the exact word is ignored. Without BroadcastChannel nothing is sent or heard, and the checks above still apply. */
+  var AUTH_CHANNEL_NAME = "kalillac-account";
+  var AUTH_CHANGED = "auth-changed";
+  var authChannel = null;
+  var authRecheckTimer = null;
+  try {
+    authChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;
+  } catch (e) {
+    authChannel = null;
+  }
+
+  function announceAuthChange() {
+    try {
+      if (authChannel) authChannel.postMessage(AUTH_CHANGED);
+    } catch (e) { /* the other windows will ask on their own next check */ }
+  }
+
+  function onAuthChanged(event) {
+    if (event.data !== AUTH_CHANGED) return;
+    forgetGreeting();
+    accountSignedIn = true;          // Only worth asking about: the server's answer decides.
+    if (authRecheckTimer !== null) clearTimeout(authRecheckTimer);
+    authRecheckTimer = setTimeout(function () {
+      authRecheckTimer = null;
+      if (emptyState && emptyState.parentNode) loadGreeting();
+    }, 120);
+  }
+
+  if (ACCOUNTS_OFFERED && authChannel) authChannel.addEventListener("message", onAuthChanged);
+
   if (ACCOUNTS_OFFERED) {
     window.addEventListener("pagehide", forgetGreeting);
     document.addEventListener("visibilitychange", function () {
@@ -3566,6 +3602,7 @@
         headers: { Accept: "application/json" }
       }).then(function (res) {
         if (!res.ok) throw new Error("sign-out refused");
+        announceAuthChange();          // Confirmed: the other windows of this browser ask again.
         window.location.assign("/account/sign-in");
       }).then(null, function () {
         signOutBtn.removeAttribute("aria-disabled");

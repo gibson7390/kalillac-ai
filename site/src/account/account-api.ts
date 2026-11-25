@@ -7,6 +7,8 @@
    text is never returned to the interface, and nothing here logs, stores or
    forwards a password, token or session value. */
 
+import { announceAuthChange } from '@/auth-signal';
+
 export type ApiError = {
   ok: false;
   /* The HTTP status, or 0 when the request never completed. */
@@ -179,16 +181,24 @@ export async function register(email: string, password: string): Promise<ApiResu
   return failure(response, json);
 }
 
+/* Sign-in, sign-out, signing out everywhere and a deletion request change who this browser is signed in as. Once the
+   server has confirmed one (its cookie change has already arrived with the answer), the other windows are told
+   (auth-signal.ts: one generic word, nothing about the account), and each asks the server again. */
+function announcing<T>(result: ApiResult<T>): ApiResult<T> {
+  if (result.ok) announceAuthChange();
+  return result;
+}
+
 export async function login(email: string, password: string): Promise<ApiResult<null>> {
   const result = await request('POST', '/api/account/login', { email, password });
   if ('ok' in result) return result;
   const { response, json } = result;
-  if (response.status === 200 && parseUser(json)) return { ok: true, status: 200, data: null };
+  if (response.status === 200 && parseUser(json)) return announcing({ ok: true, status: 200, data: null });
   return failure(response, json);
 }
 
-export function logout(): Promise<ApiResult<null>> {
-  return acknowledge('POST', '/api/account/logout');
+export async function logout(): Promise<ApiResult<null>> {
+  return announcing(await acknowledge('POST', '/api/account/logout'));
 }
 
 export async function getEntitlements(signal?: AbortSignal): Promise<ApiResult<Entitlements>> {
@@ -256,8 +266,8 @@ export function revokeOtherSessions(): Promise<ApiResult<null>> {
 }
 
 /* Ends every session of this account, this browser's included. */
-export function revokeAllSessions(): Promise<ApiResult<null>> {
-  return acknowledge('POST', '/api/account/sessions/revoke-all', {});
+export async function revokeAllSessions(): Promise<ApiResult<null>> {
+  return announcing(await acknowledge('POST', '/api/account/sessions/revoke-all', {}));
 }
 
 export function changePassword(currentPassword: string, newPassword: string): Promise<ApiResult<null>> {
@@ -266,8 +276,8 @@ export function changePassword(currentPassword: string, newPassword: string): Pr
 }
 
 /* Requests deletion of the account: every session ends and sign-in closes. */
-export function requestAccountDeletion(currentPassword: string): Promise<ApiResult<null>> {
-  return acknowledge('POST', '/api/account/deletion-request', { current_password: currentPassword });
+export async function requestAccountDeletion(currentPassword: string): Promise<ApiResult<null>> {
+  return announcing(await acknowledge('POST', '/api/account/deletion-request', { current_password: currentPassword }));
 }
 
 /* --- recovery and verification ------------------------------------------------- */

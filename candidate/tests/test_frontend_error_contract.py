@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261124-gr4c2b"
-CSS_CACHE_KEY = "20261124-gr4c2b"
+CACHE_KEY = "20261125-xw4c2c"
+CSS_CACHE_KEY = "20261125-xw4c2c"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -1860,7 +1860,13 @@ def test_embedded_chat_never_messages_its_parent(browser_results):
     for name, result in browser_results["results"].items():
         assert result["parentMessages"] == [], name
 
+    # Phase 4C.2 final correction: the one generic sign-in/sign-out notice on its same-origin BroadcastChannel is
+    # the only send and the only receive; nothing goes to or comes from a parent, frame or other window.
     source = APP_JS.read_text(encoding="utf-8")
+    for statement in ('if (authChannel) authChannel.postMessage(AUTH_CHANGED);',
+                      'if (ACCOUNTS_OFFERED && authChannel) authChannel.addEventListener("message", onAuthChanged);'):
+        assert source.count(statement) == 1, statement
+        source = source.replace(statement, "")
     assert "postMessage" not in source
     assert 'addEventListener("message"' not in source
 

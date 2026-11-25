@@ -119,6 +119,7 @@ jobs:
           tests/test_homepage_interaction.py
           tests/test_public_identity.py
           tests/test_account_ui.py
+          tests/test_account_cross_window.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
           -v -rA -p no:cacheprovider
@@ -222,7 +223,10 @@ jobs:
           # Phase 4C.2 corrections: +8 error-contract tests (the greeting after a hidden tab, failed, malformed, late
           # and out-of-order answers, sign-out while pending) and +8 account tests (suggestions bound to their request,
           # opening and field; the dialog's privacy wording): 2296 -> 2312.
-          expected = {"tests": 2312, "passed": 2283, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 final correction: +12 tests in test_account_cross_window.py (real windows of one browser: a
+          # sign-in or sign-out in one reaches the others; late, failed, duplicate and rogue notices; no channel;
+          # the notice's fixed word, pinned): 2312 -> 2324.
+          expected = {"tests": 2324, "passed": 2295, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

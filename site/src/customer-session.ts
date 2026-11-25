@@ -20,6 +20,7 @@
    (/account?space=<id>&conversation=<id>): that pair is kept here, checked, so the account pages and the
    header can offer the way straight back to it. */
 import { useSyncExternalStore } from 'react';
+import { onAuthChange } from '@/auth-signal';
 
 export type Presence = 'unknown' | 'signed-in' | 'signed-out' | 'unresolved';
 /* A signed-in account's plan, from GET /api/account/entitlements: 'unknown' until asked or answered. */
@@ -102,6 +103,11 @@ export function setPlan(asked: number, next: Plan): boolean {
 export function forgetSession() {
   nextGeneration('unknown', null);
 }
+
+/* Another window of this browser signed in or out (auth-signal.ts): the same as a restore. What this page knew is
+   forgotten at once and every answer still on its way is dropped; the page that shows the session asks again
+   (customer-check.ts on the public pages, the account pages' own check), and only that answer counts. */
+onAuthChange(forgetSession, () => {});
 
 export function useCustomerSession() {
   return useSyncExternalStore(subscribe, () => snapshot);

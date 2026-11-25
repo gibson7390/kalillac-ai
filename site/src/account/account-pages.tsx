@@ -20,6 +20,7 @@ import * as registrationApi from './registration-api';
 import { ACCOUNT_PATHS, CHAT_PATH, signInDestination, signInFor } from './account-routes';
 import { chatHref, currentSession, markSignedIn, markSignedOut, registerSignOut, reportSession, takeArrival, useCustomerSession } from '@/customer-session';
 import { AppearanceControl } from '@/appearance-control';
+import { onAuthChange } from '@/auth-signal';
 import { SampleGallery } from '@/home/document-showcase';
 import './account.css';
 
@@ -153,12 +154,16 @@ type SessionState = api.SessionResult | { state: 'loading' };
 function useSession() {
   const [session, setSession] = useState<SessionState>({ state: 'loading' });
   const alive = useRef(true);
+  // Only the latest check may change anything: a newer one, or another window's sign-in or sign-out, supersedes it.
+  const latest = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++latest.current;
     setSession({ state: 'loading' });
     // The header learns the answer too (memory only), tied to the session generation it was asked in, so an answer
     // overtaken by a sign-in or sign-out is dropped (customer-session.ts).
     const asked = currentSession().generation;
     const result = await api.getSession();
+    if (mine !== latest.current) return;
     reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
       result.state === 'signed-in' ? result.user.email : null);
     if (alive.current) setSession(result);
@@ -166,7 +171,10 @@ function useSession() {
   useEffect(() => {
     alive.current = true;
     void load();
-    return () => { alive.current = false; };
+    // Another window signed in or out (auth-signal.ts): nothing this page shows about the account stays, any answer
+    // still on its way is dropped, and the page asks the server again; only that answer is shown.
+    const stop = onAuthChange(() => { latest.current += 1; setSession({ state: 'loading' }); }, () => void load());
+    return () => { alive.current = false; stop(); };
   }, [load]);
   return { session, reload: load, setSession };
 }

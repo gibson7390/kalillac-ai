@@ -478,7 +478,8 @@ def test_homepage_never_frames_messages_or_rewrites_history():
     app = APP_TSX.read_text(encoding="utf-8")
     js = APP_JS.read_text(encoding="utf-8")
 
-    for source in (app, js, SITE_CSS.read_text(encoding="utf-8"), APP_CSS.read_text(encoding="utf-8")):
+    # The chat's one allowed channel send and receive (the generic auth notice) aside, nothing posts or listens.
+    for source in (app, without_channel_uses(js), SITE_CSS.read_text(encoding="utf-8"), APP_CSS.read_text(encoding="utf-8")):
         assert "postMessage" not in source and "<iframe" not in source and "is-embedded" not in source
         assert 'addEventListener("message"' not in source and "addEventListener('message'" not in source
     for source in (app, js):
@@ -488,6 +489,26 @@ def test_homepage_never_frames_messages_or_rewrites_history():
     assert app.count("window.location.assign(CHAT_PATH);") == 1 and "location.href =" not in app
     assert not (SITE_SRC / "embed-protocol.ts").exists()
     assert not (HARNESS / "handoff_parent.js").exists()
+
+
+# Phase 4C.2 final correction: the one cross-window channel, a generic sign-in/sign-out notice, in exactly these two
+# files and constructed by exactly these statements (their comments aside). It carries one fixed word and nothing of
+# the homepage draft, which still travels only by its one-time sessionStorage envelope.
+AUTH_CHANNEL_STATEMENTS = {
+    "frontend/app.js": 'authChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;',
+    "site/src/auth-signal.ts": "channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;",
+}
+# The notice's only send and only receive in the chat (the site's are in auth-signal.ts, pinned by
+# test_account_cross_window.py): no message to or from any other window, frame or parent.
+CHAT_CHANNEL_USES = ('if (authChannel) authChannel.postMessage(AUTH_CHANGED);',
+                     'if (ACCOUNTS_OFFERED && authChannel) authChannel.addEventListener("message", onAuthChanged);')
+
+
+def without_channel_uses(js: str) -> str:
+    for statement in CHAT_CHANNEL_USES:
+        assert js.count(statement) == 1, statement
+        js = js.replace(statement, "")
+    return js
 
 
 def test_storage_is_only_the_one_time_sessionstorage_handoff():
@@ -503,6 +524,11 @@ def test_storage_is_only_the_one_time_sessionstorage_handoff():
             # Phase 4C.1: the appearance choice is the site's one use of localStorage, in exactly this file (by its
             # full path, not its name); storage_violations() pins every statement of it, here and in the chat.
             if path == SITE_SRC / "appearance.ts" and forbidden.startswith(r"\blocalStorage"):
+                continue
+            relative = path.relative_to(REPO).as_posix()
+            if forbidden == r"BroadcastChannel" and relative in AUTH_CHANNEL_STATEMENTS:
+                lines = [line.strip() for line in without_comments(source).splitlines() if "BroadcastChannel" in line]
+                assert lines == [AUTH_CHANNEL_STATEMENTS[relative]], (path, lines)
                 continue
             assert not re.search(forbidden, source), (path, forbidden)
     assert storage_violations(browser_sources()) == []
