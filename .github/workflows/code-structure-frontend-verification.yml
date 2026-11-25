@@ -219,7 +219,10 @@ jobs:
           # and +34 account tests (the greeting on Free and Premium, neutral and isolated names, Update your
           # profile: saving, suggestions, Escape, field and server refusals, an ended session, switching accounts,
           # the keyboard, long names at four widths on both cards, contrast in Light and Dark): 2253 -> 2296.
-          expected = {"tests": 2296, "passed": 2267, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 corrections: +8 error-contract tests (the greeting after a hidden tab, failed, malformed, late
+          # and out-of-order answers, sign-out while pending) and +8 account tests (suggestions bound to their request,
+          # opening and field; the dialog's privacy wording): 2296 -> 2312.
+          expected = {"tests": 2312, "passed": 2283, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY
