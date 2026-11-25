@@ -56,6 +56,8 @@ from .rate_limit import (
     trust_cloudflare_client_ip,
 )
 from .tokens import hash_session_token, new_session_token
+from .auth import RequestRejected
+from .expected_account import ACCOUNT_CHANGED, expected_account, refuse_unexpected_account
 from .password_work import PASSWORD_WORK_GATE, PasswordWorkBusy
 from .profile import ProfileAccess, ProfileBusy, ProfileUnavailable
 from .profile_names import validate_display_name
@@ -600,6 +602,23 @@ def build_account_router(
             return await v1_logout(request)
         token = request.cookies.get(settings.cookie_name)
 
+        if token and expected_account() is not None:
+            # The page expects a particular account: another account's session is not ended, nor its cookie
+            # cleared. (Only then is the session's account read; without the header, sign-out is unchanged.)
+            owner_hash = hash_session_token(token)
+            checked = now()
+
+            def owner(session: Session):
+                user = get_signed_in_user(session, owner_hash, checked)
+                return None if user is None else user.id
+
+            owner_id = await run_in_threadpool(run_in_transaction, owner)
+            if owner_id is not None:
+                try:
+                    refuse_unexpected_account(owner_id)
+                except RequestRejected as rejected:
+                    return _error(rejected.status, rejected.code)
+
         if token:
             token_hash = hash_session_token(token)
             revoked_at = now()
@@ -707,12 +726,16 @@ def build_account_router(
             if user is None:
                 return None
 
+            refuse_unexpected_account(user.id)
             return effective_entitlement(
                 get_entitlement(session, user.id),
                 checked_at,
             ).as_json()
 
-        payload = await run_in_threadpool(run_in_transaction, work)
+        try:
+            payload = await run_in_threadpool(run_in_transaction, work)
+        except RequestRejected as rejected:
+            return _error(rejected.status, rejected.code)
 
         if payload is None:
             return _error(401, "not_authenticated")
@@ -819,7 +842,10 @@ def build_account_router(
             try:
                 identity = await v1_security.read_async(
                     token_hash, lambda session, account, identity: identity, with_identity=True, authorize=False)
-            except RequestRejected:
+            except RequestRejected as rejected:
+                if rejected.code == ACCOUNT_CHANGED:
+                    # The page expected another account: nothing is ended and the cookie stays.
+                    return _error(rejected.status, rejected.code)
                 identity = None
             except V1SecurityUnavailable:
                 return _error(503, "account_unavailable")

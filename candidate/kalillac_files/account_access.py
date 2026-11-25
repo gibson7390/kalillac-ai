@@ -16,6 +16,7 @@ from .router import FileAccount
 def build_authenticator(*, settings, v1_security=None, session_factory=None, clock=None):
     from starlette.concurrency import run_in_threadpool
     from kalillac_accounts.entitlements import effective_entitlement
+    from kalillac_accounts.expected_account import ACCOUNT_CHANGED, refuse_unexpected_account
     from kalillac_accounts.tokens import hash_session_token
     from kalillac_db.models.account_entitlement import TIER_PAID
     from kalillac_db.repositories.accounts import get_signed_in_user
@@ -41,7 +42,11 @@ def build_authenticator(*, settings, v1_security=None, session_factory=None, clo
                                    VerifiedAccount(account.id, effective))
             try:
                 return await v1_security.read_async(token_hash, payload)
-            except (RequestRejected, V1SecurityUnavailable):
+            except RequestRejected as rejected:
+                if rejected.code == ACCOUNT_CHANGED:
+                    raise                      # 409 account_changed, not "not signed in" (router.owner).
+                return None
+            except V1SecurityUnavailable:
                 return None
 
         token_hash = hash_session_token(token)
@@ -55,6 +60,7 @@ def build_authenticator(*, settings, v1_security=None, session_factory=None, clo
                 user = get_signed_in_user(session, token_hash, now)
                 if user is None or (settings.email_verification_enabled and user.email_verified_at is None):
                     return None
+                refuse_unexpected_account(user.id)
                 tier = effective_entitlement(get_entitlement(session, user.id), now).tier
                 return FileAccount(str(user.id), tier == TIER_PAID)
         return await run_in_threadpool(work)

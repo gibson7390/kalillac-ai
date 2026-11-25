@@ -240,7 +240,11 @@ jobs:
           # order, for the same or another account, and a failed check without a cover; account dialogs withdrawn
           # and account actions refused while the account is confirmed, late dialog answers dropped, the notice,
           # and the rule in the source; no chat action while confirmed): 2361 -> 2387.
-          expected = {"tests": 2387, "passed": 2358, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 account-request ownership: test_account_protected_state.py +15 (automatic account reads bound
+          # to the account context and the server's expected-account contract, in either order, with and without
+          # the contract and the notice; the Premium page; stale actions) and -1 (its source-rule test replaced by
+          # a stricter one): 2387 -> 2401.
+          expected = {"tests": 2401, "passed": 2372, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

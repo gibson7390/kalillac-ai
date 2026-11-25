@@ -18,6 +18,9 @@ from starlette.concurrency import run_in_threadpool
 
 from kalillac_db.engine import get_session_factory
 from kalillac_db.repositories.accounts import get_signed_in_user
+
+from .auth import RequestRejected
+from .expected_account import refuse_unexpected_account
 from kalillac_db.repositories.email_verification import InvalidVerificationToken
 
 from .email_verification import VerificationService, utc_now, valid_verification_token
@@ -73,6 +76,8 @@ def build_email_verification_router(
             raise RuntimeError()
         with factory() as session, session.begin():
             user = get_signed_in_user(session, token_hash, datetime.now(timezone.utc))
+            if user is not None:
+                refuse_unexpected_account(user.id)     # Before anything is sent (expected_account.py).
             return None if user is None else (user.id, user.email)
 
     @router.post("/request")
@@ -87,7 +92,10 @@ def build_email_verification_router(
             cookie = request.cookies.get(settings.cookie_name)
             account = None
             if cookie:
-                account = await run_in_threadpool(signed_in_account, hash_session_token(cookie))
+                try:
+                    account = await run_in_threadpool(signed_in_account, hash_session_token(cookie))
+                except RequestRejected as rejected:
+                    return _response(rejected.status, rejected.code)
             if account is None:
                 return _response(401, "not_authenticated")
             user_id, email = account

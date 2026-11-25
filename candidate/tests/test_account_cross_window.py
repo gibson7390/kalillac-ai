@@ -81,6 +81,7 @@ class TwoAccountApi(FakeAccountApi):
                     self.current = account
                     cookie = uuid.uuid4().hex
                     self.sessions.add(cookie)
+                    self.owners[cookie] = str(uuid.uuid5(uuid.NAMESPACE_URL, account["email"]))
                     return 200, self.user(), {"Set-Cookie": f"kalillac_account={cookie}; HttpOnly; Path=/; SameSite=Lax"}
             return 401, {"error": "invalid_credentials"}, {}
         if (method, path) == ("GET", "/api/spaces"):

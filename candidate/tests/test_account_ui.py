@@ -122,9 +122,18 @@ class FakeAccountApi:
             self.holds: dict[tuple[str, str], list[Gate]] = {}
             self.calls: list[dict] = []
             self.registered: list[str] = []
+            # Phase 4C.2 account-request ownership: the account each session belongs to (one account here; the
+            # two-account fake records whom each sign-in was for), and the server's expected-account contract: a
+            # request naming another account than its session's (X-Kalillac-Account) is refused with 409
+            # account_changed, decided when it arrives. enforce_expected=False models a server without it.
+            self.owners: dict[str, str] = {}
+            self.enforce_expected = True
 
     def override(self, method, path, status, body=None, headers=None):
         self.overrides.setdefault((method, path), []).append((status, body, headers or {}))
+
+    def owner_of(self, session):
+        return self.owners.get(session, USER_ID)
 
     def hold(self, method, path, response=None):
         gate = Gate(response)
@@ -147,8 +156,13 @@ class FakeAccountApi:
             body = "invalid"
         cookie = re.search(r"kalillac_account=([0-9a-f]+)", headers.get("Cookie") or "")
         session = cookie.group(1) if cookie else None
+        expected = headers.get("X-Kalillac-Account")
         with self.lock:
-            self.calls.append({"method": method, "path": path, "body": body,
+            # Decided on arrival, as the server decides when it resolves the session (a hold only delays the answer).
+            changed = (expected is not None and self.enforce_expected and session in self.sessions
+                       and expected != self.owner_of(session))
+            self.calls.append({"method": method, "path": path, "body": body, "expected": expected,
+                               "refused": changed,
                                "content_type": headers.get("Content-Type"),
                                "cookie": bool(session), "origin": headers.get("Origin"),
                                "fetch_site": headers.get("Sec-Fetch-Site"),
@@ -159,8 +173,12 @@ class FakeAccountApi:
             # Outside the lock: other requests are served while this one waits.
             gate.arrived.set()
             assert gate.released.wait(10), "a held request was never released"
+            if changed:
+                return 409, {"error": "account_changed"}, {}
             if gate.response:
                 return gate.response
+        if changed:
+            return 409, {"error": "account_changed"}, {}
         with self.lock:
             if not self.enabled:
                 return (404, None, {}) if self.non_json_404 else (404, {"detail": "Not Found"}, {})

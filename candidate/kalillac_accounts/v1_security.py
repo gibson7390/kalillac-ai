@@ -162,6 +162,7 @@ class V1AccountSecurity:
         if not authorize and not with_identity:
             raise V1SecurityUnavailable()
         from .auth import RequestRejected, resolve_original_identity, authorize_original_identity
+        from .expected_account import refuse_unexpected_account
         stopped = stopped if stopped is not None else threading.Event()
         try:
             if stopped.is_set():
@@ -179,6 +180,9 @@ class V1AccountSecurity:
                     identity = resolve_original_identity(session, token_hash)
                     if identity is None:
                         raise RequestRejected(401, "not_authenticated")
+                    # A request that expects another account than the session's is refused here, before
+                    # anything is authorized, read or changed for it (expected_account.py).
+                    refuse_unexpected_account(identity.user_id)
                     account = authorize_original_identity(session, identity) if authorize else None
                     if stopped.is_set():
                         raise V1SecurityUnavailable()

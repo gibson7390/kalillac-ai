@@ -17186,5 +17186,9 @@ if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() in {
     "1", "true", "yes", "on",
 }:
     from kalillac_accounts.request_guard import UnsafeRequestGuard, load_guard_origin
+    from kalillac_accounts.expected_account import ExpectedAccountMiddleware
 
     api.add_middleware(UnsafeRequestGuard, origin=load_guard_origin())
+    # The account a request expects (X-Kalillac-Account), kept for that request only; the account checks
+    # refuse a request that expects another account than its session's (kalillac_accounts/expected_account.py).
+    api.add_middleware(ExpectedAccountMiddleware)

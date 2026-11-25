@@ -151,9 +151,25 @@ function useCredential(onLaterCredential: (credential: Credential) => void) {
 
 type SessionState = api.SessionResult | { state: 'loading' };
 
-/* --- the account check (Phase 4C.2 fail-closed and dialog corrections) --------------------------------------------
-   While a page confirms which account is signed in (after a return to view, a restore from the back/forward cache
-   or another window's sign-in or sign-out), the account it showed is not established. Until the server has answered:
+/* --- the account context (Phase 4C.2 fail-closed, dialog and account-request ownership corrections) ---------------
+   What the account pages show for an account, and every request they make for it, belongs to ONE account context:
+   the account the latest session answer (GET /me) established, by its id, and an epoch that advances whenever that
+   stops being certain (a new session read, the start of a check, another window's sign-in or sign-out).
+
+   Three rules hold for every account read (plan, billing, security, files, Premium) and every account action:
+
+     A. Ownership. The request names the account it is made for (X-Kalillac-Account, account-api.ts). The server
+        compares it with the account of the session the request actually presents and refuses another one with
+        409 account_changed, doing nothing. A request is never made for an account the page cannot name.
+     B. Latest context. An answer is used only if the context it was asked in is still the current one. Anything
+        else is dropped silently: it fills nothing, restores nothing, replaces nothing (not even with an error) and
+        enables nothing. Whatever superseded it reads again for the new context, or the page is replaced.
+     C. Fail closed. 409 account_changed means the browser's session is no longer the account shown: the page is
+        covered and asks again who is signed in, exactly as after a notice. Without an established account id, the
+        page's account sections are unavailable rather than read.
+
+   While a check is unresolved (after a return to view, a restore from the back/forward cache, another window's
+   sign-in or sign-out, or an account_changed answer):
 
      * nothing the account owns is rendered, reachable or read out: account.css hides the pages' content under the
        mark below and says that the account is being checked;
@@ -162,18 +178,19 @@ type SessionState = api.SessionResult | { state: 'loading' };
        to withdraw itself (onAccountWithdrawal): it closes, forgets what was typed or chosen in it, and drops every
        answer it was waiting for;
      * focus leaves the covered content for the status line;
-     * no protected action sends a request (protectedCall), however it was triggered: this is a rule of the code,
-       not of what is visible. An answer to a request sent before the check began is not used either: it was
-       asked for an account this page may no longer show.
+     * no account request is sent (accountCall), however it was triggered: a rule of the code, not of what is seen.
 
-   The same account confirmed: the page is shown again as it was, with its dialogs closed. Anything else (another
-   account, signed out, no reliable answer): the page is replaced by what belongs to that answer, and the cover is
-   lifted only once that has rendered, so the earlier account is never on screen again in between. */
+   The same account confirmed: a new context; the page is shown again with its dialogs closed, and its sections are
+   read again for that context before anything in them is shown as current. Anything else (another account, signed
+   out, no reliable answer): the page is replaced by what belongs to that answer, and the cover is lifted only once
+   that has rendered, so the earlier account is never on screen again in between. */
 const accountCheck = {
-  epoch: 0,                          // Advances whenever the account shown stops being established.
+  epoch: 0,                          // Advances whenever what was asked for the account stops counting.
+  account: null as string | null,    // The account the current context belongs to (its id), or none.
   owners: new Set<object>(),         // The session checks in progress; the cover stays while there is one.
 };
 const accountWithdrawals = new Set<() => void>();
+const accountChanges = new Set<() => void>();
 let focusBeforeCheck: HTMLElement | null = null;   // Where focus belongs if the same account is confirmed.
 let dialogWithdrawn = false;
 const COVERED_CONTENT = '.acct-body, .premium-status';
@@ -195,9 +212,16 @@ function dialogWithdrawnFrom(opener: HTMLElement | null) {
   if (!focusBeforeCheck && opener) focusBeforeCheck = opener;
 }
 
-/* What was asked or shown for the account until now no longer counts (a new session read, a notice). */
+/* What was asked or shown for the account until now no longer counts, and no account is established. */
 function supersedeAccountWork() {
   accountCheck.epoch += 1;
+  accountCheck.account = null;
+}
+
+/* A session answer has named the account (or named none): a new context, for that account only. */
+function establishAccount(id: string | null) {
+  accountCheck.epoch += 1;
+  accountCheck.account = id;
 }
 
 function beginAccountCheck(owner: object) {
@@ -230,18 +254,46 @@ function endAccountCheck(owner: object, same: boolean) {
   }
 }
 
-/* A protected action's request. Never sent while the account is being confirmed; and an answer that arrives after
-   a confirmation began (or after the session was read again) is not used: null in both cases, and the caller does
-   nothing. The server still decides, on every request, what the session it receives may do. */
-async function protectedCall<T>(call: () => Promise<api.ApiResult<T>>): Promise<api.ApiResult<T> | null> {
+/* The context a request is asked in, and whether it is still the current one when its answer arrives. */
+type AccountContext = { epoch: number; account: string | null; generation: number };
+
+function accountContext(): AccountContext {
+  return { epoch: accountCheck.epoch, account: accountCheck.account, generation: currentSession().generation };
+}
+
+function stillCurrent(context: AccountContext): boolean {
+  return context.epoch === accountCheck.epoch && context.generation === currentSession().generation
+    && !accountCheckPending();
+}
+
+const NO_ACCOUNT: api.ApiError = { ok: false, status: 0, code: null, retryAfter: null };
+
+/* Every account read and action of these pages (rules A, B and C above). Returns the answer, or null when it must
+   not be used (a check is pending, the context was superseded, or the server said the account changed): the caller
+   then does nothing at all. Without an established account nothing is sent, and the caller sees a failure. */
+async function accountCall<T>(call: (account: string) => Promise<api.ApiResult<T>>): Promise<api.ApiResult<T> | null> {
   if (accountCheckPending()) return null;
-  const epoch = accountCheck.epoch;
-  const result = await call();
-  return epoch === accountCheck.epoch ? result : null;
+  const context = accountContext();
+  if (context.account === null) return NO_ACCOUNT;
+  const result = await call(context.account);
+  if (!stillCurrent(context)) return null;
+  if (!result.ok && result.status === 409 && result.code === api.ACCOUNT_CHANGED) {
+    accountChanges.forEach((changed) => changed());
+    return null;
+  }
+  return result;
+}
+
+/* Two answers name the same account: by id (both named one), or, from a server that names none, by address. */
+function sameAccount(a: api.AccountUser, b: api.AccountUser): boolean {
+  return a.id !== null || b.id !== null ? a.id === b.id : a.email === b.email;
 }
 
 function useSession() {
   const [session, setSession] = useState<SessionState>({ state: 'loading' });
+  // The account context the shown session belongs to: a new value whenever a session answer establishes one, so
+  // the page's sections are read again for it (and only for it).
+  const [context, setContext] = useState(0);
   const shown = useRef<SessionState>(session);
   shown.current = session;
   const alive = useRef(true);
@@ -260,6 +312,11 @@ function useSession() {
     uncoverOnRender.current = true;
     setSession(next);                  // Always a new object, so this always renders (and then uncovers).
   }, []);
+  const show = useCallback((result: api.SessionResult) => {
+    if (result.state === 'signed-in') establishAccount(result.user.id);
+    setContext(accountCheck.epoch);
+    setSession(result);
+  }, []);
   const load = useCallback(async () => {
     const mine = ++latest.current;
     supersedeAccountWork();
@@ -271,8 +328,8 @@ function useSession() {
     if (mine !== latest.current) return;
     reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
       result.state === 'signed-in' ? result.user.email : null);
-    if (alive.current) setSession(result);
-  }, [replace]);
+    if (alive.current) show(result);
+  }, [replace, show]);
   useEffect(() => {
     alive.current = true;
     void load();
@@ -285,14 +342,17 @@ function useSession() {
       else supersedeAccountWork();
       replace({ state: 'loading' });
     }, () => void load());
-    // Back into view, or restored from the back/forward cache (also in a browser that cannot hear the notice): what
-    // the page shows is covered at once and shown again only if the server names the same account. Another account
-    // reads everything again; signed out, unavailable, a failure or an unexpected answer leaves the page's neutral
-    // state (sign-in, or the page's Try again), never the earlier account's details. Every such check supersedes the
-    // ones before it: only the latest answer is used.
+    // Back into view, restored from the back/forward cache (also in a browser that cannot hear the notice), or told
+    // by the server that the browser's session is no longer this page's account: what the page shows is covered at
+    // once and shown again only if the server names the same account. Another account reads everything again;
+    // signed out, unavailable, a failure or an unexpected answer leaves the page's neutral state (sign-in, or the
+    // page's Try again), never the earlier account's details. Every such check supersedes the ones before it: only
+    // the latest answer is used. A page still waiting for its first session answer asks again instead (that answer
+    // may predate the change), and only the new answer counts.
     let wasHidden = document.visibilityState === 'hidden';
     const recheck = async () => {
       const before = shown.current;
+      if (before.state === 'loading') { void load(); return; }
       if (before.state !== 'signed-in') return;
       const mine = ++latest.current;
       beginAccountCheck(owner);
@@ -302,14 +362,11 @@ function useSession() {
       reportSession(asked, result.state === 'signed-in' ? 'signed-in' : result.state === 'signed-out' ? 'signed-out' : 'unresolved',
         result.state === 'signed-in' ? result.user.email : null);
       if (!alive.current) return;                    // Left meanwhile: leaving lifted the cover.
-      if (result.state === 'signed-in' && result.user.email === before.user.email) {
+      if (result.state === 'signed-in' && sameAccount(result.user, before.user)) {
+        // The same account: a new context. Its page comes back with what the server says now (its name too), and
+        // its sections are read again for this context before they show anything as current.
+        show(result);
         endAccountCheck(owner, true);
-        // The same account: its page as it was. Its name is the server's (a save may have been answered meanwhile).
-        const name = result.user.display_name;
-        if (name !== before.user.display_name) {
-          setSession((now) => now.state === 'signed-in' && now.user.email === before.user.email
-            ? { ...now, user: { ...now.user, display_name: name } } : now);
-        }
         return;
       }
       if (result.state === 'signed-in') { void load(); return; }
@@ -322,17 +379,20 @@ function useSession() {
       void recheck();
     };
     const onShow = (event: PageTransitionEvent) => { if (event.persisted) void recheck(); };
+    const changed = () => { void recheck(); };
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pageshow', onShow);
+    accountChanges.add(changed);
     return () => {
       alive.current = false;
       stop();
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pageshow', onShow);
+      accountChanges.delete(changed);
       endAccountCheck(owner, false);
     };
-  }, [load, replace, owner]);
-  return { session, reload: load, setSession };
+  }, [load, replace, show, owner]);
+  return { session, context, reload: load, setSession };
 }
 
 /* Moves focus to an element once it has rendered (a notice or a heading). */
@@ -676,7 +736,7 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded, opener
       const asked = currentSession().generation;
       const openedAs = opening.current;
       setProblem(null);
-      const result = await protectedCall(() => api.updateProfile(normalizedName(value)));
+      const result = await accountCall((account) => api.updateProfile(normalizedName(value), account));
       // Signed out, or in as someone else, meanwhile, or the account was confirmed again since: the answer belongs
       // to a session, or to an opening of this dialog, that this page no longer shows.
       if (!result || asked !== currentSession().generation || openedAs !== opening.current) return;
@@ -700,7 +760,7 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded, opener
     suggestionPending.current = ticket;
     setSuggesting(true);
     setProblem(null);
-    const result = await protectedCall(() => api.getNameSuggestion());
+    const result = await accountCall((account) => api.getNameSuggestion(account));
     // Only the answer to the latest request, for this opening, an untouched field and the same session, with no
     // confirmation of the account begun since it was asked.
     if (!result || ticket !== suggestionAsked.current || suggestionPending.current !== ticket || asked.opening !== opening.current
@@ -1350,7 +1410,7 @@ function checkoutReturnNotice(returned: CheckoutReturn, tier: api.Entitlements['
 
 function AccountOverviewPage() {
   const [, navigate] = useLocation();
-  const { session, reload, setSession } = useSession();
+  const { session, context, reload, setSession } = useSession();
   // A saved display name replaces the one shown, for this same signed-in answer only.
   const nameSaved = useCallback((name: string) => {
     setSession(shown => shown.state === 'signed-in' ? { ...shown, user: { ...shown.user, display_name: name } } : shown);
@@ -1375,24 +1435,22 @@ function AccountOverviewPage() {
     navigate(signInFor(ACCOUNT_PATHS.overview), { replace: true });
   }, [navigate]);
 
-  /* Phase 4C.2 protected-state correction: every answer below belongs to the session it was asked in (the session
-     generation, which a sign-in or sign-out in this or another window advances). An answer about an earlier session
-     is dropped; the section offers Try again instead (a change of account reads everything again anyway). */
+  /* Phase 4C.2 account-request ownership: every read below is made for the account of the current account context
+     and answered by the server for that account only (accountCall). An answer from a superseded context changes
+     nothing, not even into an error: the context that superseded it reads again, or the page is replaced. */
   const loadPlan = useCallback(async () => {
-    const asked = currentSession().generation;
     setPlan({ state: 'loading' });
-    const result = await api.getEntitlements();
-    if (asked !== currentSession().generation) { setPlan({ state: 'error' }); return; }
+    const result = await accountCall((account) => api.getEntitlements(undefined, account));
+    if (!result) return;
     if (result.ok) setPlan({ state: 'ready', value: result.data });
     else if (result.status === 401) sessionEnded();
     else setPlan({ state: 'error' });
   }, [sessionEnded]);
 
   const loadBilling = useCallback(async () => {
-    const asked = currentSession().generation;
     setBilling({ state: 'loading' });
-    const result = await api.getBilling();
-    if (asked !== currentSession().generation) { setBilling({ state: 'error' }); return; }
+    const result = await accountCall((account) => api.getBilling(account));
+    if (!result) return;
     if (result.ok) setBilling({ state: 'ready', value: result.data });
     else if (result.status === 404) setBilling({ state: 'unavailable' });
     else if (result.status === 401) sessionEnded();
@@ -1401,9 +1459,9 @@ function AccountOverviewPage() {
 
   // Offered only where the server provides them; anything but a clear answer shows none.
   const loadSecurity = useCallback(async () => {
-    const asked = currentSession().generation;
-    const result = await api.getAccountSecurity();
-    if (asked !== currentSession().generation) return;
+    setSecurity({ state: 'loading' });
+    const result = await accountCall((account) => api.getAccountSecurity(account));
+    if (!result) return;
     if (result.ok) setSecurity({ state: 'ready', value: result.data });
     else if (result.status === 401) sessionEnded();
     else setSecurity({ state: 'unavailable' });
@@ -1419,8 +1477,9 @@ function AccountOverviewPage() {
     if (session.state === 'signed-out') {
       navigate(signInFor(ACCOUNT_PATHS.overview + (showBilling ? '?show=billing' : '')), { replace: true });
     }
+    // Each account context (a session answer, or the same account confirmed again) reads its own sections.
     if (session.state === 'signed-in') { void loadPlan(); void loadBilling(); void loadSecurity(); }
-  }, [session, navigate, loadPlan, loadBilling, loadSecurity, showBilling]);
+  }, [session.state, context, navigate, loadPlan, loadBilling, loadSecurity, showBilling]);
 
   let body: ReactNode;
   let lede: ReactNode;
@@ -1430,7 +1489,7 @@ function AccountOverviewPage() {
   else if (session.state === 'error') body = <Unreachable onRetry={() => void reload()} />;
   else {
     lede = 'Your plan, files and security settings, in one place.';
-    body = <Overview user={session.user} plan={plan} billing={billing}
+    body = <Overview user={session.user} context={context} plan={plan} billing={billing}
                      security={security.state === 'ready' ? security.value : null}
                      onRetryPlan={() => void loadPlan()}
                      onRetryBilling={() => void loadBilling()} onSessionEnded={sessionEnded}
@@ -1463,28 +1522,27 @@ const TABS: Record<TabId, { label: string; icon: ReactNode }> = {
   security: { label: 'Security', icon: <svg {...TAB_ICON_PROPS}><path d="M12 3.5l7 2.6v5.2c0 4.3-2.9 7.6-7 9.2-4.1-1.6-7-4.9-7-9.2V6.1z"/><path d="m9.3 12.2 1.9 1.9 3.6-3.9"/></svg> },
 };
 
-function useAccountFiles(onSessionEnded: () => void) {
+function useAccountFiles(onSessionEnded: () => void, context: number) {
   const [files, setFiles] = useState<Loadable<api.StoredFile[]>>({ state: 'loading' });
   // The latest callback, without making the load depend on its identity: the list is asked for once when
   // the dashboard opens, and again only when the customer presses Try again.
   const ended = useRef(onSessionEnded);
   ended.current = onSessionEnded;
   const load = useCallback(async () => {
-    const asked = currentSession().generation;       // An answer about an earlier session is dropped (see above).
     setFiles({ state: 'loading' });
-    const result = await api.listFiles();
-    if (asked !== currentSession().generation) { setFiles({ state: 'error' }); return; }
+    const result = await accountCall((account) => api.listFiles(account));   // See the overview's reads.
+    if (!result) return;
     if (result.ok) setFiles({ state: 'ready', value: result.data });
     else if (result.status === 401) ended.current();
     else setFiles({ state: 'error' });
   }, []);
-  useEffect(() => { if (FILES_OFFERED) void load(); }, [load]);
+  useEffect(() => { if (FILES_OFFERED) void load(); }, [load, context]);
   return { files, setFiles, load };
 }
 
-function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, onSessionEnded, checkoutReturn,
+function Overview({ user, context, plan, billing, security, onRetryPlan, onRetryBilling, onSessionEnded, checkoutReturn,
                    showBilling = false, onRefreshPlan, onNameSaved }: {
-  user: api.AccountUser; plan: Loadable<api.Entitlements>; billing: Loadable<api.BillingStatus>;
+  user: api.AccountUser; context: number; plan: Loadable<api.Entitlements>; billing: Loadable<api.BillingStatus>;
   security: api.AccountSecurity | null;
   onRetryPlan: () => void; onRetryBilling: () => void; onSessionEnded: () => void;
   checkoutReturn: CheckoutReturn; showBilling?: boolean; onRefreshPlan: () => void;
@@ -1517,7 +1575,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   // Asked for Billing (the Premium page's Upgrade, or the chat's Billing), or just back from Stripe: Subscription.
   const [tab, setTab] = useState<TabId>(showBilling || checkoutReturn ? 'subscription' : 'overview');
   const tabButtons = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
-  const stored = useAccountFiles(onSessionEnded);
+  const stored = useAccountFiles(onSessionEnded, context);
   const memberSince = formatDate(user.created_at, false);
   const [verification, setVerification] = useState<NoticeData | null>(null);
   const [verificationRef, focusVerification] = useFocusOn<HTMLDivElement>();
@@ -1544,7 +1602,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   };
 
   const requestVerification = () => void verify.run(async () => {
-    const result = await protectedCall(() => api.requestVerification());
+    const result = await accountCall((account) => api.requestVerification(account));
     if (!result) return;
     if (result.ok) {
       setVerification({ tone: 'success', title: 'Verification email requested',
@@ -1557,7 +1615,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
   });
 
   const doSignOut = () => void signOut.run(async () => {
-    const result = await protectedCall(() => api.logout());
+    const result = await accountCall((account) => api.logout(account));
     if (!result) return;
     if (result.ok) {
       markSignedOut();
@@ -1691,7 +1749,7 @@ function Overview({ user, plan, billing, security, onRetryPlan, onRetryBilling, 
               <AppearanceControl variant="cards" labelledBy="acct-appearance-heading" />
             </section>
 
-            {tier === 'free' && billing.state === 'ready' && <PremiumDiscovery />}
+            {tier === 'free' && billing.state === 'ready' && <PremiumDiscovery context={context} />}
           </div>
         </div>
 
@@ -1770,13 +1828,18 @@ const PREMIUM_ICON_PROPS = {
   strokeLinejoin: 'round' as const, 'aria-hidden': true, focusable: false,
 };
 
-function PremiumDiscovery() {
+function PremiumDiscovery({ context }: { context: number }) {
   const [capabilities, setCapabilities] = useState<api.PremiumCapabilities | null>(null);
   useEffect(() => {
     let alive = true;
-    void api.getPremiumCapabilities(FILES_OFFERED).then((found) => { if (alive) setCapabilities(found); });
+    setCapabilities(null);
+    const asked = accountContext();
+    if (asked.account === null || accountCheckPending()) return;
+    void api.getPremiumCapabilities(FILES_OFFERED, asked.account).then((found) => {
+      if (alive && stillCurrent(asked)) setCapabilities(found);
+    });
     return () => { alive = false; };
-  }, []);
+  }, [context]);
   if (!capabilities) return null;
   const items: PremiumItem[] = [];
   if (capabilities.deepReasoning) {
@@ -1874,7 +1937,7 @@ function FilesSection({ files, setFiles, load, onSessionEnded }: {
 
   const deleteFile = (file: api.StoredFile) => void remove.run(async () => {
     setProblem(null);
-    const result = await protectedCall(() => api.deleteFile(file.id));
+    const result = await accountCall((account) => api.deleteFile(file.id, account));
     if (!result) return;
     if (result.ok || result.status === 404) {   // Gone either way: it is no longer in the account.
       setOpen(false);
@@ -1989,7 +2052,7 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
 
   const signOutOthers = () => void others.run(async () => {
     setNotice(null);
-    const result = await protectedCall(() => api.revokeOtherSessions());
+    const result = await accountCall((account) => api.revokeOtherSessions(account));
     if (!result) return;
     if (result.ok) {
       setNotice({ tone: 'success', title: 'Other sessions were signed out', body: 'This browser stays signed in.' });
@@ -2000,7 +2063,7 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
 
   const signOutEverywhere = () => void everywhere.run(async () => {
     setNotice(null);
-    const result = await protectedCall(() => api.revokeAllSessions());
+    const result = await accountCall((account) => api.revokeAllSessions(account));
     if (!result) return;
     if (result.ok) {
       carryNotice({ tone: 'info', title: 'You’re signed out everywhere', body: 'Sign in again to continue.' });
@@ -2058,7 +2121,7 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
         focusFirstInvalid([[currentProblem, current], [nextProblem, next]]);
         return;
       }
-      const result = await protectedCall(() => api.changePassword(currentValue, nextValue));
+      const result = await accountCall((account) => api.changePassword(currentValue, nextValue, account));
       if (!result) return;
       if (result.ok) {
         if (current.current) current.current.value = '';
@@ -2127,7 +2190,7 @@ function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnd
       setPasswordError(problem);
       setNotice(null);
       if (problem) { password.current?.focus(); return; }
-      const result = await protectedCall(() => api.requestAccountDeletion(value));
+      const result = await accountCall((account) => api.requestAccountDeletion(value, account));
       if (!result) return;
       if (result.ok) {
         carryNotice({ tone: 'info', title: 'Your deletion request was received',
@@ -2220,12 +2283,12 @@ function BillingSection({ status, tier, emailVerified, onSessionEnded, checkoutR
   const needsVerification = tier === 'free' && emailVerified === false;
   const paymentProblem = status.subscription_status === 'past_due' || status.subscription_status === 'unpaid';
 
-  const go = (guard: ReturnType<typeof usePendingGuard>, start: () => Promise<api.ApiResult<string>>) =>
+  const go = (guard: ReturnType<typeof usePendingGuard>, start: (account: string) => Promise<api.ApiResult<string>>) =>
     () => void guard.run(async () => {
       setNotice(null);
-      // Never started while the account is being confirmed, and a Stripe page opened for an account is never
-      // followed once that account stopped being established (protectedCall).
-      const result = await protectedCall(start);
+      // Never started while the account is being confirmed, only for the account shown, and a Stripe page opened
+      // for an account is never followed once that account stopped being established (accountCall).
+      const result = await accountCall(start);
       if (!result) return;
       if (result.ok) { window.location.assign(result.data); return; }
       if (result.status === 401) { onSessionEnded(); return; }
@@ -2530,7 +2593,7 @@ function uploadKinds(types: string[]): string {
 
 function PremiumPage() {
   const heading = usePageHeading();
-  const { session } = useSession();
+  const { session, context } = useSession();
   const [facts, setFacts] = useState<Loadable<api.PlanFacts>>({ state: 'loading' });
   const [tier, setTier] = useState<'free' | 'paid' | null>(null);
   useEffect(() => {
@@ -2541,12 +2604,14 @@ function PremiumPage() {
     return () => { alive = false; };
   }, []);
   useEffect(() => {
-    setTier(null);                       // A plan shown belongs to the session it was read for, never the next one.
+    setTier(null);                       // A plan shown belongs to the account context it was read for, never the next.
     if (session.state !== 'signed-in') return;
     let alive = true;
-    void api.getEntitlements().then((result) => { if (alive && result.ok) setTier(result.data.tier); });
+    void accountCall((account) => api.getEntitlements(undefined, account)).then((result) => {
+      if (alive && result && result.ok) setTier(result.data.tier);
+    });
     return () => { alive = false; };
-  }, [session]);
+  }, [session.state, context]);
 
   const plan = facts.state === 'ready' ? facts.value : null;
   const files = plan?.files ?? null;

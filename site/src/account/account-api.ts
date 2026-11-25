@@ -22,6 +22,10 @@ export type ApiError = {
 export type ApiResult<T> = { ok: true; status: number; data: T } | ApiError;
 
 export type AccountUser = {
+  /* The account's id as the server named it (GET /me), or null if it named none. The account pages send it back
+     with every request made for this account (X-Kalillac-Account), and the server refuses a request whose session
+     belongs to another account (409 account_changed). Compared, never shown. */
+  id: string | null;
   email: string;
   created_at: string;
   /* Present only while email verification is enabled on the server. */
@@ -75,19 +79,28 @@ function errorCode(body: unknown): string | null {
     : null;
 }
 
+/* Account-request ownership (Phase 4C.2): a request made for one account names it, and the server answers it only
+   for that account. Without a valid id nothing is sent: the request never goes out under an account it cannot name. */
+export const ACCOUNT_HEADER = 'X-Kalillac-Account';
+export const ACCOUNT_CHANGED = 'account_changed';
+const ACCOUNT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 async function request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: Record<string, unknown>,
-                       signal?: AbortSignal): Promise<{ response: Response; json: unknown; body: Body } | ApiError> {
+                       signal?: AbortSignal, account?: string): Promise<{ response: Response; json: unknown; body: Body } | ApiError> {
+  if (account !== undefined && !ACCOUNT_ID.test(account)) return { ok: false, status: 0, code: null, retryAfter: null };
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (account !== undefined) headers[ACCOUNT_HEADER] = account;
   const init: RequestInit = {
     method,
     credentials: 'same-origin',
     cache: 'no-store',
     redirect: 'error',
-    headers: { Accept: 'application/json' },
+    headers,
   };
   // A caller that no longer wants the answer may abort it (an aborted request reads as a failed one).
   if (signal) init.signal = signal;
   if (body !== undefined) {
-    init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+    headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
   let response: Response;
@@ -112,8 +125,8 @@ function failure(response: Response, json: unknown): ApiError {
 
 /* A request whose success is only the documented {"ok": true}. */
 export async function acknowledge(method: 'POST', path: string, body?: Record<string, unknown>,
-                           expected = 200): Promise<ApiResult<null>> {
-  const result = await request(method, path, body);
+                           expected = 200, account?: string): Promise<ApiResult<null>> {
+  const result = await request(method, path, body, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === expected && isRecord(json) && json.ok === true) {
@@ -134,9 +147,10 @@ export function displayName(value: unknown): string | null {
 
 function parseUser(json: unknown): AccountUser | null {
   if (!isRecord(json) || !isRecord(json.user)) return null;
-  const { email, created_at: createdAt, email_verified: verified, display_name: name } = json.user;
+  const { id, email, created_at: createdAt, email_verified: verified, display_name: name } = json.user;
   if (typeof email !== 'string' || typeof createdAt !== 'string') return null;
-  const user: AccountUser = { email, created_at: createdAt, display_name: displayName(name) };
+  const user: AccountUser = { id: typeof id === 'string' && ACCOUNT_ID.test(id) ? id : null, email,
+                              created_at: createdAt, display_name: displayName(name) };
   if (typeof verified === 'boolean') user.email_verified = verified;
   return user;
 }
@@ -197,12 +211,12 @@ export async function login(email: string, password: string): Promise<ApiResult<
   return failure(response, json);
 }
 
-export async function logout(): Promise<ApiResult<null>> {
-  return announcing(await acknowledge('POST', '/api/account/logout'));
+export async function logout(account?: string): Promise<ApiResult<null>> {
+  return announcing(await acknowledge('POST', '/api/account/logout', undefined, 200, account));
 }
 
-export async function getEntitlements(signal?: AbortSignal): Promise<ApiResult<Entitlements>> {
-  const result = await request('GET', '/api/account/entitlements', undefined, signal);
+export async function getEntitlements(signal?: AbortSignal, account?: string): Promise<ApiResult<Entitlements>> {
+  const result = await request('GET', '/api/account/entitlements', undefined, signal, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === 200 && isRecord(json) && isRecord(json.entitlements)) {
@@ -216,8 +230,8 @@ export async function getEntitlements(signal?: AbortSignal): Promise<ApiResult<E
 
 /* Saves the signed-in account's display name; the server validates it and answers with the name it stored
    (trimmed and normalized). Only the name is sent: the account is the session's own. */
-export async function updateProfile(name: string): Promise<ApiResult<string>> {
-  const result = await request('PUT', '/api/account/profile', { display_name: name });
+export async function updateProfile(name: string, account?: string): Promise<ApiResult<string>> {
+  const result = await request('PUT', '/api/account/profile', { display_name: name }, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   const saved = response.status === 200 && isRecord(json) && isRecord(json.profile) ? displayName(json.profile.display_name) : null;
@@ -225,8 +239,8 @@ export async function updateProfile(name: string): Promise<ApiResult<string>> {
 }
 
 /* Another generated name to consider. Nothing is saved until updateProfile. */
-export async function getNameSuggestion(): Promise<ApiResult<string>> {
-  const result = await request('GET', '/api/account/profile/suggestion');
+export async function getNameSuggestion(account?: string): Promise<ApiResult<string>> {
+  const result = await request('GET', '/api/account/profile/suggestion', undefined, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   const suggestion = response.status === 200 && isRecord(json) ? displayName(json.suggestion) : null;
@@ -244,8 +258,8 @@ export type AccountSecurity = {
 /* What this server lets a signed-in account manage. The route exists only
    where the server's account-security mode provides these operations; a 404
    means none of them is offered here, and the page shows none. */
-export async function getAccountSecurity(): Promise<ApiResult<AccountSecurity>> {
-  const result = await request('GET', '/api/account/security');
+export async function getAccountSecurity(account?: string): Promise<ApiResult<AccountSecurity>> {
+  const result = await request('GET', '/api/account/security', undefined, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === 200 && isRecord(json) && isRecord(json.security)) {
@@ -261,23 +275,24 @@ export async function getAccountSecurity(): Promise<ApiResult<AccountSecurity>> 
 }
 
 /* Ends every other session of this account; this browser stays signed in. */
-export function revokeOtherSessions(): Promise<ApiResult<null>> {
-  return acknowledge('POST', '/api/account/sessions/revoke-others', {});
+export function revokeOtherSessions(account?: string): Promise<ApiResult<null>> {
+  return acknowledge('POST', '/api/account/sessions/revoke-others', {}, 200, account);
 }
 
 /* Ends every session of this account, this browser's included. */
-export async function revokeAllSessions(): Promise<ApiResult<null>> {
-  return announcing(await acknowledge('POST', '/api/account/sessions/revoke-all', {}));
+export async function revokeAllSessions(account?: string): Promise<ApiResult<null>> {
+  return announcing(await acknowledge('POST', '/api/account/sessions/revoke-all', {}, 200, account));
 }
 
-export function changePassword(currentPassword: string, newPassword: string): Promise<ApiResult<null>> {
+export function changePassword(currentPassword: string, newPassword: string, account?: string): Promise<ApiResult<null>> {
   return acknowledge('POST', '/api/account/password',
-    { current_password: currentPassword, new_password: newPassword });
+    { current_password: currentPassword, new_password: newPassword }, 200, account);
 }
 
 /* Requests deletion of the account: every session ends and sign-in closes. */
-export async function requestAccountDeletion(currentPassword: string): Promise<ApiResult<null>> {
-  return announcing(await acknowledge('POST', '/api/account/deletion-request', { current_password: currentPassword }));
+export async function requestAccountDeletion(currentPassword: string, account?: string): Promise<ApiResult<null>> {
+  return announcing(await acknowledge('POST', '/api/account/deletion-request', { current_password: currentPassword },
+    200, account));
 }
 
 /* --- recovery and verification ------------------------------------------------- */
@@ -290,8 +305,8 @@ export function confirmRecovery(token: string, password: string): Promise<ApiRes
   return acknowledge('POST', '/api/account/recovery/confirm', { token, password });
 }
 
-export function requestVerification(): Promise<ApiResult<null>> {
-  return acknowledge('POST', '/api/account/email-verification/request', {}, 202);
+export function requestVerification(account?: string): Promise<ApiResult<null>> {
+  return acknowledge('POST', '/api/account/email-verification/request', {}, 202, account);
 }
 
 export function confirmVerification(token: string): Promise<ApiResult<null>> {
@@ -300,8 +315,8 @@ export function confirmVerification(token: string): Promise<ApiResult<null>> {
 
 /* --- billing ----------------------------------------------------------------------- */
 
-export async function getBilling(): Promise<ApiResult<BillingStatus>> {
-  const result = await request('GET', '/api/account/billing');
+export async function getBilling(account?: string): Promise<ApiResult<BillingStatus>> {
+  const result = await request('GET', '/api/account/billing', undefined, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === 200 && isRecord(json) && isRecord(json.billing)) {
@@ -333,9 +348,9 @@ export function trustedStripeUrl(value: unknown, host: 'checkout.stripe.com' | '
 }
 
 async function billingRedirect(path: string, field: 'checkout_url' | 'portal_url',
-                               host: 'checkout.stripe.com' | 'billing.stripe.com'): Promise<ApiResult<string>> {
+                               host: 'checkout.stripe.com' | 'billing.stripe.com', account?: string): Promise<ApiResult<string>> {
   // The server chooses the Price, customer and every URL; no body is sent.
-  const result = await request('POST', path);
+  const result = await request('POST', path, undefined, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === 200 && isRecord(json)) {
@@ -346,12 +361,12 @@ async function billingRedirect(path: string, field: 'checkout_url' | 'portal_url
   return failure(response, json);
 }
 
-export function startCheckout(): Promise<ApiResult<string>> {
-  return billingRedirect('/api/account/billing/checkout', 'checkout_url', 'checkout.stripe.com');
+export function startCheckout(account?: string): Promise<ApiResult<string>> {
+  return billingRedirect('/api/account/billing/checkout', 'checkout_url', 'checkout.stripe.com', account);
 }
 
-export function openBillingPortal(): Promise<ApiResult<string>> {
-  return billingRedirect('/api/account/billing/portal', 'portal_url', 'billing.stripe.com');
+export function openBillingPortal(account?: string): Promise<ApiResult<string>> {
+  return billingRedirect('/api/account/billing/portal', 'portal_url', 'billing.stripe.com', account);
 }
 
 /* --- the account's stored files (/api/files, a files deployment only) ---------------------------------------- */
@@ -388,10 +403,10 @@ function parseFiles(json: unknown): StoredFile[] | null {
    advertised that this deployment does not provide. */
 export type PremiumCapabilities = { deepReasoning: boolean; files: boolean };
 
-export async function getPremiumCapabilities(filesOffered: boolean): Promise<PremiumCapabilities> {
+export async function getPremiumCapabilities(filesOffered: boolean, account?: string): Promise<PremiumCapabilities> {
   const [modes, files] = await Promise.all([
     request('GET', '/api/chat/reasoning-modes'),
-    filesOffered ? request('GET', '/api/files') : Promise.resolve(null),
+    filesOffered ? request('GET', '/api/files', undefined, undefined, account) : Promise.resolve(null),
   ]);
   const deepReasoning = modes !== null && !('ok' in modes) && modes.response.status === 200
     && isRecord(modes.json) && Array.isArray(modes.json.premium) && modes.json.premium.includes('deep');
@@ -401,8 +416,8 @@ export async function getPremiumCapabilities(filesOffered: boolean): Promise<Pre
 }
 
 /* The signed-in account's files, expired ones included (they can only be deleted). */
-export async function listFiles(): Promise<ApiResult<StoredFile[]>> {
-  const result = await request('GET', '/api/files');
+export async function listFiles(account?: string): Promise<ApiResult<StoredFile[]>> {
+  const result = await request('GET', '/api/files', undefined, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   const files = response.status === 200 ? parseFiles(json) : null;
@@ -410,9 +425,9 @@ export async function listFiles(): Promise<ApiResult<StoredFile[]>> {
 }
 
 /* Deletes one of the account's files from storage. */
-export async function deleteFile(id: string): Promise<ApiResult<null>> {
+export async function deleteFile(id: string, account?: string): Promise<ApiResult<null>> {
   if (!FILE_ID.test(id)) return { ok: false, status: 0, code: null, retryAfter: null };
-  const result = await request('DELETE', `/api/files/${id}`);
+  const result = await request('DELETE', `/api/files/${id}`, undefined, undefined, account);
   if ('ok' in result) return result;
   const { response, json } = result;
   if (response.status === 200 && isRecord(json) && json.deleted === true) {

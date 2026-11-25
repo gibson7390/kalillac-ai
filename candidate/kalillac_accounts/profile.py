@@ -30,6 +30,7 @@ from typing import Any, Callable
 from sqlalchemy import text
 
 from .auth import RequestRejected, authorize_original_identity, resolve_original_identity
+from .expected_account import refuse_unexpected_account
 from .profile_names import generate_display_name
 
 UNAVAILABLE_LINE = "ACCOUNT_PROFILE_UNAVAILABLE"
@@ -118,11 +119,13 @@ class ProfileAccess:
                         identity = resolve_original_identity(session, token_hash)
                         if identity is None:
                             raise RequestRejected(401, "not_authenticated")
+                        refuse_unexpected_account(identity.user_id)
                         account_id = authorize_original_identity(session, identity).id
                     else:
                         user = get_signed_in_user(session, token_hash, self.clock())
                         if user is None:
                             raise RequestRejected(401, "not_authenticated")
+                        refuse_unexpected_account(user.id)
                         account_id = user.id
                         if not lock_account(session, account_id):
                             raise RequestRejected(401, "not_authenticated")

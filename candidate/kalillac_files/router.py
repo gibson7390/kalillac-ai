@@ -242,7 +242,11 @@ class FileService:
 
     async def owner(self, request):
         """(account, None) for any signed-in account, which may manage its own files, else (None, 401)."""
-        found = await self.authenticate(request)
+        from kalillac_accounts.auth import RequestRejected
+        try:
+            found = await self.authenticate(request)
+        except RequestRejected as rejected:     # The request expected another account (expected_account.py).
+            return None, _error(rejected.status, rejected.code)
         if found is None:
             return None, _error(401, "not_authenticated")
         return found, None

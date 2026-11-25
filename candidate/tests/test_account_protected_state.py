@@ -1211,6 +1211,23 @@ def account_requests(site, start):
     return [(c["method"], c["path"]) for c in site.api.calls[start:] if c["path"] != "/api/account/me"]
 
 
+# The reads a newly established account context makes for its sections (account-read ownership correction).
+CONTEXT_READS = {("GET", "/api/account/entitlements"), ("GET", "/api/account/billing"),
+                 ("GET", "/api/account/security"), ("GET", "/api/files")}
+
+
+def actions_since(site, start):
+    """Requests since `start` other than the session question and the account context's own section reads."""
+    return [r for r in account_requests(site, start) if r not in CONTEXT_READS]
+
+
+def reads_named(site, start, who):
+    """The section reads since `start` exist and every one named `who` (X-Kalillac-Account)."""
+    reads = [c for c in site.api.calls[start:] if (c["method"], c["path"]) in CONTEXT_READS]
+    expected = str(uuid.uuid5(uuid.NAMESPACE_URL, who["email"]))
+    return bool(reads) and all(c.get("expected") == expected for c in reads)
+
+
 def tab_stops(window, presses=12):
     """Where focus lands on each press of Tab (real key events)."""
     stops = []
@@ -1357,7 +1374,10 @@ def test_the_same_account_confirmed_finds_its_dialog_closed_and_its_actions_work
     a.wait_for("document.body.innerText.includes('2031')")
     assert a.eval("return document.querySelector('[data-testid=\"account-greeting\"]').textContent;") == HI_ALICE
     a.wait_for("document.activeElement === document.querySelector('[data-testid=\"button-update-profile\"]')")
-    assert dialog_state(a)["open"] == 0 and account_requests(site, start) == []
+    # Nothing was sent from the withdrawn dialog. (Since the account-read ownership correction, confirming the same
+    # account reads its sections again, for that account: those reads are the only requests.)
+    assert dialog_state(a)["open"] == 0 and actions_since(site, start) == []
+    assert reads_named(site, start, ALICE)
     open_profile_dialog(a)
     assert a.eval("return document.querySelector('[data-testid=\"input-display-name\"]').value;") == ALICE["name"]
     type_name(a, "Alice Renamed")
@@ -1531,10 +1551,12 @@ def test_no_account_action_sends_anything_while_the_account_is_confirmed(windows
     held.release()
     a.wait_for(UNCOVERED)
     settle(a, 0.6)
-    assert account_requests(site, start) == []
+    # None of the presses was sent later either. (Confirming the same account reads its sections again, for that
+    # account, since the account-read ownership correction: those reads are the only requests.)
+    assert actions_since(site, start) == [] and reads_named(site, start, ALICE)
     a.click_selector("[data-testid='button-revoke-others']")     # Confirmed for the same account: actions work.
     a.wait_for("document.body.innerText.includes('Other sessions were signed out')")
-    assert account_requests(site, start) == [("POST", "/api/account/sessions/revoke-others")]
+    assert actions_since(site, start) == [("POST", "/api/account/sessions/revoke-others")]
 
 
 def test_overlapping_account_page_checks_follow_only_the_latest(windows):
@@ -1590,28 +1612,6 @@ def test_a_notice_closes_an_open_dialog_at_once(windows):
     assert [c for c in site.api.calls[start:] if c["path"].startswith("/api/account/profile")] == []
 
 
-def test_every_account_action_in_the_source_goes_through_the_account_check():
-    """The rule in the code, so a new action cannot quietly skip it: on the account pages, the account client is
-    called directly only to read (answers bound to their session) and to sign in, register, recover or verify by
-    link (no account is shown yet); everything that changes or acts for the signed-in account goes through
-    protectedCall, which sends nothing while the account is being confirmed."""
-    source = (SITE_SRC / "account" / "account-pages.tsx").read_text(encoding="utf-8")
-    direct = set(re.findall(r"await api\.(\w+)\(", source))
-    assert direct == {"getSession", "getEntitlements", "getBilling", "getAccountSecurity", "listFiles",
-                      "login", "register", "requestRecovery", "confirmRecovery", "confirmVerification",
-                      "logout"}, direct                          # logout: the header's Sign out (always this browser's).
-    assert source.count("await api.logout(") == 1
-    protected = set(re.findall(r"protectedCall\(\(\) => api\.(\w+)\(", source))
-    assert protected == {"updateProfile", "getNameSuggestion", "requestVerification", "logout", "revokeOtherSessions",
-                         "revokeAllSessions", "changePassword", "requestAccountDeletion", "deleteFile"}, protected
-    # Checkout and the billing portal are started through the same rule.
-    assert "const result = await protectedCall(start);" in source
-    assert re.findall(r"go\((?:checkout|portal), api\.(\w+)\)", source) == ["startCheckout", "openBillingPortal"]
-    assert not re.search(r"(?<!\w)api\.(startCheckout|openBillingPortal)\(", source)
-    # The two dialogs withdraw themselves when a check begins.
-    assert source.count("useEffect(() => onAccountWithdrawal(") == 2
-
-
 def test_no_chat_action_changes_or_sends_anything_while_the_account_is_confirmed(windows):
     """The chat's own rule, whatever is visible: while its check is unanswered, the Space bar's actions, the Spaces
     button, the send button and Enter, pressed by script, change nothing and send nothing; the same account
@@ -1644,3 +1644,397 @@ def test_no_chat_action_changes_or_sends_anything_while_the_account_is_confirmed
     assert composer(a) == "Alice Zephyr draft"
     assert a.eval("return document.getElementById('space-bar-name').textContent;") == A["space"]["name"]
     assert site.api.sent == []
+
+
+# --- account-request ownership: automatic account reads (Phase 4C.2 account-read ownership correction) -------------
+# The final acceptance review of 11a3bb3 (probes p1-p3, p10; Codex's draft): the account pages' automatic reads were
+# tied to the session generation only, so an answer read under another session could fill a page that a later check
+# had confirmed for the original account, a return to view while the first session answer was on its way asked
+# nothing new, and a superseded read could turn valid information into an error.
+#
+# Now every read and action names the account of the current account context (X-Kalillac-Account), the server (this
+# fake, as the real one) refuses it with 409 account_changed when its session belongs to another account, and an
+# answer from a superseded context is dropped silently. Canned answers below are always the true answer for the
+# session the request carried when it arrived; a hold only delays it. `enforce_expected=False` models a server without
+# the contract, to show that the page's own latest-context rule holds by itself.
+PAGE_STATE = """(() => {
+  const text = (s) => { const e = document.querySelector(s); return e ? e.textContent.trim() : null; };
+  return {
+    covered: document.documentElement.getAttribute('data-account-check'),
+    greeting: text('[data-testid="account-greeting"]'),
+    plan: text('[data-testid="account-plan"]'),
+    billing: text('[data-testid="billing-period"]'),
+    files: [...document.querySelectorAll('.acct-file-name')].map((e) => e.textContent),
+    unreachable: !!document.querySelector('[data-testid="account-unreachable"]'),
+    premium: text('[data-testid="premium-status"] .premium-status-title'),
+    text: document.body.innerText,
+  };
+})()"""
+BOB_FILES = (200, {"files": [BOB_FILE], "can_add": True}, {})
+ALICE_FILES = (200, {"files": [ALICE_FILE], "can_add": True}, {})
+BOB_PLAN = entitlements(paid=False)
+NO_BILLING = (404, {"detail": "Not Found"}, {})
+ACCOUNT_READS = [("GET", "/api/account/entitlements"), ("GET", "/api/account/billing"),
+                 ("GET", "/api/account/security"), ("GET", "/api/files")]
+SECURITY = (200, {"security": {"sessions": True, "password_change": True, "deletion_request": True}}, {})
+UNAVAILABLE = (503, {"error": "account_unavailable"}, {})
+
+
+def page_state(window):
+    for _ in range(60):
+        try:
+            return window.eval(f"return {PAGE_STATE};")
+        except RuntimeError:
+            time.sleep(0.1)
+    raise AssertionError("the window never settled on a document")
+
+
+def bob_on_alices_page(state):
+    """Something of Bob's (his file, his Free plan) on a page greeting Alice."""
+    return state["greeting"] == HI_ALICE and (BOB_FILE["filename"] in state["files"]
+                                              or "Free" in (state["plan"] or "") or "bob" in state["text"].lower())
+
+
+def watch(window, seconds, bad):
+    """Every state of the next `seconds` for which bad(state) holds (each one is a failure)."""
+    found, deadline = [], time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        state = page_state(window)
+        if bad(state):
+            found.append({k: v for k, v in state.items() if k != "text"})
+        time.sleep(0.05)
+    return found
+
+
+def with_files(site):
+    site.files_mark = True
+    site.api.account_files = {ALICE["email"]: [dict(ALICE_FILE)], BOB["email"]: [dict(BOB_FILE)]}
+
+
+def alice_loaded(window):
+    window.wait_for(f"document.querySelector('[data-testid=\"account-greeting\"]')?.textContent === {json.dumps(HI_ALICE)}")
+    window.wait_for("document.querySelector('[data-testid=\"account-plan\"]')?.textContent.includes('Kalillac Premium')")
+    window.wait_for("document.querySelector('[data-testid=\"billing-period\"]')")
+    window.wait_for(f"[...document.querySelectorAll('.acct-file-name')].map((e) => e.textContent).join() === {json.dumps(ALICE_FILE['filename'])}")
+
+
+def bob_loaded(window):
+    window.wait_for(BOB_ON_ACCOUNT_PAGE)
+    window.wait_for("document.querySelector('[data-testid=\"account-plan\"]')?.textContent.includes('Free')")
+    window.wait_for(f"[...document.querySelectorAll('.acct-file-name')].map((e) => e.textContent).join() === {json.dumps(BOB_FILE['filename'])}")
+
+
+def open_account_while_alice(open_window, site, *, scripts=(NO_CHANNEL, FETCH_RECORDER), held_session=False):
+    """B signs in as Alice; A opens /account (its session answer held when asked)."""
+    b = open_window()
+    sign_in(b, ALICE)
+    settle(b, 0.5)
+    first = site.api.hold("GET", "/api/account/me", response=ALICE_ME) if held_session else None
+    a = open_window(scripts=scripts)
+    a.open("/account", ready="document.querySelector('.acct-body')")
+    if first is not None:
+        assert first.arrived.wait(10)
+    return a, b, first
+
+
+def refused_calls(site):
+    return [(c["method"], c["path"]) for c in site.api.calls if c.get("refused")]
+
+
+def test_a_read_sent_after_the_account_changed_is_refused_and_the_page_asks_again(windows):
+    """The account changes between the session answer and the reads that depend on it, with no notice and no return
+    to view: A's session answer (Alice) is delayed until B has switched the browser to Bob. A then shows Alice and
+    reads her sections, naming Alice, under Bob's session. The server refuses them (account_changed); A covers, asks
+    again, and shows Bob. At no moment is anything of Bob's on a page greeting Alice."""
+    open_window, site = windows
+    with_files(site)
+    a, b, first = open_account_while_alice(open_window, site, held_session=True)
+    switch_to_bob(b)
+    settle(b, 0.8)
+    first.release()
+    seen = watch(a, 3.0, bob_on_alices_page)
+    bob_loaded(a)
+    assert seen == [], seen
+    assert set(refused_calls(site)) >= {("GET", "/api/files"), ("GET", "/api/account/entitlements")}
+    assert alice_shown(a) == []
+
+
+@pytest.mark.parametrize("server", ["with-the-contract", "without-the-contract"])
+def test_reads_from_an_intermediate_account_never_reach_the_revalidated_page(windows, server):
+    """The review's p1 and Codex's draft: A's session answer (Alice) is delayed across a switch to Bob, so its reads
+    go out under Bob's session (their answers delayed); B switches back to Alice; A returns to view and its check
+    confirms Alice. The late answers then arrive. Nothing of Bob's ever appears; Alice's page shows her own sections,
+    read again for the confirmed context. Without the server contract the page's own rule still drops them."""
+    open_window, site = windows
+    with_files(site)
+    site.api.enforce_expected = server == "with-the-contract"
+    a, b, first = open_account_while_alice(open_window, site, held_session=True)
+    sign_out(b)
+    sign_in(b, BOB)
+    settle(b, 0.8)
+    late = [site.api.hold("GET", "/api/files", response=BOB_FILES),
+            site.api.hold("GET", "/api/account/entitlements", response=BOB_PLAN),
+            site.api.hold("GET", "/api/account/billing", response=NO_BILLING),
+            site.api.hold("GET", "/api/account/security", response=SECURITY)]
+    first.release()
+    for gate in late:
+        assert gate.arrived.wait(10)
+    sign_out(b)
+    sign_in(b, ALICE)
+    settle(b, 0.8)
+    if server == "with-the-contract":
+        # The refused reads already asked A to check again; let that settle on Alice first.
+        for gate in late:
+            gate.release()
+        alice_loaded(a)
+    return_to_view(a)
+    alice_loaded(a)
+    for gate in late:
+        gate.release()
+    seen = watch(a, 1.5, bob_on_alices_page)
+    final = page_state(a)
+    assert seen == [] and not bob_on_alices_page(final), (seen, final)
+    assert final["files"] == [ALICE_FILE["filename"]] and "Kalillac Premium" in final["plan"] and final["billing"]
+
+
+def test_a_return_while_the_first_session_answer_is_on_its_way_asks_again(windows):
+    """The review's p3: A's first session answer (Alice) is still on its way when B switches to Bob and A returns
+    to view. A asks again; only the new answer counts: Bob's page, nothing of Alice's, before or after the late
+    answer arrives."""
+    open_window, site = windows
+    with_files(site)
+    a, b, first = open_account_while_alice(open_window, site, held_session=True)
+    switch_to_bob(b)
+    settle(b, 0.8)
+    start = len(site.api.calls)
+    return_to_view(a)
+    a.wait_for(BOB_ON_ACCOUNT_PAGE)
+    asked_again = len([c for c in site.api.calls[start:] if c["path"] == "/api/account/me"])
+    first.release()
+    seen = watch(a, 1.5, lambda state: state["greeting"] == HI_ALICE or bool(alice_shown(a)))
+    bob_loaded(a)
+    assert asked_again >= 1 and seen == [], (asked_again, seen)
+
+
+@pytest.mark.parametrize("stale", ["failures", "another-accounts-answers"])
+def test_a_superseded_read_never_replaces_current_information(windows, stale):
+    """The review's p2 and the brief's stale failures: A's sections are asked for (their answers held), then A
+    returns to view and its check confirms Alice again: a new context, whose reads answer at once. The held answers
+    (failures, or answers from an account that was briefly signed in) arrive afterwards. Alice's plan, billing,
+    security and files stay exactly as the current context read them: no error, no Try again, nothing of Bob's."""
+    open_window, site = windows
+    with_files(site)
+    a, b = account_page_without_channel(open_window)
+    alice_loaded(a)
+    if stale == "failures":
+        held = [site.api.hold(m, p, response=UNAVAILABLE) for m, p in ACCOUNT_READS]
+    else:
+        held = [site.api.hold("GET", "/api/account/entitlements", response=BOB_PLAN),
+                site.api.hold("GET", "/api/account/billing", response=NO_BILLING),
+                site.api.hold("GET", "/api/account/security", response=UNAVAILABLE),
+                site.api.hold("GET", "/api/files", response=BOB_FILES)]
+    return_to_view(a)                                            # A first confirmation: its reads are held.
+    for gate in held:
+        assert gate.arrived.wait(10)
+    return_to_view(a)                                            # A second: answered at once.
+    alice_loaded(a)
+    current = page_state(a)
+    for gate in held:
+        gate.release()
+    settle(a, 1.2)
+    after = page_state(a)
+    for key in ("greeting", "plan", "billing", "files"):
+        assert after[key] == current[key], (key, current[key], after[key])
+    assert "couldn" not in after["text"].lower() and "Try again" not in after["text"], after["text"][:600]
+
+
+@pytest.mark.parametrize("order", ["latest-first", "earliest-first"])
+def test_overlapping_reads_settle_on_the_latest_context_in_either_order(windows, order):
+    """Two confirmations of the same account in a row, each reading the plan; Alice upgraded in between (the
+    earlier read says Free, the latest Premium). Whatever order the answers arrive in, the page shows the latest."""
+    open_window, site = windows
+    a, b = account_page_without_channel(open_window)
+    alice_loaded_plan = "document.querySelector('[data-testid=\"account-plan\"]')?.textContent.includes('Kalillac Premium')"
+    a.wait_for(alice_loaded_plan)
+    earlier = site.api.hold("GET", "/api/account/entitlements", response=entitlements(paid=False))
+    return_to_view(a)
+    assert earlier.arrived.wait(10)
+    latest = site.api.hold("GET", "/api/account/entitlements", response=entitlements(paid=True))
+    return_to_view(a)
+    assert latest.arrived.wait(10)
+    first, second = (latest, earlier) if order == "latest-first" else (earlier, latest)
+    first.release()
+    settle(a, 0.6)
+    second.release()
+    a.wait_for(alice_loaded_plan)
+    settle(a, 0.8)
+    assert "Kalillac Premium" in page_state(a)["plan"]
+
+
+def test_repeated_revalidation_shows_only_the_latest_reads(windows):
+    """Three returns to view of the same account. The first two confirmations' plan and file reads are held, with
+    answers that would be visibly wrong (a Free plan, another account's file); the third confirmation's reads answer
+    at once. The page shows only the third set, and the held answers, released afterwards newest first, change
+    nothing. (Two reads per round: the browser opens at most six connections to one host, and held answers keep
+    theirs open, so holding every read of every round would only stall the browser's own queue.)"""
+    open_window, site = windows
+    with_files(site)
+    a, b = account_page_without_channel(open_window)
+    alice_loaded(a)
+    rounds = []
+    for _ in range(2):
+        gates = [site.api.hold("GET", "/api/account/entitlements", response=BOB_PLAN),
+                 site.api.hold("GET", "/api/files", response=BOB_FILES)]
+        return_to_view(a)
+        for gate in gates:
+            assert gate.arrived.wait(10)
+        rounds.append(gates)
+    return_to_view(a)
+    alice_loaded(a)
+    current = page_state(a)
+    for gates in reversed(rounds):
+        for gate in gates:
+            gate.release()
+        settle(a, 0.6)
+    after = page_state(a)
+    for key in ("greeting", "plan", "billing", "files"):
+        assert after[key] == current[key], (key, current[key], after[key])
+    assert not bob_on_alices_page(after)
+
+
+@pytest.mark.parametrize("server", ["with-the-contract", "without-the-contract"])
+def test_the_premium_page_shows_only_the_plan_of_the_account_it_names(windows, server):
+    """The review's p10: the Premium page's session answer (Alice, Premium) is delayed across a switch to Bob (Free),
+    so its plan is read under Bob's session; B switches back; A returns to view and its check confirms Alice. Alice
+    is never told she is on the Free plan."""
+    open_window, site = windows
+    site.api.enforce_expected = server == "with-the-contract"
+    b = open_window()
+    sign_in(b, ALICE)
+    settle(b, 0.5)
+    first = site.api.hold("GET", "/api/account/me", response=ALICE_ME)
+    a = open_window(scripts=(NO_CHANNEL, FETCH_RECORDER))
+    a.open("/account/premium", ready="document.querySelector('[data-testid=\"premium-page\"]')")
+    assert first.arrived.wait(10)
+    sign_out(b)
+    sign_in(b, BOB)
+    settle(b, 0.8)
+    plan = site.api.hold("GET", "/api/account/entitlements", response=BOB_PLAN)
+    first.release()
+    assert plan.arrived.wait(10)
+    sign_out(b)
+    sign_in(b, ALICE)
+    settle(b, 0.8)
+    if server == "with-the-contract":
+        plan.release()                                       # Refused: A asks again and settles on Alice.
+    return_to_view(a)
+    status = "document.querySelector('[data-testid=\"premium-status\"] .premium-status-title')?.textContent"
+    a.wait_for(f"{status} === 'You have Kalillac Premium.'")
+    plan.release()
+    seen = watch(a, 1.2, lambda state: state["premium"] == "You’re on the Free plan.")
+    assert seen == [] and a.eval(f"return {status};") == "You have Kalillac Premium."
+
+
+def test_a_stale_page_cannot_act_for_the_account_that_replaced_it(windows):
+    """A shows Alice's account; B switches the browser to Bob; A (visible, no notice) saves a display name and
+    deletes Alice's file. Both name Alice and present Bob's session: refused, nothing changes for Bob or Alice, and
+    A covers, asks, and shows Bob."""
+    open_window, site = windows
+    with_files(site)
+    a, b = account_page_without_channel(open_window)
+    alice_loaded(a)
+    switch_to_bob(b)
+    settle(b, 0.8)
+    start = len(site.api.calls)
+    a.click_selector("[data-testid='button-update-profile']")
+    a.wait_for(f"{PROFILE_DIALOG}.open")
+    type_name(a, "Stale Alice Page")
+    a.key("Enter", "Enter", 13, "\r")
+    bob_loaded(a)
+    assert site.api.display_name == "named"                 # Nothing saved (the fake applies a save to its name).
+    assert ("PUT", "/api/account/profile") in refused_calls(site)
+    # Again with a deletion, from Alice's page reloaded as Alice.
+    sign_out(b)
+    sign_in(b, ALICE)
+    a.open("/account", ready=ACCOUNT_READY)
+    alice_loaded(a)
+    open_tab(a, "files")
+    a.click_selector("[data-testid='button-delete-file']")
+    a.wait_for(f"{DELETE_DIALOG}.open")
+    switch_to_bob(b)
+    settle(b, 0.8)
+    a.click_selector("[data-testid='button-confirm-delete-file']")
+    bob_loaded(a)
+    assert ("DELETE", f"/api/files/{ALICE_FILE['id']}") in refused_calls(site)
+    assert site.api.file_deletes == []
+    assert [f["id"] for f in site.api.account_files[ALICE["email"]]] == [ALICE_FILE["id"]]
+    assert [f["id"] for f in site.api.account_files[BOB["email"]]] == [BOB_FILE["id"]]
+    assert [c for c in site.api.calls[start:] if c["method"] != "GET" and not c.get("refused")
+            and c["path"] not in ("/api/account/logout", "/api/account/login")] == []
+
+
+def test_a_refused_read_followed_by_a_failed_check_shows_nothing_of_either_account(windows):
+    """account_changed, then the check it starts cannot be answered (503): the page's neutral error with Try again,
+    nothing of Alice's or Bob's; Try again then shows Bob."""
+    open_window, site = windows
+    with_files(site)
+    a, b, first = open_account_while_alice(open_window, site, held_session=True)
+    switch_to_bob(b)
+    settle(b, 0.8)
+    failed = site.api.hold("GET", "/api/account/me", response=UNAVAILABLE)
+    first.release()
+    assert failed.arrived.wait(10)
+    failed.release()
+    a.wait_for("document.querySelector('[data-testid=\"account-unreachable\"]')")
+    settle(a, 0.6)
+    state = page_state(a)
+    assert alice_shown(a) == [] and BOB_FILE["filename"] not in state["text"] and "bob" not in state["text"].lower()
+    a.eval("[...document.querySelectorAll('[data-testid=\"account-unreachable\"] button')]"
+           ".find((b) => b.textContent.trim() === 'Try again').click(); return true;")
+    bob_loaded(a)
+
+
+def test_with_the_notice_reads_stay_with_their_account(windows):
+    """A browser with the notice (BroadcastChannel): the same delayed session answer across a switch to Bob. The
+    notice supersedes it; A shows Bob from fresh reads, and nothing of Alice's or of the delayed answer appears."""
+    open_window, site = windows
+    with_files(site)
+    a, b, first = open_account_while_alice(open_window, site, scripts=(FETCH_RECORDER, LISTENER), held_session=True)
+    switch_to_bob(b)
+    bob_loaded(a)
+    first.release()
+    seen = watch(a, 1.5, lambda state: state["greeting"] == HI_ALICE or bool(alice_shown(a)))
+    assert seen == []
+    bob_loaded(a)
+
+
+def test_every_account_read_and_action_names_its_account():
+    """The rule in the code, so a new read or action cannot quietly skip it. On the account pages the account client
+    is called directly only for the session question itself and before any account is shown (sign-in, registration,
+    recovery and verification links), plus the header's Sign out (always this browser's own session). Everything
+    read or done for the signed-in account goes through accountCall, which passes the account of the current context
+    and drops anything superseded; and the client sends that account with the request."""
+    source = (SITE_SRC / "account" / "account-pages.tsx").read_text(encoding="utf-8")
+    direct = set(re.findall(r"await api\.(\w+)\(", source))
+    assert direct == {"getSession", "login", "register", "requestRecovery", "confirmRecovery", "confirmVerification",
+                      "logout"}, direct
+    assert source.count("await api.logout(") == 1                # The header's Sign out.
+    bound = re.findall(r"accountCall\(\(account\) => api\.(\w+)\(([^;]*?)\)\)", source)
+    assert {name for name, _ in bound} == {
+        "getEntitlements", "getBilling", "getAccountSecurity", "listFiles", "updateProfile", "getNameSuggestion",
+        "requestVerification", "logout", "revokeOtherSessions", "revokeAllSessions", "changePassword",
+        "requestAccountDeletion", "deleteFile"}, bound
+    for name, arguments in bound:
+        assert arguments.split(",")[-1].strip() == "account", (name, arguments)      # The account is passed on.
+    assert "const result = await accountCall(start);" in source
+    assert re.findall(r"go\((?:checkout|portal), api\.(\w+)\)", source) == ["startCheckout", "openBillingPortal"]
+    assert "api.getPremiumCapabilities(FILES_OFFERED, asked.account)" in source
+    assert "protectedCall" not in source
+    assert source.count("useEffect(() => onAccountWithdrawal(") == 2
+    client = (SITE_SRC / "account" / "account-api.ts").read_text(encoding="utf-8")
+    assert "export const ACCOUNT_HEADER = 'X-Kalillac-Account';" in client
+    for name in ("getEntitlements", "getBilling", "getAccountSecurity", "listFiles", "updateProfile",
+                 "getNameSuggestion", "requestVerification", "logout", "revokeOtherSessions", "revokeAllSessions",
+                 "changePassword", "requestAccountDeletion", "deleteFile", "startCheckout", "openBillingPortal"):
+        body = re.search(rf"export (?:async )?function {name}\((.*?)\n}}", client, re.S)
+        assert body and "account?: string" in body.group(1).split(")")[0] and "account)" in body.group(1), name

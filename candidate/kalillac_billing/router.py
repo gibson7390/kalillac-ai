@@ -31,6 +31,7 @@ from kalillac_accounts.auth import (
     RequestRejected, authorize_original_identity, resolve_original_identity,
 )
 from kalillac_accounts.router import AccountSettings, load_account_settings
+from kalillac_accounts.expected_account import refuse_unexpected_account
 from kalillac_accounts.tokens import hash_session_token
 from kalillac_db.engine import get_session_factory
 from kalillac_db.repositories.accounts import AccountAuthorizationUnavailable, get_signed_in_user
@@ -145,9 +146,16 @@ def build_billing_router(
         def run():
             with factory()() as session, session.begin():
                 user = get_signed_in_user(session, token_hash, now)
-                return None if user is None else ("ok", work(session, user), token_hash)
+                if user is None:
+                    return None
+                # Before any work: a request that expects another account is refused (expected_account.py).
+                refuse_unexpected_account(user.id)
+                return ("ok", work(session, user), token_hash)
 
-        found = await run_in_threadpool(run)
+        try:
+            found = await run_in_threadpool(run)
+        except RequestRejected as rejected:
+            return _error(rejected.status, rejected.code)
         return _error(401, "not_authenticated") if found is None else found
 
     def v1_recheck(token_hash: str, user_id):
