@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261125-xw4c2c"
-CSS_CACHE_KEY = "20261125-xw4c2c"
+CACHE_KEY = "20261126-ps4c2d"
+CSS_CACHE_KEY = "20261126-ps4c2d"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -489,6 +489,10 @@ def test_every_scenario_completed(browser_results):
 
     for name in SCENARIOS:
         assert browser_results["results"][name].get("error") is None, name
+    # Only the two scenarios in which the server stops naming the account shown ask for the page to be replaced
+    # (Phase 4C.2 protected-state correction); every other scenario stays on its own page.
+    replaced = {name for name in SCENARIOS if browser_results["results"][name].get("replacements")}
+    assert replaced == {"spaces_greeting_restored", "spaces_greeting_signed_out_on_return"}, replaced
 
 
 def test_no_request_left_the_page(browser_results):
@@ -2767,10 +2771,15 @@ def test_a_page_left_and_returned_to_forgets_the_name_at_once_and_asks_again(bro
     at_once = step(result, "restored-at-once")
     assert (at_once["hidden"], at_once["text"]) == (True, "")              # Before any answer: no name at all.
     assert step(result, "restored-answered")["name"] == "NovaRaven"         # Whoever is signed in now.
+    # The same account (the server names the same id): the page stays (Phase 4C.2 protected-state correction).
+    assert step(result, "restored-answered")["replacements"] == []
     gone = step(result, "signed-out-elsewhere")
     assert (gone["hidden"], gone["text"], gone["meRequests"]) == (True, "", 3)
-    # Signed out: returning again asks nothing more.
+    # Signed out: nothing of the account comes back; the page asks to be replaced by a new /app/ (the harness keeps
+    # it, to be read), and returning again asks nothing more.
+    assert gone["replacements"] == ["/app/"]
     assert step(result, "not-asked-again")["meRequests"] == 3
+    assert result["replacements"] == ["/app/"]
 
 
 def test_visitors_and_deployments_without_accounts_see_the_workspace_unchanged(browser_results):
@@ -2840,6 +2849,11 @@ def test_an_unavailable_unauthorized_or_malformed_answer_leaves_no_name(browser_
             assert neutral(step(result, f"{label}-{phase}")), (label, phase)
     if name == "spaces_greeting_signed_out_on_return":
         assert step(result, "after-sign-out-answered")["meRequests"] == 2   # Signed out: nothing more is asked.
+        # Nothing of the account comes back: the page asks once to be replaced by a new /app/ (Phase 4C.2
+        # protected-state correction). An unavailable or malformed answer leaves it as it is, neutral.
+        assert result["replacements"] == ["/app/"]
+    else:
+        assert result["replacements"] == []
     if name == "spaces_greeting_malformed_on_return":
         assert step(result, "html-answered")["meRequests"] == 4
 

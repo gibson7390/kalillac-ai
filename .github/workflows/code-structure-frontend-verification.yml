@@ -120,6 +120,7 @@ jobs:
           tests/test_public_identity.py
           tests/test_account_ui.py
           tests/test_account_cross_window.py
+          tests/test_account_protected_state.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
           -v -rA -p no:cacheprovider
@@ -226,7 +227,11 @@ jobs:
           # Phase 4C.2 final correction: +12 tests in test_account_cross_window.py (real windows of one browser: a
           # sign-in or sign-out in one reaches the others; late, failed, duplicate and rogue notices; no channel;
           # the notice's fixed word, pinned): 2312 -> 2324.
-          expected = {"tests": 2324, "passed": 2295, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 protected-state correction: +22 tests in test_account_protected_state.py (real windows of one
+          # browser: Codex's two cases; held Space, conversation, list, file, upload and reply answers; sign-out
+          # everywhere and deletion; the same account confirmed again; failed checks; overlapping answers; drafts and
+          # attachments; back/forward, the back/forward cache and a browser without the notice): 2324 -> 2346.
+          expected = {"tests": 2346, "passed": 2317, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

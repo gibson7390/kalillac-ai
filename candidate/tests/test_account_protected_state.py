@@ -1,0 +1,661 @@
+"""Phase 4C.2 protected frontend state correction: what one account saw never reaches the next.
+
+Real windows of one headless browser, sharing its cookies (as test_account_cross_window.py): the built site, the real
+chat (frontend/app.js, unmodified, marked as an accounts, Spaces and files deployment) and a deterministic fake of the
+account, Spaces, files and chat contracts with two accounts, Alice and Bob, each with a Space, a saved conversation and
+files. Every window stays visible throughout (checked); window B signs out and in through the account pages' own
+interface, as Codex did.
+
+Everything Alice owns carries the word "Zephyr" (her Space's name and instructions, her conversation's title and
+messages, her files' names, her draft, her replies); `alice_seen` looks for it, and for her name, everywhere a person
+could read it: the page's text, every field's value, every title, label and download name, and the document title.
+
+The first two tests are Codex's two confirmed failures (on ce94047), reproduced exactly: each records what window A
+shows once B has switched to Bob (and, for the first, once Alice's held answer is released)."""
+from __future__ import annotations
+
+import json
+import shutil
+import time
+import uuid
+
+import pytest
+
+from test_account_cross_window import (ALICE, BOB, LISTENER, NO_CHANNEL, SIGNAL, ChatAccountSite, TwoAccountApi,
+                                       new_window, settle, sign_in, sign_out, wait_greeting)
+from test_account_ui import FETCH_RECORDER, PASSWORD, Raw, browser_page, open_tab, require_browser_and_build
+
+DESKTOP = (1280, 800)
+HI_ALICE = "Hey there, Alice Private!"
+HI_BOB = "Hey there, Bob Current!"
+COMPOSER = "document.getElementById('composer-input')"
+
+
+def uid(n):
+    return f"{n:08x}-0000-4000-8000-{n:012x}"
+
+
+def file_entry(file_id, filename, media_type="application/pdf"):
+    assert len(file_id) == 22
+    return {"id": file_id, "filename": filename, "size": 2048, "media_type": media_type}
+
+
+def account_data(who, space_name, instructions, title, question, answer, attached, made):
+    return {
+        "space": {"id": uid(who), "name": space_name, "instructions": instructions, "version": 3},
+        "conversation": {"id": uid(who + 1), "title": title},
+        "messages": [
+            {"id": uid(who + 2), "seq": 1, "role": "user", "content": question, "files": attached},
+            {"id": uid(who + 3), "seq": 2, "role": "assistant", "content": answer, "files": made},
+        ],
+    }
+
+
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+DATA = {
+    ALICE["email"]: account_data(0x100, "Alice Zephyr Merger", "Alice instructions: Zephyr stays confidential",
+                                 "Alice Zephyr board notes", "Alice question about Zephyr pricing",
+                                 "Alice answer: Zephyr closes at 41 million",
+                                 [file_entry("aliceAttachedFile00001", "alice-zephyr-terms.pdf")],
+                                 [file_entry("aliceMadeFileZephyr001", "alice-zephyr-summary.docx", DOCX)]),
+    BOB["email"]: account_data(0x200, "Bob Garden Plans", "", "Bob tomato notes", "Bob question about tomatoes",
+                               "Bob answer about tomatoes", [], []),
+}
+A = DATA[ALICE["email"]]
+ALICE_LINK = f"/app/?space={A['space']['id']}&conversation={A['conversation']['id']}"
+SPACE_PATH = f"/api/spaces/{A['space']['id']}"
+CONVERSATION_PATH = f"{SPACE_PATH}/conversations/{A['conversation']['id']}"
+ALICE_UPLOAD = file_entry("aliceUploadZephyr00001", "alice-zephyr-upload.pdf")
+ALICE_ME = (200, {"user": {"id": str(uuid.uuid5(uuid.NAMESPACE_URL, ALICE["email"])), "email": ALICE["email"],
+                           "created_at": "2026-03-14T09:30:00+00:00", "display_name": ALICE["name"]}}, {})
+
+
+class SpacesTwoAccountApi(TwoAccountApi):
+    """TwoAccountApi with each account's Space, saved conversation and files, and the chat's message routes."""
+
+    def reset(self, **kwargs):
+        super().reset(**kwargs)
+        with self.lock:
+            self.data = json.loads(json.dumps(DATA))
+            self.sent = []          # (account email or None, path, body) of every message the server received
+
+    def default(self, method, path, body, authed, session):
+        unauth = (401, {"error": "not_authenticated"}, {})
+        mine = self.data[self.current["email"]] if authed else None
+        if path.startswith("/api/spaces"):
+            if not authed:
+                return unauth
+            space, conversation = mine["space"], mine["conversation"]
+            parts = path.split("/")[3:]            # [space id, "conversations", conversation id, "messages"]
+            if (method, parts) == ("GET", []):
+                return 200, {"spaces": [{"id": space["id"], "name": space["name"], "conversation_count": 1}],
+                             "next_cursor": None}, {}
+            if not parts or parts[0] != space["id"]:
+                return 404, {"error": "not_found"}, {}
+            if (method, parts[1:]) == ("GET", []):
+                return 200, {"space": space}, {}
+            if (method, parts[1:]) == ("GET", ["conversations"]):
+                return 200, {"conversations": [{"id": conversation["id"], "title": conversation["title"],
+                                                "message_count": len(mine["messages"])}], "next_cursor": None}, {}
+            if (method, parts[1:]) == ("POST", ["conversations"]):
+                return 201, {"conversation": {"id": str(uuid.uuid4()), "title": None}}, {}
+            if len(parts) < 3 or parts[2] != conversation["id"]:
+                return 404, {"error": "not_found"}, {}
+            if (method, parts[3:]) == ("GET", []):
+                return 200, {"conversation": conversation, "messages": mine["messages"], "next_before_seq": None}, {}
+            if (method, parts[3:]) == ("POST", ["messages"]):
+                self.sent.append((self.current["email"], path, body))
+                return 200, saved_exchange(conversation, body["message"], f"{self.current['name']} saved reply"), {}
+            return 404, {"error": "not_found"}, {}
+        if path == "/api/files":
+            if not authed:
+                return unauth
+            if method == "GET":
+                return 200, {"files": [], "can_add": True}, {}
+            return 201, {"file": file_entry("uploadedFile0000000001", "upload.pdf")}, {}
+        if (method, path) == ("POST", "/api/chat"):
+            self.sent.append((self.current["email"] if authed else None, path, body))
+            return 200, {"reply": "A temporary reply", "session_id": "temporary-session"}, {}
+        return super().default(method, path, body, authed, session)
+
+
+def saved_exchange(conversation, message, reply):
+    return {"conversation": conversation,
+            "user_message": {"id": str(uuid.uuid4()), "role": "user", "content": message},
+            "assistant_message": {"id": str(uuid.uuid4()), "role": "assistant", "content": reply, "files": []}}
+
+
+def conversation_answer(data, messages=None):
+    return 200, {"conversation": data["conversation"], "messages": messages or data["messages"],
+                 "next_before_seq": None}, {}
+
+
+class SpacesSite(ChatAccountSite):
+    def __init__(self):
+        super().__init__()
+        self.api = SpacesTwoAccountApi()
+
+    def route(self, raw_path):
+        status, kind, body = super().route(raw_path)
+        if raw_path.split("?", 1)[0] == "/app/":
+            body = body.replace(b'data-kalillac-spaces="on"', b'data-kalillac-spaces="on" data-kalillac-files="on"', 1)
+            assert b'data-kalillac-files="on"' in body
+        return status, kind, body
+
+
+@pytest.fixture(scope="module")
+def browser(tmp_path_factory):
+    chrome = require_browser_and_build()
+    profile = tmp_path_factory.mktemp("protected-state")
+    site = SpacesSite()
+    with site:
+        with browser_page(chrome, profile, DESKTOP, False) as (dt, session):
+            yield dt, site
+    shutil.rmtree(profile, ignore_errors=True)
+
+
+@pytest.fixture
+def windows(browser):
+    dt, site = browser
+    site.api.reset(display_name="named", security=True)
+    dt.call("Storage.clearCookies", {})
+    opened = []
+
+    def open_window(**kwargs):
+        window = new_window(dt, site, **kwargs)
+        opened.append(window)
+        return window
+    yield open_window, site
+    for window in opened:
+        assert window.eval("return localStorage.length + sessionStorage.length;") == 0
+        assert window.eval("return (await indexedDB.databases()).length;") == 0
+        assert window.eval("return document.cookie;") == ""
+        assert window.page_errors() == []
+        dt.call("Target.closeTarget", {"targetId": window.target})
+
+
+# --- what a person could read in a window --------------------------------------------------------------------------
+FIND_ALICE = """(() => {
+  const values = [...document.querySelectorAll('input, textarea')].map((e) => e.value);
+  const labels = [...document.querySelectorAll('[title], [aria-label], a[download]')].flatMap(
+    (e) => [e.getAttribute('title') || '', e.getAttribute('aria-label') || '', e.getAttribute('download') || '']);
+  const dialogs = [...document.querySelectorAll('dialog')].map((d) => d.textContent);
+  const found = [];
+  for (const text of [document.title, document.body.textContent, document.body.innerText, ...values, ...labels, ...dialogs]) {
+    let at = text.toLowerCase().indexOf('zephyr');
+    if (at < 0) at = text.indexOf('Alice Private');
+    if (at >= 0) found.push(text.slice(Math.max(0, at - 45), at + 45).replace(/\\s+/g, ' ').trim());
+  }
+  return [...new Set(found)];
+})()"""
+
+
+def alice_seen(window):
+    """Excerpts of everything of Alice's a person could read in the window (empty: nothing)."""
+    for _ in range(60):
+        try:
+            return window.eval(f"return {FIND_ALICE};")
+        except RuntimeError:            # Between two documents (a page being replaced): look again.
+            time.sleep(0.1)
+    raise AssertionError("the window never settled on a document")
+
+
+def observe(window):
+    for _ in range(60):
+        try:
+            return {"alice": window.eval(f"return {FIND_ALICE};"),
+                    "greeting": window.greeting(),
+                    "space_bar": window.eval("const n = document.getElementById('space-bar-name'); return n ? n.textContent : null;"),
+                    "visible": window.eval("return document.visibilityState;")}
+        except RuntimeError:
+            time.sleep(0.1)
+    raise AssertionError("the window never settled on a document")
+
+
+def wait_alice_gone(window, timeout=10):
+    window.wait_for(f"{FIND_ALICE}.length === 0", timeout)
+
+
+def shown(window, text, timeout=10):
+    window.wait_for(f"document.body.innerText.includes({json.dumps(text)})", timeout)
+
+
+def after_switch(a, *held):
+    """What window A shows once it has had every chance to settle on Bob, and once anything held is released."""
+    try:
+        wait_greeting(a, HI_BOB)
+    except AssertionError:
+        pass                                            # Recorded below.
+    before = observe(a)
+    for gate in held:
+        gate.release()
+    settle(a, 1.2)
+    return before, observe(a)
+
+
+def assert_bob_only(before, after):
+    assert before["alice"] == [] and after["alice"] == [], {"before release": before, "after release": after}
+    assert after["greeting"] == {"hidden": False, "text": HI_BOB}, after
+    assert before["visible"] == after["visible"] == "visible"
+
+
+def open_alice_conversation(window):
+    """Alice's saved conversation, by the account pages' way back (/app/?space=…&conversation=…)."""
+    window.open(ALICE_LINK, ready=COMPOSER)
+    shown(window, A["messages"][1]["content"])
+    window.wait_for(f"document.getElementById('space-bar-name').textContent === {json.dumps(A['space']['name'])}")
+
+
+def open_chat(window):
+    window.open("/app/", ready=COMPOSER)
+    wait_greeting(window, HI_ALICE)
+
+
+def open_spaces(window):
+    window.wait_for("document.getElementById('spaces-btn')")
+    window.click_selector("#spaces-btn")
+    window.wait_for("document.getElementById('spaces-dialog').open")
+
+
+def choose(window, text):
+    """Press the Spaces dialog's item named `text`."""
+    found = f"[...document.querySelectorAll('#spaces-dialog button')].find((b) => b.textContent.includes({json.dumps(text)}))"
+    window.wait_for(f"!!{found}")
+    window.eval(f"{found}.click(); return true;")
+
+
+def switch_to_bob(b):
+    # From the account page as it is now (it re-reads its own session whenever it hears a notice).
+    b.open("/account", ready="document.querySelector('[data-testid=\"account-tab-security\"]')")
+    sign_out(b)
+    sign_in(b, BOB)
+
+
+def notify(rogue):
+    """The generic notice, from a page that changed nothing (the server still names whoever it named)."""
+    rogue.eval("new BroadcastChannel('kalillac-account').postMessage('auth-changed'); return true;")
+
+
+def requests_for(window, path):
+    return len([f for f in window.fetches() if f["url"].split("?")[0] == path])
+
+
+def composer(window):
+    return window.eval("return document.getElementById('composer-input').value;")
+
+
+def attach(window, filename, content="private"):
+    """Choose a file in the chat's file chooser, as a person picking one would."""
+    window.wait_for("document.getElementById('attach-input')")
+    window.eval(f"""const input = document.getElementById('attach-input');
+      const data = new DataTransfer();
+      data.items.add(new File([{json.dumps(content)}], {json.dumps(filename)}, {{type: 'application/pdf'}}));
+      input.files = data.files;
+      input.dispatchEvent(new Event('change', {{bubbles: true}}));
+      return true;""")
+
+
+def send(window, text):
+    window.type_into("#composer-input", text)
+    window.click_selector("#send-btn")
+
+
+def two_windows(open_window, *, chat_scripts=(FETCH_RECORDER, LISTENER)):
+    b = open_window()
+    sign_in(b, ALICE)
+    a = open_window(scripts=chat_scripts)
+    return a, b
+
+
+def rogue_window(open_window):
+    rogue = open_window(scripts=(FETCH_RECORDER,))
+    rogue.open("/privacy", ready="document.querySelector('main')")
+    return rogue
+
+
+# --- Codex's two confirmed failures ----------------------------------------------------------------------------------
+def test_codex_a_held_saved_conversation_never_reaches_the_next_account(windows):
+    """Window A opens Alice's saved conversation; its answer is held. B signs Alice out and Bob in; A shows Bob's
+    greeting. Releasing Alice's answer must not show her messages or her Space's name in A."""
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_chat(a)
+    held = site.api.hold("GET", CONVERSATION_PATH, response=conversation_answer(A))
+    open_spaces(a)
+    choose(a, A["space"]["name"])
+    choose(a, A["conversation"]["title"])
+    assert held.arrived.wait(10)
+    assert a.visible() and b.visible()
+    switch_to_bob(b)
+    before, after = after_switch(a, held)
+    assert_bob_only(before, after)
+
+
+def test_codex_b_a_displayed_saved_conversation_leaves_when_the_account_changes(windows):
+    """Window A shows Alice's saved conversation; B signs Alice out and Bob in: A must stop showing it."""
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    assert a.visible() and b.visible()
+    sign_out(b)
+    signed_out = observe(a)
+    sign_in(b, BOB)
+    before, after = after_switch(a)
+    assert signed_out["alice"] == [], signed_out             # Withdrawn at the sign-out already.
+    assert_bob_only(before, after)
+
+
+# --- delayed answers of every kind -----------------------------------------------------------------------------------
+def test_a_held_conversation_opened_from_the_address_never_reaches_the_next_account(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    held = site.api.hold("GET", CONVERSATION_PATH, response=conversation_answer(A))
+    a.open(ALICE_LINK, ready=COMPOSER)
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, held))
+
+
+def test_delayed_space_details_never_show_the_name_or_the_instructions(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    # The Space itself, asked when the address names it.
+    held = site.api.hold("GET", SPACE_PATH, response=(200, {"space": A["space"]}, {}))
+    a.open(ALICE_LINK, ready=COMPOSER)
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, held))
+    # Its instructions, asked when they are opened for editing.
+    sign_out(b)
+    sign_in(b, ALICE)
+    open_chat(a)
+    open_spaces(a)
+    choose(a, A["space"]["name"])
+    held = site.api.hold("GET", SPACE_PATH, response=(200, {"space": A["space"]}, {}))
+    choose(a, "Instructions")
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, held))
+
+
+def test_delayed_lists_never_show_space_names_or_conversation_titles(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_chat(a)
+    alice_list = (200, {"spaces": [{"id": A["space"]["id"], "name": A["space"]["name"], "conversation_count": 1}],
+                        "next_cursor": None}, {})
+    held = site.api.hold("GET", "/api/spaces", response=alice_list)
+    open_spaces(a)
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, held))
+    # The conversations of a Space.
+    sign_out(b)
+    sign_in(b, ALICE)
+    open_chat(a)
+    titles = (200, {"conversations": [{"id": A["conversation"]["id"], "title": A["conversation"]["title"],
+                                       "message_count": 2}], "next_cursor": None}, {})
+    held = site.api.hold("GET", f"{SPACE_PATH}/conversations", response=titles)
+    open_spaces(a)
+    choose(a, A["space"]["name"])
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, held))
+
+
+def test_pending_and_shown_file_information_never_reaches_the_next_account(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    # Files shown with a saved conversation (attached and made) leave with it.
+    open_alice_conversation(a)
+    assert "alice-zephyr-summary.docx" in a.eval("return document.body.innerText;")
+    # An upload whose answer is still on its way.
+    held = site.api.hold("POST", "/api/files", response=(201, {"file": ALICE_UPLOAD}, {}))
+    attach(a, "alice-zephyr-upload.pdf")
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, held))
+    assert a.eval("return document.querySelectorAll('#attachments li').length;") == 0
+
+
+def test_a_pending_saved_reply_never_lands_and_nothing_is_sent_again(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    reply = saved_exchange(A["conversation"], "Next Zephyr question", "Alice saved reply about Zephyr")
+    held = site.api.hold("POST", CONVERSATION_PATH + "/messages", response=(200, reply, {}))
+    send(a, "Next Zephyr question")
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    before, after = after_switch(a, held)
+    settle(a, 1.0)
+    assert_bob_only(before, after)
+    # Nothing was sent again, saved, or retried on Bob's behalf, and nothing of the message is left to send.
+    assert [s for s in site.api.sent if s[0] == BOB["email"]] == []
+    assert composer(a) == ""
+
+
+def test_a_pending_temporary_reply_never_lands_in_the_next_account(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_chat(a)
+    held = site.api.hold("POST", "/api/chat", response=(200, {"reply": "Alice temporary answer about Zephyr",
+                                                                "session_id": "alice-session"}, {}))
+    send(a, "Alice temporary Zephyr question")
+    assert held.arrived.wait(10)
+    switch_to_bob(b)
+    before, after = after_switch(a, held)
+    settle(a, 1.0)
+    assert_bob_only(before, after)
+    assert [s for s in site.api.sent if s[0] == BOB["email"]] == []
+
+
+# --- account changes of every kind -------------------------------------------------------------------------------------
+def test_rapid_sign_out_and_in_ends_on_the_server_answer_with_nothing_of_alice(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    sign_out(b)
+    sign_in(b, BOB)
+    sign_out(b)
+    sign_in(b, BOB)
+    assert_bob_only(*after_switch(a))
+
+
+@pytest.mark.parametrize("change", ["sign-out-everywhere", "account-deletion"])
+def test_signing_out_everywhere_or_deleting_the_account_withdraws_everything(windows, change):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    b.open("/account", ready="document.querySelector('[data-testid=\"account-greeting\"]')")
+    open_tab(b, "security")
+    if change == "sign-out-everywhere":
+        b.click_selector("[data-testid='button-revoke-all']")
+    else:
+        b.click_selector("[data-testid='button-open-deletion']")
+        b.wait_for("document.activeElement?.id === 'deletion-current-password'")
+        b.type_into("#deletion-current-password", PASSWORD)
+        b.click_selector("[data-testid='button-request-deletion']")
+    b.wait_for("location.pathname === '/account/sign-in'")
+    settle(a, 1.5)
+    wait_alice_gone(a)
+    seen = observe(a)
+    assert seen["alice"] == [], seen
+    assert seen["greeting"] == {"hidden": True, "text": ""}, seen
+
+
+def test_the_same_account_confirmed_again_sees_only_what_the_server_sends_now(windows):
+    """A notice that changes nothing (the server still names Alice): what A shows comes back only from fresh answers,
+    and what changed on the server meanwhile is what is shown. Her draft comes back to her, unsent."""
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    asked = requests_for(a, CONVERSATION_PATH)
+    newer = json.loads(json.dumps(A["messages"]))
+    newer[1]["content"] = "Alice answer, edited elsewhere: Zephyr closes at 43 million"
+    site.api.data[ALICE["email"]]["messages"] = newer
+    rogue = rogue_window(open_window)
+    held = site.api.chat_answer(hold=True)               # A's account check, held: A shows nothing of Alice meanwhile.
+    notify(rogue)
+    assert held.arrived.wait(10)
+    wait_alice_gone(a)
+    assert a.eval("return document.getElementById('composer-input').readOnly;") is True
+    held.release()
+    shown(a, newer[1]["content"])
+    assert requests_for(a, CONVERSATION_PATH) == asked + 1   # Read again from the server, not from memory.
+    assert A["messages"][1]["content"] not in a.eval("return document.body.innerText;")
+    assert composer(a) == "Alice Zephyr draft"
+    assert a.eval("return document.getElementById('composer-input').readOnly;") is False
+    assert site.api.sent == []                               # Nothing was sent by itself.
+
+
+def test_switching_to_another_account_and_back_never_brings_the_earlier_screen_back(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a))
+    sign_out(b)
+    sign_in(b, ALICE)
+    wait_greeting(a, HI_ALICE)                               # Alice is greeted again, from the server,
+    settle(a, 1.0)
+    seen = observe(a)
+    assert [t for t in seen["alice"] if "zephyr" in t.lower()] == [], seen   # but nothing of the earlier screen returns.
+    assert composer(a) == ""
+
+
+@pytest.mark.parametrize("answer", ["unavailable", "malformed", "network"])
+def test_when_the_account_cannot_be_established_nothing_protected_is_shown(windows, answer):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    rogue = rogue_window(open_window)
+    if answer == "network":
+        a.dt.call("Network.emulateNetworkConditions", {"offline": True, "latency": 0, "downloadThroughput": -1,
+                                                       "uploadThroughput": -1}, a.session)
+    else:
+        site.api.chat_answer({"unavailable": (503, {"error": "account_unavailable"}, {}),
+                              "malformed": (200, Raw("application/json", b"{not json"), {})}[answer])
+    try:
+        notify(rogue)
+        settle(a, 1.0)
+        seen = observe(a)
+        assert seen["alice"] == [], seen
+        a.wait_for("document.getElementById('account-check') && !document.getElementById('account-check').hidden "
+                   "&& !document.getElementById('account-check-retry').hidden", 10)
+        assert a.eval("return document.getElementById('composer-input').readOnly;") is True
+    finally:
+        if answer == "network":
+            a.dt.call("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1,
+                                                           "uploadThroughput": -1}, a.session)
+    # Try again: the server names Alice now; only fresh answers are shown, and her draft comes back to her.
+    a.click_selector("#account-check-retry")
+    shown(a, A["messages"][1]["content"])
+    assert composer(a) == "Alice Zephyr draft"
+
+
+def test_overlapping_answers_from_earlier_checks_never_restore_anything(windows):
+    """A's first check says Alice and starts a reread of her conversation (held); a second notice's check is held with
+    an answer naming Alice. Both arrive only after B has switched to Bob: neither may show anything."""
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    rogue = rogue_window(open_window)
+    reread = site.api.hold("GET", CONVERSATION_PATH, response=conversation_answer(A))
+    notify(rogue)
+    assert reread.arrived.wait(10)
+    late = site.api.chat_answer(hold=True, response=ALICE_ME)
+    notify(rogue)
+    assert late.arrived.wait(10)
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a, reread, late))
+
+
+def test_drafts_and_attachments_stay_with_their_account(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_chat(a)
+    a.type_into("#composer-input", "Alice Zephyr draft")
+    site.api.hold("POST", "/api/files", response=(201, {"file": ALICE_UPLOAD}, {})).release()
+    attach(a, "alice-zephyr-upload.pdf")
+    a.wait_for("document.querySelectorAll('#attachments li').length === 1")
+    sign_out(b)
+    signed_out = observe(a)
+    sign_in(b, BOB)
+    before, after = after_switch(a)
+    assert signed_out["alice"] == [], signed_out             # Withdrawn at once: the draft and the attachment.
+    assert_bob_only(before, after)
+    assert composer(a) == ""
+    assert a.eval("return document.querySelectorAll('#attachments li').length;") == 0
+    assert site.api.sent == []                               # Never sent, saved or carried into Bob's account.
+
+
+# --- navigation and visibility --------------------------------------------------------------------------------------
+def test_back_and_forward_never_bring_back_an_earlier_account(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    a.open("/privacy", ready="document.querySelector('main')")
+    switch_to_bob(b)
+    a.eval("history.back(); return true;")
+    a.wait_for("location.pathname === '/app/' && document.getElementById('composer-input')")
+    assert_bob_only(*after_switch(a))
+    a.eval("history.forward(); return true;")
+    a.wait_for("location.pathname === '/privacy'")
+    a.eval("history.back(); return true;")
+    a.wait_for("location.pathname === '/app/' && document.getElementById('composer-input')")
+    settle(a, 1.0)
+    assert alice_seen(a) == []
+
+
+def test_a_page_coming_back_from_the_back_forward_cache_asks_before_showing_anything(windows, record_property):
+    """A browser without the notice: A leaves Alice's conversation for another page (the browser may keep A's copy in
+    its back/forward cache), B switches to Bob, A goes back. Whether the browser restores the cached copy (recorded)
+    or loads the page again, nothing of Alice's is shown, and A ends on Bob."""
+    open_window, site = windows
+    a, b = two_windows(open_window, chat_scripts=(NO_CHANNEL, FETCH_RECORDER))
+    open_alice_conversation(a)
+    a.eval("window.__sameDocument = true; return true;")
+    a.open("/privacy", ready="document.querySelector('main')")
+    switch_to_bob(b)
+    a.eval("history.back(); return true;")
+    a.wait_for("location.pathname === '/app/' && document.getElementById('composer-input')")
+    record_property("restored_from_back_forward_cache", a.try_eval("return window.__sameDocument === true;") is True)
+    # When the browser did not use its cache, the reasons it gives (Page.backForwardCacheNotUsed), for the record.
+    reasons = [r.get("reason") for e in list(a.dt.events) if e.get("sessionId") == a.session
+               and e.get("method") == "Page.backForwardCacheNotUsed" for r in e["params"].get("notRestoredExplanations", [])]
+    record_property("back_forward_cache_not_used_because", ",".join(reasons))
+    assert_bob_only(*after_switch(a))
+
+
+def test_without_broadcastchannel_a_return_to_view_withdraws_an_earlier_account(windows):
+    """A browser without BroadcastChannel hears nothing; its return to view (emulated: the page's visibility is
+    reported hidden, then visible) asks the server and withdraws what belonged to Alice."""
+    open_window, site = windows
+    a, b = two_windows(open_window, chat_scripts=(NO_CHANNEL, FETCH_RECORDER))
+    open_alice_conversation(a)
+    switch_to_bob(b)
+    a.eval("""let state = 'hidden';
+      Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => state});
+      document.dispatchEvent(new Event('visibilitychange'));
+      state = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      return true;""")
+    assert_bob_only(*after_switch(a))
+
+
+def test_the_notice_is_only_the_generic_word(windows):
+    open_window, site = windows
+    a, b = two_windows(open_window)
+    open_alice_conversation(a)
+    listener = rogue_window(open_window)
+    listener.eval("window.__heard = []; new BroadcastChannel('kalillac-account').addEventListener('message', (e) => window.__heard.push(e.data)); return true;")
+    switch_to_bob(b)
+    assert_bob_only(*after_switch(a))
+    settle(listener)
+    assert listener.eval("return window.__heard;") == [SIGNAL, SIGNAL]

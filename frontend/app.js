@@ -917,15 +917,15 @@
     actionBtn.title = busy ? "Stop" : "Send";
     actionBtn.disabled = false;                 // Stop must stay clickable
     if (!busy) syncSendEnabled();
-    input.readOnly = busy || !hasAuthority();   // readOnly, not disabled, so the
-                                                // iOS keyboard does not dismiss
+    input.readOnly = busy || !hasAuthority() || !!accountHeld;   // readOnly, not disabled, so the
+                                                                 // iOS keyboard does not dismiss
     syncEraseEnabled();
   }
 
   function syncSendEnabled() {
     syncEraseEnabled();
     if (inFlight) return;
-    if (!hasAuthority()) {
+    if (!hasAuthority() || accountHeld) {
       actionBtn.disabled = true;
       return;
     }
@@ -1347,9 +1347,9 @@
 
   // The stored copy of an attached image, as a preview. Only a PNG or JPEG blob is shown.
   function loadThumb(entry) {
-    fetch("/api/files/" + encodeURIComponent(entry.id), { method: "GET" })
-      .then(function (res) { return res.ok ? res.blob() : null; })
-      .then(function (blob) {
+    accountRequest("/api/files/" + encodeURIComponent(entry.id), { method: "GET" }, "blob")
+      .then(function (r) {
+        var blob = r.ok ? r.body : null;
         if (!blob || !IMAGE_MEDIA[blob.type] || ATTACHED.indexOf(entry) === -1) return;
         entry.thumb = URL.createObjectURL(blob);
         renderAttachments();
@@ -1517,11 +1517,11 @@
   }
 
   function loadAccountPlan() {
-    fetch("/api/account/entitlements", {
+    accountRequest("/api/account/entitlements", {
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { Accept: "application/json" }
-    }).then(function (res) {
-      return res.status === 200 ? res.json() : null;
+    }, "text").then(function (r) {
+      return r.status === 200 ? parseJson(r.body) : null;
     }).then(function (data) {
       var tier = data && data.entitlements && data.entitlements.tier;
       if (tier === "free" || tier === "paid") showPlan(tier);
@@ -1539,8 +1539,9 @@
        * Any answer but a well-formed signed-in one with a usable name (401, 503, a network failure, malformed
          JSON, an unexpected shape, a non-JSON proxy page) leaves it neutral. A 401 also stops asking.
        * The empty workspace coming back (a new conversation) asks again rather than reshowing an old name.
-     The name is text, isolated for direction, kept only in this page: never stored or sent anywhere. Nothing
-     else on the page (the conversation, a draft, attachments, the reasoning choice, the Space) is touched. */
+     The name is text, isolated for direction, kept only in this page: never stored or sent anywhere. The same
+     answer also tells the account boundary below whose content this page shows (Phase 4C.2 protected-state
+     correction): the greeting is one of the things it withholds and gives back. */
   var emptyGreeting = document.getElementById("empty-greeting");
   var greetingGeneration = 0;    // Every hide, leave, sign-out or new question starts a new one; answers carry theirs.
   var accountSignedIn = false;   // Whether the Spaces answer (or the latest account answer) showed an account.
@@ -1576,45 +1577,336 @@
     emptyGreeting.hidden = false;
   }
 
+  // The empty workspace's greeting comes from the account's own question (askAccount, below).
   function loadGreeting() {
-    if (!ACCOUNTS_OFFERED || !emptyGreeting || !accountSignedIn || document.visibilityState === "hidden") return;
+    if (!ACCOUNTS_OFFERED || !emptyGreeting || !accountSignedIn || accountHeld || document.visibilityState === "hidden") return;
+    askAccount();
+  }
+
+  // Shown only from an answer to the question still current (no hide, leave or newer question since) while visible.
+  function greetFrom(data, asked) {
+    if (asked !== greetingGeneration || document.visibilityState === "hidden") return;
+    var user = data && typeof data === "object" ? data.user : null;
+    var name = user && typeof user === "object" ? user.display_name : null;
+    if (greetableName(name)) showGreeting(name);
+    else hideGreeting();
+  }
+
+  /* --- The account boundary (Phase 4C.2 protected-state correction) -------------------------------------
+     What this page shows from or for an account belongs to the account the server named when it was shown: a
+     Space's name and instructions, conversation titles, saved messages and new answers, file names and
+     attachments, the plan and the greeting, and the temporary conversation and draft typed while it was signed in.
+     One authentication generation guards all of it.
+       * Every account request (accountRequest: Spaces, conversations, files, the plan, reasoning modes, the
+         account itself) carries the generation it was asked in. An answer from an earlier generation is dropped
+         before anything reads it: it never settles, so no callback of it runs. A message being sent or answered
+         (the chat and Space replies) is dropped by the conversation epoch, which the boundary also advances.
+       * A sign-in or sign-out in another window (the generic notice), this page's own sign-out, and a return from
+         the back/forward cache (as the page is cached) start a new generation at once: everything protected leaves the page (the thread,
+         the Space bar, the Spaces, confirmation and erase dialogs, the file menu, attachments, the chosen format,
+         the draft, the greeting and the plan), a message still being answered is stopped (stopping the browser's
+         request does not stop work the server has already accepted), and the composer is locked. What left is
+         kept only in this page's memory, off the page, for the account it belonged to.
+       * Then the server is asked (GET /api/account/me), and only its answer decides:
+           - the same account as before: the page comes back, from fresh answers only. A saved conversation is
+             read again from the server (its Space too); what this same account typed here and the server never
+             had (the temporary conversation, the draft, attachments, a chosen format) is given back unchanged and
+             unsent. Nothing is ever sent, saved or retried by itself.
+           - another account, signed out, or an account this page had not yet established: nothing comes back. The
+             page is replaced by a new /app/, so no state of the earlier account survives in it.
+           - no reliable answer (a failure, an unexpected answer): nothing comes back, and the page says it could
+             not confirm the account, with Try again.
+       * On a return to view (all browsers, so also those without the notice) a signed-in page asks again; an
+         answer naming another account than the one whose content is shown withdraws it the same way.
+     The notice establishes nothing and grants nothing: only the server's answer does. Nothing here is stored or
+     sent anywhere; the account's id is compared in this page's memory only. */
+  var ACCOUNT_SIGNED_OUT = "signed-out";
+  var ACCOUNT_CHECKING = "Checking which account is signed in…";
+  var ACCOUNT_UNCONFIRMED = "Kalillac couldn’t confirm which account is signed in, so nothing from it is shown.";
+  var authGeneration = 0;        // Every authentication change starts a new one; account answers carry theirs.
+  var accountOwner = null;       // Whose content this page shows: "account:<id>", ACCOUNT_SIGNED_OUT, or null (unknown).
+  var accountHeld = null;        // While the account is being confirmed: what left the page, and whose it was.
+  var accountReplacing = false;  // Another account: the page is being replaced; nothing more happens here.
+  var accountCheckTimer = null;
+  var activeExchange = null;     // The message being answered, if any (set when its request starts).
+  var accountCheck = document.getElementById("account-check");
+  var accountCheckText = document.getElementById("account-check-text");
+  var accountCheckRetry = document.getElementById("account-check-retry");
+
+  function never() {
+    return new Promise(function () {});
+  }
+
+  // A request made for the signed-in account. Its answer (status, type and body, read as text or a blob) is used
+  // only if no authentication change happened since it was asked; otherwise it never settles.
+  function accountRequest(url, init, as) {
+    var asked = authGeneration;
+    var current = function () { return asked === authGeneration; };
+    return fetch(url, init).then(function (res) {
+      if (!current()) return never();
+      return (as === "blob" ? res.blob() : res.text()).then(function (body) {
+        if (!current()) return never();
+        return { status: res.status, ok: res.ok, type: (res.headers.get("Content-Type") || "").toLowerCase(),
+                 body: body };
+      }, function (err) {
+        if (!current()) return never();
+        throw err;
+      });
+    }, function (err) {
+      if (!current()) return never();
+      throw err;
+    });
+  }
+
+  // Whom GET /api/account/me names: "account:<id>", ACCOUNT_SIGNED_OUT (a 401), or null (no reliable answer).
+  function ownerFrom(r) {
+    if (r.status === 401) return ACCOUNT_SIGNED_OUT;
+    if (r.status !== 200 || r.type.indexOf("application/json") !== 0) return null;
+    var data = parseJson(r.body);
+    var user = data && typeof data === "object" ? data.user : null;
+    var id = user && typeof user === "object" ? user.id : null;
+    return typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id) ? "account:" + id : null;
+  }
+
+  // The one question about who is signed in. Its answer establishes whose content this page shows, decides what
+  // happens to withheld content, and greets the account on the empty workspace.
+  function askAccount() {
+    if (!ACCOUNTS_OFFERED || accountReplacing) return;
     forgetGreeting();
     var asked = greetingGeneration;
-    // Still this question, and the page still visible: otherwise the answer is someone else's moment.
-    var current = function () { return asked === greetingGeneration && document.visibilityState !== "hidden"; };
-    fetch("/api/account/me", {
+    accountRequest("/api/account/me", {
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { Accept: "application/json" }
-    }).then(function (res) {
-      if (!current()) return null;
-      if (res.status === 401) {          // Signed out (here or in another tab): no name, and no more questions.
-        accountSignedIn = false;
-        return null;
-      }
-      var type = res.headers.get("Content-Type") || "";
-      return res.status === 200 && type.toLowerCase().indexOf("application/json") === 0 ? res.json() : null;
-    }).then(function (data) {
-      if (!current()) return;
-      var user = data && typeof data === "object" ? data.user : null;
-      var name = user && typeof user === "object" ? user.display_name : null;
-      if (greetableName(name)) showGreeting(name);
-      else hideGreeting();
+    }, "text").then(function (r) {
+      var owner = ownerFrom(r);
+      accountAnswered(owner, owner !== null && owner !== ACCOUNT_SIGNED_OUT ? parseJson(r.body) : null, asked);
     }, function () {
-      if (current()) hideGreeting();
+      accountAnswered(null, null, asked);
+    });
+  }
+
+  function accountAnswered(owner, data, asked) {
+    if (accountReplacing) return;
+    if (owner === ACCOUNT_SIGNED_OUT) accountSignedIn = false;     // No more questions until a change is heard.
+    else if (owner !== null) accountSignedIn = true;
+    if (accountHeld) {
+      settleWithheld(owner, data, asked);
+      return;
+    }
+    if (owner !== null && accountOwner !== null && owner !== accountOwner) {
+      // Another account than the one whose content is shown (a change this page was not told about).
+      withholdAccountContent();
+      replacePage();
+      return;
+    }
+    if (owner !== null) accountOwner = owner;
+    greetFrom(data, asked);
+  }
+
+  function showAccountCheck(text, retry) {
+    if (!accountCheck || !accountCheckText) return;
+    accountCheckText.textContent = text;
+    if (accountCheckRetry) accountCheckRetry.hidden = !retry;
+    accountCheck.hidden = false;
+  }
+
+  function hideAccountCheck() {
+    if (!accountCheck) return;
+    accountCheck.hidden = true;
+    if (accountCheckText) accountCheckText.textContent = "";
+    if (accountCheckRetry) accountCheckRetry.hidden = true;
+  }
+
+  // Everything protected leaves the page at once, and every account answer still on its way is dropped.
+  function withholdAccountContent() {
+    authGeneration += 1;
+    forgetGreeting();
+    if (accountHeld || accountReplacing) return;     // Already off the page: nothing was shown since.
+    var held = { owner: accountOwner };
+
+    // A message still being answered is stopped; its answer, whenever it comes, changes nothing.
+    var stopped = inFlight ? activeExchange : null;
+    conversationEpoch += 1;
+    if (controller) {
+      try { controller.abort(); } catch (e) { /* already settled */ }
+    }
+    controller = null;
+    activeExchange = null;
+    // A temporary message reads as stopped (with Retry) if this account comes back; a Space message is read again
+    // from the server instead, which shows it if it was saved.
+    if (stopped && !SPACE) failExchange(stopped, OUTCOME_STOPPED);
+
+    // Every dialog and menu that can show the account's content, or act on it, closes.
+    leavePending = null;
+    if (leaveDialog && leaveDialog.open && typeof leaveDialog.close === "function") leaveDialog.close();
+    if (eraseDialog && eraseDialog.open && typeof eraseDialog.close === "function") eraseDialog.close();
+    if (spacesDialog) closeSpacesDialog();
+    closeFileMenu(false);
+    if (attachBtn) attachBtn.disabled = false;       // An upload's answer is dropped with the rest.
+    if (spaceNew) spaceNew.disabled = false;         // So is a new Space conversation's.
+
+    // The composer's selections and the draft.
+    held.draft = input.value;
+    held.attached = ATTACHED;
+    ATTACHED = [];
+    renderAttachments();
+    held.format = FILE_FORMAT;
+    setFileFormat(null);
+    showAttachStatus("");
+    input.value = "";
+    draftRevision++;
+
+    // The Space (only which one: its content is read again, if this account comes back).
+    held.space = SPACE ? { space: SPACE.space, conversation: SPACE.conversation } : null;
+    if (SPACE) {
+      var restore = SPACE.restore;
+      SPACE = null;
+      spaceBar.hidden = true;
+      spaceBarName.textContent = "";
+      spaceBarTitle.textContent = "";
+      spaceBarLabel.title = "";
+      setSaveState("auto");
+      if (sessionStatus) sessionStatus.hidden = false;
+      if (eraseBtn) eraseBtn.hidden = false;
+      if (modePicker && restore.picker !== null) modePicker.hidden = restore.picker;
+    }
+
+    // The conversation on screen, off the page.
+    held.turns = TURNS;
+    TURNS = [];
+    held.sessionId = SESSION_ID;
+    SESSION_ID = null;
+    held.failed = failedExchange;
+    failedExchange = null;
+    held.empty = !!(emptyState && emptyState.parentNode);
+    if (held.empty) emptyState.parentNode.removeChild(emptyState);
+    held.nodes = document.createDocumentFragment();
+    while (thread.firstChild) held.nodes.appendChild(thread.firstChild);
+
+    accountHeld = held;
+    showEmptyState();                                // Neutral: no greeting while the account is confirmed.
+    if (ACCOUNTS_OFFERED && appPlan) appPlan.textContent = "Adults 18+";
+    syncAccountLinks();
+    setBusy(false);
+    autoGrow();
+    syncSendEnabled();
+    showAccountCheck(ACCOUNT_CHECKING, false);
+  }
+
+  // Another account (or none, or one never established): a new page, with nothing of the earlier one.
+  function replacePage() {
+    accountReplacing = true;
+    showAccountCheck(ACCOUNT_CHECKING, false);
+    window.location.replace("/app/");
+  }
+
+  function settleWithheld(owner, data, asked) {
+    var held = accountHeld;
+    if (owner === null) {                            // Not established: nothing comes back.
+      showAccountCheck(ACCOUNT_UNCONFIRMED, true);
+      return;
+    }
+    if (held.owner === null || owner !== held.owner) {
+      replacePage();
+      return;
+    }
+    accountOwner = owner;
+    if (!held.space) {
+      // The temporary conversation this same account had here, as it was.
+      if (!held.empty) {
+        hideEmptyState();
+        thread.appendChild(held.nodes);
+      }
+      TURNS = held.turns;
+      SESSION_ID = held.sessionId;
+      failedExchange = held.failed;
+      giveBack(held, data, asked);
+      return;
+    }
+    // A saved conversation: read again, its Space too, and shown only as the server has it now.
+    var space = held.space.space;
+    var conversation = held.space.conversation;
+    var reopened = function (s, c) {
+      if (accountHeld !== held) return;
+      var fresh = s && s.status === 200 && s.data && s.data.space;
+      var saved = c && c.status === 200 && c.data;
+      if (fresh && fresh.id === space.id && validName(fresh.name, SPACE_NAME_MAX) && saved &&
+          Array.isArray(saved.messages)) {
+        var now = saved.conversation;
+        accountHeld = null;
+        enterSpace({ id: space.id, name: fresh.name },
+                   { id: conversation.id, title: now && now.id === conversation.id && validName(now.title, SPACE_TITLE_MAX)
+                       ? now.title : null },
+                   saved.messages, earlierCursor(saved.next_before_seq));
+      }
+      giveBack(held, data, asked);
+    };
+    spacesRequest("GET", spaceUrl(space.id)).then(function (s) {
+      if (s.status !== 200) return reopened(s, null);
+      return spacesRequest("GET", spaceUrl(space.id, "/conversations/" + conversation.id + "?limit=" + SPACE_MESSAGES_MAX))
+        .then(function (c) { reopened(s, c); });
+    }).then(null, function () { reopened(null, null); });
+  }
+
+  // What this same account typed here and the server never had: given back as it was, never sent.
+  function giveBack(held, data, asked) {
+    accountHeld = null;
+    hideAccountCheck();
+    ATTACHED = held.attached;
+    renderAttachments();
+    setFileFormat(held.format);
+    if (input.value === "" && held.draft) {
+      input.value = held.draft;
+      draftRevision++;
+    }
+    setBusy(false);
+    autoGrow();
+    syncSendEnabled();
+    syncAccountLinks();
+    if (emptyState && emptyState.parentNode) greetFrom(data, asked);
+    // The account's own answers: asked again (the plan always, the rest if an answer was dropped).
+    if (accountSignedIn) loadAccountPlan();
+    else if (ACCOUNTS_OFFERED && accountOwner === ACCOUNT_SIGNED_OUT) showPlan("free");
+    if (askSpacesAccess && !spacesAnswered && spacesAskedIn !== authGeneration) askSpacesAccess();
+    if (askFileAccess && FILE_ACCESS === "unknown" && fileAccessAskedIn !== authGeneration) askFileAccess();
+    if (REASONING_OFFERED && modePicker && !modesKnown && modesAskedIn !== authGeneration) askAllowedModes(0);
+  }
+
+  // A burst of notices asks once, after a short quiet moment.
+  function scheduleAccountCheck() {
+    if (accountCheckTimer !== null) clearTimeout(accountCheckTimer);
+    accountCheckTimer = setTimeout(function () {
+      accountCheckTimer = null;
+      askAccount();
+    }, 120);
+  }
+
+  // A return to the page asks at once (and replaces a check still waiting for its quiet moment).
+  function askAccountNow() {
+    if (accountCheckTimer !== null) clearTimeout(accountCheckTimer);
+    accountCheckTimer = null;
+    askAccount();
+  }
+
+  if (accountCheckRetry) {
+    accountCheckRetry.addEventListener("click", function () {
+      if (!accountHeld || accountReplacing) return;
+      showAccountCheck(ACCOUNT_CHECKING, false);
+      askAccount();
     });
   }
 
   /* Another window of this browser signs in or out (Phase 4C.2 final correction). The account pages and this chat
      send one generic word, "auth-changed", on a same-origin BroadcastChannel once the server has confirmed a sign-in
-     or sign-out (site/src/auth-signal.ts). It carries nothing about the account and is never stored. Hearing it, the
-     name goes at once and every question still on its way is forgotten; then, after a short quiet moment (a burst of
-     notices asks once), this page asks the server, which alone decides: the name is shown only from that fresh,
-     well-formed signed-in answer. The notice itself establishes nothing, this page never repeats it, and anything but
-     the exact word is ignored. Without BroadcastChannel nothing is sent or heard, and the checks above still apply. */
+     or sign-out (site/src/auth-signal.ts). It carries nothing about the account and is never stored. Hearing it,
+     everything protected leaves the page at once and every answer still on its way is dropped (the account
+     boundary above); then, after a short quiet moment (a burst of notices asks once), this page asks the server,
+     which alone decides what comes back. The notice itself establishes nothing, this page never repeats it, and
+     anything but the exact word is ignored. Without BroadcastChannel nothing is sent or heard, and the page's own
+     checks below still apply. */
   var AUTH_CHANNEL_NAME = "kalillac-account";
   var AUTH_CHANGED = "auth-changed";
   var authChannel = null;
-  var authRecheckTimer = null;
   try {
     authChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;
   } catch (e) {
@@ -1629,25 +1921,34 @@
 
   function onAuthChanged(event) {
     if (event.data !== AUTH_CHANGED) return;
-    forgetGreeting();
-    accountSignedIn = true;          // Only worth asking about: the server's answer decides.
-    if (authRecheckTimer !== null) clearTimeout(authRecheckTimer);
-    authRecheckTimer = setTimeout(function () {
-      authRecheckTimer = null;
-      if (emptyState && emptyState.parentNode) loadGreeting();
-    }, 120);
+    withholdAccountContent();
+    scheduleAccountCheck();
   }
 
   if (ACCOUNTS_OFFERED && authChannel) authChannel.addEventListener("message", onAuthChanged);
 
   if (ACCOUNTS_OFFERED) {
-    window.addEventListener("pagehide", forgetGreeting);
+    window.addEventListener("pagehide", function (event) {
+      forgetGreeting();
+      // Into the back/forward cache: nothing of the account stays on the copy that could be shown again. Coming
+      // back, the page returns to view (below) and asks at once whose content it may show.
+      if (event && event.persisted) withholdAccountContent();
+    });
+    var wasHidden = document.visibilityState === "hidden";
     document.addEventListener("visibilitychange", function () {
       if (document.visibilityState === "hidden") {
+        wasHidden = true;
         forgetGreeting();
         return;
       }
-      if (emptyState && emptyState.parentNode) loadGreeting();
+      var returned = wasHidden;
+      wasHidden = false;
+      // Withheld: the account is confirmed now. The empty workspace: its greeting is asked again, as before. A
+      // conversation on screen after a real return to view: whose it is is asked again (in every browser, so also
+      // in one that cannot hear the notice), and another account's answer withdraws it.
+      if (accountHeld) askAccountNow();
+      else if (emptyState && emptyState.parentNode) loadGreeting();
+      else if (returned && accountSignedIn) askAccount();
     });
   }
 
@@ -1884,9 +2185,12 @@
     return true;
   }
 
+  var modesAskedIn = -1;         // The authentication generation the modes were last asked in.
+
   function askAllowedModes(attempt) {
-    fetch("/api/chat/reasoning-modes", { method: "GET" }).then(function (res) {
-      return res.status === 200 ? res.json() : null;
+    modesAskedIn = authGeneration;
+    accountRequest("/api/chat/reasoning-modes", { method: "GET" }, "text").then(function (r) {
+      return r.status === 200 ? parseJson(r.body) : null;
     }).then(applyAllowedModes, function () { return false; }).then(function (applied) {
       if (applied) return;
       showModeStatus(MODES_UNKNOWN);
@@ -1931,22 +2235,22 @@
   }
 
   function uploadFile(file) {
-    if (ATTACHED.length >= 5) return;
+    if (accountHeld || ATTACHED.length >= 5) return;
     if (file.size > MAX_UPLOAD_BYTES) {
       showAttachStatus(UPLOAD_REFUSALS.file_too_large);
       return;
     }
     showAttachStatus("");
     attachBtn.disabled = true;
-    fetch("/api/files", {
+    accountRequest("/api/files", {
       method: "POST",
       headers: {
         "Content-Type": "application/octet-stream",
         "X-Kalillac-Filename": encodeURIComponent(file.name)
       },
       body: file
-    })
-      .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
+    }, "text")
+      .then(function (r) { return { ok: r.ok, data: parseJson(r.body) }; })
       .then(function (result) {
         var f = result.ok && result.data && result.data.file;
         if (f && typeof f.id === "string" && FILE_ID_RE.test(f.id)) {
@@ -1978,6 +2282,8 @@
      goes with file_format, and the server routes it to the same file assistant a typed request for that file
      would reach. Every word is fixed copy. */
   var FILE_ACCESS = "unknown";
+  var askFileAccess = null;      // Asks the server what this account may do with files (files deployments only).
+  var fileAccessAskedIn = -1;    // The authentication generation it was last asked in.
   var FILE_FORMAT = null;      // The format chosen in the menu for the next message, or null.
   var FILE_FORMATS = {
     docx: { name: "Word document", placeholder: "Describe the Word document you want…" },
@@ -2056,7 +2362,7 @@
   }
 
   function openFileMenu() {
-    if (!fileMenu || !fileMenu.hidden) return;
+    if (!fileMenu || !fileMenu.hidden || accountHeld) return;
     renderFileMenu();
     fileMenu.hidden = false;
     // Just above the composer's box, starting at the +, and always inside the composer's column.
@@ -2223,19 +2529,23 @@
     // What the menu offers follows the server: a Premium account (can_add exactly true) may use files; any
     // other signed-in account sees that files are part of Premium; a browser with no account is told it
     // needs one. Anything else (a failure, an unexpected answer) keeps the + hidden, as before.
-    fetch("/api/files", { method: "GET" }).then(function (res) {
-      if (res.status === 401) return { signedOut: true };
-      if (res.status !== 200) return null;
-      return res.json();
-    }).then(function (body) {
-      if (!body) return;
-      if (body.signedOut === true) FILE_ACCESS = "sign-in";
-      else if (body.can_add === true) FILE_ACCESS = "ready";
-      else if (body.can_add === false) FILE_ACCESS = "premium";
-      else return;
-      attachBtn.hidden = false;
-      attachBtn.setAttribute("data-access", FILE_ACCESS);
-    }, function () {});
+    askFileAccess = function () {
+      fileAccessAskedIn = authGeneration;
+      accountRequest("/api/files", { method: "GET" }, "text").then(function (r) {
+        if (r.status === 401) return { signedOut: true };
+        if (r.status !== 200) return null;
+        return parseJson(r.body);
+      }).then(function (body) {
+        if (!body) return;
+        if (body.signedOut === true) FILE_ACCESS = "sign-in";
+        else if (body.can_add === true) FILE_ACCESS = "ready";
+        else if (body.can_add === false) FILE_ACCESS = "premium";
+        else return;
+        attachBtn.hidden = false;
+        attachBtn.setAttribute("data-access", FILE_ACCESS);
+      }, function () {});
+    };
+    askFileAccess();
   }
 
   /* Render the reply and its actions first; only a fully rendered answer
@@ -2346,8 +2656,10 @@
 
   function requestReply(exchange) {
     if (!hasAuthority()) return Promise.resolve();   // never a request without authority
+    if (accountHeld) return Promise.resolve();       // nor while the signed-in account is being confirmed
     if (SPACE) return requestSpaceReply(exchange);
     exchange.epoch = conversationEpoch;
+    activeExchange = exchange;
     setBusy(true);
     clearActions(exchange.shell);
     setThinking(exchange.shell);
@@ -2444,6 +2756,10 @@
   }
 
   function sendText(text, fixed) {
+    if (accountHeld) {                 // Nothing is sent while the signed-in account is being confirmed.
+      if (fixed) pendingConfirmation = null;
+      return;
+    }
     if (fixed && (inFlight || limitHeld)) pendingConfirmation = null;   // Never left for a later message.
     // Paused by the daily limit: Enter, Send and touch all end here.
     if (!text || inFlight || limitHeld) return;
@@ -2600,6 +2916,9 @@
   var spaceNew = document.getElementById("space-new");
   var sessionStatus = document.getElementById("session-status");
   var spacesView = null;       // {kind: "spaces"} or {kind: "space", space}; replaced on every change
+  var askSpacesAccess = null;  // The Spaces question asked on load (a Spaces deployment only).
+  var spacesAskedIn = -1;      // The authentication generation it was last asked in,
+  var spacesAnswered = false;  // and whether an answer to it has arrived.
   var spacesPanel = document.getElementById("spaces-dialog-panel");
   var spacesSearch = document.getElementById("spaces-search");
   var spacesSearchInput = document.getElementById("spaces-search-input");
@@ -2691,10 +3010,8 @@
       init.headers = { "Content-Type": "application/json" };
       init.body = JSON.stringify(body);
     }
-    return fetch(url, init).then(function (res) {
-      return res.text().then(function (text) {
-        return { status: res.status, ok: res.ok, data: parseJson(text) };
-      });
+    return accountRequest(url, init, "text").then(function (r) {
+      return { status: r.status, ok: r.ok, data: parseJson(r.body) };
     });
   }
 
@@ -3399,7 +3716,7 @@
   }
 
   function openSpacesDialog(space) {
-    if (inFlight) return;
+    if (inFlight || accountHeld) return;
     if (spacesSearchInput) spacesSearchInput.value = "";     // Each opening starts with every Space listed.
     // While a temporary conversation is on screen, the dialog says plainly that opening a Space conversation
     // replaces it (and does not save it): nothing on this screen is moved into a Space.
@@ -3602,6 +3919,7 @@
         headers: { Accept: "application/json" }
       }).then(function (res) {
         if (!res.ok) throw new Error("sign-out refused");
+        withholdAccountContent();      // Nothing of the account stays on this page (nor in its back/forward copy).
         announceAuthChange();          // Confirmed: the other windows of this browser ask again.
         window.location.assign("/account/sign-in");
       }).then(null, function () {
@@ -3819,6 +4137,7 @@
   function requestSpaceReply(exchange) {
     var open = SPACE;
     exchange.epoch = conversationEpoch;
+    activeExchange = exchange;
     // The idempotency key: the same for every retry of this message, new for the next one.
     if (!exchange.requestId) exchange.requestId = newRequestId();
     // The reasoning mode chosen when the message was first sent; a retry keeps it with its key.
@@ -3930,25 +4249,35 @@
     }
     if (spaceNew) spaceNew.addEventListener("click", newConversationInSpace);
     // The one question asked on load: may this account use Spaces? Anything but a list is "no". Its answer
-    // also says whether this browser is signed in, for the account menu.
-    spacesRequest("GET", "/api/spaces?limit=1").then(function (r) {
-      if (signedInAnswer(r)) {
-        showAccountMenu();
-        if (ACCOUNTS_OFFERED) {
-          loadAccountPlan();
-          accountSignedIn = true;
-          loadGreeting();
+    // also says whether this browser is signed in, for the account menu, and leads to the account's own question
+    // (askAccount), which establishes whose content this page shows. Asked again only if its answer was dropped by
+    // an authentication change before it arrived.
+    askSpacesAccess = function () {
+      spacesAskedIn = authGeneration;
+      spacesRequest("GET", "/api/spaces?limit=1").then(function (r) {
+        spacesAnswered = true;
+        if (signedInAnswer(r)) {
+          showAccountMenu();
+          if (ACCOUNTS_OFFERED) {
+            loadAccountPlan();
+            accountSignedIn = true;
+            askAccount();
+          }
+        } else if (ACCOUNTS_OFFERED && r.status === 401) {
+          if (accountOwner === null) accountOwner = ACCOUNT_SIGNED_OUT;
+          showPlan("free");               // Not signed in: the free, temporary chat.
         }
-      } else if (ACCOUNTS_OFFERED && r.status === 401) {
-        showPlan("free");                 // Not signed in: the free, temporary chat.
-      }
-      if (r.status !== 200 || !r.data || !Array.isArray(r.data.spaces)) return;   // Nothing to reopen.
-      spacesBtn = spacesTemplate.content.firstElementChild.cloneNode(true);
-      spacesTemplate.parentNode.insertBefore(spacesBtn, spacesTemplate);
-      spacesBtn.addEventListener("click", function () { openSpacesDialog(); });
-      if (START.space) restoreFromAddress();
-      else if (START.spaces && !inFlight && TURNS.length === 0) openSpacesDialog();
-    }, function () { /* not offered */ });
+        if (r.status !== 200 || !r.data || !Array.isArray(r.data.spaces)) return;   // Nothing to reopen.
+        if (!spacesBtn) {
+          spacesBtn = spacesTemplate.content.firstElementChild.cloneNode(true);
+          spacesTemplate.parentNode.insertBefore(spacesBtn, spacesTemplate);
+          spacesBtn.addEventListener("click", function () { openSpacesDialog(); });
+        }
+        if (START.space) restoreFromAddress();
+        else if (START.spaces && !inFlight && TURNS.length === 0) openSpacesDialog();
+      }, function () { /* not offered */ });
+    };
+    askSpacesAccess();
   }
 
   // ---- End & erase ---------------------------------------------------------------
@@ -4410,6 +4739,7 @@
 
     hints[h].addEventListener("click", function () {
       if (!hasAuthority()) return;     // it would replace a message kept for copying
+      if (accountHeld) return;         // the composer is locked while the account is confirmed
       stopHintGuide();
 
       input.value = this.getAttribute("data-prompt") || "";

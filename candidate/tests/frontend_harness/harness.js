@@ -355,6 +355,19 @@
     document.dispatchEvent(new Event("visibilitychange"));
   };
 
+  // Phase 4C.2 protected-state correction: when the server names another account (or none) than the one whose
+  // content the chat shows, the chat replaces itself with a new /app/. The scenario page records that request and
+  // stays where it is, so what the chat showed meanwhile, and that it asked nothing more, can still be read.
+  var replacements = [];
+  if (window.navigation && typeof window.navigation.addEventListener === "function") {
+    window.navigation.addEventListener("navigate", function (event) {
+      if (event.navigationType !== "replace" || !event.cancelable) return;
+      var to = new URL(event.destination.url);
+      replacements.push(to.pathname + to.search);
+      event.preventDefault();
+    });
+  }
+
   window.fetch = function (url, init) {
     if (String(url) === "/api/account/me") {
       meRequests.push({ url: String(url), method: init && init.method, credentials: init && init.credentials,
@@ -2502,7 +2515,8 @@
                   hidden: g ? g.hidden : null, text: g ? g.textContent : null, name: who ? who.textContent : null,
                   elements: g ? g.querySelectorAll("*").length : null, emptyShown: !!(empty && empty.isConnected),
                   images: document.querySelectorAll("#empty img").length, ran: typeof window.__g,
-                  pageFits: document.documentElement.scrollWidth <= window.innerWidth, meRequests: meRequests.length };
+                  pageFits: document.documentElement.scrollWidth <= window.innerWidth, meRequests: meRequests.length,
+                  replacements: replacements.slice() };
     if (g && !g.hidden && empty && empty.isConnected) {
       var box = g.getBoundingClientRect(), frame = empty.getBoundingClientRect(), colour = parts(getComputedStyle(g).color), back = null;
       for (var e = g; e && !back; e = e.parentElement) {
@@ -3451,6 +3465,7 @@
         modeRequests: modeRequests,
         planRequests: planRequests,
         meRequests: meRequests,
+        replacements: replacements,
         copied: copied,
         eraseTimers: eraseTimers.map(function (t) { return { cleared: t.cleared, fired: t.fired }; })
       };

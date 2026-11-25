@@ -1589,6 +1589,21 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
 .limit-notice[hidden] { display: none; }
 .limit-notice-text { margin: 0; }
 .limit-notice-text strong { color: var(--ink); font-weight: 650; }
+/* While the page confirms which account is signed in (Phase 4C.2 protected-state correction). */
+.account-check { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.account-check-retry {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--blue);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--blue);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.account-check-retry[hidden] { display: none; }
+.account-check-retry:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
 
 /* ---------------- Example prompts: placement ----------------
    After the composer (placed there by app.js) until the first message: four

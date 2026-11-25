@@ -10,9 +10,9 @@
   <title>Kalillac AI</title>
   <!-- Appearance (Light, Dark or System) is applied before anything is drawn: appearance.js sets data-theme on
        <html>. It stores nothing but that choice, and only when the customer makes one. -->
-  <script src="appearance.js?v=20261125-xw4c2c"></script>
+  <script src="appearance.js?v=20261126-ps4c2d"></script>
   <link rel="stylesheet" href="vendor/katex/katex.min.css?v=0.18.4">
-  <link rel="stylesheet" href="app.css?v=20261125-xw4c2c">
+  <link rel="stylesheet" href="app.css?v=20261126-ps4c2d">
 </head>
 <body>
   <!-- The chat workspace at /app/: reached directly, or from the homepage's
@@ -113,6 +113,13 @@
            chosen by app.js, in the daily-limit note's style. -->
       <div class="limit-notice handoff-notice" id="handoff-notice" role="status" aria-live="polite" hidden>
         <p class="limit-notice-text" id="handoff-notice-text"></p>
+      </div>
+      <!-- After a sign-in or sign-out in another window, while this page confirms which account is signed in:
+           nothing of the earlier account is shown meanwhile. Fixed copy chosen by app.js; Try again only when
+           the account could not be confirmed. -->
+      <div class="limit-notice account-check" id="account-check" role="status" aria-live="polite" hidden>
+        <p class="limit-notice-text" id="account-check-text"></p>
+        <button type="button" class="account-check-retry" id="account-check-retry" hidden>Try again</button>
       </div>
       <form class="composer" id="composer" autocomplete="off">
         <!-- The file menu and the file being created (a format chosen in it), cloned by app.js only on a files
@@ -380,6 +387,6 @@
   <script src="vendor/katex/katex.min.js?v=0.18.4"></script>
   <script src="vendor/katex/contrib/auto-render.min.js?v=0.18.4"></script>
   <script src="vendor/highlight/highlight.min.js?v=11.12.0"></script>
-  <script src="app.js?v=20261125-xw4c2c"></script>
+  <script src="app.js?v=20261126-ps4c2d"></script>
 </body>
 </html>

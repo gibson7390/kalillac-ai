@@ -216,7 +216,12 @@ def wait_greeting(window, expected, timeout=10):
 
 
 def settle(window, seconds=0.6):
-    window.eval(f"await new Promise(r => setTimeout(r, {int(seconds * 1000)})); return true;")
+    """Let the window run for a moment. A page replaced meanwhile (the chat replaces itself when another account is
+    signed in) is waited through, not an error."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        window.try_eval("return 1;")                         # Keeps the browser's events flowing.
+        time.sleep(0.05)
 
 
 def test_codex_two_windows_sign_out_then_another_account(windows):
@@ -237,9 +242,13 @@ def test_codex_two_windows_sign_out_then_another_account(windows):
     assert "Alice Private" not in a.body_text()
     sign_in(b, BOB)
     wait_greeting(a, "Hey there, Bob Current!")
-    assert a.me_requests() >= asked + 2                      # Each change was confirmed by the server.
+    # Bob's name came from the server's answer to A's own question. (A was replaced by a new page when another
+    # account was confirmed, so its request count starts again: the new page asked at least once.)
+    assert a.me_requests() >= 1 and asked >= 1
     assert "Alice Private" not in a.body_text()
-    assert a.eval("return document.getElementById('composer-input').value;") == "An unsent draft"
+    # Alice's unsent draft is never carried into Bob's account (Phase 4C.2 protected-state correction): it left the
+    # page at the sign-out, and a different account brings nothing back.
+    assert a.eval("return document.getElementById('composer-input').value;") == ""
     assert a.eval("return document.visibilityState;") == "visible"
 
 
@@ -356,10 +365,14 @@ def test_after_a_notice_a_failed_answer_leaves_the_greeting_neutral(windows, ans
     if answer == "network":
         a.dt.call("Network.emulateNetworkConditions", {"offline": True, "latency": 0, "downloadThroughput": -1,
                                                        "uploadThroughput": -1}, a.session)
+    elif answer == "unauthorized":
+        # Signed out at the server, for every question from now on (a page that hears "signed out" is replaced by a
+        # new one, which asks again: a single invented 401 would rightly be followed by the cookie's real answer).
+        with site.api.lock:
+            site.api.sessions.clear()
     else:
         site.api.chat_answer((*{
             "unavailable": (503, {"error": "account_unavailable"}),
-            "unauthorized": (401, {"error": "not_authenticated"}),
             "malformed": (200, Raw("application/json", b"{not json")),
             "not-json": (200, Raw("text/html", b"<html>proxy</html>")),
         }[answer], {}))
