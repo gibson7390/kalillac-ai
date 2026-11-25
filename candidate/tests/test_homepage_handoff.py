@@ -495,8 +495,9 @@ def test_homepage_never_frames_messages_or_rewrites_history():
 # files and constructed by exactly these statements (their comments aside). It carries one fixed word and nothing of
 # the homepage draft, which still travels only by its one-time sessionStorage envelope.
 AUTH_CHANNEL_STATEMENTS = {
-    "frontend/app.js": 'authChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;',
-    "site/src/auth-signal.ts": "channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;",
+    "frontend/app.js": ['authChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(AUTH_CHANNEL_NAME) : null;'],
+    "site/src/auth-signal.ts": ["let channel: BroadcastChannel | null = null;",
+                                "channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;"],
 }
 # The notice's only send and only receive in the chat (the site's are in auth-signal.ts, pinned by
 # test_account_cross_window.py): no message to or from any other window, frame or parent.
@@ -528,7 +529,7 @@ def test_storage_is_only_the_one_time_sessionstorage_handoff():
             relative = path.relative_to(REPO).as_posix()
             if forbidden == r"BroadcastChannel" and relative in AUTH_CHANNEL_STATEMENTS:
                 lines = [line.strip() for line in without_comments(source).splitlines() if "BroadcastChannel" in line]
-                assert lines == [AUTH_CHANNEL_STATEMENTS[relative]], (path, lines)
+                assert lines == AUTH_CHANNEL_STATEMENTS[relative], (path, lines)
                 continue
             assert not re.search(forbidden, source), (path, forbidden)
     assert storage_violations(browser_sources()) == []
