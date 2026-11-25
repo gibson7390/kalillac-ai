@@ -2771,9 +2771,15 @@ def test_visitors_and_deployments_without_accounts_see_the_workspace_unchanged(b
     for name in ("spaces_signed_out_accounts", "spaces_not_offered", "success", "accounts_offered", "spaces_create"):
         result = scenario(browser_results, name)
         assert result["meRequests"] == [], name
-    # A signed-in account with no name (a server without profiles): asked, and no greeting.
+    # A signed-in account with no name (a server without profiles): asked on load and again each time the empty
+    # workspace comes back (moving between Space conversations here), never reshowing a remembered name; only
+    # plain same-origin reads, and no greeting.
     menu = scenario(browser_results, "spaces_account_menu")
-    assert len(menu["meRequests"]) == 1
+    assert len(menu["meRequests"]) >= 1
+    assert all((r["url"], r["method"], r["credentials"], r["body"]) == ("/api/account/me", "GET", "same-origin", None)
+               for r in menu["meRequests"])
+    texts = [s["threadText"] for s in menu["steps"] if "threadText" in s]
+    assert texts and not any("Hey there" in t for t in texts)
     markup = (FRONTEND / "index.html").read_text(encoding="utf-8")
     assert '<p class="empty-greeting" id="empty-greeting" hidden></p>' in markup
 
