@@ -5,7 +5,9 @@ FoxTrout!") on the account overview and above the empty chat workspace. Every ac
 automatically; the customer can replace it with a name of their own, or ask for another generated one, under
 **Update your profile** on the account overview.
 
-A display name is shown only to its own account. It is **not** an account identifier, a sign-in credential or an
+A display name is **not public**: the interface shows it only to the signed-in account it belongs to. It is
+stored in the account database like the account's email address, so it is within authorized operational access
+and database backups; nothing here claims otherwise. It is **not** an account identifier, a sign-in credential or an
 authorization authority, it is never used to find an account, and it is **not unique**: two accounts may share a
 name, as two people may. There are no public profiles, no profile discovery, no avatars and no social features.
 
@@ -97,6 +99,11 @@ direction-override or markup character, even though the server never stores one.
 
 ## Privacy
 
+* Not public, not absolute: no page, route or profile shows one account's name to anyone else, and no route
+  can name another account. The stored name is account data in the account database, available to authorized
+  operations and included in database backups, like the email address.
+* The profile dialog says exactly this much: "Your display name isn’t public. Kalillac uses it to greet you. It
+  isn’t used to sign in, and a real name is optional."
 * Stored: the display name and two timestamps. Nothing else is collected: no real name is required, and there are
   no birthday, address, phone, demographic or other profile fields.
 * Not stored in the browser: the name lives in page memory only (no cookie, localStorage, sessionStorage or
@@ -144,7 +151,8 @@ details", and it has no section on accounts at all.
 
 * An account stores a **display name**: generated automatically from a fixed word list (not from anything about
   the customer), or one the customer chooses; a real name is optional.
-* Its only use is greeting the signed-in customer; it is shown only to that account and is not public.
+* Its only use is greeting the signed-in customer; it is not public (no other customer can see it), and like
+  other account data it is stored in the account database, within authorized operational access and backups.
 * It is not sent to OpenAI, Brave, Tavily or any other provider, not used in prompts, and not written to logs.
 * It is kept until the customer changes it or the account is deleted (retention table: "Display name: in the
   account database; until changed or the account is deleted").

@@ -583,6 +583,7 @@
 
   function showEmptyState() {
     if (emptyState && !emptyState.parentNode) {
+      if (typeof loadGreeting === "function") { forgetGreeting(); loadGreeting(); }
       thread.appendChild(emptyState);
     }
     conversation.classList.add("is-empty");
@@ -1529,20 +1530,31 @@
 
   /* --- The signed-in customer's greeting (Phase 4C.2) -------------------------------------------------
      A signed-in account is greeted by its display name above the empty workspace's question ("Hey there,
-     FoxTrout!"). The name comes only from GET /api/account/me, asked once the Spaces answer shows an account,
-     and asked again when this page comes back from the back/forward cache or to the foreground (a sign-out,
-     another account or a new name may have happened in another tab meanwhile). It is shown as text, isolated
-     for direction, and kept only in this page: never stored, never sent anywhere, never part of a message.
-     Until the answer names the account, and for anyone not signed in, the workspace is exactly as before. */
+     FoxTrout!"). The name is shown only from a fresh answer to GET /api/account/me that this page is still
+     waiting for: a browser can be shared, so the name never outlives the moment it was confirmed.
+       * Hidden tab, leaving the page, Sign out: the name is removed at once and every question still on its
+         way is forgotten (a new greeting generation), so a late answer can never bring it back.
+       * Shown again: asked again, always (one question per return; no time-based shortcut). Until the answer
+         arrives the workspace is neutral, exactly as for anyone else.
+       * Any answer but a well-formed signed-in one with a usable name (401, 503, a network failure, malformed
+         JSON, an unexpected shape, a non-JSON proxy page) leaves it neutral. A 401 also stops asking.
+       * The empty workspace coming back (a new conversation) asks again rather than reshowing an old name.
+     The name is text, isolated for direction, kept only in this page: never stored or sent anywhere. Nothing
+     else on the page (the conversation, a draft, attachments, the reasoning choice, the Space) is touched. */
   var emptyGreeting = document.getElementById("empty-greeting");
-  var greetingAsked = 0;         // The latest question: an older answer is dropped.
-  var greetingAt = 0;            // When it was asked; a return to the foreground asks at most every 15 s.
+  var greetingGeneration = 0;    // Every hide, leave, sign-out or new question starts a new one; answers carry theirs.
   var accountSignedIn = false;   // Whether the Spaces answer (or the latest account answer) showed an account.
 
   function hideGreeting() {
     if (!emptyGreeting) return;
     emptyGreeting.hidden = true;
     emptyGreeting.textContent = "";
+  }
+
+  // The name goes, and nothing asked before this moment may show one.
+  function forgetGreeting() {
+    greetingGeneration += 1;
+    hideGreeting();
   }
 
   // The server validated the name; this only refuses what could never be one (controls, direction overrides,
@@ -1565,45 +1577,41 @@
   }
 
   function loadGreeting() {
-    if (!ACCOUNTS_OFFERED || !emptyGreeting) return;
-    var asked = ++greetingAsked;
-    greetingAt = Date.now();
+    if (!ACCOUNTS_OFFERED || !emptyGreeting || !accountSignedIn || document.visibilityState === "hidden") return;
+    forgetGreeting();
+    var asked = greetingGeneration;
+    // Still this question, and the page still visible: otherwise the answer is someone else's moment.
+    var current = function () { return asked === greetingGeneration && document.visibilityState !== "hidden"; };
     fetch("/api/account/me", {
       method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
       headers: { Accept: "application/json" }
     }).then(function (res) {
-      if (asked !== greetingAsked) return null;
-      if (res.status === 401) {          // Signed out (here or in another tab): no name stays on the page.
+      if (!current()) return null;
+      if (res.status === 401) {          // Signed out (here or in another tab): no name, and no more questions.
         accountSignedIn = false;
-        hideGreeting();
         return null;
       }
-      return res.status === 200 ? res.json() : null;
+      var type = res.headers.get("Content-Type") || "";
+      return res.status === 200 && type.toLowerCase().indexOf("application/json") === 0 ? res.json() : null;
     }).then(function (data) {
-      if (asked !== greetingAsked || !data) return;
-      var name = data.user && data.user.display_name;
+      if (!current()) return;
+      var user = data && typeof data === "object" ? data.user : null;
+      var name = user && typeof user === "object" ? user.display_name : null;
       if (greetableName(name)) showGreeting(name);
       else hideGreeting();
     }, function () {
-      if (asked === greetingAsked) hideGreeting();
+      if (current()) hideGreeting();
     });
   }
 
   if (ACCOUNTS_OFFERED) {
-    // Leaving the page (into the back/forward cache, among others): the name is removed first, so a cached page
-    // never holds it and every answer still on its way is dropped. Coming back into view asks again.
-    var greetingLeft = false;
-    window.addEventListener("pagehide", function () {
-      greetingAsked += 1;
-      greetingLeft = true;
-      hideGreeting();
-    });
+    window.addEventListener("pagehide", forgetGreeting);
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState !== "visible" || !accountSignedIn) return;
-      if (greetingLeft || Date.now() - greetingAt > 15000) {
-        greetingLeft = false;
-        loadGreeting();
+      if (document.visibilityState === "hidden") {
+        forgetGreeting();
+        return;
       }
+      if (emptyState && emptyState.parentNode) loadGreeting();
     });
   }
 
@@ -3550,6 +3558,7 @@
     });
     signOutBtn.addEventListener("click", function () {
       if (signOutBtn.getAttribute("aria-disabled") === "true") return;
+      forgetGreeting();
       signOutBtn.setAttribute("aria-disabled", "true");
       signOutBtn.textContent = "Signing out…";
       fetch("/api/account/logout", {

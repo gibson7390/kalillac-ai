@@ -450,6 +450,10 @@ had, the greeting is neutral ("Hey there!" on the account page; nothing at all i
 
 - **Text, isolated.** A name is always rendered as text inside `<bdi>`, so a right-to-left name cannot reorder the
   punctuation around it. Never `innerHTML`, never markup.
+- **Fresh, never remembered.** A browser can be shared, so a name is shown only from an answer the page is still
+  waiting for: it goes the moment the tab is hidden, the page is left or Sign out is pressed, and comes back only
+  from a new, well-formed signed-in answer (anything else leaves the greeting neutral). In the profile dialog a
+  suggestion belongs to its own request, opening and field: a late one never overwrites what the customer typed.
 - **Long names wrap.** Up to 32 characters, including unbroken ones (`overflow-wrap: anywhere`, a `min-width: 0`
   parent): the card, the header and the page never scroll sideways, from 320 px up.
 - **Update your profile** is a compact secondary button on the identity card (on the Premium membership card, the

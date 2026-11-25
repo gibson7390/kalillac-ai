@@ -314,6 +314,7 @@
   // here too, and recorded on its own. By default the account has no name, so the workspace is as before; the
   // greeting scenarios name it (a list answers the requests in turn, its last entry any later one).
   var meRequests = [];
+  var ME_NAMED = null, setPageVisibility = null;
   var ACCOUNT = { id: "0f0e0d0c-0b0a-4909-8807-060504030201", email: "member@example.test", created_at: "2026-03-14T09:30:00+00:00" };
   function named(name) {
     var user = { id: ACCOUNT.id, email: ACCOUNT.email, created_at: ACCOUNT.created_at };
@@ -327,9 +328,32 @@
     spaces_greeting_markup: named("<img src=x onerror=__g=1>"),
     spaces_greeting_override: named("Fox" + String.fromCharCode(0x202e) + "Trout"),
     spaces_greeting_unavailable: { status: 503, json: { error: "account_unavailable" } },
-    spaces_greeting_restored: [named("FoxTrout"), named("NovaRaven"), { status: 401, json: { error: "not_authenticated" } }]
+    spaces_greeting_restored: [named("FoxTrout"), named("NovaRaven"), { status: 401, json: { error: "not_authenticated" } }],
+    // Phase 4C.2 corrections: the tab hidden and shown again, answers held and released in any order.
+    spaces_greeting_hide_return: [named("FoxTrout")],
+    spaces_greeting_switched_while_hidden: [named("FoxTrout"), named("NovaRaven")],
+    spaces_greeting_unavailable_on_return: [named("FoxTrout"), { status: 503, json: { error: "account_unavailable" } }],
+    spaces_greeting_signed_out_on_return: [named("FoxTrout"), { status: 401, json: { error: "not_authenticated" } }],
+    spaces_greeting_malformed_on_return: [named("FoxTrout"), { status: 200, body: "{not json", contentType: "application/json" },
+                                          { status: 200, json: { account: { display_name: "NovaRaven" } } },
+                                          { status: 200, body: "<html>proxy</html>", contentType: "text/html" }],
+    spaces_greeting_late_after_hide: [named("FoxTrout"), { defer: "late" }, named("FoxTrout")],
+    spaces_greeting_out_of_order: [named("FoxTrout"), { defer: "A" }, { defer: "B" }],
+    spaces_greeting_sign_out_pending: [named("FoxTrout"), { defer: "P" }]
   };
   var ME_ANSWER = ME_ANSWERS[scenarioName] || named(undefined);
+  ME_NAMED = named;
+
+  // The greeting scenarios control the page's visibility (a hidden or shown tab), as the browser reports it.
+  var pageVisibility = "visible";
+  if (scenarioName.indexOf("spaces_greeting") === 0) {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: function () { return pageVisibility; } });
+    Object.defineProperty(document, "hidden", { configurable: true, get: function () { return pageVisibility === "hidden"; } });
+  }
+  setPageVisibility = function (value) {
+    pageVisibility = value;
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
 
   window.fetch = function (url, init) {
     if (String(url) === "/api/account/me") {
@@ -2530,6 +2554,99 @@
     document.dispatchEvent(new Event("visibilitychange"));
     return left;
   }
+  // ---- Phase 4C.2 corrections: no name outlives the tab being hidden, and only the latest answer counts ----
+  async function hideAndShow(label) {
+    setPageVisibility("hidden");
+    greetingState(label + "-hidden");
+    setPageVisibility("visible");
+    greetingState(label + "-shown-at-once");
+    await settled();
+    greetingState(label + "-answered");
+  }
+  SCENARIOS.spaces_greeting_hide_return = async function (a) {
+    await settled();
+    greetingState("first");
+    a.type("An unsent draft");
+    await hideAndShow("quick-return");          // Back within a moment (well inside 15 s): asked again.
+    setPageVisibility("hidden");                // Rapidly hidden and shown, twice.
+    setPageVisibility("visible");
+    setPageVisibility("hidden");
+    setPageVisibility("visible");
+    await settled();
+    greetingState("rapid");
+    steps.push({ label: "draft", value: $("composer-input").value });
+    a.snap("end");
+  };
+  SCENARIOS.spaces_greeting_switched_while_hidden = async function (a) {
+    await settled();
+    greetingState("first");
+    await hideAndShow("switched");
+    a.snap("end");
+  };
+  SCENARIOS.spaces_greeting_unavailable_on_return = async function (a) {
+    await settled();
+    greetingState("first");
+    await hideAndShow("unavailable");
+    a.snap("end");
+  };
+  SCENARIOS.spaces_greeting_signed_out_on_return = async function (a) {
+    await settled();
+    greetingState("first");
+    await hideAndShow("signed-out");
+    await hideAndShow("after-sign-out");        // Signed out: nothing more is asked.
+    a.snap("end");
+  };
+  SCENARIOS.spaces_greeting_malformed_on_return = async function (a) {
+    await settled();
+    greetingState("first");
+    await hideAndShow("not-json");
+    await hideAndShow("wrong-shape");
+    await hideAndShow("html");
+    a.snap("end");
+  };
+  // An answer asked for while shown arrives after the tab was hidden again: it shows nothing, now or later.
+  SCENARIOS.spaces_greeting_late_after_hide = async function (a) {
+    await settled();
+    greetingState("first");
+    setPageVisibility("hidden");
+    setPageVisibility("visible");               // Asks (held as "late").
+    setPageVisibility("hidden");
+    await a.settle("late", ME_NAMED("NovaRaven"));
+    greetingState("late-while-hidden");
+    setPageVisibility("visible");               // Asks again: the current answer.
+    await settled();
+    greetingState("current");
+    a.snap("end");
+  };
+  // Two questions overlapping, answered newest first: only the newest answer is shown.
+  SCENARIOS.spaces_greeting_out_of_order = async function (a) {
+    await settled();
+    setPageVisibility("hidden");
+    setPageVisibility("visible");               // A, held.
+    setPageVisibility("hidden");
+    setPageVisibility("visible");               // B, held.
+    await a.settle("B", ME_NAMED("NovaRaven"));
+    greetingState("newest");
+    await a.settle("A", ME_NAMED("FoxTrout"));
+    greetingState("older-arrived-last");
+    a.snap("end");
+  };
+  // Sign out pressed while a question is pending: the name goes at once and the pending answer shows nothing.
+  SCENARIOS.spaces_greeting_sign_out_pending = async function (a) {
+    await settled();
+    greetingState("first");
+    setPageVisibility("hidden");
+    setPageVisibility("visible");               // P, held.
+    a.respondWith({ status: 503, json: { error: "account_unavailable" } });   // The sign-out itself fails here,
+    $("account-menu-btn").click();                                            // so the page stays to be read.
+    await wait(20);
+    $("account-menu-sign-out").click();
+    await wait(20);
+    greetingState("signing-out");
+    await a.settle("P", ME_NAMED("FoxTrout"));
+    greetingState("pending-answered");
+    a.snap("end");
+  };
   SCENARIOS.spaces_greeting_restored = async function (a) {
     await settled();
     greetingState("first");

@@ -414,13 +414,30 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
   const [problem, setProblem] = useState<NoticeData | null>(null);
   const [status, setStatus] = useState('');
   const save = usePendingGuard();
-  const suggest = usePendingGuard();
+  // A suggestion belongs to the moment it was asked for: this opening of the dialog, this version of the field and
+  // this session. Closing (Cancel, Escape, the backdrop, Save), reopening, typing, another suggestion, leaving the
+  // page and a change of account each move one of them on, so an answer that arrives later changes nothing: not the
+  // field, not the notes, not the button. A suggestion is only ever put in the field; it never saves itself.
+  const opening = useRef(0);
+  const fieldRevision = useRef(0);
+  const suggestionAsked = useRef(0);     // The latest suggestion request's number.
+  const suggestionPending = useRef(0);   // That number while it is still awaited and wanted, else 0.
+  const [suggesting, setSuggesting] = useState(false);
+  const dropSuggestion = useCallback(() => {
+    suggestionAsked.current += 1;
+    suggestionPending.current = 0;
+    setSuggesting(false);
+  }, []);
+  useEffect(() => () => { opening.current += 1; suggestionAsked.current += 1; }, []);
   useEffect(() => {
     const element = dialog.current;
     if (!element) return;
     if (open && !element.open) {
+      opening.current += 1;
+      dropSuggestion();
       // Every opening starts from the saved name, with nothing left over from a previous one.
       if (input.current) input.current.value = current ?? '';
+      fieldRevision.current += 1;
       setError(null);
       setProblem(null);
       setStatus('');
@@ -429,9 +446,11 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
       input.current?.focus();
       input.current?.select();
     } else if (!open && element.open) {
+      opening.current += 1;
+      dropSuggestion();
       element.close();
     }
-  }, [open, current]);
+  }, [open, current, dropSuggestion]);
   const close = () => { if (!save.pending) onClose(); };
 
   const submit = (event: FormEvent) => {
@@ -443,12 +462,14 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
       input.current?.focus();
       return;
     }
+    dropSuggestion();                                    // Saving what is in the field: no suggestion may replace it.
     void save.run(async () => {
       const asked = currentSession().generation;
+      const openedAs = opening.current;
       setProblem(null);
       const result = await api.updateProfile(normalizedName(value));
       // Signed out, or in as someone else, meanwhile: the answer belongs to a session this page no longer shows.
-      if (asked !== currentSession().generation) return;
+      if (asked !== currentSession().generation || openedAs !== opening.current) return;
       if (result.ok) { onSaved(result.data); return; }
       if (result.status === 401) { onSessionEnded(); return; }
       if (result.status === 422 && result.code && NAME_PROBLEMS[result.code]) {
@@ -462,14 +483,22 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
     });
   };
 
-  const requestSuggestion = () => void suggest.run(async () => {
-    if (save.pending) return;
-    const asked = currentSession().generation;
+  const requestSuggestion = async () => {
+    if (save.pending || suggestionPending.current) return;
+    const ticket = ++suggestionAsked.current;
+    const asked = { opening: opening.current, revision: fieldRevision.current, session: currentSession().generation };
+    suggestionPending.current = ticket;
+    setSuggesting(true);
     setProblem(null);
     const result = await api.getNameSuggestion();
-    if (asked !== currentSession().generation) return;
+    // Only the answer to the latest request, for this opening, an untouched field and the same session.
+    if (ticket !== suggestionAsked.current || suggestionPending.current !== ticket || asked.opening !== opening.current
+        || asked.revision !== fieldRevision.current || asked.session !== currentSession().generation) return;
+    suggestionPending.current = 0;
+    setSuggesting(false);
     if (result.ok) {
       if (input.current) input.current.value = result.data;
+      fieldRevision.current += 1;
       setError(null);
       setStatus(`Suggested name: ${result.data}. It isn’t saved until you choose Save.`);
       input.current?.focus();
@@ -479,7 +508,7 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
     setProblem(result.status === 429
       ? { tone: 'error', title: 'Too many suggestions', body: waitPhrase(result.retryAfter) }
       : { tone: 'error', title: 'A suggestion couldn’t be loaded.', body: 'Check your connection, then try again.' });
-  });
+  };
 
   return (
     <dialog ref={dialog} className="k-dialog acct-profile-dialog" aria-labelledby={titleId} aria-describedby={textId}
@@ -493,7 +522,7 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
         </span>
         <h2 className="k-dialog-title" id={titleId}>Update your profile</h2>
         <p className="k-dialog-text" id={textId}>
-          Your display name is how Kalillac greets you. Only you see it, it isn’t used to sign in, and a real name is optional.
+          Your display name isn’t public. Kalillac uses it to greet you. It isn’t used to sign in, and a real name is optional.
         </p>
         <div className="acct-field acct-profile-field">
           <div className="acct-label-row">
@@ -504,14 +533,14 @@ function ProfileDialog({ open, current, onClose, onSaved, onSessionEnded }: {
             <input id={fieldId} ref={input} name="display_name" type="text" dir="auto"
                    autoComplete="nickname" spellCheck={false} maxLength={api.DISPLAY_NAME_MAX * 2}
                    aria-invalid={error ? true : undefined} aria-describedby={`${fieldId}-hint ${fieldId}-error`}
-                   onInput={() => { setError(null); setStatus(''); }}
+                   onInput={() => { fieldRevision.current += 1; dropSuggestion(); setError(null); setStatus(''); }}
                    data-testid="input-display-name" />
           </div>
           <p className="acct-error" id={`${fieldId}-error`} data-testid="profile-name-error">{error ?? ''}</p>
         </div>
-        <button type="button" className="acct-text-button acct-profile-suggest" onClick={requestSuggestion}
-                aria-disabled={save.pending || suggest.pending || undefined} data-testid="button-suggest-name">
-          {suggest.pending ? 'Suggesting…' : 'Suggest another name'}
+        <button type="button" className="acct-text-button acct-profile-suggest" onClick={() => void requestSuggestion()}
+                aria-disabled={save.pending || suggesting || undefined} data-testid="button-suggest-name">
+          {suggesting ? 'Suggesting…' : 'Suggest another name'}
         </button>
         <p className="acct-profile-status" role="status" data-testid="profile-suggestion-status">{status}</p>
         {problem && (

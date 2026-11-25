@@ -213,7 +213,10 @@ VENDORED_HIGHLIGHT = {"frontend/vendor/highlight/highlight.min.js", "frontend/ve
 # Phase 4C.2: the signed-in customer's greeting in the empty workspace.
 GREETING_SCENARIOS = ("spaces_greeting_1280x800", "spaces_greeting_long_360x640", "spaces_greeting_long_words_360x640",
                       "spaces_greeting_markup", "spaces_greeting_override", "spaces_greeting_unavailable",
-                      "spaces_greeting_restored")
+                      "spaces_greeting_restored", "spaces_greeting_hide_return", "spaces_greeting_switched_while_hidden",
+                      "spaces_greeting_unavailable_on_return", "spaces_greeting_signed_out_on_return",
+                      "spaces_greeting_malformed_on_return", "spaces_greeting_late_after_hide",
+                      "spaces_greeting_out_of_order", "spaces_greeting_sign_out_pending")
 
 SCENARIOS = (
     [f"code_{code}" for code in COPY]
@@ -499,7 +502,8 @@ def test_no_request_left_the_page(browser_results):
                 continue                      # An images deployment's upload and preview (tested below).
             if name.startswith("spaces_") and request["url"].startswith("/api/spaces"):
                 continue                      # A Spaces deployment's requests (tested below).
-            if name == "spaces_account_menu" and (request["url"], request["method"]) == ("/api/account/logout", "POST"):
+            if name in ("spaces_account_menu", "spaces_greeting_sign_out_pending") \
+                    and (request["url"], request["method"]) == ("/api/account/logout", "POST"):
                 continue                      # The account menu's Sign out (tested below).
             assert request["url"] == "/api/chat" and request["method"] == "POST", name
 
@@ -2780,3 +2784,69 @@ def test_the_greeting_code_renders_text_only_and_stores_nothing():
     assert "innerHTML" not in block and "insertAdjacentHTML" not in block
     assert "textContent = name" in block and 'createElement("bdi")' in block
     assert "Storage" not in block and "cookie" not in block
+
+
+# --- Phase 4C.2 corrections: a hidden tab, a stale or failed answer, never keeps a name ----------------------
+
+def greeted(state, name):
+    return (state["hidden"], state["text"], state["name"]) == (False, f"Hey there, {name}!", name)
+
+
+def neutral(state):
+    return state["hidden"] is True and state["text"] == "" and state["name"] is None
+
+
+def test_hiding_the_tab_removes_the_name_and_a_quick_return_asks_again(browser_results):
+    result = scenario(browser_results, "spaces_greeting_hide_return")
+    assert greeted(step(result, "first"), "FoxTrout") and step(result, "first")["meRequests"] == 1
+    assert neutral(step(result, "quick-return-hidden"))                  # Gone the moment the tab is hidden.
+    at_once = step(result, "quick-return-shown-at-once")
+    assert neutral(at_once) and at_once["meRequests"] == 2               # Shown again: asked, nothing shown yet.
+    assert greeted(step(result, "quick-return-answered"), "FoxTrout")    # Within 15 s, still asked and answered.
+    rapid = step(result, "rapid")
+    assert greeted(rapid, "FoxTrout") and rapid["meRequests"] == 4      # One question per return; the last counts.
+    assert step(result, "draft")["value"] == "An unsent draft"          # The draft is never touched.
+
+
+def test_another_account_signed_in_while_hidden_is_the_only_name_shown(browser_results):
+    result = scenario(browser_results, "spaces_greeting_switched_while_hidden")
+    assert greeted(step(result, "first"), "FoxTrout")
+    assert neutral(step(result, "switched-hidden")) and neutral(step(result, "switched-shown-at-once"))
+    assert greeted(step(result, "switched-answered"), "NovaRaven")
+
+
+@pytest.mark.parametrize("name,labels", [
+    ("spaces_greeting_unavailable_on_return", ["unavailable"]),
+    ("spaces_greeting_signed_out_on_return", ["signed-out", "after-sign-out"]),
+    ("spaces_greeting_malformed_on_return", ["not-json", "wrong-shape", "html"]),
+])
+def test_an_unavailable_unauthorized_or_malformed_answer_leaves_no_name(browser_results, name, labels):
+    result = scenario(browser_results, name)
+    assert greeted(step(result, "first"), "FoxTrout")
+    for label in labels:
+        for phase in ("hidden", "shown-at-once", "answered"):
+            assert neutral(step(result, f"{label}-{phase}")), (label, phase)
+    if name == "spaces_greeting_signed_out_on_return":
+        assert step(result, "after-sign-out-answered")["meRequests"] == 2   # Signed out: nothing more is asked.
+    if name == "spaces_greeting_malformed_on_return":
+        assert step(result, "html-answered")["meRequests"] == 4
+
+
+def test_an_answer_arriving_after_the_tab_was_hidden_again_shows_nothing(browser_results):
+    result = scenario(browser_results, "spaces_greeting_late_after_hide")
+    assert neutral(step(result, "late-while-hidden"))
+    current = step(result, "current")
+    assert greeted(current, "FoxTrout") and current["meRequests"] == 3
+
+
+def test_overlapping_answers_in_the_wrong_order_show_only_the_newest(browser_results):
+    result = scenario(browser_results, "spaces_greeting_out_of_order")
+    assert greeted(step(result, "newest"), "NovaRaven")
+    assert greeted(step(result, "older-arrived-last"), "NovaRaven")
+
+
+def test_signing_out_while_a_question_is_pending_removes_the_name_for_good(browser_results):
+    result = scenario(browser_results, "spaces_greeting_sign_out_pending")
+    assert greeted(step(result, "first"), "FoxTrout")
+    assert neutral(step(result, "signing-out"))
+    assert neutral(step(result, "pending-answered"))

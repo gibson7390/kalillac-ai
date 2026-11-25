@@ -3565,3 +3565,156 @@ def test_the_greeting_and_the_profile_dialog_have_text_contrast_in_both_appearan
         page.wait_for(PROFILE_CLOSED)
     finally:
         device_scheme(page, "light")
+
+
+# --- Phase 4C.2 corrections: a suggestion belongs to its own request, opening and field ---------------------
+
+SUGGESTION = "/api/account/profile/suggestion"
+LATE = (200, {"suggestion": "LateSuggestion"}, {})
+
+
+def field_value(page):
+    return page.eval("return document.querySelector('[data-testid=\"input-display-name\"]').value;")
+
+
+def held_suggestion(page, response=LATE):
+    """Presses Suggest another name with its answer held at the server; returns the gate."""
+    gate = page.site.api.hold("GET", SUGGESTION, response)
+    page.click_selector("[data-testid='button-suggest-name']")
+    assert gate.arrived.wait(10)
+    return gate
+
+
+def release(page, gate):
+    gate.release()
+    page.eval("await new Promise(r => setTimeout(r, 400)); return true;")     # The answer is handled by then.
+
+
+def cancel_profile(page):
+    page.click_selector("[data-testid='button-cancel-profile']")
+    page.wait_for(PROFILE_CLOSED)
+
+
+def test_a_late_suggestion_never_lands_in_a_reopened_dialog(page):
+    """Codex's reproduction: suggest (held), Cancel, reopen, type a name, release: the typed name stays."""
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    gate = held_suggestion(page)
+    cancel_profile(page)
+    open_profile(page)
+    replace_name(page, "My Intended Name")
+    release(page, gate)
+    state = profile_dialog(page)
+    assert (state["value"], state["status"], state["alert"]) == ("My Intended Name", "", None)
+    assert profile_puts(page) == [] and greeting(page)["name"] == "FoxTrout"
+    # The reopened dialog can ask for its own suggestion at once: the old one does not hold the button.
+    page.click_selector("[data-testid='button-suggest-name']")
+    page.wait_for("document.querySelector('[data-testid=\"input-display-name\"]').value === 'NovaRaven'")
+
+
+def test_typing_while_a_suggestion_is_pending_keeps_what_was_typed(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    gate = held_suggestion(page)
+    assert page.text("[data-testid='button-suggest-name']") == "Suggesting…"
+    replace_name(page, "Typed Meanwhile")
+    assert page.text("[data-testid='button-suggest-name']") == "Suggest another name"   # No longer waiting.
+    release(page, gate)
+    state = profile_dialog(page)
+    assert (state["value"], state["status"]) == ("Typed Meanwhile", "")
+    assert profile_puts(page) == []
+
+
+def test_only_the_newest_suggestion_is_applied(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    first = held_suggestion(page, (200, {"suggestion": "OlderSuggestion"}, {}))
+    page.click_selector("[data-testid='button-suggest-name']")      # Pending: a second press asks nothing.
+    assert len(api_calls(page, SUGGESTION)) == 1
+    release(page, first)
+    assert field_value(page) == "OlderSuggestion"
+    second = held_suggestion(page, (200, {"suggestion": "NewerSuggestion"}, {}))
+    release(page, second)
+    assert field_value(page) == "NewerSuggestion"
+    page.key("Escape", "Escape", 27)
+    page.wait_for(PROFILE_CLOSED)
+    open_profile(page)
+    third = held_suggestion(page, (200, {"suggestion": "ThirdSuggestion"}, {}))
+    page.key("Escape", "Escape", 27)                                 # Escape, like Cancel, drops it.
+    page.wait_for(PROFILE_CLOSED)
+    open_profile(page)
+    release(page, third)
+    assert field_value(page) == "FoxTrout" and profile_dialog(page)["status"] == ""
+    assert profile_puts(page) == []
+
+
+def test_a_late_suggestion_or_its_failure_does_not_reach_a_later_opening(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    gate = held_suggestion(page, (503, {"error": "account_unavailable"}, {}))
+    cancel_profile(page)
+    open_profile(page)
+    release(page, gate)
+    state = profile_dialog(page)
+    assert (state["value"], state["alert"], state["status"]) == ("FoxTrout", None, "")
+
+
+def test_a_late_suggestion_after_saving_never_replaces_the_saved_name(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    gate = held_suggestion(page)
+    replace_name(page, "Saved Name")
+    page.click_selector("[data-testid='button-save-profile']")
+    page.wait_for(PROFILE_CLOSED + " && document.querySelector('[data-testid=\"account-notice\"]')")
+    release(page, gate)
+    assert greeting(page)["name"] == "Saved Name"
+    open_profile(page)
+    assert field_value(page) == "Saved Name"
+    assert [c["body"] for c in profile_puts(page)] == [{"display_name": "Saved Name"}]   # It never saved itself.
+
+
+def test_a_late_suggestion_from_a_previous_account_never_reaches_the_next(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    gate = held_suggestion(page)
+    cancel_profile(page)
+    open_tab(page, "security")
+    page.click_selector("[data-testid='button-sign-out']")
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    page.site.api.display_name = "NovaRaven"                         # The next account to sign in here.
+    page.open("/account/sign-in?next=%2Faccount", ready="document.querySelector('#email')")
+    page.type_into("#email", EMAIL)
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("location.pathname === '/account' && " + GREETING_READY)
+    open_profile(page)
+    release(page, gate)
+    assert field_value(page) == "NovaRaven" and profile_dialog(page)["status"] == ""
+    assert "LateSuggestion" not in page.eval("return document.body.textContent;")
+
+
+def test_the_dialog_still_opens_with_the_name_selected_and_tab_order_kept(page):
+    """The earlier rapid-Tab correction, with a suggestion pending from a previous opening."""
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    gate = held_suggestion(page)
+    cancel_profile(page)
+    page.eval("document.querySelector('[data-testid=\"button-update-profile\"]').focus();")
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for(PROFILE_OPEN)
+    page.key("Tab", "Tab", 9)                                        # At once, before anything else happens.
+    assert page.eval("return document.activeElement.dataset.testid;") == "button-suggest-name"
+    release(page, gate)
+    assert field_value(page) == "FoxTrout"
+    page.key("Escape", "Escape", 27)
+    page.wait_for(PROFILE_CLOSED)
+
+
+def test_the_dialog_states_the_privacy_of_the_name_accurately(page):
+    account_overview(page, display_name="FoxTrout")
+    open_profile(page)
+    text = page.text("[data-testid='profile-dialog'] .k-dialog-text")
+    assert text == "Your display name isn’t public. Kalillac uses it to greet you. It isn’t used to sign in, and a real name is optional."
+    assert "Only you see it" not in page.eval("return document.body.textContent;")
+    page.key("Escape", "Escape", 27)
+    page.wait_for(PROFILE_CLOSED)

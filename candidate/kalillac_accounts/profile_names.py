@@ -1,7 +1,8 @@
 """Display names: the curated generator and the authoritative validation (Phase 4C.2).
 
-A display name is how Kalillac greets a signed-in customer ("Hey there, FoxTrout!"). It is shown only to that
-customer. It is not an account identifier, a credential or an authorization authority, it is never used to find
+A display name is how Kalillac greets a signed-in customer ("Hey there, FoxTrout!"). It is not public: the
+interface shows it only to that signed-in account (it is stored in the account database, so authorized operational
+access and database backups include it). It is not an account identifier, a credential or an authorization authority, it is never used to find
 an account, and it is not unique: two accounts may have the same name, as two people may.
 
 Generated names
