@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import uuid
 from sqlalchemy import func, select, update
-from ..models import AccountUsageDaily, AccountUsageSlot, User
+from ..models import AccountEntitlement, AccountUsageDaily, AccountUsageSlot, User
 from .usage import get_daily_usage, increment_daily_usage
 
 
@@ -85,17 +85,30 @@ def capacity_breakdown(session, user_id, day):
 
 
 @dataclass(frozen=True)
+class StoredEntitlement:
+    """The two columns of an account_entitlements row that decide effective access (effective_entitlement reads
+    exactly these), as read inside an allowance snapshot."""
+    tier: str
+    expires_at: datetime | None
+
+
+@dataclass(frozen=True)
 class AllowanceSnapshot:
-    """What admission counts for one account and UTC day at one instant (read-only reporting).
+    """Everything an allowance report states for one account and UTC day, as of one instant (read-only reporting).
 
     completed: settled responses (account_usage_daily.successful_chats);
     prepared: responses prepared on this day whose delivery is unconfirmed (ready / uncertain leases), charged
               exactly like completed ones and never refunded;
     pending: unexpired in-flight leases admitted on this day, which hold capacity but are released if the request
-             fails, is cancelled or expires."""
+             fails, is cancelled or expires;
+    entitlement: the account's stored entitlement row (None when it has none: effective_entitlement fails closed);
+    request_chars, response_chars: the day's metered character totals (account_usage_daily)."""
     completed: int
     prepared: int
     pending: int
+    entitlement: StoredEntitlement | None = None
+    request_chars: int = 0
+    response_chars: int = 0
 
     @property
     def charged(self):
@@ -103,23 +116,37 @@ class AllowanceSnapshot:
 
 
 def allowance_snapshot(session, user_id, day, now):
-    """The counts ensure_capacity applies after reserve_slot's expire_pending, read without writing anything: a
-    pending lease that has expired by `now` is not counted (admission would release it first), and a ready lease past
-    its expiry is counted either way (admission would only mark it uncertain). One statement, so the three counts
-    come from one snapshot even under READ COMMITTED: a lease moving from pending to ready meanwhile is counted
-    once, never twice or not at all."""
-    completed = select(AccountUsageDaily.successful_chats).where(
-        AccountUsageDaily.user_id == user_id, AccountUsageDaily.usage_date == day).scalar_subquery()
+    """The entitlement, counts and daily totals an allowance report states, read in ONE statement without writing
+    anything, so they all come from one database snapshot even under READ COMMITTED and without the account lock
+    (ACCOUNTING-CONSISTENCY-01): a membership change, a lease moving from pending to ready, or a settlement committed
+    while the report runs is either wholly before it or wholly after it, never half of each. In particular the limit
+    (from the entitlement) and the usage it is compared with can never come from two different moments.
+
+    The counts are those ensure_capacity applies after reserve_slot's expire_pending: a pending lease that has
+    expired by `now` is not counted (admission would release it first), and a ready lease past its expiry is counted
+    either way (admission would only mark it uncertain)."""
+    def daily(column):
+        return select(column).where(
+            AccountUsageDaily.user_id == user_id, AccountUsageDaily.usage_date == day).scalar_subquery()
+
+    def entitlement(column):
+        return select(column).where(AccountEntitlement.user_id == user_id).scalar_subquery()
+
     def count(*condition):
         return select(func.count()).select_from(AccountUsageSlot).where(
             AccountUsageSlot.user_id == user_id, *condition).scalar_subquery()
     row = session.execute(select(
-        func.coalesce(completed, 0),
+        func.coalesce(daily(AccountUsageDaily.successful_chats), 0),
         count(AccountUsageSlot.completed_date == day, AccountUsageSlot.state.in_(("ready", "uncertain"))),
         count(AccountUsageSlot.usage_date == day, AccountUsageSlot.state == "pending",
               AccountUsageSlot.expires_at > now),
+        entitlement(AccountEntitlement.tier),
+        entitlement(AccountEntitlement.expires_at),
+        func.coalesce(daily(AccountUsageDaily.request_chars), 0),
+        func.coalesce(daily(AccountUsageDaily.response_chars), 0),
     )).one()
-    return AllowanceSnapshot(int(row[0]), int(row[1]), int(row[2]))
+    stored = None if row[3] is None else StoredEntitlement(row[3], row[4])
+    return AllowanceSnapshot(int(row[0]), int(row[1]), int(row[2]), stored, int(row[5]), int(row[6]))
 
 
 def ensure_capacity(session, user_id, day, limit):

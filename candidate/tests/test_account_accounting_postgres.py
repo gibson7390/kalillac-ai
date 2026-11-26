@@ -5,6 +5,13 @@ V1-01 (refusals as they are: 401, 403, 409 account_changed), the database's own 
 admission uses), and concurrent requests: the report is one statement, so while admitted requests move from in flight
 to prepared to settled, every report counts each of them exactly once.
 
+ACCOUNTING-CONSISTENCY-01 (the review of 24ff704): on the legacy session path (V1 off), which holds no account lock,
+a report read the entitlement and the counts in separate statements, so a membership change committed between them
+produced a report that never existed (an old Free limit against newer usage: zero remaining while three were
+available). The report is now one statement. The regression pauses a report at its one read, commits a membership
+change and real settlements meanwhile, and requires the report to be exactly the state before or exactly the state
+after: never a mixture.
+
 Every account, credential and limit is synthetic; nothing leaves the disposable cluster."""
 # ruff: noqa: F811  (fixtures imported from other test modules are used as parameters)
 from __future__ import annotations
@@ -20,6 +27,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from kalillac_accounts.expected_account import ExpectedAccountMiddleware
 from kalillac_accounts.quota import UsageQuota
@@ -27,10 +35,15 @@ from kalillac_accounts.request_guard import UnsafeRequestGuard
 from kalillac_accounts.tokens import hash_session_token
 from kalillac_accounts.usage import STORAGE_NOT_OFFERED, build_storage_unavailable_router, build_usage_router
 from kalillac_accounts.usage_limits import UsageLimits
-from kalillac_db.repositories.quota import QuotaUnavailable
+from kalillac_db.models import AccountSession
+from kalillac_db.repositories import quota as repository
+from kalillac_db.repositories.entitlements import create_default_entitlement, set_entitlement_tier
+from kalillac_db.repositories.quota import QuotaBusy, QuotaDailyLimitReached, QuotaUnavailable, lock_account
+from test_v1_issuance_postgres import account as issued_account
 from test_v1_lifecycle_postgres import (COOKIE, EMAIL, ORIGIN, PASSWORDS, SETTINGS, account_row, live,  # noqa: F401
                                         post, sign_in)
 from test_v1_revocation_postgres import admin_sql
+from test_v1_session_end_postgres import head_world
 from test_v1_transition_postgres import world  # noqa: F401
 
 LIMITS = UsageLimits(free_daily_chats=10, paid_daily_chats=20)     # Synthetic test values.
@@ -211,3 +224,168 @@ def test_the_report_writes_nothing(accounting):
     with w.admin_engine.connect() as c:
         after = c.execute(text("SELECT slot, state, expires_at FROM kalillac.account_usage_slots ORDER BY slot")).all()
     assert before == after
+
+
+# --- ACCOUNTING-CONSISTENCY-01: a report is one snapshot across a membership change ------------------------------
+
+LEGACY_LIMITS = UsageLimits(free_daily_chats=3, paid_daily_chats=7)    # Synthetic; the review's values.
+
+
+class Legacy:
+    """A Free account on the legacy session path (V1 off: the session lookup, no account lock), with the report's
+    route and a second quota service writing through the real admission path."""
+
+    def __init__(self, w):
+        self.w = w
+        self.user, _stored = issued_account(w)
+        self.token = "synthetic-legacy-session-" + uuid.uuid4().hex
+        with Session(w.admin_engine) as s, s.begin():
+            create_default_entitlement(s, self.user)
+            s.add(AccountSession(user_id=self.user, token_hash=hash_session_token(self.token),
+                                 expires_at=datetime.now(timezone.utc) + timedelta(days=1)))
+        self.quota = UsageQuota(LEGACY_LIMITS, session_factory=lambda: w.runtime_factory, settings=SETTINGS)
+        self.writer = UsageQuota(LEGACY_LIMITS, session_factory=lambda: w.runtime_factory, settings=SETTINGS)
+        api = FastAPI()
+        api.include_router(build_usage_router(session_factory=lambda: w.runtime_factory, settings=SETTINGS,
+                                              quota=self.quota))
+        self.client = TestClient(ExpectedAccountMiddleware(api), base_url="https://testserver")
+
+    def read(self):
+        self.client.cookies.clear()
+        response = self.client.get("/api/account/usage",
+                                   headers={"Cookie": f"{COOKIE}={self.token}", HEADER: str(self.user)})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def membership(self, tier, expires_at=None):
+        """A membership change as the application makes one: under the account lock, committed."""
+        with Session(self.w.admin_engine) as s, s.begin():
+            lock_account(s, self.user)
+            set_entitlement_tier(s, self.user, tier, source="test", expires_at=expires_at)
+
+    def settle(self, count):
+        """Responses prepared and sent through the real quota service."""
+        for _ in range(count):
+            state = self.writer.new_request()
+            state.admission = self.writer.reserve(hash_session_token(self.token), state)
+            self.writer.complete(state.admission, state)
+            self.writer.record_sent(state.admission)
+
+    def admits(self):
+        state = self.writer.new_request()
+        try:
+            admission = self.writer.reserve(hash_session_token(self.token), state)
+        except (QuotaBusy, QuotaDailyLimitReached):
+            return False
+        self.writer.release(admission)
+        return True
+
+
+@pytest.fixture
+def legacy(monkeypatch):
+    with head_world(monkeypatch) as w:
+        c = Legacy(w)
+        try:
+            yield c
+        finally:
+            c.client.close()
+
+
+# Each change: (setup before the report, the change committed while the report is paused).
+CHANGES = {
+    # Free (3) -> Premium (7), then four responses settled: the review's reproduction.
+    "upgrade": (lambda c: None, lambda c: (c.membership("paid"), c.settle(4))),
+    # Premium (7) with two settled -> Free (3), then one more settled.
+    "downgrade": (lambda c: (c.membership("paid"), c.settle(2)), lambda c: (c.membership("free"), c.settle(1))),
+    # Premium (7) with two settled -> its membership expires, then one more settled.
+    "expiry": (lambda c: (c.membership("paid"), c.settle(2)),
+               lambda c: (c.membership("paid", expires_at=datetime.now(timezone.utc) - timedelta(hours=1)),
+                          c.settle(1))),
+}
+
+
+@pytest.mark.parametrize("pause", ["before-the-read", "after-the-read"])
+@pytest.mark.parametrize("change", list(CHANGES))
+def test_a_legacy_report_is_one_snapshot_across_a_membership_change(legacy, monkeypatch, change, pause):
+    """The report is paused just before (or just after) it reads the database, a membership change and real
+    settlements are committed meanwhile, then it resumes. It must state exactly the account as it was after the
+    change (paused before its read) or before it (paused after): entitlement, limit, counts and daily totals
+    together, and admission must agree with it."""
+    c = legacy
+    setup, during = CHANGES[change]
+    setup(c)
+    before = c.read()
+    reached, release = threading.Event(), threading.Event()
+    original = repository.allowance_snapshot
+
+    def paused(*args, **kwargs):
+        if pause == "before-the-read":
+            reached.set()
+            assert release.wait(20)
+        found = original(*args, **kwargs)
+        if pause == "after-the-read":
+            reached.set()
+            assert release.wait(20)
+        return found
+    monkeypatch.setattr(repository, "allowance_snapshot", paused)
+    with ThreadPoolExecutor(1) as pool:
+        reporting = pool.submit(c.read)
+        try:
+            assert reached.wait(10)
+            during(c)
+        finally:
+            release.set()
+        raced = reporting.result(20)
+    monkeypatch.setattr(repository, "allowance_snapshot", original)
+    after = c.read()
+    assert before != after                                   # The change really happened.
+    expected = after if pause == "before-the-read" else before
+    assert raced == expected, {"before": before, "raced": raced, "after": after}
+    a = raced["allowance"]
+    assert a["used"] == raced["usage"]["successful_chats"]   # Nothing in flight here: used is the settled count.
+    assert a["limit"] == (LEGACY_LIMITS.paid_daily_chats if a["tier"] == "paid" else LEGACY_LIMITS.free_daily_chats)
+    assert (after["allowance"]["remaining"] > 0) == c.admits()
+
+
+def test_a_v1_report_and_a_membership_change_are_serialized_by_the_account_lock(accounting, monkeypatch):
+    """V1 path, the same pause: V1's authorized read holds the account row, so the membership writer waits for the
+    report, which states the account before the change; the next report states it after."""
+    w = accounting
+    before = allowance(w)
+    reached, release = threading.Event(), threading.Event()
+    original = repository.allowance_snapshot
+
+    def paused(*args, **kwargs):
+        reached.set()
+        assert release.wait(20)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(repository, "allowance_snapshot", paused)
+
+    def upgrade():
+        with Session(w.admin_engine) as s, s.begin():
+            s.execute(text("SET LOCAL application_name = 'accounting-consistency-v1-writer'"))
+            lock_account(s, w.user)
+            set_entitlement_tier(s, w.user, "paid", source="test")
+    waited = False
+    with ThreadPoolExecutor(2) as pool:
+        reporting = pool.submit(allowance, w)
+        changing = None
+        try:
+            assert reached.wait(10)
+            changing = pool.submit(upgrade)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not waited:
+                with w.admin_engine.connect() as c:
+                    waited = bool(c.scalar(text(
+                        "SELECT count(*) FROM pg_stat_activity"
+                        " WHERE application_name = 'accounting-consistency-v1-writer' AND wait_event_type = 'Lock'")))
+                time.sleep(0.02)
+            assert waited and not changing.done()
+        finally:
+            release.set()
+        raced = reporting.result(20)
+        if changing is not None:
+            changing.result(20)
+    monkeypatch.setattr(repository, "allowance_snapshot", original)
+    assert raced == before and raced["tier"] == "free"
+    assert (allowance(w)["tier"], allowance(w)["limit"]) == ("paid", LIMITS.paid_daily_chats)

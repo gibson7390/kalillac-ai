@@ -12,10 +12,14 @@ Both report what is **enforced**, from the enforcement code itself. There are no
 | --- | --- |
 | No session cookie, or no live session | `401 {"error": "not_authenticated"}` |
 | `X-Kalillac-Account` names another account, `anonymous`, or an unreadable value | `409 {"error": "account_changed"}`. Nothing is read |
-| V1 account security on: V1-01 refuses the account | its refusal as it is (`403 account_unavailable`, …) |
-| V1 authorization cannot be established | usage and the files-off storage answer: `503 account_unavailable`; storage with files on: `401`, as `GET /api/files` (below) |
+| V1 account security on: V1-01 refuses the account (quarantined, unverified, …) | usage and the files-off storage answer: its refusal as it is (`403 account_unavailable`, …); storage with files on: `401 not_authenticated`, because the files authenticator answers every refusal as not signed in, as `GET /api/files` does |
+| V1 authorization cannot be established | usage and the files-off storage answer: `503 account_unavailable`; storage with files on: `401 not_authenticated` (as `GET /api/files`) |
 | Any method but GET | `405` |
 
+* **Refusal statuses differ between the two routes,** and these are the existing denial behaviours, kept as they are.
+  The dashboard must not assume the same status from both:
+  * a quarantined account gets **403** from usage, but **401** from storage when files are on;
+  * either way, nothing is reported.
 * Every report is about the session's own account. Nothing in the request can name another account.
 * Every response carries `Cache-Control: no-store`.
 * Dashboard reads go through `accountCall` with the expected-account header, as every 4C.2 account read does.
@@ -35,6 +39,11 @@ Both report what is **enforced**, from the enforcement code itself. There are no
 
 `allowance` is produced by `UsageQuota.allowance`: the same service that admits `/api/chat`, Space messages and the
 file assistant, with the same clock (the database's), day, limit and counts.
+
+**One snapshot.** The entitlement the limit comes from, the counts, and `usage`'s daily totals are read in one
+database statement, on every authentication path. A membership change or a settlement committed while a report is
+being produced is either wholly in that report or wholly absent from it. A report never combines an old limit with
+newer usage.
 
 | Field | Meaning |
 | --- | --- |

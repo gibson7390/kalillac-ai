@@ -90,7 +90,12 @@ class UsageQuota:
 
     def _tier_limit(self, session, user_id, now):
         """(paid, limit): the account's effective entitlement at `now` and the daily limit admission applies."""
-        access = effective_entitlement(get_entitlement(session, user_id), now)
+        return self._tier_limit_for(get_entitlement(session, user_id), now)
+
+    def _tier_limit_for(self, entitlement, now):
+        """(paid, limit) for a stored entitlement (a row, a snapshot of its tier and expiry, or None), by the one rule
+        admission and reporting share (effective_entitlement)."""
+        access = effective_entitlement(entitlement, now)
         paid = bool(access.higher_usage_access)
         return paid, self.limits.paid_daily_chats if paid else self.limits.free_daily_chats
 
@@ -109,15 +114,22 @@ class UsageQuota:
             resets_at = the next 00:00 UTC
 
         Failed and cancelled requests release their lease and count nothing; their provider expense, if any, is
-        accounted separately (kalillac_finance) and is not a customer allowance."""
-        from kalillac_db.repositories.quota import allowance_snapshot
+        accounted separately (kalillac_finance) and is not a customer allowance.
+
+        Coherence (ACCOUNTING-CONSISTENCY-01): the entitlement the limit comes from, the counts and the day's totals
+        are read in one statement (allowance_snapshot), so they describe one moment on every path, with or without
+        the account lock (the legacy session path has none). A membership change committed while the report runs is
+        wholly in it or wholly out of it. "usage" is that statement's daily row, for GET /api/account/usage."""
+        from kalillac_db.repositories import quota as repository
         now = self._now(session)
         day = now.date()
-        paid, limit = self._tier_limit(session, user_id, now)
-        counted = allowance_snapshot(session, user_id, day, now)
+        counted = repository.allowance_snapshot(session, user_id, day, now)
+        paid, limit = self._tier_limit_for(counted.entitlement, now)
         midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
         return {
             "day": day,
+            "usage": {"successful_chats": counted.completed, "request_chars": counted.request_chars,
+                      "response_chars": counted.response_chars},
             "allowance": {
                 "limit": limit,
                 "used": counted.charged,

@@ -325,20 +325,19 @@ def build_usage_router(
 
     def describe(session: Session, user_id: uuid.UUID) -> dict[str, Any]:
         if quota is not None:
+            # One snapshot for everything reported (ACCOUNTING-CONSISTENCY-01): the daily totals come from the same
+            # statement as the allowance, never from a second read that could see a later moment.
             report = quota.allowance(session, user_id)
-            day, allowance, status = report["day"], report["allowance"], "active"
+            day, totals, allowance, status = report["day"], report["usage"], report["allowance"], "active"
         else:
             day, allowance, status = clock().date(), None, "not_enforced"
-
-        row = get_daily_usage(session, user_id, day)
+            row = get_daily_usage(session, user_id, day)          # One read: coherent by itself.
+            totals = {"successful_chats": row.successful_chats if row else 0,
+                      "request_chars": row.request_chars if row else 0,
+                      "response_chars": row.response_chars if row else 0}
 
         return {
-            "usage": {
-                "date": day.isoformat(),
-                "successful_chats": row.successful_chats if row else 0,
-                "request_chars": row.request_chars if row else 0,
-                "response_chars": row.response_chars if row else 0,
-            },
+            "usage": {"date": day.isoformat(), **totals},
             "allowance": allowance,
             "allowance_status": status,
         }
