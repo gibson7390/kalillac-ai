@@ -6,7 +6,8 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import NotFound from '@/pages/not-found';
 import { updatePublicMetadata } from '@/public-identity';
 import { ACCOUNT_PATHS, isAccountPath, updateAccountMetadata } from '@/account/account-routes';
-import { SPACES_HREF, chatHref, handoffAccount, signOut, useCustomerSession } from '@/customer-session';
+import { type HandoffOrigin, SPACES_HREF, chatHref, currentSession, handoffOriginCurrent, prepareHandoffOrigin,
+  signOut, spendHandoffOrigin, useCustomerSession } from '@/customer-session';
 import { checkCustomer, recheckOnRestore } from '@/customer-check';
 import { onAuthChange } from '@/auth-signal';
 import { AppearanceControl } from '@/appearance-control';
@@ -195,19 +196,26 @@ const HANDOFF_STALL_MS = 10_000;
 const MESSAGE_MAX_CHARS = 4000;
 const NONCE = /^[0-9a-f]{32}$/;
 /* Accounts deployments only (Phase 4C.2): beside the envelope, which account this page showed when Send was pressed
-   -- { v: 1, nonce, from }, bound to that envelope by its nonce; from being "no account", "unknown" or a single-use
-   one-way tag (customer-session.ts handoffAccount: no address or id, but still account-associated, pseudonymous data). It is a
-   consistency check only, never authentication. app.js reads and removes it with the envelope, and uses the message
-   only for the account its own answer confirms is the same: sent by itself when that is confirmed in time, otherwise
-   placed for the customer's own Send. A message whose account cannot be confirmed, or that belongs to another
-   account, is neither shown nor sent there. */
+   -- { v: 1, nonce, from }, bound to that envelope by its nonce; from being "no account" or a single-use one-way tag
+   (customer-session.ts prepareHandoffOrigin: no address or id, but still account-associated, pseudonymous data). It
+   is a consistency check only, never authentication. app.js reads and removes it with the envelope, and uses the
+   message only for the account its own answer confirms is the same: sent by itself when that is confirmed in time,
+   otherwise placed for the customer's own Send. A message whose account cannot be confirmed, or that belongs to
+   another account, is neither shown nor sent there; so this page never writes an envelope without a verified record
+   beside it (Phase 4C.2 submission lifecycle): it waits for the origin first, keeping the text. */
 const HANDOFF_FROM_KEY = 'kalillac.handoff.from';
+// How long a Send waits for the account answer and the tag before it gives the text back with an explanation.
+const HANDOFF_PREPARE_MS = 10_000;
 
-function writeHandoffAccount(nonce: string) {
-  if (!ACCOUNTS_OFFERED) return;
+// Writes the record and reads it back: whether it is stored exactly. (No record is ever left half-written.)
+function writeHandoffAccount(nonce: string, origin: HandoffOrigin): boolean {
+  const record = JSON.stringify({ v: 1, nonce, from: origin.value });
   try {
-    window.sessionStorage.setItem(HANDOFF_FROM_KEY, JSON.stringify({ v: 1, nonce, from: handoffAccount() }));
-  } catch { /* no record: the chat then neither shows nor sends the message */ }
+    window.sessionStorage.setItem(HANDOFF_FROM_KEY, record);
+    return window.sessionStorage.getItem(HANDOFF_FROM_KEY) === record;
+  } catch {
+    return false;
+  }
 }
 
 function forgetHandoffAccount() {
@@ -364,6 +372,18 @@ function ownerOf(handoff: Handoff): Owner {
 
 const DEFAULT_PLACEHOLDER = 'Message Kalillac AI…';
 const COPY_TOO_LONG = 'That message is too long. Please shorten it and try again.';
+// A Send on an accounts deployment waits for the account check (Phase 4C.2 submission lifecycle): the text stays here.
+const COPY_PREPARING = 'Getting your message ready…';
+const COPY_PREPARE_FAILED: Record<'unconfirmed' | 'preparation' | 'changed' | 'timeout', string> = {
+  unconfirmed: 'Kalillac couldn’t confirm which account you’re using, so your message hasn’t been sent. '
+    + 'It’s still here. Press Send to try again.',
+  preparation: 'Kalillac couldn’t prepare your message to send from this page, so it hasn’t been sent. '
+    + 'It’s still here. Press Send to try again, or open the chat and send it there.',
+  changed: 'The account signed in on this browser changed, so your message hasn’t been sent. It’s still here. '
+    + 'Check the account shown on this page, then press Send.',
+  timeout: 'Checking your account is taking longer than expected, so your message hasn’t been sent. '
+    + 'It’s still here. Press Send to try again.',
+};
 const COPY_STORAGE_FAILED = 'Your message wasn’t sent: this browser didn’t let the page pass it to the chat. '
   + 'It is still here. Try again, or open the chat and paste it there.';
 const COPY_RETURNED = 'Your message wasn’t sent. It is back in the message box.';
@@ -425,6 +445,11 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const handingOffRef = useRef(false);
+  /* A Send waiting for its origin (accounts deployments): the number of the Send it belongs to, or 0. Editing the
+     text, leaving the page, or a later showing cancels it; only the current one may write and navigate. */
+  const [preparing, setPreparing] = useState(false);
+  const preparingRef = useRef(0);
+  const sends = useRef(0);
   /* The handoff this page answers for, from Send until the chat has taken it
      or this page has confirmed its withdrawal: a chat that never opens, and a
      Back before the chat took it, give back exactly this draft. Leaving the
@@ -436,11 +461,14 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
   const message = draft.trim();
   const length = codePoints(message);
   const tooLong = length > MESSAGE_MAX_CHARS;
-  const canSend = message.length > 0 && !tooLong && !handingOff;
+  const canSend = message.length > 0 && !tooLong && !handingOff && !preparing;
 
   const stopTimers = useCallback(() => {
     if (stallTimer.current !== null) window.clearTimeout(stallTimer.current);
     stallTimer.current = null;
+    // A Send still waiting for its origin ends too: leaving, or being shown again, never sends it later.
+    preparingRef.current = 0;
+    setPreparing(false);
   }, []);
 
   const unlock = useCallback(() => {
@@ -567,21 +595,60 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
     input.style.height = `${Math.min(input.scrollHeight, 220)}px`;
   }, [draft, inputRef]);
 
+  /* Send, from the button, Enter or the form alike. Without accounts the message is handed over at once, as before.
+     With accounts it first waits for its origin (who is signed in, and that account's tag) while the text stays in
+     the box, editable, with a status; a second Send meanwhile does nothing. Only a Send still current when the origin
+     is ready writes the handoff, and the box is cleared and the chat opened only after that write is confirmed. */
   const send = () => {
-    if (handingOffRef.current) return;
+    if (handingOffRef.current || preparingRef.current) return;
     const text = draftRef.current.trim();
     if (!text) return;
     if (codePoints(text) > MESSAGE_MAX_CHARS) { setNotice({ kind: 'alert', text: COPY_TOO_LONG }); return; }
+    if (!ACCOUNTS_OFFERED) {
+      handOver(text, null);
+      return;
+    }
+    const mine = ++sends.current;
+    preparingRef.current = mine;
+    setPreparing(true);
+    setNotice({ kind: 'status', text: COPY_PREPARING });
+    // An account check that could not answer is asked again for this Send; its answer is what the origin waits for.
+    const asking = currentSession().presence === 'unresolved' ? checkCustomer() : Promise.resolve();
+    void asking.then(() => prepareHandoffOrigin(HANDOFF_PREPARE_MS)).then((origin) => {
+      if (preparingRef.current !== mine) return;                  // Edited, left, or shown again: cancelled.
+      preparingRef.current = 0;
+      setPreparing(false);
+      if (draftRef.current.trim() !== text) { setNotice(null); return; }
+      if (origin.kind === 'unavailable') {
+        setNotice({ kind: 'alert', text: COPY_PREPARE_FAILED[origin.reason] });
+        return;
+      }
+      handOver(text, origin);
+    });
+  };
+
+  // Writes the handoff (record, then envelope, each confirmed), then clears the box and opens the chat. Any failure
+  // removes what was written and leaves the text in the box with an explanation.
+  const handOver = (text: string, origin: HandoffOrigin | null) => {
+    if (handingOffRef.current) return;
+    if (origin !== null && !handoffOriginCurrent(origin)) {
+      setNotice({ kind: 'alert', text: COPY_PREPARE_FAILED.changed });
+      return;
+    }
     handingOffRef.current = true;
     const envelope: HandoffEnvelope = { v: HANDOFF_VERSION, draft: text, nonce: newNonce(), createdAt: Date.now() };
     const serialized = JSON.stringify(envelope);
-    writeHandoffAccount(envelope.nonce);     // Before the envelope, so the chat never finds one without it.
+    // Before the envelope, so the chat never finds one without it; the tag is spent once written, whatever follows.
+    const recorded = origin === null || writeHandoffAccount(envelope.nonce, origin);
+    if (origin !== null) spendHandoffOrigin(origin);
     let stored = false;
-    try {
-      window.sessionStorage.setItem(HANDOFF_KEY, serialized);
-      stored = window.sessionStorage.getItem(HANDOFF_KEY) === serialized;
-    } catch {
-      stored = false;
+    if (recorded) {
+      try {
+        window.sessionStorage.setItem(HANDOFF_KEY, serialized);
+        stored = window.sessionStorage.getItem(HANDOFF_KEY) === serialized;
+      } catch {
+        stored = false;
+      }
     }
     if (!stored) {
       forgetHandoffAccount();
@@ -624,7 +691,7 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
           <p className="hc-line">Bring a difficult question, a rough draft, broken code, or something current.</p>
         </div>
         <form className="hc-form" autoComplete="off" noValidate onSubmit={event => { event.preventDefault(); send(); }}>
-          <div className="hc-shell" data-busy={handingOff || undefined}
+          <div className="hc-shell" data-busy={handingOff || preparing || undefined}
             onMouseDown={event => {
               // The box's own padding is part of the typing area.
               if (event.button !== 0 || (event.target as HTMLElement).closest('button, textarea, a')) return;
@@ -635,7 +702,12 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
             <textarea id="home-composer-input" ref={inputRef} className="hc-input" rows={2} value={draft}
               placeholder={placeholder} autoComplete="off" spellCheck enterKeyHint="send" readOnly={handingOff}
               aria-describedby="home-composer-hint" aria-invalid={tooLong || undefined} data-testid="input-home-composer"
-              onChange={event => { setDraft(event.target.value); setNotice(null); }}
+              onChange={event => {
+                setDraft(event.target.value);
+                setNotice(null);
+                // Editing while a Send waits for its origin cancels that Send: only the text as sent was prepared.
+                if (preparingRef.current) { preparingRef.current = 0; setPreparing(false); }
+              }}
               onCompositionStart={() => { composing.current = true; }}
               onCompositionEnd={() => { composing.current = false; }}
               onKeyDown={event => {

@@ -60,42 +60,120 @@ function subscribe(listener: () => void) {
    128-bit salt and the SHA-256 of "<salt>:<the address the server named>". It holds no address or account id, but it
    is account-associated (pseudonymous) information, not anonymous: anyone who can read it can test a guessed address
    against it. It is a consistency check between this page and the chat, never authentication or authorization (the
-   server decides every request). Each tag is used for one Send only: taking it starts a new one with a new salt, so two
-   handoffs never carry the same tag. Kept in this page's memory until then. */
-let handoffTag: { generation: number; value: string } | null = null;
-let handoffTagRequests = 0;
+   server decides every request). Kept in this page's memory.
+
+   Lifecycle (Phase 4C.2 submission lifecycle). A tag is prepared for the current session generation; its state is
+   pending, ready or failed (a failure includes a synchronous exception and a rejected digest). A Send asks for the
+   origin with prepareHandoffOrigin and waits for it (the composer keeps the text meanwhile); the tag is spent only when
+   a handoff writes it to storage (spendHandoffOrigin), whether or not that handoff then succeeds, and a new one with a
+   new salt is prepared at once. So two handoffs never carry the same tag, and a Send never hands over "unknown". */
+type TagState = { generation: number; status: 'pending' | 'ready' | 'failed'; value: string | null };
+let handoffTag: TagState | null = null;
+const originWaiters = new Set<() => void>();
+
+function notifyOriginWaiters() {
+  originWaiters.forEach((waiter) => waiter());
+}
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function prepareHandoffTag() {
-  handoffTag = null;
-  const mine = ++handoffTagRequests;
   const asked = generation;
   const who = account;
+  handoffTag = null;
   if (presence !== 'signed-in' || who === null) return;
-  const crypto = typeof window !== 'undefined' ? window.crypto : undefined;
-  if (!crypto?.subtle || typeof crypto.getRandomValues !== 'function' || typeof TextEncoder !== 'function') return;
-  const salt = toHex(crypto.getRandomValues(new Uint8Array(16)));
-  crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${salt}:${who}`)).then((digest) => {
-    if (mine === handoffTagRequests && asked === generation && who === account) {
-      handoffTag = { generation: asked, value: `${salt}.${toHex(new Uint8Array(digest))}` };
+  const state: TagState = { generation: asked, status: 'pending', value: null };
+  handoffTag = state;
+  const settle = (value: string | null) => {
+    if (handoffTag !== state || asked !== generation || who !== account) return;   // Superseded: changes nothing.
+    state.status = value === null ? 'failed' : 'ready';
+    state.value = value;
+    notifyOriginWaiters();
+  };
+  try {
+    const crypto = typeof window !== 'undefined' ? window.crypto : undefined;
+    if (!crypto?.subtle || typeof crypto.getRandomValues !== 'function' || typeof TextEncoder !== 'function') {
+      settle(null);
+      return;
     }
-  }, () => { /* no tag: the chat then neither shows nor sends the message */ });
+    const salt = toHex(crypto.getRandomValues(new Uint8Array(16)));
+    Promise.resolve(crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + ':' + who))).then(
+      (digest) => settle(salt + '.' + toHex(new Uint8Array(digest))), () => settle(null));
+  } catch {
+    settle(null);                                   // A synchronous failure is a failed preparation, never a tag.
+  }
 }
 
-/* For one Send: "anonymous" when the server said no one is signed in; the tag when it named an account and the tag is
-   ready (it is then used up, and a new one with a new salt is prepared for any later Send); "unknown" otherwise (not
-   yet answered, could not answer, or no tag). Read synchronously when Send is pressed. */
-export function handoffAccount(): string {
-  if (presence === 'signed-out') return 'anonymous';
-  if (presence === 'signed-in' && handoffTag !== null && handoffTag.generation === generation) {
-    const value = handoffTag.value;
-    prepareHandoffTag();
-    return value;
-  }
-  return 'unknown';
+/* What a Send may hand over: no account ("anonymous"), or one account's tag, both for the session generation they were
+   prepared in. */
+export type HandoffOrigin = { kind: 'anonymous'; generation: number; value: 'anonymous' }
+  | { kind: 'tag'; generation: number; value: string };
+/* Why none could be prepared: the server could not say who is signed in ('unconfirmed'), the tag could not be made
+   ('preparation'), the account changed while waiting ('changed'), or it took too long ('timeout'). */
+export type HandoffOriginFailure = { kind: 'unavailable'; reason: 'unconfirmed' | 'preparation' | 'changed' | 'timeout' };
+
+/* Waits (at most limitMs) until the origin of a Send pressed now is known. A Send pressed while the page had not yet
+   heard from the server takes the first answer that arrives; once an account (or no account) was known, any change of
+   session generation while waiting fails with 'changed', so a message is never moved to an account the page was not
+   showing when Send was pressed. A failed tag is prepared afresh once per call. Never rejects. */
+export function prepareHandoffOrigin(limitMs: number): Promise<HandoffOrigin | HandoffOriginFailure> {
+  return new Promise((resolve) => {
+    let bound: number | null = presence === 'signed-in' || presence === 'signed-out' ? generation : null;
+    let retried = false;
+    let done = false;
+    let timer = 0;
+    const finish = (result: HandoffOrigin | HandoffOriginFailure) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      originWaiters.delete(check);
+      listeners.delete(check);
+      resolve(result);
+    };
+    const check = () => {
+      if (done) return;
+      if (presence === 'unknown') {
+        if (bound !== null) finish({ kind: 'unavailable', reason: 'changed' });   // Forgotten: someone signed in or out.
+        return;                                                                    // Still asking: keep waiting.
+      }
+      if (bound === null) bound = generation;                                      // The first answer since Send.
+      if (generation !== bound) return finish({ kind: 'unavailable', reason: 'changed' });
+      if (presence === 'unresolved') return finish({ kind: 'unavailable', reason: 'unconfirmed' });
+      if (presence === 'signed-out') return finish({ kind: 'anonymous', generation, value: 'anonymous' });
+      if (account === null) return;                                               // Signed in, address still to come.
+      if (handoffTag === null || handoffTag.generation !== generation) prepareHandoffTag();
+      const state = handoffTag;
+      if (state === null) return;
+      if (state.status === 'ready' && state.value !== null) return finish({ kind: 'tag', generation, value: state.value });
+      if (state.status === 'failed') {
+        if (retried) return finish({ kind: 'unavailable', reason: 'preparation' });
+        retried = true;
+        prepareHandoffTag();
+        check();
+      }
+    };
+    timer = window.setTimeout(() => finish({ kind: 'unavailable', reason: 'timeout' }), limitMs);
+    originWaiters.add(check);
+    listeners.add(check);
+    check();
+  });
+}
+
+/* Whether a prepared origin may still be written now: the same session generation, and (for an account) the same
+   unspent tag. Checked synchronously right before the handoff is written. */
+export function handoffOriginCurrent(origin: HandoffOrigin): boolean {
+  if (origin.generation !== generation) return false;
+  if (origin.kind === 'anonymous') return presence === 'signed-out';
+  return presence === 'signed-in' && handoffTag !== null && handoffTag.generation === generation
+    && handoffTag.status === 'ready' && handoffTag.value === origin.value;
+}
+
+/* A tag written to storage is spent, whether or not that handoff then succeeds: a new one, with a new salt, is prepared
+   for any later Send. */
+export function spendHandoffOrigin(origin: HandoffOrigin) {
+  if (origin.kind === 'tag' && handoffTag !== null && handoffTag.value === origin.value) prepareHandoffTag();
 }
 
 /* A new session generation: every answer asked about the previous one is now stale. */

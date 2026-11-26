@@ -4792,6 +4792,8 @@
     // The opaque id is the only thing kept, and only for the request below.
     var sessionId = SESSION_ID;
     var requestWasActive = inFlight;
+    // A homepage message not yet decided belongs to this conversation: it is cancelled with it, for good.
+    var handoffCancelled = cancelHandoff();
 
     conversationEpoch++;
     if (controller) {
@@ -4814,6 +4816,7 @@
     autoGrow();
     syncSendEnabled();
     input.focus({ preventScroll: true });
+    if (handoffCancelled) showHandoffNotice(COPY_HANDOFF_CANCELLED);
 
     if (sessionId) {
       // Earlier unconfirmed ids are asked again; pending ones keep their
@@ -4906,6 +4909,8 @@
   input.addEventListener("input", function () {
     // Any user edit (typing, paste, cut) makes this a newer draft.
     draftRevision++;
+    // A homepage message still being decided is then never sent by itself (finishHandoff keeps both texts).
+    if (pendingHandoff !== null) pendingHandoff.automatic = false;
     autoGrow();
     syncSendEnabled();
   });
@@ -5310,6 +5315,10 @@
     "it wasn’t sent or kept. If you still want to send it, write it here.";
   var COPY_HANDOFF_ACCOUNT_LATE = "Your message wasn’t sent automatically, because Kalillac couldn’t confirm in " +
     "time which account is signed in. It’s in the message box. Press Send to send it.";
+  var COPY_HANDOFF_CANCELLED = "Your message from the homepage was cancelled with this conversation. It wasn\u2019t " +
+    "sent and won\u2019t be.";
+  var COPY_HANDOFF_COMBINED = "Your message from the homepage was added above what you typed here. Nothing has been " +
+    "sent. Press Send when you\u2019re ready.";
   var pendingHandoff = null;     // { handoff, origin, createdAt, automatic, decision }: memory only, decided once.
   var handoffDecisions = 0;
 
@@ -5409,6 +5418,21 @@
     });
   }
 
+  /* Confirmed End & erase (Phase 4C.2 submission lifecycle): the pending message is consumed without being used. An
+     outstanding comparison then finds it gone (handoffCurrent, finishHandoff), no later checkpoint has anything to
+     decide, and the envelope is already taken and ledgered, so a reload or a replayed envelope cannot bring it back. */
+  function cancelHandoff() {
+    if (pendingHandoff === null) return false;
+    pendingHandoff = null;
+    return true;
+  }
+
+  function showHandoffNotice(text) {
+    if (!handoffNotice || !handoffNoticeText) return;
+    handoffNotice.hidden = false;
+    handoffNoticeText.textContent = text;
+  }
+
   // The one place a pending message is used: consumed first, then discarded, placed unsent, or sent once.
   function finishHandoff(waiting, outcome) {
     if (pendingHandoff !== waiting) return;
@@ -5423,6 +5447,11 @@
       else if (!waiting.automatic || Date.now() - waiting.createdAt >= HANDOFF_SEND_MS) {
         handoff.notice = COPY_HANDOFF_ACCOUNT_LATE;
       }
+    }
+    // Text typed here while it was being decided is never replaced: the homepage message goes above it, unsent.
+    if (handoff.draft !== null && handoff.authority !== "withheld" && input.value.trim() !== "") {
+      handoff.draft = handoff.draft + "\n\n" + input.value;
+      if (handoff.notice === null || handoff.notice === COPY_HANDOFF_ACCOUNT_LATE) handoff.notice = COPY_HANDOFF_COMBINED;
     }
     applyHandoff(handoff);
   }

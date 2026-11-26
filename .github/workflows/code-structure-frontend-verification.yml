@@ -125,6 +125,7 @@ jobs:
           tests/test_chat_account_initialization.py
           tests/test_chat_handoff_failures.py
           tests/test_handoff_account_tag.py
+          tests/test_handoff_lifecycle.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
           -v -rA -p no:cacheprovider
@@ -261,7 +262,9 @@ jobs:
           # Phase 4C.2 handoff failure corrections: test_chat_handoff_failures.py and test_handoff_account_tag.py, added
           # below (an unverifiable homepage origin never shown or sent; a late or overtaken comparison never sending by
           # itself; a current 401 handled whatever its body; a single-use account tag): 2432 -> 2463.
-          expected = {"tests": 2463, "passed": 2434, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 submission lifecycle: test_handoff_lifecycle.py (the homepage keeps the text until a handoff is
+          # prepared and written; End & erase cancels a pending homepage message for good): 2463 -> 2479.
+          expected = {"tests": 2479, "passed": 2450, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY
