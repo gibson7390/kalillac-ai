@@ -1669,6 +1669,54 @@
     return null;
   }
 
+  /* Not yet established (Phase 4C.2 initial authentication): on an accounts deployment no answer has yet said whom
+     this page shows. That is its own state, never "anonymous" and never Free: the page asks GET /api/account/me as it
+     loads (on every accounts deployment, with or without Spaces), and until a reliable answer arrives nothing
+     account-associated is read, sent, uploaded or shown, the composer is locked (as while an account is confirmed),
+     and every account read waits for the answer and then goes out naming it. A failed answer leaves the page in this
+     state with the plain "couldn't confirm" notice and Try again; nothing is retried on a timer. */
+  var accountWaiting = [];        // What waits for the first answer: run, in order, once the account is established.
+  var accountFirstFailed = false; // The first answer could not establish the account (a homepage message is then late).
+  var accountCheckDelay = null;   // "Checking…" appears only if the first answer takes a moment.
+  var establishedEmail = null;    // The address the establishing answer named: compared for a homepage message only.
+
+  function accountUnresolved() {
+    return ACCOUNTS_OFFERED && accountOwner === null;
+  }
+
+  // Runs `run` now, or once this page has established whom it shows.
+  function whenAccountKnown(run) {
+    if (accountUnresolved()) accountWaiting.push(run);
+    else run();
+  }
+
+  // The first reliable answer: the composer unlocks, what waited goes out (naming the account), and a message the
+  // homepage handed over is placed or sent (settleHandoff).
+  function accountEstablished(data) {
+    if (accountCheckDelay !== null) clearTimeout(accountCheckDelay);
+    accountCheckDelay = null;
+    var user = data && typeof data === "object" ? data.user : null;
+    establishedEmail = user && typeof user === "object" && typeof user.email === "string" ? user.email : null;
+    if (!accountHeld && !accountCovered) hideAccountCheck();
+    input.readOnly = inFlight || !hasAuthority() || accountWithheld();
+    syncSendEnabled();
+    var waiting = accountWaiting;
+    accountWaiting = [];
+    for (var i = 0; i < waiting.length; i++) waiting[i]();
+    settleHandoff();
+  }
+
+  // The page's first question, asked as it loads (accounts deployments only).
+  function startAccountCheck() {
+    input.readOnly = true;                     // Locked (accountWithheld) until the first reliable answer.
+    syncSendEnabled();
+    askAccount();
+    accountCheckDelay = setTimeout(function () {
+      accountCheckDelay = null;
+      if (accountUnresolved() && accountCheck && accountCheck.hidden) showAccountCheck(ACCOUNT_CHECKING, false);
+    }, 400);
+  }
+
   // The request's headers, with the account it is made for when there is one.
   function boundHeaders(headers, expected) {
     var bound = {};
@@ -1684,6 +1732,16 @@
     return status === 409 && !!data && data.error === ACCOUNT_CHANGED;
   }
 
+  /* Whether an answer to a request made for `expected` says the page's account is no longer this browser's: another
+     account (409 account_changed), or, for a request that named an ACCOUNT, no live session at all (401
+     not_authenticated: signed out or ended elsewhere). A 401 to a request naming "anonymous" (or naming no one) is an
+     ordinary answer: that page shows no account. */
+  function accountLostAnswer(status, data, expected) {
+    if (expected === null) return false;
+    if (accountChangedAnswer(status, data)) return true;
+    return status === 401 && expected !== "anonymous" && !!data && data.error === "not_authenticated";
+  }
+
   /* The server says the browser's session is no longer this page's account (or no longer none). As after a notice:
      everything of the account leaves the page at once (a message being answered is stopped, never sent again),
      nothing more is sent for it, and the server is asked again who is signed in. Only that answer decides: the same
@@ -1697,14 +1755,21 @@
 
   // A request made for the signed-in account. Its answer (status, type and body, read as text or a blob) is used
   // only if no authentication change happened since it was asked; otherwise it never settles. It names the account
-  // it is made for (unbound: the account question itself), and a current account_changed answer starts the account
-  // check instead of reaching the caller.
+  // it is made for (unbound: the account question itself; before the first answer it waits), and a current answer
+  // that the account is no longer this browser's (409 account_changed, or 401 to a request that named an account)
+  // starts the account check instead of reaching the caller.
   function accountRequest(url, init, as, unbound) {
     // Nothing that changes anything is sent while the account is being confirmed (covered, or withheld), however
     // it was triggered: the controls that lead here are closed or hidden then, and this rule does not rest on that.
     // Reading goes on (the question itself, and reading a saved conversation again for the same account).
     if (accountWithheld() && init && init.method && init.method !== "GET") {
       return Promise.reject(new Error("account not confirmed"));
+    }
+    if (!unbound && accountUnresolved()) {
+      // Not yet established: a read waits for the first answer and then goes out naming it (never unnamed).
+      return new Promise(function (resolve, reject) {
+        accountWaiting.push(function () { accountRequest(url, init, as, unbound).then(resolve, reject); });
+      });
     }
     var expected = unbound ? null : expectedAccount();
     if (expected !== null) {
@@ -1721,12 +1786,12 @@
     return fetch(url, init).then(function (res) {
       if (!current()) return never();
       var type = (res.headers.get("Content-Type") || "").toLowerCase();
-      if (expected !== null && res.status === 409) {
+      if (expected !== null && (res.status === 409 || res.status === 401)) {
         return res.text().then(function (text) {
           if (!current()) return never();
           // Only a request made since the latest account question may start a new one: an older refusal was
           // already overtaken by that question's answer (latest wins), and reaches its caller as an ordinary failure.
-          if (accountChangedAnswer(res.status, parseJson(text)) && question === accountAsked) {
+          if (accountLostAnswer(res.status, parseJson(text), expected) && question === accountAsked) {
             accountChanged();
             return never();
           }
@@ -1808,6 +1873,15 @@
       }
       uncoverAccountContent();       // The same account, confirmed now: what it had on screen is shown again.
     }
+    if (owner === null && accountOwner === null) {
+      // The first answer could not establish the account. Nothing is assumed (never anonymous, never Free): the page
+      // stays locked and says so, with Try again; a return to view asks again too.
+      if (accountCheckDelay !== null) clearTimeout(accountCheckDelay);
+      accountCheckDelay = null;
+      accountFirstFailed = true;
+      if (ACCOUNTS_OFFERED) showAccountCheck(ACCOUNT_UNCONFIRMED, true);
+      return;
+    }
     if (owner === null && accountOwner !== null && accountOwner !== ACCOUNT_SIGNED_OUT) {
       // The latest question could not establish the account while an account's content is on the page (asked
       // without a cover: a new empty workspace, the Spaces answer): the same as on a return. Nothing of it stays.
@@ -1821,8 +1895,10 @@
       replacePage();
       return;
     }
+    var first = accountOwner === null && owner !== null;
     if (owner !== null) accountOwner = owner;
     greetFrom(data, asked);
+    if (first) accountEstablished(data);
   }
 
   function showAccountCheck(text, retry) {
@@ -1875,7 +1951,7 @@
   }
 
   function accountWithheld() {
-    return !!accountHeld || accountCovered;
+    return !!accountHeld || accountCovered || accountUnresolved();
   }
 
   // Everything protected leaves the page at once, and every account answer still on its way is dropped.
@@ -1883,6 +1959,9 @@
     authGeneration += 1;
     forgetGreeting();
     if (accountHeld || accountReplacing) return;     // Already off the page: nothing was shown since.
+    // Not yet established: nothing of an account was read, shown or sent (it all waits for the first answer), so there
+    // is nothing to hold. The page stays locked; the next question's answer establishes it.
+    if (accountUnresolved()) return;
     var held = { owner: accountOwner };
 
     // A message still being answered is stopped; its answer, whenever it comes, changes nothing.
@@ -2055,7 +2134,7 @@
 
   if (accountCheckRetry) {
     accountCheckRetry.addEventListener("click", function () {
-      if (!accountHeld || accountReplacing) return;
+      if ((!accountHeld && !accountUnresolved()) || accountReplacing) return;
       showAccountCheck(ACCOUNT_CHECKING, false);
       askAccount();
     });
@@ -2112,6 +2191,7 @@
       // and asked whose it is (in every browser, so also in one that cannot hear the notice). Otherwise the empty
       // workspace's greeting is asked again, as before.
       if (accountHeld) askAccountNow();
+      else if (returned && accountUnresolved()) askAccountNow();   // Not yet established: ask again on return.
       else if (returned && accountSignedIn) {
         coverAccountContent();
         askAccountNow();
@@ -2398,7 +2478,8 @@
         }
       });
     });
-    askAllowedModes(0);
+    // On an accounts deployment, once the page knows whom it shows (the answer names that account).
+    whenAccountKnown(function () { askAllowedModes(0); });
   }
 
   function uploadFile(file) {
@@ -2712,7 +2793,7 @@
         attachBtn.setAttribute("data-access", FILE_ACCESS);
       }, function () {});
     };
-    askFileAccess();
+    whenAccountKnown(askFileAccess);   // Once the page knows whom it shows (accounts deployments).
   }
 
   /* Render the reply and its actions first; only a fully rendered answer
@@ -2793,15 +2874,15 @@
       if (exchange.epoch !== conversationEpoch) return;   // erased meanwhile
       var data = parseJson(body);
 
-      if (exchange.expected !== null && accountChangedAnswer(res.status, data) &&
-          exchange.authAsked === authGeneration && exchange.accountQuestion === accountAsked) {
-        // Not this page's account any more: the message is stopped, never re-sent. (A refusal overtaken by a newer
-        // account question only fails, below: that question's answer decides.)
+      var lost = accountLostAnswer(res.status, data, exchange.expected);
+      if (lost && exchange.authAsked === authGeneration && exchange.accountQuestion === accountAsked) {
+        // Not this page's account any more (another account, or signed out elsewhere): the message is stopped, never
+        // re-sent. (A refusal overtaken by a newer account question only fails, below: that question's answer decides.)
         accountChanged();
         return;
       }
       if (!res.ok) {
-        failExchange(exchange, outcomeForResponse(res.status, data));
+        failExchange(exchange, lost ? ERROR_OUTCOMES.account_changed : outcomeForResponse(res.status, data));
         return;
       }
 
@@ -4347,16 +4428,17 @@
         return res.text().then(function (body) {
           if (stale()) return;
           var data = parseJson(body);
-          if (exchange.expected !== null && accountChangedAnswer(res.status, data) &&
-              exchange.authAsked === authGeneration && exchange.accountQuestion === accountAsked) {
-            // Not this page's account any more: nothing was saved, nothing is re-sent. (A refusal overtaken by a
-            // newer account question only fails, below: that question's answer decides.)
+          var lost = accountLostAnswer(res.status, data, exchange.expected);
+          if (lost && exchange.authAsked === authGeneration && exchange.accountQuestion === accountAsked) {
+            // Not this page's account any more (another account, or signed out elsewhere): nothing was saved,
+            // nothing is re-sent. (A refusal overtaken by a newer account question only fails, below: that
+            // question's answer decides.)
             accountChanged();
             return;
           }
           if (!res.ok) {
             setSaveState(unconfirmedSaveState(exchange, res.status, data));
-            failExchange(exchange, outcomeForResponse(res.status, data));
+            failExchange(exchange, lost ? ERROR_OUTCOMES.account_changed : outcomeForResponse(res.status, data));
             return;
           }
           var saved = data && data.assistant_message;
@@ -4436,10 +4518,10 @@
       spaceConversations.addEventListener("click", function () { if (SPACE) openSpacesDialog(SPACE.space); });
     }
     if (spaceNew) spaceNew.addEventListener("click", newConversationInSpace);
-    // The one question asked on load: may this account use Spaces? Anything but a list is "no". Its answer
-    // also says whether this browser is signed in, for the account menu, and leads to the account's own question
-    // (askAccount), which establishes whose content this page shows. Asked again only if its answer was dropped by
-    // an authentication change before it arrived.
+    // Asked once the page has established whose content it shows (the account question, startAccountCheck, comes
+    // first on every accounts deployment): may this account use Spaces? Anything but a list is "no". Its answer
+    // also shows the account menu and the plan. Asked again only if its answer was dropped by an authentication
+    // change before it arrived.
     askSpacesAccess = function () {
       spacesAskedIn = authGeneration;
       spacesRequest("GET", "/api/spaces?limit=1").then(function (r) {
@@ -4447,13 +4529,12 @@
         if (signedInAnswer(r)) {
           showAccountMenu();
           if (ACCOUNTS_OFFERED) {
+            // The account was established before this was asked (startAccountCheck), and this request named it.
             loadAccountPlan();
             accountSignedIn = true;
-            askAccount();
           }
-        } else if (ACCOUNTS_OFFERED && r.status === 401) {
-          if (accountOwner === null) accountOwner = ACCOUNT_SIGNED_OUT;
-          showPlan("free");               // Not signed in: the free, temporary chat.
+        } else if (ACCOUNTS_OFFERED && r.status === 401 && accountOwner === ACCOUNT_SIGNED_OUT) {
+          showPlan("free");               // Not signed in (established by the account answer): the free chat.
         }
         if (r.status !== 200 || !r.data || !Array.isArray(r.data.spaces)) return;   // Nothing to reopen.
         if (!spacesBtn) {
@@ -4465,7 +4546,7 @@
         else if (START.spaces && !inFlight && TURNS.length === 0) openSpacesDialog();
       }, function () { /* not offered */ });
     };
-    askSpacesAccess();
+    whenAccountKnown(askSpacesAccess);   // Asked once the page knows whom it shows (startAccountCheck).
   }
 
   // ---- End & erase ---------------------------------------------------------------
@@ -4999,6 +5080,7 @@
      entries is never trimmed. A ledger that cannot be read, is malformed or
      full, or cannot be written and read back sends nothing. */
   var HANDOFF_KEY = "kalillac.handoff";
+  var takenEnvelope = null;      // The well-formed envelope parseEnvelope last accepted (memory only).
   var HANDOFF_LEDGER_KEY = "kalillac.handoff.ledger";
   var HANDOFF_SEND_MS = 8000;
   var HANDOFF_MAX_AGE_MS = 60000;
@@ -5069,6 +5151,7 @@
     if (envelope.v !== 1 || typeof envelope.draft !== "string" || !isNonce(envelope.nonce) ||
         !Number.isSafeInteger(envelope.createdAt)) return null;
     if (!envelope.draft.trim() || Array.from(envelope.draft).length > HANDOFF_MAX_CHARS) return null;
+    takenEnvelope = envelope;      // Its nonce and time, for the account check below (settleHandoff).
     return envelope;
   }
 
@@ -5148,25 +5231,107 @@
     syncSendEnabled();
   }
 
-  if (emptyState) conversation.classList.add("is-empty");
-  placeStarter();
-  syncSendEnabled();
+  /* Which account the homepage showed when its Send was pressed (Phase 4C.2 initial authentication), so that on an
+     accounts deployment a message it hands over is sent by itself only for that same account, and only once this
+     page has established whom it shows. The homepage writes a small record beside the envelope, under
+     HANDOFF_FROM_KEY: { v: 1, nonce, from }, where from is "anonymous", "unknown", or a one-way tag of the account it
+     showed: a random salt and the SHA-256 of that salt and the address the server named (site/src/
+     customer-session.ts). No address or account id is ever stored. This page reads and removes the record at once,
+     keeps the message in memory only, and compares the record with its own first account answer:
+       - the same account, or anonymous on both sides: the message is sent, once, as before;
+       - another account, or anonymous on one side only: it is neither sent nor shown here, and a notice says so;
+       - unknown (no record or another envelope's, a homepage that had not yet heard from the server, storage or
+         hashing unavailable): it waits in the message box, unsent, for the customer's own Send;
+       - the same account, but confirmed only late or after Try again: it waits in the message box too.
+     A homepage message is therefore never sent before the account is confirmed, and never moved from one known
+     account to another. Without accounts nothing here applies. */
+  var HANDOFF_FROM_KEY = "kalillac.handoff.from";
+  var HANDOFF_TAG = /^([0-9a-f]{32})\.([0-9a-f]{64})$/;
+  var COPY_HANDOFF_OTHER_ACCOUNT = "The account signed in here isn’t the one you were using on the homepage, so " +
+    "your message wasn’t sent or kept. If it’s meant for this account, write it here.";
+  var COPY_HANDOFF_CHECK_ACCOUNT = "Your message wasn’t sent automatically, because Kalillac couldn’t tell which " +
+    "account you wrote it in. It’s in the message box. Check the account shown here, then press Send.";
+  var COPY_HANDOFF_ACCOUNT_LATE = "Your message wasn’t sent automatically, because Kalillac couldn’t confirm in " +
+    "time which account is signed in. It’s in the message box. Press Send to send it.";
+  var pendingHandoff = null;     // A homepage message waiting for this page's first account answer (memory only).
 
-  var handoff = takeHandoff();
-  if (handoff !== null && handoff.draft !== null) {
-    // The homepage's draft becomes this conversation's first message, once.
-    // It is shown only as text (addUserMessage) and goes through the same
-    // send() as any typed message -- or, when it may not be sent now, waits
-    // in the message box with a notice -- read-only, when this page could
-    // not show it took it.
-    stopHintGuide();
-    if (handoff.authority === "withheld") withholdAuthority();
-    input.value = handoff.draft;
-    draftRevision++;
-    autoGrow();
-    syncSendEnabled();
+  // The homepage's record for the envelope with this nonce, read and removed: "anonymous", a tag, or "unknown".
+  function takeHandoffAccount(nonce) {
+    var raw = null;
+    try {
+      var store = window.sessionStorage;
+      raw = store.getItem(HANDOFF_FROM_KEY);
+      if (raw !== null) store.removeItem(HANDOFF_FROM_KEY);
+    } catch (e) {
+      return "unknown";
+    }
+    var found = null;
+    try { found = JSON.parse(raw); } catch (e) { return "unknown"; }
+    if (!found || typeof found !== "object" || Array.isArray(found) ||
+        Object.keys(found).sort().join() !== "from,nonce,v" || found.v !== 1 || !isNonce(nonce) ||
+        found.nonce !== nonce || typeof found.from !== "string") return "unknown";
+    return found.from === "anonymous" || HANDOFF_TAG.test(found.from) ? found.from : "unknown";
   }
-  if (handoff !== null) {
+
+  // "same", "other" or "unknown": the homepage's record against the account this page has established.
+  function handoffAccountMatch(from) {
+    if (from === "anonymous") return Promise.resolve(accountOwner === ACCOUNT_SIGNED_OUT ? "same" : "other");
+    var tag = typeof from === "string" ? HANDOFF_TAG.exec(from) : null;
+    if (!tag) return Promise.resolve("unknown");
+    if (accountOwner === ACCOUNT_SIGNED_OUT) return Promise.resolve("other");
+    var subtle = window.crypto && window.crypto.subtle;
+    if (!subtle || typeof TextEncoder !== "function" || typeof establishedEmail !== "string") {
+      return Promise.resolve("unknown");
+    }
+    var digest;
+    try {
+      digest = subtle.digest("SHA-256", new TextEncoder().encode(tag[1] + ":" + establishedEmail));
+    } catch (e) {
+      return Promise.resolve("unknown");
+    }
+    return Promise.resolve(digest).then(function (buffer) {
+      var bytes = new Uint8Array(buffer), hex = "";
+      for (var i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
+      return hex === tag[2] ? "same" : "other";
+    }, function () { return "unknown"; });
+  }
+
+  // Called once the first account answer has established whom this page shows (accountEstablished).
+  function settleHandoff() {
+    var waiting = pendingHandoff;
+    if (waiting === null) return;
+    pendingHandoff = null;
+    var owner = accountOwner;
+    var late = accountFirstFailed || Date.now() - waiting.createdAt >= HANDOFF_SEND_MS;
+    handoffAccountMatch(waiting.from).then(function (match) {
+      // Anything that changed while comparing (another answer, a notice, the page being replaced) decides against it.
+      if (accountReplacing || accountOwner !== owner || accountWithheld()) match = "other";
+      if (match === "other") {
+        applyHandoff({ draft: null, notice: COPY_HANDOFF_OTHER_ACCOUNT });
+        return;
+      }
+      var handoff = { draft: waiting.handoff.draft, notice: waiting.handoff.notice,
+                      authority: waiting.handoff.authority };
+      if (handoff.notice === null && match === "unknown") handoff.notice = COPY_HANDOFF_CHECK_ACCOUNT;
+      else if (handoff.notice === null && late) handoff.notice = COPY_HANDOFF_ACCOUNT_LATE;
+      applyHandoff(handoff);
+    });
+  }
+
+  function applyHandoff(handoff) {
+    if (handoff.draft !== null) {
+      // The homepage's draft becomes this conversation's first message, once.
+      // It is shown only as text (addUserMessage) and goes through the same
+      // send() as any typed message -- or, when it may not be sent now, waits
+      // in the message box with a notice -- read-only, when this page could
+      // not show it took it.
+      stopHintGuide();
+      if (handoff.authority === "withheld") withholdAuthority();
+      input.value = handoff.draft;
+      draftRevision++;
+      autoGrow();
+      syncSendEnabled();
+    }
     if (handoff.notice === null) {
       send();
     } else if (handoffNotice && handoffNoticeText) {
@@ -5174,5 +5339,25 @@
       handoffNoticeText.textContent = handoff.notice;
     }
   }
+
+  if (emptyState) conversation.classList.add("is-empty");
+  placeStarter();
+  syncSendEnabled();
+
+  var handoff = takeHandoff();
+  // Accounts deployments only: the homepage's account record is read and removed (a stray one too). Without accounts
+  // nothing more is read from storage than before.
+  var handoffFrom = ACCOUNTS_OFFERED ? takeHandoffAccount(takenEnvelope !== null ? takenEnvelope.nonce : null) : null;
+  if (handoff !== null && handoff.draft !== null && ACCOUNTS_OFFERED) {
+    // An accounts deployment: held in this page's memory until it knows whom it shows (settleHandoff).
+    stopHintGuide();
+    if (handoff.authority === "withheld") withholdAuthority();
+    pendingHandoff = { handoff: handoff, from: handoffFrom,
+                       createdAt: takenEnvelope !== null ? takenEnvelope.createdAt : 0 };
+  } else if (handoff !== null) {
+    applyHandoff(handoff);
+  }
+  // Accounts deployments: the page's first question, whom it shows; everything account-associated waits for it.
+  if (ACCOUNTS_OFFERED) startAccountCheck();
   input.focus();
 })();

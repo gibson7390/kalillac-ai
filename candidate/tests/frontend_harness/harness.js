@@ -310,7 +310,8 @@
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
 
-  // GET /api/account/me (Phase 4C.2: asked once the Spaces answer shows an account, for the greeting) is answered
+  // GET /api/account/me (Phase 4C.2: asked first, on load, on every accounts deployment; it establishes whom the page
+  // shows and greets a named account) is answered
   // here too, and recorded on its own. By default the account has no name, so the workspace is as before; the
   // greeting scenarios name it (a list answers the requests in turn, its last entry any later one).
   var meRequests = [];
@@ -339,7 +340,12 @@
                                           { status: 200, body: "<html>proxy</html>", contentType: "text/html" }],
     spaces_greeting_late_after_hide: [named("FoxTrout"), { defer: "late" }, named("FoxTrout")],
     spaces_greeting_out_of_order: [named("FoxTrout"), { defer: "A" }, { defer: "B" }],
-    spaces_greeting_sign_out_pending: [named("FoxTrout"), { defer: "P" }]
+    spaces_greeting_sign_out_pending: [named("FoxTrout"), { defer: "P" }],
+    // Phase 4C.2 frontend authentication corrections: on an accounts deployment the chat asks /me first, on load, and
+    // it alone establishes whom the page shows. A visitor's scenarios answer it as the server would (401), consistent
+    // with their Spaces answer.
+    spaces_signed_out_accounts: { status: 401, json: { error: "not_authenticated" } },
+    reasoning_anonymous: { status: 401, json: { error: "not_authenticated" } }
   };
   var ME_ANSWER = ME_ANSWERS[scenarioName] || named(undefined);
   ME_NAMED = named;
@@ -1103,6 +1109,8 @@
   // costs no request. Without the mark neither exists (see the plain success scenario).
   SCENARIOS.accounts_offered = async function (a) {
     a.account("loaded");
+    // Phase 4C.2 frontend authentication corrections: nothing is sent before the page's first account answer.
+    await settled();
     a.respondWith({ status: 403, json: { error: "reasoning_mode_not_allowed" } },
                   { status: 403, json: { error: "files_require_premium" } });
     await a.send("first question");

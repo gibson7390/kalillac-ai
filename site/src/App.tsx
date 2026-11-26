@@ -6,7 +6,7 @@ import { ErrorBoundary } from '@/components/error-boundary';
 import NotFound from '@/pages/not-found';
 import { updatePublicMetadata } from '@/public-identity';
 import { ACCOUNT_PATHS, isAccountPath, updateAccountMetadata } from '@/account/account-routes';
-import { SPACES_HREF, chatHref, signOut, useCustomerSession } from '@/customer-session';
+import { SPACES_HREF, chatHref, handoffAccount, signOut, useCustomerSession } from '@/customer-session';
 import { checkCustomer, recheckOnRestore } from '@/customer-check';
 import { onAuthChange } from '@/auth-signal';
 import { AppearanceControl } from '@/appearance-control';
@@ -173,7 +173,9 @@ function prefersReducedMotion(): boolean {
    and only a valid, fresh, unused envelope is ever sent. This page never
    contacts the chat service, and stores nothing else -- except, when it
    cannot remove an envelope it takes back, a withdrawn marker in its place
-   that holds the nonce and this document's random identity, and no message.
+   that holds the nonce and this document's random identity, and no message;
+   and, on an accounts deployment, a record of which account this page showed
+   (HANDOFF_FROM_KEY: a one-way tag, "no account" or "unknown"; no address or id).
    It only reads app.js's ledger of the
    nonces the chat has taken. The keys, shapes and limits must match app.js. */
 const HANDOFF_KEY = 'kalillac.handoff';
@@ -192,6 +194,24 @@ const HANDOFF_STALL_MS = 10_000;
 // The chat service's own limit (MAX_INPUT_CHARS), in code points of the trimmed message.
 const MESSAGE_MAX_CHARS = 4000;
 const NONCE = /^[0-9a-f]{32}$/;
+/* Accounts deployments only (Phase 4C.2 initial authentication): beside the envelope, which account this page
+   showed when Send was pressed -- { v: 1, nonce, from }, from being "no account", "unknown" or a one-way tag
+   (customer-session.ts handoffAccount: never an address or an id). app.js reads and removes it with the envelope and
+   sends the message by itself only when its own first account answer names the same account; otherwise the message
+   waits for the customer's own Send, or (another account) is not carried over. */
+const HANDOFF_FROM_KEY = 'kalillac.handoff.from';
+
+function writeHandoffAccount(nonce: string) {
+  if (!ACCOUNTS_OFFERED) return;
+  try {
+    window.sessionStorage.setItem(HANDOFF_FROM_KEY, JSON.stringify({ v: 1, nonce, from: handoffAccount() }));
+  } catch { /* no record: the chat then waits for the customer's own Send */ }
+}
+
+function forgetHandoffAccount() {
+  if (!ACCOUNTS_OFFERED) return;
+  try { window.sessionStorage.removeItem(HANDOFF_FROM_KEY); } catch { /* the chat removes it too */ }
+}
 
 type HandoffEnvelope = { v: number; draft: string; nonce: string; createdAt: number };
 /* A handoff this page answers for: the exact draft, its envelope's nonce and
@@ -250,6 +270,7 @@ function readEnvelope(): Seen {
    either is confirmed by reading storage back. 'kept' when neither took
    effect; 'unchecked' when the confirming read failed. */
 function withdrawEnvelope(nonce: string): 'withdrawn' | 'kept' | 'unchecked' {
+  forgetHandoffAccount();
   let removed = false;
   try { window.sessionStorage.removeItem(HANDOFF_KEY); removed = true; } catch { /* overwrite it instead */ }
   if (removed) {
@@ -552,6 +573,7 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
     handingOffRef.current = true;
     const envelope: HandoffEnvelope = { v: HANDOFF_VERSION, draft: text, nonce: newNonce(), createdAt: Date.now() };
     const serialized = JSON.stringify(envelope);
+    writeHandoffAccount(envelope.nonce);     // Before the envelope, so the chat never finds one without it.
     let stored = false;
     try {
       window.sessionStorage.setItem(HANDOFF_KEY, serialized);
@@ -560,6 +582,7 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
       stored = false;
     }
     if (!stored) {
+      forgetHandoffAccount();
       try { window.sessionStorage.removeItem(HANDOFF_KEY); } catch { /* nothing was stored */ }
       handingOffRef.current = false;
       setNotice({ kind: 'alert', text: COPY_STORAGE_FAILED });

@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261129-cb4c2h"
-CSS_CACHE_KEY = "20261129-cb4c2h"
+CACHE_KEY = "20261130-ai4c2j"
+CSS_CACHE_KEY = "20261130-ai4c2j"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -2786,9 +2786,18 @@ def test_a_page_left_and_returned_to_forgets_the_name_at_once_and_asks_again(bro
 
 
 def test_visitors_and_deployments_without_accounts_see_the_workspace_unchanged(browser_results):
-    for name in ("spaces_signed_out_accounts", "spaces_not_offered", "success", "accounts_offered", "spaces_create"):
+    # Deployments without accounts never ask who is signed in.
+    for name in ("spaces_not_offered", "success", "spaces_create"):
         result = scenario(browser_results, name)
         assert result["meRequests"] == [], name
+    # Phase 4C.2 frontend authentication corrections: an accounts deployment asks exactly once as it loads, with or
+    # without Spaces and for a visitor too (that answer alone establishes whom the page shows); a visitor's page then
+    # shows no greeting and asks nothing more.
+    for name in ("spaces_signed_out_accounts", "accounts_offered"):
+        result = scenario(browser_results, name)
+        assert len(result["meRequests"]) == 1, name
+        assert all((r["url"], r["method"], r["credentials"], r["body"]) == ("/api/account/me", "GET", "same-origin", None)
+                   for r in result["meRequests"]), name
     # A signed-in account with no name (a server without profiles): asked on load and again each time the empty
     # workspace comes back (moving between Space conversations here), never reshowing a remembered name; only
     # plain same-origin reads, and no greeting.

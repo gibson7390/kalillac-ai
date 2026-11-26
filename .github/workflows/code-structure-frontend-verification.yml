@@ -122,6 +122,7 @@ jobs:
           tests/test_account_cross_window.py
           tests/test_account_protected_state.py
           tests/test_chat_account_binding.py
+          tests/test_chat_account_initialization.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
           -v -rA -p no:cacheprovider
@@ -249,7 +250,13 @@ jobs:
           # names its account; Spaces list, temporary and Space messages and an attachment after an unobserved
           # switch; anonymous to signed in; a refusal overtaken by a newer answer; the rule in the source), and
           # test_frontend_error_contract.py +1 (the account_changed fixed copy): 2401 -> 2411.
-          expected = {"tests": 2411, "passed": 2382, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 frontend authentication corrections: test_chat_account_initialization.py, 21 (the chat's first
+          # account answer: delayed, failed, Try again, a send before it, nothing offered meanwhile, failed then an
+          # unobserved change signed in or anonymous, no Spaces; the homepage's message: sent once for the same
+          # account, anonymously, never for another account or one signed in elsewhere, waiting after a failed check
+          # or without a record; a current 401 to a Space or temporary message, an overtaken 401, the same or another
+          # account after a 401, an anonymous page's 401; a 409-refused message never re-sent): 2411 -> 2432.
+          expected = {"tests": 2432, "passed": 2403, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

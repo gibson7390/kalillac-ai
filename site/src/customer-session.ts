@@ -55,6 +55,37 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
+/* Which account the homepage shows, for its handoff to the chat (App.tsx; frontend/app.js compares it with the chat's
+   own first account answer before sending a handed message). Never the address or the account id: a one-way tag, a
+   random salt and the SHA-256 of "<salt>:<the address the server named>", made fresh for each session generation and
+   kept in this page's memory. With its salt it can only be compared with an address the reader already has. */
+let handoffTag: { generation: number; value: string } | null = null;
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function prepareHandoffTag() {
+  handoffTag = null;
+  const asked = generation;
+  const who = account;
+  if (presence !== 'signed-in' || who === null) return;
+  const crypto = typeof window !== 'undefined' ? window.crypto : undefined;
+  if (!crypto?.subtle || typeof crypto.getRandomValues !== 'function' || typeof TextEncoder !== 'function') return;
+  const salt = toHex(crypto.getRandomValues(new Uint8Array(16)));
+  crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${salt}:${who}`)).then((digest) => {
+    if (asked === generation && who === account) handoffTag = { generation: asked, value: `${salt}.${toHex(new Uint8Array(digest))}` };
+  }, () => { /* no tag: the chat then asks for the customer's own Send */ });
+}
+
+/* "anonymous" when the server said no one is signed in, the tag when it named an account (and the tag is ready), and
+   "unknown" otherwise (not yet answered, could not answer, or no tag). Read synchronously when Send is pressed. */
+export function handoffAccount(): string {
+  if (presence === 'signed-out') return 'anonymous';
+  if (presence === 'signed-in' && handoffTag !== null && handoffTag.generation === generation) return handoffTag.value;
+  return 'unknown';
+}
+
 /* A new session generation: every answer asked about the previous one is now stale. */
 function nextGeneration(next: Presence, who: string | null) {
   generation += 1;
@@ -62,6 +93,7 @@ function nextGeneration(next: Presence, who: string | null) {
   account = who;
   plan = 'unknown';
   if (next === 'signed-out') returnTarget = null;
+  prepareHandoffTag();
   changed();
 }
 
