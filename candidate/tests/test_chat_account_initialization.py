@@ -403,9 +403,11 @@ def test_a_homepage_message_whose_account_check_failed_waits_for_the_customers_s
         site.accounts_mark = False
 
 
-def test_a_homepage_message_without_an_account_record_waits_for_the_customers_send(windows):
-    """An older homepage (no record), or one that had not heard from the server: the account it was written in is
-    unknown, so the chat does not assume it is the one now signed in."""
+def test_a_homepage_message_without_an_account_record_is_neither_shown_nor_sent(windows):
+    """An older homepage (no record): the account it was written in is unknown, so the chat does not assume it is the
+    one now signed in. Revised in the handoff failure corrections: c79ba18 placed such a message in the composer for
+    an explicit Send; an unverifiable message is now neither shown nor sent (test_chat_handoff_failures.py covers the
+    other unverifiable origins)."""
     open_window, site = windows
     b = open_window()
     sign_in(b, ALICE)
@@ -416,8 +418,8 @@ def test_a_homepage_message_without_an_account_record_waits_for_the_customers_se
     home.wait_for("!document.getElementById('handoff-notice').hidden")
     settle(home, 0.8)
     after = state(home)
-    assert chats(site, start) == [] and after["draft"] == "Alice Zephyr homepage question"
-    assert "couldn’t tell which account" in after["notice"]
+    assert chats(site, start) == [] and after["draft"] == "" and "Zephyr" not in after["text"]
+    assert "couldn’t confirm that your message from the homepage was written" in after["notice"]
     forget_handoff_ledger(home)
 
 

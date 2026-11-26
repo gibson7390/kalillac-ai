@@ -55,11 +55,15 @@ function subscribe(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 
-/* Which account the homepage shows, for its handoff to the chat (App.tsx; frontend/app.js compares it with the chat's
-   own first account answer before sending a handed message). Never the address or the account id: a one-way tag, a
-   random salt and the SHA-256 of "<salt>:<the address the server named>", made fresh for each session generation and
-   kept in this page's memory. With its salt it can only be compared with an address the reader already has. */
+/* Which account the homepage shows, for its handoff to the chat (App.tsx writes it beside the envelope; frontend/app.js
+   compares it with the chat's own account answer before it shows or sends a handed message). A one-way tag: a random
+   128-bit salt and the SHA-256 of "<salt>:<the address the server named>". It holds no address or account id, but it
+   is account-associated (pseudonymous) information, not anonymous: anyone who can read it can test a guessed address
+   against it. It is a consistency check between this page and the chat, never authentication or authorization (the
+   server decides every request). Each tag is used for one Send only: taking it starts a new one with a new salt, so two
+   handoffs never carry the same tag. Kept in this page's memory until then. */
 let handoffTag: { generation: number; value: string } | null = null;
+let handoffTagRequests = 0;
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -67,6 +71,7 @@ function toHex(bytes: Uint8Array): string {
 
 function prepareHandoffTag() {
   handoffTag = null;
+  const mine = ++handoffTagRequests;
   const asked = generation;
   const who = account;
   if (presence !== 'signed-in' || who === null) return;
@@ -74,15 +79,22 @@ function prepareHandoffTag() {
   if (!crypto?.subtle || typeof crypto.getRandomValues !== 'function' || typeof TextEncoder !== 'function') return;
   const salt = toHex(crypto.getRandomValues(new Uint8Array(16)));
   crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${salt}:${who}`)).then((digest) => {
-    if (asked === generation && who === account) handoffTag = { generation: asked, value: `${salt}.${toHex(new Uint8Array(digest))}` };
-  }, () => { /* no tag: the chat then asks for the customer's own Send */ });
+    if (mine === handoffTagRequests && asked === generation && who === account) {
+      handoffTag = { generation: asked, value: `${salt}.${toHex(new Uint8Array(digest))}` };
+    }
+  }, () => { /* no tag: the chat then neither shows nor sends the message */ });
 }
 
-/* "anonymous" when the server said no one is signed in, the tag when it named an account (and the tag is ready), and
-   "unknown" otherwise (not yet answered, could not answer, or no tag). Read synchronously when Send is pressed. */
+/* For one Send: "anonymous" when the server said no one is signed in; the tag when it named an account and the tag is
+   ready (it is then used up, and a new one with a new salt is prepared for any later Send); "unknown" otherwise (not
+   yet answered, could not answer, or no tag). Read synchronously when Send is pressed. */
 export function handoffAccount(): string {
   if (presence === 'signed-out') return 'anonymous';
-  if (presence === 'signed-in' && handoffTag !== null && handoffTag.generation === generation) return handoffTag.value;
+  if (presence === 'signed-in' && handoffTag !== null && handoffTag.generation === generation) {
+    const value = handoffTag.value;
+    prepareHandoffTag();
+    return value;
+  }
   return 'unknown';
 }
 

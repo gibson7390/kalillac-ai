@@ -123,6 +123,8 @@ jobs:
           tests/test_account_protected_state.py
           tests/test_chat_account_binding.py
           tests/test_chat_account_initialization.py
+          tests/test_chat_handoff_failures.py
+          tests/test_handoff_account_tag.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
           -v -rA -p no:cacheprovider
@@ -256,7 +258,10 @@ jobs:
           # account, anonymously, never for another account or one signed in elsewhere, waiting after a failed check
           # or without a record; a current 401 to a Space or temporary message, an overtaken 401, the same or another
           # account after a 401, an anonymous page's 401; a 409-refused message never re-sent): 2411 -> 2432.
-          expected = {"tests": 2432, "passed": 2403, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.2 handoff failure corrections: test_chat_handoff_failures.py and test_handoff_account_tag.py, added
+          # below (an unverifiable homepage origin never shown or sent; a late or overtaken comparison never sending by
+          # itself; a current 401 handled whatever its body; a single-use account tag): 2432 -> 2463.
+          expected = {"tests": 2463, "passed": 2434, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

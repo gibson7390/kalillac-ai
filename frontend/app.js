@@ -1678,7 +1678,7 @@
   var accountWaiting = [];        // What waits for the first answer: run, in order, once the account is established.
   var accountFirstFailed = false; // The first answer could not establish the account (a homepage message is then late).
   var accountCheckDelay = null;   // "Checking…" appears only if the first answer takes a moment.
-  var establishedEmail = null;    // The address the establishing answer named: compared for a homepage message only.
+  var establishedEmail = null;    // The address the latest reliable answer named: for a homepage message's origin only.
 
   function accountUnresolved() {
     return ACCOUNTS_OFFERED && accountOwner === null;
@@ -1691,19 +1691,17 @@
   }
 
   // The first reliable answer: the composer unlocks, what waited goes out (naming the account), and a message the
-  // homepage handed over is placed or sent (settleHandoff).
-  function accountEstablished(data) {
+  // homepage handed over is decided (handoffCheckpoint).
+  function accountEstablished() {
     if (accountCheckDelay !== null) clearTimeout(accountCheckDelay);
     accountCheckDelay = null;
-    var user = data && typeof data === "object" ? data.user : null;
-    establishedEmail = user && typeof user === "object" && typeof user.email === "string" ? user.email : null;
     if (!accountHeld && !accountCovered) hideAccountCheck();
     input.readOnly = inFlight || !hasAuthority() || accountWithheld();
     syncSendEnabled();
     var waiting = accountWaiting;
     accountWaiting = [];
     for (var i = 0; i < waiting.length; i++) waiting[i]();
-    settleHandoff();
+    handoffCheckpoint();
   }
 
   // The page's first question, asked as it loads (accounts deployments only).
@@ -1732,14 +1730,20 @@
     return status === 409 && !!data && data.error === ACCOUNT_CHANGED;
   }
 
+  /* A 401 to a request that named an ACCOUNT: that account has no live session in this browser any more (signed out
+     or ended elsewhere). Decided by the status alone, whatever the body says or whether it can be read at all (JSON
+     with any shape, empty, malformed, text, HTML, a failed read), and before the body is read. A 401 to a request
+     naming "anonymous", or naming no one (the account question itself, a deployment without accounts), is an ordinary
+     answer: that page shows no account. */
+  function boundAccountRefused(status, expected) {
+    return status === 401 && typeof expected === "string" && expected !== "anonymous";
+  }
+
   /* Whether an answer to a request made for `expected` says the page's account is no longer this browser's: another
-     account (409 account_changed), or, for a request that named an ACCOUNT, no live session at all (401
-     not_authenticated: signed out or ended elsewhere). A 401 to a request naming "anonymous" (or naming no one) is an
-     ordinary answer: that page shows no account. */
+     account (409 account_changed), or, for a request that named an account, any 401 (boundAccountRefused). */
   function accountLostAnswer(status, data, expected) {
-    if (expected === null) return false;
-    if (accountChangedAnswer(status, data)) return true;
-    return status === 401 && expected !== "anonymous" && !!data && data.error === "not_authenticated";
+    if (expected === null || expected === undefined) return false;
+    return accountChangedAnswer(status, data) || boundAccountRefused(status, expected);
   }
 
   /* The server says the browser's session is no longer this page's account (or no longer none). As after a notice:
@@ -1786,6 +1790,11 @@
     return fetch(url, init).then(function (res) {
       if (!current()) return never();
       var type = (res.headers.get("Content-Type") || "").toLowerCase();
+      if (boundAccountRefused(res.status, expected) && question === accountAsked) {
+        // Current, and decided by the status alone: the body is not needed (nor trusted to be readable).
+        accountChanged();
+        return never();
+      }
       if (expected !== null && (res.status === 409 || res.status === 401)) {
         return res.text().then(function (text) {
           if (!current()) return never();
@@ -1850,6 +1859,9 @@
     if (question !== accountAsked) return;
     // Covered: only an answer to a question asked since the return decides; an earlier one may predate a change.
     if (accountCovered && !accountHeld && question < accountCoveredFrom) return;
+    // The address this current answer named (memory only): what a homepage message's origin is compared with.
+    var user = owner !== null && owner !== ACCOUNT_SIGNED_OUT && data && typeof data === "object" ? data.user : null;
+    establishedEmail = user && typeof user === "object" && typeof user.email === "string" ? user.email : null;
     if (owner === ACCOUNT_SIGNED_OUT) accountSignedIn = false;     // No more questions until a change is heard.
     else if (owner !== null) accountSignedIn = true;
     if (accountHeld) {
@@ -1879,6 +1891,7 @@
       if (accountCheckDelay !== null) clearTimeout(accountCheckDelay);
       accountCheckDelay = null;
       accountFirstFailed = true;
+      if (pendingHandoff !== null) pendingHandoff.automatic = false;   // Never sent by itself after a failed check.
       if (ACCOUNTS_OFFERED) showAccountCheck(ACCOUNT_UNCONFIRMED, true);
       return;
     }
@@ -1898,7 +1911,8 @@
     var first = accountOwner === null && owner !== null;
     if (owner !== null) accountOwner = owner;
     greetFrom(data, asked);
-    if (first) accountEstablished(data);
+    if (first) accountEstablished();
+    else handoffCheckpoint();       // Confirmed again (same account): a pending homepage message is decided afresh.
   }
 
   function showAccountCheck(text, retry) {
@@ -2114,6 +2128,7 @@
     if (askSpacesAccess && !spacesAnswered && spacesAskedIn !== authGeneration) askSpacesAccess();
     if (askFileAccess && FILE_ACCESS === "unknown" && fileAccessAskedIn !== authGeneration) askFileAccess();
     if (REASONING_OFFERED && modePicker && !modesKnown && modesAskedIn !== authGeneration) askAllowedModes(0);
+    handoffCheckpoint();            // The same account confirmed again: a pending homepage message is decided afresh.
   }
 
   // A burst of notices asks once, after a short quiet moment.
@@ -2961,6 +2976,12 @@
     })
       .then(function (res) {
         if (exchange.epoch !== conversationEpoch) return;   // erased meanwhile
+        if (boundAccountRefused(res.status, exchange.expected) && exchange.authAsked === authGeneration &&
+            exchange.accountQuestion === accountAsked) {
+          // Signed out (or ended) elsewhere, decided by the status before the body: stopped, never re-sent.
+          accountChanged();
+          return;
+        }
         return handleResponse(exchange, res);
       }, function (err) {
         if (exchange.epoch !== conversationEpoch) return;   // erased meanwhile
@@ -4425,6 +4446,12 @@
     })
       .then(function (res) {
         if (stale()) return;
+        if (boundAccountRefused(res.status, exchange.expected) && exchange.authAsked === authGeneration &&
+            exchange.accountQuestion === accountAsked) {
+          // Signed out (or ended) elsewhere, decided by the status before the body: nothing saved, nothing re-sent.
+          accountChanged();
+          return;
+        }
         return res.text().then(function (body) {
           if (stale()) return;
           var data = parseJson(body);
@@ -5151,7 +5178,7 @@
     if (envelope.v !== 1 || typeof envelope.draft !== "string" || !isNonce(envelope.nonce) ||
         !Number.isSafeInteger(envelope.createdAt)) return null;
     if (!envelope.draft.trim() || Array.from(envelope.draft).length > HANDOFF_MAX_CHARS) return null;
-    takenEnvelope = envelope;      // Its nonce and time, for the account check below (settleHandoff).
+    takenEnvelope = envelope;      // Its nonce and time, for the account check below (handoffCheckpoint).
     return envelope;
   }
 
@@ -5231,91 +5258,173 @@
     syncSendEnabled();
   }
 
-  /* Which account the homepage showed when its Send was pressed (Phase 4C.2 initial authentication), so that on an
-     accounts deployment a message it hands over is sent by itself only for that same account, and only once this
-     page has established whom it shows. The homepage writes a small record beside the envelope, under
-     HANDOFF_FROM_KEY: { v: 1, nonce, from }, where from is "anonymous", "unknown", or a one-way tag of the account it
-     showed: a random salt and the SHA-256 of that salt and the address the server named (site/src/
-     customer-session.ts). No address or account id is ever stored. This page reads and removes the record at once,
-     keeps the message in memory only, and compares the record with its own first account answer:
-       - the same account, or anonymous on both sides: the message is sent, once, as before;
-       - another account, or anonymous on one side only: it is neither sent nor shown here, and a notice says so;
-       - unknown (no record or another envelope's, a homepage that had not yet heard from the server, storage or
-         hashing unavailable): it waits in the message box, unsent, for the customer's own Send;
-       - the same account, but confirmed only late or after Try again: it waits in the message box too.
-     A homepage message is therefore never sent before the account is confirmed, and never moved from one known
-     account to another. Without accounts nothing here applies. */
+  /* Which account the homepage showed when its Send was pressed (Phase 4C.2 initial authentication and handoff
+     failure corrections), so that on an accounts deployment a message it hands over is used only for that same
+     account, and sent by itself only while that is still certain. Without accounts nothing here applies: the message
+     is taken exactly as before.
+
+     The record. Beside the envelope (unchanged) the homepage writes, under HANDOFF_FROM_KEY, { v: 1, nonce, from }:
+     the envelope's nonce, and from = "anonymous" (the server said no one is signed in), "unknown" (the homepage had
+     no answer yet), or a tag "<salt>.<hex SHA-256 of salt + ':' + address>" made with a fresh random salt for that
+     one Send (site/src/customer-session.ts). The tag is account-associated, pseudonymous information: it holds no
+     address or id, but anyone who can read it can test a guessed address against it. It is a consistency check for
+     this page only, never authentication: the server alone decides what any request may do. Its lifetime is the
+     envelope's: bound to it by the nonce (a record for another envelope is ignored), removed by this page at once,
+     and by the homepage when it withdraws or replaces its envelope.
+
+     The origin, classified once, as the envelope is taken (takeHandoffAccount):
+       anonymous / tag    verifiable (cleanup may still have failed: the record could not be removed);
+       declared-unknown   the homepage did not know its account;
+       absent             no record (an older homepage, or one that could not write it);
+       unreadable         storage could not be read;
+       malformed          not a well-formed record;
+       inconsistent       a record for another envelope.
+     Only "anonymous" and "tag" can ever be verified.
+
+     The decision. A pending message (memory only, never stored) is decided at a checkpoint: whenever this page has
+     just established or re-confirmed its account (handoffCheckpoint). A decision is bound to the context it started
+     in: the authentication generation, the latest account question and the account. It is current only while all
+     three are unchanged and nothing is withheld, covered or being replaced. Every asynchronous step is followed by
+     that check, and by the age check, immediately before anything is shown or sent.
+       1. expired (the envelope's own 60 s limit)                -> discarded, nothing shown;
+       2. origin not verifiable, or the comparison failed       -> discarded, nothing shown (never assumed to be
+                                                                   this account's, and never offered for Send);
+       3. verified as another account (or anonymous on one side) -> discarded, nothing shown;
+       4. verified as this account:
+            automatic still allowed, within the 8 s send window,
+            and the record was cleaned up                       -> sent once, as before;
+            otherwise                                           -> placed in the message box, unsent, for the
+                                                                   customer's own Send.
+       A decision overtaken while comparing (a notice, a return to view, a failed check and Try again, another
+       answer) authorizes nothing. The next confirmation decides afresh against the then-current answer.
+     Automatic sending, once withdrawn, never comes back: it is withdrawn by a failed first answer, by any
+     overtaken decision, by the send window passing, and by a record that could not be removed. Whatever the
+     outcome, the message is decided once (consumed), and the nonce ledger still prevents it from being taken twice. */
   var HANDOFF_FROM_KEY = "kalillac.handoff.from";
   var HANDOFF_TAG = /^([0-9a-f]{32})\.([0-9a-f]{64})$/;
   var COPY_HANDOFF_OTHER_ACCOUNT = "The account signed in here isn’t the one you were using on the homepage, so " +
     "your message wasn’t sent or kept. If it’s meant for this account, write it here.";
-  var COPY_HANDOFF_CHECK_ACCOUNT = "Your message wasn’t sent automatically, because Kalillac couldn’t tell which " +
-    "account you wrote it in. It’s in the message box. Check the account shown here, then press Send.";
+  var COPY_HANDOFF_UNVERIFIED_ORIGIN = "Kalillac couldn’t confirm that your message from the homepage was written " +
+    "in the account signed in here, so it wasn’t sent or kept. If it’s meant for this account, write it here.";
+  var COPY_HANDOFF_EXPIRED = "Your message from the homepage waited too long for the account to be confirmed, so " +
+    "it wasn’t sent or kept. If you still want to send it, write it here.";
   var COPY_HANDOFF_ACCOUNT_LATE = "Your message wasn’t sent automatically, because Kalillac couldn’t confirm in " +
     "time which account is signed in. It’s in the message box. Press Send to send it.";
-  var pendingHandoff = null;     // A homepage message waiting for this page's first account answer (memory only).
+  var pendingHandoff = null;     // { handoff, origin, createdAt, automatic, decision }: memory only, decided once.
+  var handoffDecisions = 0;
 
-  // The homepage's record for the envelope with this nonce, read and removed: "anonymous", a tag, or "unknown".
+  // The homepage's record for the envelope with this nonce, read and removed: { status, from, cleanupFailed }.
   function takeHandoffAccount(nonce) {
-    var raw = null;
+    var store, raw;
     try {
-      var store = window.sessionStorage;
+      store = window.sessionStorage;
       raw = store.getItem(HANDOFF_FROM_KEY);
-      if (raw !== null) store.removeItem(HANDOFF_FROM_KEY);
     } catch (e) {
-      return "unknown";
+      return { status: "unreadable", from: null, cleanupFailed: true };
+    }
+    if (raw === null) return { status: "absent", from: null, cleanupFailed: false };
+    var cleanupFailed;
+    try {
+      store.removeItem(HANDOFF_FROM_KEY);
+      cleanupFailed = store.getItem(HANDOFF_FROM_KEY) !== null;
+    } catch (e) {
+      cleanupFailed = true;
     }
     var found = null;
-    try { found = JSON.parse(raw); } catch (e) { return "unknown"; }
+    try { found = JSON.parse(raw); } catch (e) { found = null; }
     if (!found || typeof found !== "object" || Array.isArray(found) ||
-        Object.keys(found).sort().join() !== "from,nonce,v" || found.v !== 1 || !isNonce(nonce) ||
-        found.nonce !== nonce || typeof found.from !== "string") return "unknown";
-    return found.from === "anonymous" || HANDOFF_TAG.test(found.from) ? found.from : "unknown";
+        Object.keys(found).sort().join() !== "from,nonce,v" || found.v !== 1 || !isNonce(found.nonce) ||
+        typeof found.from !== "string") {
+      return { status: "malformed", from: null, cleanupFailed: cleanupFailed };
+    }
+    if (!isNonce(nonce) || found.nonce !== nonce) {
+      return { status: "inconsistent", from: null, cleanupFailed: cleanupFailed };
+    }
+    if (found.from === "anonymous") return { status: "anonymous", from: "anonymous", cleanupFailed: cleanupFailed };
+    if (HANDOFF_TAG.test(found.from)) return { status: "tag", from: found.from, cleanupFailed: cleanupFailed };
+    if (found.from === "unknown") return { status: "declared-unknown", from: null, cleanupFailed: cleanupFailed };
+    return { status: "malformed", from: null, cleanupFailed: cleanupFailed };
   }
 
-  // "same", "other" or "unknown": the homepage's record against the account this page has established.
-  function handoffAccountMatch(from) {
-    if (from === "anonymous") return Promise.resolve(accountOwner === ACCOUNT_SIGNED_OUT ? "same" : "other");
-    var tag = typeof from === "string" ? HANDOFF_TAG.exec(from) : null;
-    if (!tag) return Promise.resolve("unknown");
+  // A verifiable origin against the account this page has established: "same", "other" or "failed".
+  function handoffAccountMatch(origin) {
+    if (origin.status === "anonymous") return Promise.resolve(accountOwner === ACCOUNT_SIGNED_OUT ? "same" : "other");
     if (accountOwner === ACCOUNT_SIGNED_OUT) return Promise.resolve("other");
+    var tag = HANDOFF_TAG.exec(origin.from);
     var subtle = window.crypto && window.crypto.subtle;
-    if (!subtle || typeof TextEncoder !== "function" || typeof establishedEmail !== "string") {
-      return Promise.resolve("unknown");
+    if (!tag || !subtle || typeof TextEncoder !== "function" || typeof establishedEmail !== "string") {
+      return Promise.resolve("failed");
     }
     var digest;
     try {
       digest = subtle.digest("SHA-256", new TextEncoder().encode(tag[1] + ":" + establishedEmail));
     } catch (e) {
-      return Promise.resolve("unknown");
+      return Promise.resolve("failed");
     }
     return Promise.resolve(digest).then(function (buffer) {
       var bytes = new Uint8Array(buffer), hex = "";
       for (var i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? "0" : "") + bytes[i].toString(16);
       return hex === tag[2] ? "same" : "other";
-    }, function () { return "unknown"; });
+    }, function () { return "failed"; });
   }
 
-  // Called once the first account answer has established whom this page shows (accountEstablished).
-  function settleHandoff() {
+  // Past the envelope's own limit (or a time this page cannot trust): never shown or sent.
+  function handoffExpired(waiting) {
+    var age = Date.now() - waiting.createdAt;
+    return !(waiting.createdAt > 0) || age >= HANDOFF_MAX_AGE_MS || age < -HANDOFF_SKEW_MS;
+  }
+
+  // Whether a decision may still act: its message is the pending one and nothing has changed since it started.
+  function handoffCurrent(decision) {
+    return pendingHandoff !== null && pendingHandoff.decision === decision && decision.auth === authGeneration &&
+      decision.question === accountAsked && decision.owner === accountOwner && !accountReplacing &&
+      !accountWithheld();
+  }
+
+  // Called whenever this page has established or re-confirmed its account. Starts (or restarts) the decision.
+  function handoffCheckpoint() {
     var waiting = pendingHandoff;
-    if (waiting === null) return;
-    pendingHandoff = null;
-    var owner = accountOwner;
-    var late = accountFirstFailed || Date.now() - waiting.createdAt >= HANDOFF_SEND_MS;
-    handoffAccountMatch(waiting.from).then(function (match) {
-      // Anything that changed while comparing (another answer, a notice, the page being replaced) decides against it.
-      if (accountReplacing || accountOwner !== owner || accountWithheld()) match = "other";
-      if (match === "other") {
-        applyHandoff({ draft: null, notice: COPY_HANDOFF_OTHER_ACCOUNT });
+    if (waiting === null || accountReplacing || accountWithheld()) return;
+    if (waiting.decision !== null) {
+      if (handoffCurrent(waiting.decision)) return;   // Already deciding, in this very context.
+      waiting.automatic = false;                       // Overtaken: never sent by itself any more.
+    }
+    var decision = { id: ++handoffDecisions, auth: authGeneration, question: accountAsked, owner: accountOwner };
+    waiting.decision = decision;
+    if (handoffExpired(waiting)) {
+      finishHandoff(waiting, "expired");
+      return;
+    }
+    if (waiting.origin.status !== "anonymous" && waiting.origin.status !== "tag") {
+      finishHandoff(waiting, "failed");
+      return;
+    }
+    handoffAccountMatch(waiting.origin).then(function (match) {
+      if (!handoffCurrent(decision)) {
+        // Overtaken while comparing: this result authorizes nothing. The next confirmation decides afresh.
+        if (pendingHandoff === waiting) waiting.automatic = false;
         return;
       }
-      var handoff = { draft: waiting.handoff.draft, notice: waiting.handoff.notice,
-                      authority: waiting.handoff.authority };
-      if (handoff.notice === null && match === "unknown") handoff.notice = COPY_HANDOFF_CHECK_ACCOUNT;
-      else if (handoff.notice === null && late) handoff.notice = COPY_HANDOFF_ACCOUNT_LATE;
-      applyHandoff(handoff);
+      finishHandoff(waiting, match);
     });
+  }
+
+  // The one place a pending message is used: consumed first, then discarded, placed unsent, or sent once.
+  function finishHandoff(waiting, outcome) {
+    if (pendingHandoff !== waiting) return;
+    pendingHandoff = null;
+    if (outcome === "same" && handoffExpired(waiting)) outcome = "expired";
+    if (outcome === "other") return applyHandoff({ draft: null, notice: COPY_HANDOFF_OTHER_ACCOUNT });
+    if (outcome === "expired") return applyHandoff({ draft: null, notice: COPY_HANDOFF_EXPIRED });
+    if (outcome !== "same") return applyHandoff({ draft: null, notice: COPY_HANDOFF_UNVERIFIED_ORIGIN });
+    var handoff = { draft: waiting.handoff.draft, notice: waiting.handoff.notice, authority: waiting.handoff.authority };
+    if (handoff.notice === null) {
+      if (waiting.origin.cleanupFailed) handoff.notice = COPY_HANDOFF_UNCHECKED;
+      else if (!waiting.automatic || Date.now() - waiting.createdAt >= HANDOFF_SEND_MS) {
+        handoff.notice = COPY_HANDOFF_ACCOUNT_LATE;
+      }
+    }
+    applyHandoff(handoff);
   }
 
   function applyHandoff(handoff) {
@@ -5347,12 +5456,12 @@
   var handoff = takeHandoff();
   // Accounts deployments only: the homepage's account record is read and removed (a stray one too). Without accounts
   // nothing more is read from storage than before.
-  var handoffFrom = ACCOUNTS_OFFERED ? takeHandoffAccount(takenEnvelope !== null ? takenEnvelope.nonce : null) : null;
+  var handoffOrigin = ACCOUNTS_OFFERED ? takeHandoffAccount(takenEnvelope !== null ? takenEnvelope.nonce : null) : null;
   if (handoff !== null && handoff.draft !== null && ACCOUNTS_OFFERED) {
-    // An accounts deployment: held in this page's memory until it knows whom it shows (settleHandoff).
+    // An accounts deployment: held in this page's memory, unseen, until it is decided (handoffCheckpoint).
     stopHintGuide();
     if (handoff.authority === "withheld") withholdAuthority();
-    pendingHandoff = { handoff: handoff, from: handoffFrom,
+    pendingHandoff = { handoff: handoff, origin: handoffOrigin, automatic: true, decision: null,
                        createdAt: takenEnvelope !== null ? takenEnvelope.createdAt : 0 };
   } else if (handoff !== null) {
     applyHandoff(handoff);

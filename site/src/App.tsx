@@ -194,18 +194,20 @@ const HANDOFF_STALL_MS = 10_000;
 // The chat service's own limit (MAX_INPUT_CHARS), in code points of the trimmed message.
 const MESSAGE_MAX_CHARS = 4000;
 const NONCE = /^[0-9a-f]{32}$/;
-/* Accounts deployments only (Phase 4C.2 initial authentication): beside the envelope, which account this page
-   showed when Send was pressed -- { v: 1, nonce, from }, from being "no account", "unknown" or a one-way tag
-   (customer-session.ts handoffAccount: never an address or an id). app.js reads and removes it with the envelope and
-   sends the message by itself only when its own first account answer names the same account; otherwise the message
-   waits for the customer's own Send, or (another account) is not carried over. */
+/* Accounts deployments only (Phase 4C.2): beside the envelope, which account this page showed when Send was pressed
+   -- { v: 1, nonce, from }, bound to that envelope by its nonce; from being "no account", "unknown" or a single-use
+   one-way tag (customer-session.ts handoffAccount: no address or id, but still account-associated, pseudonymous data). It is a
+   consistency check only, never authentication. app.js reads and removes it with the envelope, and uses the message
+   only for the account its own answer confirms is the same: sent by itself when that is confirmed in time, otherwise
+   placed for the customer's own Send. A message whose account cannot be confirmed, or that belongs to another
+   account, is neither shown nor sent there. */
 const HANDOFF_FROM_KEY = 'kalillac.handoff.from';
 
 function writeHandoffAccount(nonce: string) {
   if (!ACCOUNTS_OFFERED) return;
   try {
     window.sessionStorage.setItem(HANDOFF_FROM_KEY, JSON.stringify({ v: 1, nonce, from: handoffAccount() }));
-  } catch { /* no record: the chat then waits for the customer's own Send */ }
+  } catch { /* no record: the chat then neither shows nor sends the message */ }
 }
 
 function forgetHandoffAccount() {
