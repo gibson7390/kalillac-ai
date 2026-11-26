@@ -50,6 +50,7 @@ from kalillac_routing.provider_transport import (
 from kalillac_routing import tavily_transport, search_providers, provider_usage, provider_controls
 from kalillac_routing import source_trust
 from kalillac_routing import reasoning_modes
+from kalillac_routing import response_length  # Phase 4C.3: the customer's response-length preference
 from kalillac_routing import provider_refusal, untrusted_text
 from kalillac_routing.provider_limits import ControlConfigError, load_controls
 from kalillac_finance.config import load_financial_config
@@ -1132,6 +1133,18 @@ def strip_incomplete_notice(reply):
         text = text[: -len("\n```")]
 
     return text
+
+
+def _with_length_guidance(messages):
+    """The answer's messages with the request's response-length guidance appended to its first system message (Phase
+    4C.3). Standard, or no preference, returns the messages unchanged (the same list)."""
+    if not response_length.guidance():
+        return messages
+    for index, item in enumerate(messages):
+        if isinstance(item, SystemMessage):
+            return [*messages[:index], SystemMessage(content=response_length.with_guidance(str(item.content))),
+                    *messages[index + 1:]]
+    return messages
 
 
 def invoke_llm(messages, max_tokens=None):
@@ -11881,6 +11894,9 @@ NATIVE SEARCH EVIDENCE RECOVERY:
     explanation_continuation = is_explanation_continuation_request(message, history)
     if explanation_continuation:
         instructions += "\n\n" + EXPLANATION_CONTINUATION_RULES
+    else:
+        # Phase 4C.3: the customer's response-length preference (nothing for Standard).
+        instructions = response_length.with_guidance(instructions)
 
     def call_model(input_items):
         nonlocal model_round
@@ -13016,7 +13032,7 @@ Rules:
 
             response = invoke_llm(
                 [
-                    SystemMessage(content=_search_provider_text(_system_prompt())),
+                    SystemMessage(content=response_length.with_guidance(_search_provider_text(_system_prompt()))),
                     HumanMessage(content=web_prompt),
                 ]
             )
@@ -13062,6 +13078,10 @@ Rules:
             log("DIRECT MEMORY ANSWER: no")
 
         messages = build_messages(message, history, route, memory)
+        # Phase 4C.3: the customer's response-length preference, for the answer itself (never a continuation of an
+        # earlier answer, which must finish what was started). Standard leaves the request exactly as it was.
+        if route != "code_continuation":
+            messages = _with_length_guidance(messages)
 
         log("MODEL CALLED: yes")
 
@@ -14742,6 +14762,10 @@ class ChatRequest(BaseModel):
     # reasoning modes are off it is ignored like any unknown field, whatever
     # it holds; while they are on, reasoning_modes validates it.
     reasoning_mode: object = Field(default=None)
+    # Optional "concise" | "standard" | "detailed" (Phase 4C.3): the signed-in customer's response-length
+    # preference, which the chat sends with each request. Untyped like reasoning_mode; validated by
+    # kalillac_routing.response_length at the boundary (anything else is refused, never guessed).
+    response_length: object = Field(default=None)
     # Optional ids of the account's uploaded files. Untyped on purpose: while files are off it is
     # ignored like any unknown field; while they are on, the file handoff validates it.
     file_ids: object = Field(default=None)
@@ -14997,8 +15021,23 @@ if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() in {
             await run_in_threadpool(_registration_dispatcher.close)
             _registration_authority._dispose()
         api.add_event_handler("shutdown", _close_registration_dispatcher)
+    async def _preference_reasoning_modes(request):
+        """Phase 4C.3: the modes the account behind this request may use now, by exactly /api/chat's rule (paid modes
+        only with the V1-verified paid entitlement), or None while reasoning modes are off; or the refusal when the
+        request's expected account is not met. A saved preference may only name one of these."""
+        config = reasoning_modes.CONFIG
+        if config is None:
+            return None, None
+        verified = None
+        if _v1_account_security is not None:
+            verified, refusal = await _chat_verified_account(request)
+            if refusal is not None:
+                return None, refusal
+        return frozenset(config.allowed(verified is not None and verified.paid)), None
+
     api.include_router(build_account_router(settings=_account_settings, registration_http=_registration_http,
-                                            v1_security=_v1_account_security, v1_authority=_v1_authority))
+                                            v1_security=_v1_account_security, v1_authority=_v1_authority,
+                                            reasoning_modes_for=_preference_reasoning_modes))
     # Phase 4C.3: GET /api/account/storage. Where files are offered the files package serves it (the quota's own
     # figure); without them it says so explicitly, authenticated like every account read.
     if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
@@ -16439,6 +16478,14 @@ async def _api_chat_response(request):
         _verified_account_context.reset(_verified_token)
         return JSONResponse(status_code=refused.status, content={"error": refused.code})
 
+    # The response-length preference, refused here when malformed (before any work, quota or provider attempt).
+    try:
+        length_token = response_length.begin(req.response_length)
+    except response_length.ResponseLengthRefused as refused:
+        reasoning_modes.end(reasoning_mode)
+        _verified_account_context.reset(_verified_token)
+        return JSONResponse(status_code=refused.status, content={"error": refused.code})
+
     session = SimpleNamespace(work=None, file_notice=None)
     try:
         # Files (default off): a file request from an account with file access goes to the file
@@ -16450,6 +16497,7 @@ async def _api_chat_response(request):
     except SessionEnded:
         response = _session_ended_response()
     finally:
+        response_length.end(length_token)
         reasoning_modes.end(reasoning_mode)
         _verified_account_context.reset(_verified_token)
         if session.work is not None:
@@ -16955,7 +17003,7 @@ class _SpaceBinding:
 
 async def _space_generate(request, *, user_id, lock_key, message, history, workspace, budget, finalize,
                           reasoning_mode=None, file_plan=None, recorded=None, record=None, lease=None,
-                          operation=None, fence=None, mark_failed=None):
+                          operation=None, fence=None, mark_failed=None, response_length_choice=None):
     """Generate a Space reply through the /api/chat lifecycle, under the
     send's own budget, and save it with finalize(reply, settlement).
     Returns the response to send.
@@ -16979,6 +17027,11 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
         mode = reasoning_modes.begin(reasoning_mode, paid=verified is not None and verified.paid)
     except reasoning_modes.ReasoningModeRefused as refused:
         return JSONResponse(status_code=refused.status, content={"error": refused.code})
+    try:
+        length_token = response_length.begin(response_length_choice)
+    except response_length.ResponseLengthRefused as refused:
+        reasoning_modes.end(mode)
+        return JSONResponse(status_code=refused.status, content={"error": refused.code})
     verified_token = _verified_account_context.set(verified)
     try:
         if file_plan is not None:
@@ -16994,6 +17047,7 @@ async def _space_generate(request, *, user_id, lock_key, message, history, works
         return response
     finally:
         _verified_account_context.reset(verified_token)
+        response_length.end(length_token)
         reasoning_modes.end(mode)
 
 

@@ -54,7 +54,7 @@ class ProfileLimiter:
 
     def __init__(self, limits: dict[str, int] | None = None, window: float = 600.0, max_accounts: int = 10_000,
                  clock: Callable[[], float] = time.monotonic):
-        self.limits = dict(limits or {"save": 10, "suggest": 60})
+        self.limits = dict(limits or {"save": 10, "suggest": 60, "preferences": 30})
         self.window = window
         self.max_accounts = max_accounts
         self.clock = clock
@@ -174,6 +174,20 @@ class ProfileAccess:
             if read_display_name(session, account_id) == name:
                 return name
             return save_display_name(session, account_id, name, self.clock())
+        return self._authorized(token_hash, work)
+
+    def save_preferences(self, token_hash: str, changes: dict) -> dict:
+        """Stores already-validated preference changes (Phase 4C.3: reasoning_mode, response_length) for the
+        session's own account, under the same authorization as a name change, and returns all its preferences.
+        Saving the values the account already has writes nothing. Synchronous (run in a thread)."""
+        from kalillac_db.repositories.profiles import read_preferences, save_preferences
+
+        def work(session, account_id):
+            self.limiter.admit("preferences", account_id)
+            current = read_preferences(session, account_id)
+            if all(current.get(key) == value for key, value in changes.items()):
+                return current
+            return save_preferences(session, account_id, changes, self.clock(), self.generate())
         return self._authorized(token_hash, work)
 
     async def suggestion(self, token_hash: str) -> str:

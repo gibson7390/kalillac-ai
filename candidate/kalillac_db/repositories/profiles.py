@@ -55,3 +55,48 @@ def save_display_name(session: Session, user_id: uuid.UUID, name: str, now: date
         index_elements=[AccountProfile.user_id],
         set_={"display_name": statement.excluded.display_name, "updated_at": statement.excluded.updated_at}))
     return read_display_name(session, user_id)
+
+
+# --- preferences (Phase 4C.3, migration 0029) -----------------------------------------------------------------------
+
+DEFAULT_PREFERENCES = {"reasoning_mode": None, "response_length": "standard"}
+
+
+def _preferences_present(session: Session) -> bool:
+    """Whether this database has the preference columns (0029). A catalog lookup, never a failing statement, so a
+    read's transaction stays usable on a database still at 0028."""
+    from sqlalchemy import inspect, text
+    if session.get_bind().dialect.name == "postgresql":
+        return bool(session.scalar(text(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('kalillac.account_profiles')"
+            " AND attname = 'response_length' AND NOT attisdropped)")))
+    inspector = inspect(session.connection())
+    return (inspector.has_table("account_profiles", schema="kalillac")
+            and any(c["name"] == "response_length" for c in inspector.get_columns("account_profiles", schema="kalillac")))
+
+
+def read_preferences(session: Session, user_id: uuid.UUID) -> dict:
+    """The account's preferences, or the defaults (today's behaviour) when it has no profile row yet."""
+    row = session.execute(select(AccountProfile.reasoning_mode, AccountProfile.response_length)
+                          .where(AccountProfile.user_id == user_id)).first()
+    if row is None:
+        return dict(DEFAULT_PREFERENCES)
+    return {"reasoning_mode": row.reasoning_mode, "response_length": row.response_length}
+
+
+def read_preferences_if_present(session: Session, user_id: uuid.UUID) -> dict | None:
+    """For GET /me, inside its one authorized read: the preferences, or None on a database without them (below 0029).
+    Reads only."""
+    return read_preferences(session, user_id) if _preferences_present(session) else None
+
+
+def save_preferences(session: Session, user_id: uuid.UUID, changes: dict, now: datetime, new_name: str) -> dict:
+    """Stores the changed preferences (only the keys given) for the account and returns them all. An account without a
+    profile row yet gets one, named `new_name` (a generated name, as at sign-in). One statement keyed by the account,
+    so two concurrent saves leave exactly one value per field, never a duplicate row."""
+    statement = _insert(session).values(user_id=user_id, display_name=new_name, created_at=now, updated_at=now,
+                                        **{**DEFAULT_PREFERENCES, **changes})
+    session.execute(statement.on_conflict_do_update(
+        index_elements=[AccountProfile.user_id],
+        set_={**{key: getattr(statement.excluded, key) for key in changes}, "updated_at": statement.excluded.updated_at}))
+    return read_preferences(session, user_id)

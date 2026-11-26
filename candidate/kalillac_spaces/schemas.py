@@ -115,6 +115,9 @@ class SendMessage(_Body):
     # R1: the reasoning mode for this send, resolved and permitted by the application exactly as for
     # /api/chat (an unknown mode, or one the account's plan does not include, is refused there).
     reasoning_mode: StrictStr | None = None
+    # Phase 4C.3: the account's response-length preference for this send ("concise", "standard" or "detailed"),
+    # validated by the application exactly as for /api/chat.
+    response_length: StrictStr | None = None
     # Files (Phase 3E): the account's uploaded files sent with this message, and a format chosen in the chat's
     # file menu. Their shape is checked here; the application checks that files are on, that the account may
     # use them, that every file is the account's own, and that the format is one the file assistant makes.

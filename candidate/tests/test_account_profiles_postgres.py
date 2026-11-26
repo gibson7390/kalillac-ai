@@ -24,7 +24,9 @@ from test_v1_login_postgres import (COOKIE, STORED, customer, http, login, opera
 from test_v1_revocation_postgres import admin_sql
 from test_v1_session_end_postgres import head_world
 
-BEFORE, HEAD = "0027_space_files", "0028_account_profiles"
+# The head is 0029 since Phase 4C.3 (preference columns on this same table): upgrading from 0027 to it still names
+# every account, and rolling back below 0028 still discards every name.
+BEFORE, HEAD = "0027_space_files", "0029_account_preferences"
 OTHER_ROLES = ("registration", "service", "executor", "operator")
 RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 

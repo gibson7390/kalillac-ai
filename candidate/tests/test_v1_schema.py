@@ -56,8 +56,9 @@ CREDENTIAL = "0024_v1_recovery_credential"  # Reset-token issuance and the crede
 ANCHOR = "0025_v1_row_lock_anchor"  # The inert row-lock anchor (E1 prerequisite), above 0024.
 ATTEMPTS = "0026_account_provider_attempts"  # Per-account provider attempts (F3), above the anchor.
 SPACE_FILES = "0027_space_files"  # Files in Space conversations (Phase 3E), above 0026.
-PROFILES = "0028_account_profiles"  # Account display names (Phase 4C.2), the head, above 0027.
-CHAIN = (PROFILES, SPACE_FILES, ATTEMPTS, ANCHOR, CREDENTIAL, DELETION, QUARANTINE, ACTIVATION, CHANGE, RESET, SESSION_END, BILLING_CASES, FINANCE_HEAD, FINANCE, ISSUANCE, REVOCATION, HEAD, "0011_registration_intents", "0010_spaces", "0009_account_email_verification",
+PROFILES = "0028_account_profiles"  # Account display names (Phase 4C.2), above 0027.
+PREFERENCES = "0029_account_preferences"  # Account preferences (Phase 4C.3), the head, above 0028.
+CHAIN = (PREFERENCES, PROFILES, SPACE_FILES, ATTEMPTS, ANCHOR, CREDENTIAL, DELETION, QUARANTINE, ACTIVATION, CHANGE, RESET, SESSION_END, BILLING_CASES, FINANCE_HEAD, FINANCE, ISSUANCE, REVOCATION, HEAD, "0011_registration_intents", "0010_spaces", "0009_account_email_verification",
          "0008_account_recovery_tokens", "0007_anonymous_usage", "0006_provider_usage_pools",
          "0005_account_usage_slots", "0004_account_billing", "0003_account_usage_daily",
          "0002_account_entitlements", "0001_account_tables")
@@ -80,7 +81,8 @@ def forbidden():
 
 def test_0012_follows_the_exact_0011_chain_directly_below_0013():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == [PROFILES]
+    assert script.get_heads() == [PREFERENCES]
+    assert script.get_revision(PREFERENCES).down_revision == PROFILES
     assert script.get_revision(PROFILES).down_revision == SPACE_FILES
     assert script.get_revision(SPACE_FILES).down_revision == ATTEMPTS
     assert script.get_revision(ATTEMPTS).down_revision == ANCHOR

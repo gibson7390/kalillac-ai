@@ -3,7 +3,7 @@
    Nothing here asks the server for anything or knows which account is shown: every figure arrives from the account
    pages (account-pages.tsx), which read it for the current account only. These helpers format what they are given and
    never derive one server figure from another. */
-import type { ReactNode } from 'react';
+import { type KeyboardEvent, type ReactNode, useRef } from 'react';
 import type { StoredFile } from './account-api';
 
 /* --- sizes, dates and times ------------------------------------------------------------------------------------- */
@@ -188,4 +188,49 @@ export function initialOf(name: string | null, email: string): string {
   const source = (name ?? email).trim();
   const first = [...source][0] ?? '';
   return /\p{L}|\p{N}/u.test(first) ? first.toLocaleUpperCase('en-US') : '';
+}
+
+/* --- choice cards (Phase 4C.3 preferences) ----------------------------------------------------------------------------
+   One radio group of cards, as the appearance control: only the chosen card is in the tab order, arrow keys move the
+   choice (and focus) among the cards that can be chosen, and a card that cannot be chosen says why in its tag and to
+   assistive technology. What a choice does is the caller's (onChoose). */
+
+export type Choice<T> = { value: T; label: string; hint: string; tag?: string; disabled?: boolean; icon?: ReactNode };
+
+export function ChoiceCards<T>({ choices, chosen, onChoose, labelledBy, describedBy, testid }: {
+  choices: Choice<T>[]; chosen: T; onChoose: (value: T) => void; labelledBy: string; describedBy?: string; testid: string;
+}) {
+  const group = useRef<HTMLDivElement>(null);
+  const available = choices.filter((choice) => !choice.disabled);
+  const onKey = (event: KeyboardEvent<HTMLButtonElement>, value: T) => {
+    const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1
+      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0;
+    if (!step || !available.length) return;
+    event.preventDefault();
+    const index = available.findIndex((choice) => choice.value === value);
+    const next = available[(index + step + available.length) % available.length];
+    onChoose(next.value);
+    const position = choices.indexOf(next);
+    group.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[position]?.focus();
+  };
+  const focusable = choices.some((choice) => choice.value === chosen && !choice.disabled) ? chosen : available[0]?.value;
+  return (
+    <div ref={group} className="dash-choices" role="radiogroup" aria-labelledby={labelledBy} aria-describedby={describedBy}
+         data-count={choices.length} data-testid={testid}>
+      {choices.map((choice, index) => (
+        <button key={String(choice.value)} type="button" role="radio" className="dash-choice"
+                aria-checked={choice.value === chosen} aria-disabled={choice.disabled || undefined}
+                tabIndex={choice.value === focusable ? 0 : -1} data-testid={`${testid}-${String(choice.value)}`}
+                onClick={() => { if (!choice.disabled) onChoose(choice.value); }}
+                onKeyDown={(event) => onKey(event, choice.value)} aria-describedby={`${testid}-hint-${index}`}>
+          <span className="dash-choice-top">
+            {choice.icon && <span className="dash-choice-icon" aria-hidden="true">{choice.icon}</span>}
+            <span className="dash-choice-label">{choice.label}</span>
+            {choice.tag && <span className="dash-choice-tag">{choice.tag}</span>}
+          </span>
+          <span className="dash-choice-hint" id={`${testid}-hint-${index}`}>{choice.hint}</span>
+        </button>
+      ))}
+    </div>
+  );
 }

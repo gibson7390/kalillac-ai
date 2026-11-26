@@ -121,6 +121,7 @@ jobs:
           tests/test_account_ui.py
           tests/test_account_cross_window.py
           tests/test_account_protected_state.py
+          tests/test_account_dashboard.py
           tests/test_chat_account_binding.py
           tests/test_chat_account_initialization.py
           tests/test_chat_handoff_failures.py
@@ -268,7 +269,10 @@ jobs:
           # Phase 4C.2 account recheck: test_handoff_recheck.py and one more test_handoff_account_tag.py case (a Send
           # bound once to its account context, its own recheck's account answer, never a later one; one deadline from
           # the press): 2479 -> 2492.
-          expected = {"tests": 2492, "passed": 2463, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.3 dashboard and integration: the customer dashboard and its preferences (test_account_dashboard.py,
+          # 55), account sections at their own addresses (test_account_ui.py +2), the account's preferences and menu in
+          # the chat (test_frontend_error_contract.py +4): 2492 -> 2553, skips unchanged.
+          expected = {"tests": 2553, "passed": 2524, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

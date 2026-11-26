@@ -95,8 +95,12 @@ class FakeAccountApi:
 
     def reset(self, *, enabled=True, non_json_404=False, signed_in=False, tier="free",
               verification=None, billing=None, security=False, files=None, display_name=None,
-              usage=None, storage=None):
+              usage=None, storage=None, preferences=None):
         with self.lock:
+            # Phase 4C.3 integration: the account's preferences, reported by /me beside the user (None: a server
+            # without them, so /me reports none and the preferences route is not mounted).
+            self.preferences = None if preferences is None else dict(preferences)
+            self.preference_puts: list[dict] = []
             # Phase 4C.3: GET /api/account/usage and /api/account/storage, as given (None: the route is not mounted).
             # Synthetic test values only, never real customer figures.
             self.usage = usage
@@ -152,7 +156,10 @@ class FakeAccountApi:
             user["email_verified"] = self.verified
         if self.display_name is not None:
             user["display_name"] = self.display_name
-        return {"user": user}
+        answer = {"user": user}
+        if getattr(self, "preferences", None) is not None:
+            answer["preferences"] = dict(self.preferences)
+        return answer
 
     def handle(self, method, path, headers, raw):
         try:
@@ -307,6 +314,23 @@ class FakeAccountApi:
                 self.deletion_requested = True
                 self.sessions.clear()
                 return 200, {"ok": True}, {"Set-Cookie": "kalillac_account=; Max-Age=0; Path=/; HttpOnly"}
+        if (method, path) == ("PUT", "/api/account/preferences"):
+            if self.preferences is None:
+                return 404, {"detail": "Not Found"}, {}
+            if not isinstance(body, dict) or not body or not set(body) <= {"reasoning_mode", "response_length"}:
+                return 400, {"error": "invalid_body"}, {}
+            if not authed:
+                return unauth
+            self.preference_puts.append(dict(body))
+            if "response_length" in body and body["response_length"] not in ("concise", "standard", "detailed"):
+                return 422, {"error": "invalid_response_length"}, {}
+            mode = body.get("reasoning_mode")
+            if mode is not None and mode not in ("quick", "balanced", "deep"):
+                return 422, {"error": "invalid_reasoning_mode"}, {}
+            if mode == "deep" and self.tier != "paid":
+                return 403, {"error": "reasoning_mode_not_allowed"}, {}
+            self.preferences.update(body)
+            return 200, {"preferences": dict(self.preferences)}, {}
         if (method, path) in (("GET", "/api/account/usage"), ("GET", "/api/account/storage")):
             given = self.usage if path.endswith("/usage") else self.storage
             if given is None:
@@ -596,6 +620,8 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
         "/api/account/profile", "/api/account/profile/suggestion",
         # Today's responses and the stored-file space (Phase 4C.3): the server's own figures, for this account only.
         "/api/account/usage", "/api/account/storage",
+        # The account's preferences (Phase 4C.3 integration): saved for the session's account only.
+        "/api/account/preferences",
     }
     assert "'checkout.stripe.com'" in api and "'billing.stripe.com'" in api
     for name, source in account_sources().items():
@@ -607,8 +633,18 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
     # The only history change scrubs the fragment in place.
     assert pages.count("replaceState") == 1
     assert "window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)" in pages
-    # Password inputs are uncontrolled: React never mirrors them into an attribute. (A select's fixed <option value>
-    # list, the file list's order and filters, is data, not a field's value.)
+    # Password inputs are uncontrolled: React never mirrors them into an attribute. The only exception is a select's
+    # fixed <option> list (the file list's order and filters), and it is narrow: every option's value is a string
+    # literal or one of exactly two names, each bound only from fixed lists that hold no account data (the sort orders
+    # and the file-type groups). Any other expression in an option -- an email, a name, an id -- fails here.
+    options = re.findall(r"<option [^>]*>", pages)
+    assert options, "the file tools' options are expected"
+    for option in options:
+        value = re.search(r' value=(\{[^}]*\}|"[^"]*")', option)
+        assert value and (value.group(1).startswith('"') or value.group(1) in ("{sort}", "{group}")), option
+    assert "{SORTS.map((sort) => <option key={sort} value={sort}>{SORT_LABELS[sort]}</option>)}" in pages
+    assert "{groups.map(([group, n]) => <option key={group} value={group}>{FILE_GROUP_LABELS[group]} ({n})</option>)}" in pages
+    assert "const SORTS = Object.keys(SORT_LABELS) as FileSort[];" in pages and "const groups = groupsPresent(all);" in pages
     assert "value={" not in re.sub(r"<option [^>]*>", "", pages) and "defaultValue" not in pages
 
 

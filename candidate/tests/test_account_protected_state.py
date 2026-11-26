@@ -2048,8 +2048,9 @@ def test_every_account_read_and_action_names_its_account():
         "getEntitlements", "getBilling", "getAccountSecurity", "listFiles", "updateProfile", "getNameSuggestion",
         "requestVerification", "logout", "revokeOtherSessions", "revokeAllSessions", "changePassword",
         "requestAccountDeletion", "deleteFile",
-        # Phase 4C.3: today's responses and the stored-file space, read for the current account like every other read.
-        "getUsage", "getStorage"}, bound
+        # Phase 4C.3: today's responses and the stored-file space, read for the current account like every other read;
+        # the account's preferences, saved, and the reasoning modes they may name, read, for it too.
+        "getUsage", "getStorage", "updatePreferences", "getReasoningModes"}, bound
     for name, arguments in bound:
         assert arguments.split(",")[-1].strip() == "account", (name, arguments)      # The account is passed on.
     assert "const result = await accountCall(start);" in source
@@ -2073,6 +2074,6 @@ def test_every_account_read_and_action_names_its_account():
     for name in ("getEntitlements", "getBilling", "getAccountSecurity", "listFiles", "updateProfile",
                  "getNameSuggestion", "requestVerification", "logout", "revokeOtherSessions", "revokeAllSessions",
                  "changePassword", "requestAccountDeletion", "deleteFile", "startCheckout", "openBillingPortal",
-                 "getUsage", "getStorage"):
+                 "getUsage", "getStorage", "updatePreferences", "getReasoningModes"):
         body = re.search(rf"export (?:async )?function {name}\((.*?)\n}}", client, re.S)
         assert body and "account?: string" in body.group(1).split(")")[0] and "account)" in body.group(1), name

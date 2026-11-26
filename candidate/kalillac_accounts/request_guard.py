@@ -74,6 +74,7 @@ INVENTORY: tuple[GuardedRoute, ...] = (
     _route("POST", "/api/account/email-verification/request", "account"),
     _route("POST", "/api/account/email-verification/confirm", "account"),
     _route("PUT", "/api/account/profile", "account"),
+    _route("PUT", "/api/account/preferences", "account"),       # Phase 4C.3: the account's preferences.
     _route("POST", "/api/account/billing/checkout", "billing"),
     _route("POST", "/api/account/billing/portal", "billing"),
     _route("POST", "/api/spaces", "spaces"),

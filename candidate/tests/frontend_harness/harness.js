@@ -95,7 +95,7 @@
     document.documentElement.setAttribute("data-kalillac-reasoning", "on");
   }
   if (scenarioName === "reasoning_learn_more_accounts" || scenarioName === "reasoning_unoffered" ||
-      scenarioName === "reasoning_anonymous") {
+      scenarioName === "reasoning_anonymous" || scenarioName.indexOf("reasoning_preferences") === 0) {
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
 
@@ -275,7 +275,8 @@
   // the scripted queue, and recorded on its own: every mode by default, Quick and Balanced for a Free account.
   var modeRequests = [];
   var FREE_MODES = scenarioName === "reasoning_free_account" || scenarioName.indexOf("reasoning_learn_more") === 0 ||
-                   scenarioName.indexOf("reasoning_keyboard") === 0 || scenarioName === "reasoning_anonymous";
+                   scenarioName.indexOf("reasoning_keyboard") === 0 || scenarioName === "reasoning_anonymous" ||
+                   scenarioName.indexOf("reasoning_preferences") === 0;
   var FREE_ANSWER = { status: 200, json: { modes: ["quick", "balanced"], default: "balanced", premium: ["deep"] } };
   var MODES_ANSWERS = {
     // The availability question fails every time it is asked: the proxy's own 500, as when the application
@@ -347,6 +348,16 @@
     spaces_signed_out_accounts: { status: 401, json: { error: "not_authenticated" } },
     reasoning_anonymous: { status: 401, json: { error: "not_authenticated" } }
   };
+  // Phase 4C.3: the account's preferences, reported by /me beside the user.
+  function preferring(mode, length) {
+    var answer = named(undefined);
+    answer.json.preferences = { reasoning_mode: mode, response_length: length };
+    return answer;
+  }
+  ME_ANSWERS.reasoning_preferences_concise = preferring("quick", "concise");
+  ME_ANSWERS.reasoning_preferences_standard = preferring("balanced", "standard");
+  ME_ANSWERS.reasoning_preferences_lapsed = preferring("deep", "detailed");
+  ME_ANSWERS.accounts_signed_in_menu = preferring(null, "standard");
   var ME_ANSWER = ME_ANSWERS[scenarioName] || named(undefined);
   ME_NAMED = named;
 
@@ -1117,6 +1128,14 @@
     a.snap("mode-refused");
     await a.send("second question");
     a.snap("files-refused");
+  };
+  // Phase 4C.3: the account menu and the plan follow the account answer on a deployment without Spaces.
+  SCENARIOS.accounts_signed_in_menu = async function (a) {
+    a.account("before");
+    await settled();
+    await a.wait(120);
+    a.account("established");
+    a.snap("idle");
   };
   SCENARIOS.success_no_account_link = async function (a) {
     a.account("loaded");
@@ -3424,6 +3443,32 @@
 
   // An anonymous visitor on an accounts deployment: the server answers with the Free modes (it has verified
   // no Premium plan), so Deep is locked and is never sent, however it is reached.
+  // Phase 4C.3: the account's default mode and response length, from the account answer.
+  SCENARIOS.reasoning_preferences_concise = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(ok("Answer.", "s-1"), ok("Another answer.", "s-1"));
+    await a.send("first question");
+    await a.clickMode("balanced");                 // A choice for this conversation only.
+    await a.send("second question");
+    a.modes("after");
+    a.snap("sent");
+  };
+  SCENARIOS.reasoning_preferences_standard = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(ok("Answer.", "s-1"));
+    await a.send("question");
+    a.snap("sent");
+  };
+  SCENARIOS.reasoning_preferences_lapsed = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(ok("Answer.", "s-1"));
+    await a.send("question");
+    a.snap("sent");
+  };
+
   SCENARIOS.reasoning_anonymous = async function (a) {
     await a.wait(60);
     a.modes("start");

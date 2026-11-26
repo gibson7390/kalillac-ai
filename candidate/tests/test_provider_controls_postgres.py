@@ -53,8 +53,9 @@ WORKFLOW_FILE = ".github/workflows/provider-ceilings-postgres.yml"
 CANDIDATE_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 5432
-HEAD = "0028_account_profiles"
+HEAD = "0029_account_preferences"
 CHAIN = (
+    "0029_account_preferences",
     "0028_account_profiles",
     "0027_space_files",
     "0026_account_provider_attempts",

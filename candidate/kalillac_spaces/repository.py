@@ -347,16 +347,19 @@ def _insert_file_refs(session, user_id, user_row: Message, reply_row: Message, f
     session.flush()
 
 
-def request_fingerprint(message: str, file_format: str | None, file_ids, reasoning_mode: str | None) -> str:
+def request_fingerprint(message: str, file_format: str | None, file_ids, reasoning_mode: str | None,
+                        response_length: str | None = None) -> str:
     """The one canonical fingerprint of a send's inputs, used at every stage: SHA-256 of deterministic JSON.
 
     Normalization: the message exactly as sent; file_format as sent, or null; file_ids as sent with repeats
     removed (first occurrence kept, order kept), an absent list being the empty list; reasoning_mode as sent, or
-    null (an explicit mode and no mode are different requests). Version 1."""
+    null (an explicit mode and no mode are different requests). Version 1. A response length (Phase 4C.3) is part
+    of the inputs only when the send names one, so every fingerprint of a send without one is unchanged."""
     ids = list(dict.fromkeys(file_ids or []))
-    canonical = json.dumps({"v": 1, "message": message, "file_format": file_format, "file_ids": ids,
-                            "reasoning_mode": reasoning_mode}, sort_keys=True, separators=(",", ":"),
-                           ensure_ascii=False)
+    inputs = {"v": 1, "message": message, "file_format": file_format, "file_ids": ids, "reasoning_mode": reasoning_mode}
+    if response_length is not None:
+        inputs["response_length"] = response_length
+    canonical = json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

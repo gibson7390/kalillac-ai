@@ -15,15 +15,17 @@
 import { type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Redirect, useLocation } from 'wouter';
 import {
-  ArrowLeft, ArrowRight, CalendarClock, CircleAlert, Clock3, CreditCard, Crown, Download, FolderOpen, HardDrive, LayoutGrid,
-  LockKeyhole, MessageSquareText, RefreshCw, Search, SearchX, ShieldCheck, Sparkles, Trash2, UserRound, X,
+  AlignJustify, AlignLeft, ArrowLeft, ArrowRight, CalendarClock, CircleAlert, Clock3, CreditCard, Crown, Download, FolderOpen,
+  HardDrive, LayoutGrid, Layers, ListTree, LockKeyhole, MessageSquareText, RefreshCw, Scale, Search, SearchX, ShieldCheck,
+  Sparkles, Trash2, UserRound, X, Zap,
 } from 'lucide-react';
 import NotFound from '@/pages/not-found';
 import * as api from './account-api';
 import * as registrationApi from './registration-api';
 import { ACCOUNT_PATHS, CHAT_PATH, SECTION_PATHS, type SectionId, sectionAt, signInDestination, signInFor } from './account-routes';
 import {
-  type Arrangement, DEFAULT_ARRANGEMENT, FILE_GROUP_LABELS, type FileGroup, type FileOrigin, type FileSort, type FileState, Meter,
+  type Arrangement, type Choice, ChoiceCards, DEFAULT_ARRANGEMENT, FILE_GROUP_LABELS, type FileGroup, type FileOrigin,
+  type FileSort, type FileState, Meter,
   type MeterTone, Pill, SORT_LABELS, arrangeFiles, count, day, daysUntil, fileKind, fileSize, groupsPresent, initialOf, resetPhrase,
 } from './dashboard-parts';
 import { chatHref, currentSession, markSignedIn, markSignedOut, registerSignOut, reportSession, takeArrival, useCustomerSession } from '@/customer-session';
@@ -1455,6 +1457,10 @@ function AccountOverviewPage() {
   const nameSaved = useCallback((name: string) => {
     setSession(shown => shown.state === 'signed-in' ? { ...shown, user: { ...shown.user, display_name: name } } : shown);
   }, [setSession]);
+  // Saved preferences (Phase 4C.3) replace the shown ones, for this same signed-in answer only.
+  const preferencesSaved = useCallback((saved: api.AccountPreferences) => {
+    setSession(shown => shown.state === 'signed-in' ? { ...shown, preferences: saved } : shown);
+  }, [setSession]);
   // Read once, without side effects; the query is then removed so a reload or a shared address does not repeat the
   // notice. Stripe's return and the chat's Billing open Plan & billing, at its own address.
   const [checkoutReturn] = useState(() => checkoutReturnFrom(window.location.search));
@@ -1519,7 +1525,8 @@ function AccountOverviewPage() {
     if (!result) return;
     if (result.ok) setUsage({ state: 'ready', value: result.data });
     else if (result.status === 401) sessionEnded();
-    else if (result.status === 404) setUsage({ state: 'unavailable' });
+    // 404: not offered here; 403: the account's state refuses it (a quarantined account), never a figure.
+    else if (result.status === 404 || result.status === 403) setUsage({ state: 'unavailable' });
     else setUsage({ state: 'error' });
   }, [sessionEnded]);
 
@@ -1555,7 +1562,8 @@ function AccountOverviewPage() {
     body = <Dashboard user={session.user} context={context} plan={plan} billing={billing} security={security} usage={usage}
                       onRetryPlan={() => void loadPlan()} onRetryBilling={() => void loadBilling()}
                       onRetryUsage={() => void loadUsage()} onSessionEnded={sessionEnded}
-                      checkoutReturn={checkoutReturn}
+                      checkoutReturn={checkoutReturn} preferences={session.preferences}
+                      onPreferencesSaved={preferencesSaved}
                       onRefreshPlan={() => { void loadPlan(); void loadBilling(); }} onNameSaved={nameSaved} />;
   }
 
@@ -1623,7 +1631,7 @@ function useAccountFiles(onSessionEnded: () => void, context: number) {
     if (!result) return;
     if (result.ok) setStorage({ state: 'ready', value: result.data });
     else if (result.status === 401) ended.current();
-    else if (result.status === 404) setStorage({ state: 'unavailable' });
+    else if (result.status === 404 || result.status === 403) setStorage({ state: 'unavailable' });
     else setStorage({ state: 'error' });
   }, []);
   // The space follows the list (see the overview's reads: at most four at once).
@@ -1667,11 +1675,12 @@ function membershipOf(tier: api.Entitlements['tier'] | null, billing: Loadable<a
 }
 
 function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan, onRetryBilling, onRetryUsage,
-                     onSessionEnded, checkoutReturn, onRefreshPlan, onNameSaved }: {
+                     onSessionEnded, checkoutReturn, onRefreshPlan, onNameSaved, preferences, onPreferencesSaved }: {
   user: api.AccountUser; context: number; plan: Loadable<api.Entitlements>; billing: Loadable<api.BillingStatus>;
   security: Loadable<api.AccountSecurity>; usage: Loadable<api.DailyAllowance | 'not-enforced' | null>;
   onRetryPlan: () => void; onRetryBilling: () => void; onRetryUsage: () => void; onSessionEnded: () => void;
   checkoutReturn: CheckoutReturn; onRefreshPlan: () => void; onNameSaved: (name: string) => void;
+  preferences: api.AccountPreferences | null; onPreferencesSaved: (saved: api.AccountPreferences) => void;
 }) {
   const [location, navigate] = useLocation();
   const { returnTarget } = useCustomerSession();
@@ -1957,7 +1966,9 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <h3 className="dash-card-label">Personalization</h3>
               </div>
               <p className="dash-card-value">{user.display_name ? <bdi>{user.display_name}</bdi> : 'No display name'}</p>
-              <p className="dash-card-meta">{APPEARANCE_NAMES[appearance]} appearance in this browser.</p>
+              <p className="dash-card-meta" data-testid="summary-personalization-meta">
+                {preferences ? `${LENGTH_COPY[preferences.responseLength].label} responses. ` : ''}{APPEARANCE_NAMES[appearance]} appearance in this browser.
+              </p>
               <Link href={SECTION_PATHS.personalization} className="dash-card-link" data-testid="summary-open-personalization">
                 Personalize<ArrowRight size={15} strokeWidth={2} aria-hidden="true" />
               </Link>
@@ -2000,6 +2011,10 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               </div>
             </div>
           </section>
+          {preferences && (
+            <PreferencesSection preferences={preferences} shown={section === 'personalization'} context={context}
+                                onSaved={onPreferencesSaved} onSessionEnded={onSessionEnded} />
+          )}
           <section className="acct-section acct-setting dash-appearance" aria-labelledby="acct-appearance-heading" data-testid="appearance-section">
             <div className="acct-setting-head dash-appearance-head">
               <h3 id="acct-appearance-heading" className="acct-section-title">Appearance</h3>
@@ -2019,6 +2034,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
             {head('files')}
             <FilesSection files={stored.files} setFiles={stored.setFiles} load={stored.load} storage={stored.storage}
                           loadStorage={stored.loadStorage} keptDays={facts?.files?.keptDays ?? null}
+                          premiumFiles={facts?.files?.tier === 'paid'}
                           onSessionEnded={onSessionEnded} />
           </section>
         )}
@@ -2126,6 +2142,187 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
 }
 
 const APPEARANCE_NAMES: Record<Appearance, string> = { light: 'Light', dark: 'Dark', system: 'System' };
+
+/* --- preferences (Phase 4C.3): the default reasoning mode and the response length --------------------------------------
+   Account-wide, kept by the server (PUT /api/account/preferences) and read with the account itself (GET /me), so they
+   follow the customer to every signed-in device. A choice is shown at once and saved after a short pause, so moving
+   through the cards with the arrow keys saves once; a refused or failed save puts the stored value back and says why.
+   The reasoning modes offered are the chat's own answer for this account (GET /api/chat/reasoning-modes, read when
+   Personalization is first opened for an account context): a mode the account may not use is shown with its reason and
+   cannot be chosen, and the server refuses it too. Neither preference is a limit: the chat still checks every request,
+   and the customer's own message decides what a reply needs. */
+
+const MODE_COPY: Record<api.ReasoningMode, { label: string; hint: string }> = {
+  quick: { label: 'Quick', hint: 'Prioritizes speed for straightforward questions and everyday tasks.' },
+  balanced: { label: 'Balanced', hint: 'A practical balance between response speed and reasoning effort.' },
+  deep: { label: 'Deep', hint: 'Additional reasoning effort for demanding, multi-step work.' },
+};
+
+const LENGTH_COPY: Record<api.ResponseLength, { label: string; hint: string }> = {
+  concise: { label: 'Concise', hint: 'Brief, direct answers without extra background.' },
+  standard: { label: 'Standard', hint: 'Kalillac’s usual length and level of detail.' },
+  detailed: { label: 'Detailed', hint: 'Thorough explanations with context and examples.' },
+};
+
+const PREFERENCE_PROBLEMS: Record<string, string> = {
+  reasoning_mode_not_allowed: 'That reasoning mode isn’t part of your current plan.',
+  reasoning_modes_unavailable: 'Reasoning options aren’t available right now.',
+};
+
+const SAVE_PAUSE_MS = 500;
+type PreferenceChanges = { reasoningMode?: api.ReasoningMode | null; responseLength?: api.ResponseLength };
+
+function PreferencesSection({ preferences, shown, context, onSaved, onSessionEnded }: {
+  preferences: api.AccountPreferences; shown: boolean; context: number;
+  onSaved: (saved: api.AccountPreferences) => void; onSessionEnded: () => void;
+}) {
+  /* What the chat lets this account use, asked once per account context, when the section is first shown. */
+  const [offer, setOffer] = useState<Loadable<api.ReasoningOffer | null>>({ state: 'loading' });
+  const offeredFor = useRef(-1);
+  const ended = useRef(onSessionEnded);
+  ended.current = onSessionEnded;
+  const loadOffer = useCallback(async () => {
+    offeredFor.current = context;
+    setOffer({ state: 'loading' });
+    const result = await accountCall((account) => api.getReasoningModes(account));
+    if (!result) { offeredFor.current = -1; return; }          // Superseded: asked again for the new context.
+    if (result.ok) setOffer({ state: 'ready', value: result.data });
+    else if (result.status === 401) ended.current();
+    else setOffer({ state: 'error' });
+  }, [context]);
+  useEffect(() => { if (shown && offeredFor.current !== context) void loadOffer(); }, [shown, context, loadOffer]);
+
+  /* Choices shown at once; one save after a short pause; a later choice made while one is saving is saved next. */
+  const [pending, setPending] = useState<PreferenceChanges>({});
+  const [status, setStatus] = useState<{ mode: string; length: string }>({ mode: '', length: '' });
+  const [problem, setProblem] = useState<{ field: 'mode' | 'length'; notice: NoticeData } | null>(null);
+  const queued = useRef<PreferenceChanges>({});
+  const timer = useRef<number | null>(null);
+  const saving = useRef(false);
+  useEffect(() => {
+    // A new account context: nothing chosen for the previous one is shown or saved.
+    queued.current = {};
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    setPending({});
+    setStatus({ mode: '', length: '' });
+    setProblem(null);
+  }, [context]);
+  useEffect(() => () => { if (timer.current !== null) window.clearTimeout(timer.current); }, []);
+
+  const flush = useCallback(async () => {
+    if (saving.current) return;
+    const changes = queued.current;
+    queued.current = {};
+    const keys = Object.keys(changes) as (keyof PreferenceChanges)[];
+    if (!keys.length) return;
+    const fields = { mode: 'reasoningMode' in changes, length: 'responseLength' in changes };
+    saving.current = true;
+    setStatus((now) => ({ mode: fields.mode ? 'Saving…' : now.mode, length: fields.length ? 'Saving…' : now.length }));
+    const result = await accountCall((account) => api.updatePreferences(changes, account));
+    saving.current = false;
+    const settled = (current: PreferenceChanges) => {
+      const next = { ...current };
+      for (const key of keys) if (!(key in queued.current)) delete next[key];
+      return next;
+    };
+    if (!result) { setPending(settled); setStatus({ mode: '', length: '' }); return; }
+    if (result.ok) {
+      onSaved(result.data);
+      setPending(settled);
+      setStatus((now) => ({ mode: fields.mode ? 'Saved.' : now.mode, length: fields.length ? 'Saved.' : now.length }));
+    } else if (result.status === 401) {
+      ended.current();
+      return;
+    } else {
+      setPending(settled);                     // The stored value is shown again.
+      setStatus((now) => ({ mode: fields.mode ? '' : now.mode, length: fields.length ? '' : now.length }));
+      const text = (result.code && PREFERENCE_PROBLEMS[result.code])
+        || (result.status === 429 ? waitPhrase(result.retryAfter) : 'Check your connection, then try again.');
+      setProblem({ field: fields.mode ? 'mode' : 'length',
+                   notice: { tone: 'error', title: 'Your preference couldn’t be saved', body: text } });
+    }
+    if (Object.keys(queued.current).length) void flush();
+  }, [onSaved]);
+
+  const choose = (changes: PreferenceChanges) => {
+    if (accountCheckPending()) return;
+    setProblem(null);
+    setPending((now) => ({ ...now, ...changes }));
+    queued.current = { ...queued.current, ...changes };
+    setStatus((now) => ({ mode: 'reasoningMode' in changes ? '' : now.mode,
+                          length: 'responseLength' in changes ? '' : now.length }));
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => { timer.current = null; void flush(); }, SAVE_PAUSE_MS);
+  };
+
+  const mode = 'reasoningMode' in pending ? pending.reasoningMode ?? null : preferences.reasoningMode;
+  const length = pending.responseLength ?? preferences.responseLength;
+  const ready = offer.state === 'ready' ? offer.value : null;
+  const offered = ready ? api.REASONING_MODES.filter((m) => ready.allowed.includes(m) || ready.premium.includes(m)) : [];
+  const lapsed = ready && preferences.reasoningMode !== null && !ready.allowed.includes(preferences.reasoningMode)
+    ? preferences.reasoningMode : null;
+  const modeChoices: Choice<api.ReasoningMode | null>[] = ready ? [
+    { value: null, label: 'Kalillac’s default', hint: `${MODE_COPY[ready.defaultMode].label}, the mode Kalillac uses unless you choose another.`,
+      icon: <Sparkles size={17} strokeWidth={1.9} /> },
+    ...offered.map((m) => ({ value: m, label: MODE_COPY[m].label, hint: MODE_COPY[m].hint,
+      tag: ready.allowed.includes(m) ? undefined : 'Premium', disabled: !ready.allowed.includes(m),
+      icon: m === 'quick' ? <Zap size={17} strokeWidth={1.9} /> : m === 'balanced' ? <Scale size={17} strokeWidth={1.9} />
+        : <Layers size={17} strokeWidth={1.9} /> })),
+  ] : [];
+  const lengthChoices: Choice<api.ResponseLength>[] = api.RESPONSE_LENGTHS.map((value) => ({
+    value, label: LENGTH_COPY[value].label, hint: LENGTH_COPY[value].hint,
+    icon: value === 'concise' ? <AlignLeft size={17} strokeWidth={1.9} /> : value === 'standard'
+      ? <AlignJustify size={17} strokeWidth={1.9} /> : <ListTree size={17} strokeWidth={1.9} />,
+  }));
+
+  return (
+    <>
+      {(offer.state !== 'ready' || ready !== null) && (
+        <section className="acct-section acct-setting dash-preference" aria-labelledby="acct-mode-heading" data-testid="reasoning-preference">
+          <div className="acct-setting-head">
+            <h3 id="acct-mode-heading" className="acct-section-title">Default reasoning</h3>
+            <p className="acct-section-text" id="acct-mode-text">New conversations in the chat start with this mode, on every device you sign in to. You can choose another mode for any message.</p>
+          </div>
+          <div className="acct-setting-body">
+            {offer.state === 'loading' && <Pending label="Loading reasoning options…" />}
+            {offer.state === 'error' && (
+              <p className="acct-inline-problem" data-testid="reasoning-options-error">Reasoning options couldn’t be loaded. <button type="button" className="acct-text-button" onClick={() => void loadOffer()}>Try again</button></p>
+            )}
+            {ready && (
+              <>
+                {lapsed && (
+                  <div data-testid="reasoning-preference-lapsed">
+                    <Notice notice={{ tone: 'caution', title: `${MODE_COPY[lapsed].label} isn’t available on your current plan`,
+                      body: `New conversations start with ${MODE_COPY[ready.defaultMode].label} instead. Your choice is kept for when it’s available again, or you can choose another.` }} />
+                  </div>
+                )}
+                <ChoiceCards choices={modeChoices} chosen={lapsed && mode === lapsed ? null : mode}
+                             onChoose={(value) => choose({ reasoningMode: value })} labelledBy="acct-mode-heading"
+                             describedBy="acct-mode-text" testid="choice-reasoning" />
+              </>
+            )}
+            <p className="dash-pref-status" role="status" data-testid="reasoning-preference-status">{status.mode}</p>
+            {problem?.field === 'mode' && <Notice notice={problem.notice} />}
+          </div>
+        </section>
+      )}
+      <section className="acct-section acct-setting dash-preference" aria-labelledby="acct-length-heading" data-testid="length-preference">
+        <div className="acct-setting-head">
+          <h3 id="acct-length-heading" className="acct-section-title">Response length</h3>
+          <p className="acct-section-text" id="acct-length-text">A general preference, not a limit. Kalillac still follows what you ask in a message, and always gives complete code, documents and steps when a request needs them.</p>
+        </div>
+        <div className="acct-setting-body">
+          <ChoiceCards choices={lengthChoices} chosen={length} onChoose={(value) => choose({ responseLength: value })}
+                       labelledBy="acct-length-heading" describedBy="acct-length-text" testid="choice-length" />
+          <p className="dash-pref-status" role="status" data-testid="length-preference-status">{status.length}</p>
+          {problem?.field === 'length' && <Notice notice={problem.notice} />}
+        </div>
+      </section>
+    </>
+  );
+}
+
 
 function storageTone(storage: api.StorageSummary): MeterTone {
   if (storage.remainingBytes === 0 || (storage.filesLimit > 0 && storage.filesRemaining === 0)) return 'out';
@@ -2316,8 +2513,8 @@ const FILE_ICON = { size: 16, strokeWidth: 2, 'aria-hidden': true } as const;
 const SORTS = Object.keys(SORT_LABELS) as FileSort[];
 
 /* The stored-file space as the file store counts it, or a plain statement that it can't be shown. */
-function StorageSummaryPanel({ storage, onRetry, fileCount }: {
-  storage: Loadable<api.StorageSummary>; onRetry: () => void; fileCount: number | null;
+function StorageSummaryPanel({ storage, onRetry, fileCount, premiumFiles }: {
+  storage: Loadable<api.StorageSummary>; onRetry: () => void; fileCount: number | null; premiumFiles: boolean;
 }) {
   if (storage.state === 'loading') {
     return <div className="dash-storage" data-testid="storage-summary" aria-busy="true"><p className="acct-quiet-inline">Loading your storage…</p></div>;
@@ -2361,16 +2558,22 @@ function StorageSummaryPanel({ storage, onRetry, fileCount }: {
           {s.expiredFiles === 1 ? ' counts' : ' count'} until {s.expiredFiles === 1 ? 'it’s' : 'they’re'} cleared away. Deleting {s.expiredFiles === 1 ? 'it' : 'them'} frees the space now.
         </p>
       )}
+      {s.canAdd === false && (
+        <p className="dash-storage-note" data-testid="storage-cannot-add">
+          {premiumFiles ? 'Adding new files is part of Kalillac Premium.' : 'Adding new files isn’t available to this account right now.'}
+          {' '}{(fileCount ?? s.filesUsed) > 0 ? 'You can still download and delete the files you have.' : ''}
+        </p>
+      )}
       {tone === 'out' && <p className="dash-storage-note dash-storage-out" data-testid="storage-full">Your storage is full. Delete files you no longer need to make room.</p>}
     </div>
   );
 }
 
-function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, onSessionEnded }: {
+function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, premiumFiles, onSessionEnded }: {
   files: Loadable<api.StoredFile[]>;
   setFiles: (update: (current: Loadable<api.StoredFile[]>) => Loadable<api.StoredFile[]>) => void;
   load: () => Promise<boolean>; storage: Loadable<api.StorageSummary>; loadStorage: () => Promise<void>;
-  keptDays: number | null; onSessionEnded: () => void;
+  keptDays: number | null; premiumFiles: boolean; onSessionEnded: () => void;
 }) {
   // The file whose deletion is being confirmed. Choosing Delete only opens the dialog; nothing is deleted
   // until Delete file is pressed there.
@@ -2445,7 +2648,8 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, o
 
   return (
     <section className="acct-section acct-files-section" aria-labelledby="acct-files-heading" data-testid="files-section">
-      <StorageSummaryPanel storage={storage} onRetry={() => void loadStorage()} fileCount={files.state === 'ready' ? total : null} />
+      <StorageSummaryPanel storage={storage} onRetry={() => void loadStorage()} fileCount={files.state === 'ready' ? total : null}
+                           premiumFiles={premiumFiles} />
       {keptDays !== null && (
         <p className="dash-files-retention"><CalendarClock {...FILE_ICON} />Each file stays available for {count(keptDays, 'day', 'days')} after it’s stored.</p>
       )}

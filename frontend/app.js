@@ -1512,7 +1512,7 @@
   /* The footer's plan. Without accounts every visitor uses Kalillac free, as the page says. With accounts
      the page states no plan until the server has said which one applies: Free for a visitor it reports as
      not signed in, and for a signed-in account its authoritative entitlement (GET /api/account/entitlements,
-     asked only once the Spaces answer shows an account). */
+     asked once the account answer establishes a signed-in account: Phase 4C.3, with or without Spaces). */
   var appPlan = document.getElementById("app-plan");
   var PLAN_LABELS = { free: "Free · adults 18+", paid: "Kalillac Premium · adults 18+" };
   if (ACCOUNTS_OFFERED && appPlan) appPlan.textContent = "Adults 18+";
@@ -1547,6 +1547,30 @@
      The name is text, isolated for direction, kept only in this page: never stored or sent anywhere. The same
      answer also tells the account boundary below whose content this page shows (Phase 4C.2 protected-state
      correction): the greeting is one of the things it withholds and gives back. */
+  /* The signed-in account's preferences (Phase 4C.3), from the same GET /api/account/me answer that establishes the
+     account: its default reasoning mode (the picker starts with it when the account may use it) and its response
+     length (sent with each message when it is Concise or Detailed; Standard sends nothing, exactly as before). Kept
+     in this page's memory only, for the account the latest answer named; a signed-out page has none. */
+  var accountPreferences = null;
+  var RESPONSE_LENGTHS = ["concise", "standard", "detailed"];
+
+  function rememberPreferences(data) {
+    var p = data && typeof data === "object" ? data.preferences : null;
+    if (!p || typeof p !== "object") { accountPreferences = null; return; }
+    accountPreferences = {
+      reasoning_mode: typeof p.reasoning_mode === "string" && Object.prototype.hasOwnProperty.call(MODE_NAMES, p.reasoning_mode)
+        ? p.reasoning_mode : null,
+      response_length: RESPONSE_LENGTHS.indexOf(p.response_length) !== -1 ? p.response_length : "standard"
+    };
+  }
+
+  // The response length a message is sent with: the signed-in account's Concise or Detailed, else nothing.
+  function responseLengthToSend() {
+    if (!accountPreferences || expectedAccount() === null || expectedAccount() === "anonymous") return null;
+    var value = accountPreferences.response_length;
+    return value === "concise" || value === "detailed" ? value : null;
+  }
+
   var emptyGreeting = document.getElementById("empty-greeting");
   var greetingGeneration = 0;    // Every hide, leave, sign-out or new question starts a new one; answers carry theirs.
   var accountSignedIn = false;   // Whether the Spaces answer (or the latest account answer) showed an account.
@@ -1864,6 +1888,9 @@
     establishedEmail = user && typeof user === "object" && typeof user.email === "string" ? user.email : null;
     if (owner === ACCOUNT_SIGNED_OUT) accountSignedIn = false;     // No more questions until a change is heard.
     else if (owner !== null) accountSignedIn = true;
+    // Phase 4C.3: this current answer's preferences (only an account's own answer has any).
+    if (owner !== null && owner !== ACCOUNT_SIGNED_OUT) rememberPreferences(data);
+    else if (owner === ACCOUNT_SIGNED_OUT) accountPreferences = null;
     if (accountHeld) {
       settleWithheld(owner, data, asked, question);
       return;
@@ -1911,7 +1938,15 @@
     var first = accountOwner === null && owner !== null;
     if (owner !== null) accountOwner = owner;
     greetFrom(data, asked);
-    if (first) accountEstablished();
+    if (first) {
+      // Phase 4C.3: the account menu and the plan follow the account answer itself, whether or not Spaces is offered.
+      if (owner === ACCOUNT_SIGNED_OUT) showPlan("free");
+      else {
+        showAccountMenu();
+        loadAccountPlan();
+      }
+      accountEstablished();
+    }
     else handoffCheckpoint();       // Confirmed again (same account): a pending homepage message is decided afresh.
   }
 
@@ -2439,11 +2474,20 @@
       }
       option.appendChild(hint);
     });
-    if (allowed.indexOf(reasoningMode) === -1) {
+    // Phase 4C.3: the signed-in account's default mode, when the server says this browser may use it now. A saved
+    // mode it may not use (its Premium plan ended) is never selected: the deployment's default is, and the note says
+    // why, visibly. Choosing another mode in the picker applies to this conversation's messages only.
+    var preferred = accountPreferences && expectedAccount() !== null && expectedAccount() !== "anonymous"
+      ? accountPreferences.reasoning_mode : null;
+    if (preferred && allowed.indexOf(preferred) !== -1) {
+      selectMode(preferred, false);
+    } else if (allowed.indexOf(reasoningMode) === -1) {
       var fallback = allowed.indexOf(data.default) !== -1 ? data.default : allowed[0];
       selectMode(fallback, false);
     }
-    if (unavailableModes.length) showModeNote(unavailableModes[0], true);
+    if (preferred && allowed.indexOf(preferred) === -1 && unavailableModes.indexOf(preferred) !== -1) {
+      showModeNote(preferred, false);
+    } else if (unavailableModes.length) showModeNote(unavailableModes[0], true);
     return true;
   }
 
@@ -2958,6 +3002,9 @@
     // A format chosen in the file menu goes with the message it was chosen for (and its retries).
     if (exchange.fileFormat) payload.file_format = exchange.fileFormat;
     if (reasoningMode) payload.reasoning_mode = reasoningMode;
+    // Phase 4C.3: the account's response length (Concise or Detailed; nothing for Standard or a visitor).
+    var lengthPreference = responseLengthToSend();
+    if (lengthPreference) payload.response_length = lengthPreference;
 
     // Same-origin: the frontend is served at /app/ and the API at /api/, so no
     // CORS is involved. fetch's default credentials mode ("same-origin") lets
@@ -4140,13 +4187,14 @@
   var accountMenu = null;
 
   // The account pages' address, with the open Space and conversation (two checked ids, nothing else).
-  function accountHref(show) {
+  // The account page, or one of its sections at its own address (Phase 4C.3: Plan & billing is /account/billing), with
+  // the way back to the open Space and conversation.
+  function accountHref(section) {
     var parts = [];
-    if (show) parts.push("show=" + show);
     if (SPACE && SPACE_ID_RE.test(SPACE.space.id) && SPACE_ID_RE.test(SPACE.conversation.id)) {
       parts.push("space=" + SPACE.space.id, "conversation=" + SPACE.conversation.id);
     }
-    return "/account" + (parts.length ? "?" + parts.join("&") : "");
+    return (section === "billing" ? "/account/billing" : "/account") + (parts.length ? "?" + parts.join("&") : "");
   }
 
   function syncAccountLinks() {
@@ -4422,8 +4470,11 @@
     if (!exchange.requestId) exchange.requestId = newRequestId();
     // The reasoning mode chosen when the message was first sent; a retry keeps it with its key.
     if (exchange.mode === undefined) exchange.mode = reasoningMode;
+    // Likewise the response length (Phase 4C.3): fixed at the first send, so a retry with its key is the same request.
+    if (exchange.length === undefined) exchange.length = responseLengthToSend();
     var spaceBody = { message: exchange.text, client_request_id: exchange.requestId };
     if (exchange.mode) spaceBody.reasoning_mode = exchange.mode;
+    if (exchange.length) spaceBody.response_length = exchange.length;
     // Attachments and a chosen format go with this message, and with every retry of it (same key, same files).
     if (exchange.fileIds === undefined) exchange.fileIds = ATTACHED.map(function (f) { return f.id; });
     if (exchange.fileIds.length) spaceBody.file_ids = exchange.fileIds;
@@ -4554,12 +4605,10 @@
       spacesRequest("GET", "/api/spaces?limit=1").then(function (r) {
         spacesAnswered = true;
         if (signedInAnswer(r)) {
+          // The account menu and the plan already follow the account answer (Phase 4C.3); this shows the menu on a
+          // deployment without the account question, and asks for nothing more.
           showAccountMenu();
-          if (ACCOUNTS_OFFERED) {
-            // The account was established before this was asked (startAccountCheck), and this request named it.
-            loadAccountPlan();
-            accountSignedIn = true;
-          }
+          if (ACCOUNTS_OFFERED) accountSignedIn = true;
         } else if (ACCOUNTS_OFFERED && r.status === 401 && accountOwner === ACCOUNT_SIGNED_OUT) {
           showPlan("free");               // Not signed in (established by the account answer): the free chat.
         }

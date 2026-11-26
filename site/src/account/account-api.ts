@@ -38,6 +38,24 @@ export type Entitlements = {
   tier: 'free' | 'paid';
 };
 
+/* The account's preferences (Phase 4C.3), as GET /me reports them beside the user (absent on a server without them).
+   reasoningMode null: the deployment's default mode. Response length 'standard' is Kalillac's usual behaviour. */
+export type ReasoningMode = 'quick' | 'balanced' | 'deep';
+export type ResponseLength = 'concise' | 'standard' | 'detailed';
+export type AccountPreferences = { reasoningMode: ReasoningMode | null; responseLength: ResponseLength };
+
+export const REASONING_MODES: ReasoningMode[] = ['quick', 'balanced', 'deep'];
+export const RESPONSE_LENGTHS: ResponseLength[] = ['concise', 'standard', 'detailed'];
+
+function parsePreferences(value: unknown): AccountPreferences | null {
+  if (!isRecord(value)) return null;
+  const mode = value.reasoning_mode;
+  const length = value.response_length;
+  if (!(mode === null || REASONING_MODES.includes(mode as ReasoningMode))) return null;
+  if (!RESPONSE_LENGTHS.includes(length as ResponseLength)) return null;
+  return { reasoningMode: mode as ReasoningMode | null, responseLength: length as ResponseLength };
+}
+
 export type BillingStatus = {
   subscription_status: string | null;
   cancel_at_period_end: boolean;
@@ -158,7 +176,8 @@ function parseUser(json: unknown): AccountUser | null {
 /* --- account ------------------------------------------------------------------- */
 
 export type SessionResult =
-  | { state: 'signed-in'; user: AccountUser }
+  /* preferences: null when the server reports none (a server before Phase 4C.3) or reports them malformed. */
+  | { state: 'signed-in'; user: AccountUser; preferences: AccountPreferences | null }
   | { state: 'signed-out' }
   /* The account routes are not mounted: accounts are off on this server. */
   | { state: 'unavailable' }
@@ -178,8 +197,10 @@ export async function getSession(signal?: AbortSignal): Promise<SessionResult> {
   if (response.status === 404) return { state: 'unavailable' };
   if (response.status === 200) {
     if (body.kind === 'not-json') return { state: 'unavailable' };
-    const user = body.kind === 'json' ? parseUser(body.value) : null;
-    return user ? { state: 'signed-in', user } : { state: 'error' };
+    const value = body.kind === 'json' ? body.value : null;
+    const user = value !== null ? parseUser(value) : null;
+    const preferences = user && isRecord(value) ? parsePreferences(value.preferences) : null;
+    return user ? { state: 'signed-in', user, preferences } : { state: 'error' };
   }
   if (response.status === 401 && body.kind === 'json' && errorCode(body.value) === 'not_authenticated') {
     return { state: 'signed-out' };
@@ -236,6 +257,38 @@ export async function updateProfile(name: string, account?: string): Promise<Api
   const { response, json } = result;
   const saved = response.status === 200 && isRecord(json) && isRecord(json.profile) ? displayName(json.profile.display_name) : null;
   return saved ? { ok: true, status: 200, data: saved } : failure(response, json);
+}
+
+/* Saves the signed-in account's preferences (Phase 4C.3): either or both fields; the server checks each value, and a
+   reasoning mode against what the account may use now. Answers with both values as stored. */
+export async function updatePreferences(changes: { reasoningMode?: ReasoningMode | null; responseLength?: ResponseLength },
+                                        account?: string): Promise<ApiResult<AccountPreferences>> {
+  const body: Record<string, unknown> = {};
+  if (changes.reasoningMode !== undefined) body.reasoning_mode = changes.reasoningMode;
+  if (changes.responseLength !== undefined) body.response_length = changes.responseLength;
+  const result = await request('PUT', '/api/account/preferences', body, undefined, account);
+  if ('ok' in result) return result;
+  const { response, json } = result;
+  const saved = response.status === 200 && isRecord(json) ? parsePreferences(json.preferences) : null;
+  return saved ? { ok: true, status: 200, data: saved } : failure(response, json);
+}
+
+/* The reasoning modes this account's chat may use now (GET /api/chat/reasoning-modes, the chat's own rule), the mode
+   used when none is chosen, and the modes a Premium plan would add here. null data: reasoning modes are off here. */
+export type ReasoningOffer = { allowed: ReasoningMode[]; defaultMode: ReasoningMode; premium: ReasoningMode[] };
+
+export async function getReasoningModes(account?: string): Promise<ApiResult<ReasoningOffer | null>> {
+  const result = await request('GET', '/api/chat/reasoning-modes', undefined, undefined, account);
+  if ('ok' in result) return result;
+  const { response, json } = result;
+  if (response.status === 404) return { ok: true, status: 404, data: null };
+  if (response.status === 200 && isRecord(json) && Array.isArray(json.modes) && Array.isArray(json.premium)
+      && REASONING_MODES.includes(json.default as ReasoningMode)) {
+    const known = (items: unknown[]) => REASONING_MODES.filter((mode) => items.includes(mode));
+    const allowed = known(json.modes);
+    if (allowed.length) return { ok: true, status: 200, data: { allowed, defaultMode: json.default as ReasoningMode, premium: known(json.premium) } };
+  }
+  return failure(response, json);
 }
 
 /* Another generated name to consider. Nothing is saved until updateProfile. */
@@ -455,6 +508,8 @@ export type StorageSummary = {
   usedBytes: number; limitBytes: number; reservedBytes: number; remainingBytes: number;
   filesUsed: number; filesLimit: number; filesReserved: number; filesRemaining: number;
   expiredBytes: number | null; expiredFiles: number | null;
+  /* Whether this account may add files now (the server's can_add), or null when it did not say. */
+  canAdd: boolean | null;
 };
 
 export async function getStorage(account?: string): Promise<ApiResult<StorageSummary>> {
@@ -474,8 +529,8 @@ export async function getStorage(account?: string): Promise<ApiResult<StorageSum
     if (Object.values(values).every((value) => value !== null)) {
       const expiredBytes = whole(s.expired_bytes, BYTES_MAX);
       const expiredFiles = whole(s.expired_files, COUNT_MAX);
-      return { ok: true, status: 200, data: { ...(values as Omit<StorageSummary, 'expiredBytes' | 'expiredFiles'>),
-        expiredBytes, expiredFiles } };
+      return { ok: true, status: 200, data: { ...(values as Omit<StorageSummary, 'expiredBytes' | 'expiredFiles' | 'canAdd'>),
+        expiredBytes, expiredFiles, canAdd: typeof s.can_add === 'boolean' ? s.can_add : null } };
     }
     return { ok: false, status: 200, code: null, retryAfter: null };
   }

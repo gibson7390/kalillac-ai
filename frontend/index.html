@@ -10,9 +10,9 @@
   <title>Kalillac AI</title>
   <!-- Appearance (Light, Dark or System) is applied before anything is drawn: appearance.js sets data-theme on
        <html>. It stores nothing but that choice, and only when the customer makes one. -->
-  <script src="appearance.js?v=20261202-sl4c2m"></script>
+  <script src="appearance.js?v=20261203-pf4c3a"></script>
   <link rel="stylesheet" href="vendor/katex/katex.min.css?v=0.18.4">
-  <link rel="stylesheet" href="app.css?v=20261202-sl4c2m">
+  <link rel="stylesheet" href="app.css?v=20261203-pf4c3a">
 </head>
 <body>
   <!-- The chat workspace at /app/: reached directly, or from the homepage's
@@ -38,7 +38,7 @@
           <template id="account-link-template"><a class="account-link" href="/account">Account</a></template>
           <!-- Once this page knows the visitor is signed in (the Spaces question's answer), the account link
                becomes this menu: the account, Billing and Sign out. Its addresses are set by app.js. -->
-          <template id="account-menu-template"><div class="account-menu"><button type="button" class="account-link account-menu-button" id="account-menu-btn" aria-expanded="false" aria-controls="account-menu-list">Account<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></button><div class="account-menu-list" id="account-menu-list" hidden><a class="account-menu-item" id="account-menu-account">Account settings</a><a class="account-menu-item" id="account-menu-billing">Billing</a><button type="button" class="account-menu-item" id="account-menu-sign-out">Sign out</button></div></div></template>
+          <template id="account-menu-template"><div class="account-menu"><button type="button" class="account-link account-menu-button" id="account-menu-btn" aria-expanded="false" aria-controls="account-menu-list">Account<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m6 9 6 6 6-6"/></svg></button><div class="account-menu-list" id="account-menu-list" hidden><a class="account-menu-item" id="account-menu-account">Account settings</a><a class="account-menu-item" id="account-menu-billing">Plan &amp; billing</a><button type="button" class="account-menu-item" id="account-menu-sign-out">Sign out</button></div></div></template>
           <span class="session-status" id="session-status" title="This conversation uses temporary session memory. It is not saved to an account or a chat history, and reloading starts a new session.">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
             <span>Temporary session</span><span class="session-status-extra"><span class="sr-only">,</span><span aria-hidden="true">·</span><span>Not saved</span></span>
@@ -387,6 +387,6 @@
   <script src="vendor/katex/katex.min.js?v=0.18.4"></script>
   <script src="vendor/katex/contrib/auto-render.min.js?v=0.18.4"></script>
   <script src="vendor/highlight/highlight.min.js?v=11.12.0"></script>
-  <script src="app.js?v=20261202-sl4c2m"></script>
+  <script src="app.js?v=20261203-pf4c3a"></script>
 </body>
 </html>

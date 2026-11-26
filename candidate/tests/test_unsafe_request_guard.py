@@ -309,7 +309,7 @@ def test_inventory_is_exactly_the_unsafe_account_billing_and_spaces_routes(stack
     # The files router is not part of this stack; test_files_router.py covers its routes.
     assert registered == {route for route in guarded if not route[1].startswith("/api/files")} | set(EXEMPT)
     assert not guarded & set(EXEMPT)
-    assert len(INVENTORY) == 21                 # 8 account, 2 billing, 8 Spaces, 3 files mutations
+    assert len(INVENTORY) == 22                 # 9 account (Phase 4C.3: preferences), 2 billing, 8 Spaces, 3 files
     assert sum(r.family == "spaces" for r in INVENTORY) == 8
     assert sum(r.family == "files" for r in INVENTORY) == 3
 
@@ -1029,7 +1029,7 @@ assert sum(m.cls is UnsafeRequestGuard for m in a.api.user_middleware) == 1
 print("inventory", len(registered), "attempts", len(attempts))
 """)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().splitlines()[-1] == "inventory 19 attempts 0"
+    assert result.stdout.strip().splitlines()[-1] == "inventory 20 attempts 0"   # Phase 4C.3: + PUT /api/account/preferences
 
 
 @pytest.mark.parametrize("fields,query", [

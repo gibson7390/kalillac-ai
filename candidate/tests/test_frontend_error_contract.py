@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261202-sl4c2m"
-CSS_CACHE_KEY = "20261202-sl4c2m"
+CACHE_KEY = "20261203-pf4c3a"
+CSS_CACHE_KEY = "20261203-pf4c3a"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -169,7 +169,9 @@ FILE_SCENARIOS = ("files_in_reply", "files_offered", "files_offered_no_access", 
                   "files_offered_menu_free", "files_offered_menu_signed_out")
 REASONING_SCENARIOS = ("reasoning_offered", "reasoning_free_account", "reasoning_modes_failed",
                        "reasoning_modes_malformed", "reasoning_modes_recovers", "reasoning_modes_delayed",
-                       "reasoning_server_default", "reasoning_anonymous")
+                       "reasoning_server_default", "reasoning_anonymous",
+                       # Phase 4C.3: the account's preferences, from the account answer.
+                       "reasoning_preferences_concise", "reasoning_preferences_standard", "reasoning_preferences_lapsed")
 
 # Syntax highlighting of rendered fenced code (frontend presentation only).
 CODE_SCENARIOS = ("syntax_highlighting", "syntax_highlighting_360x640")
@@ -228,7 +230,7 @@ SCENARIOS = (
         "success", "stop", "stop_then_retry", "retry_success", "retry_fails_again",
         "newer_draft_during_request", "edited_draft_then_retry", "unedited_draft_retry",
         "history_too_long_new_conversation", "success_copy_and_retry", "code_block_copy",
-        "accounts_offered", "success_no_account_link",
+        "accounts_offered", "success_no_account_link", "accounts_signed_in_menu",
         "cleared_draft_then_retry", "retry_completed_with_later_failure",
         "message_too_long_4001",
     ]
@@ -1184,8 +1186,10 @@ def test_an_accounts_deployment_links_to_the_account_pages_without_any_request(b
     loaded = step(result, "loaded")
     assert loaded["links"] == [{"href": "/account", "text": "Account", "target": None}]
     assert loaded["requestCount"] == 0                       # Plain navigation: nothing is asked.
-    # No plan is claimed before the server has said which one applies.
-    assert loaded["plan"] == "Adults 18+" and result["planRequests"] == []
+    # No plan is claimed before the server has said which one applies; once the account answer has established a
+    # signed-in account (Phase 4C.3: with or without Spaces), its plan is asked for exactly once.
+    assert loaded["plan"] == "Adults 18+"
+    assert result["planRequests"] == [{"url": "/api/account/entitlements", "method": "GET"}]
     # The two plan refusals say where the plan is shown; nothing from the response is shown.
     refused = step(result, "mode-refused")["assistants"][0]["notes"]
     assert [n["text"] for n in refused] == [
@@ -1651,7 +1655,7 @@ def test_a_signed_in_account_gets_the_account_menu_and_the_address_follows_the_o
     # The Spaces answer (200) says the browser is signed in: no further request; the menu replaces the link.
     assert loaded["requestCount"] == 1 and loaded["plainLinks"] == 0 and loaded["menuButton"] == "Account"
     assert loaded["expanded"] == "false" and not loaded["listShown"] and loaded["address"] == ""
-    assert loaded["items"] == [["Account settings", "/account"], ["Billing", "/account?show=billing"],
+    assert loaded["items"] == [["Account settings", "/account"], ["Plan & billing", "/account/billing"],
                                ["Sign out", None]]
     assert step(result, "menu-open")["listShown"] and step(result, "menu-open")["expanded"] == "true"
     assert not step(result, "menu-escaped")["listShown"]
@@ -1661,7 +1665,7 @@ def test_a_signed_in_account_gets_the_account_menu_and_the_address_follows_the_o
     # This page never writes the address or the history: the way back travels in the account links only.
     assert opened["barShown"] and opened["address"] == ""
     assert opened["items"][:2] == [["Account settings", f"/account?{ids}"],
-                                   ["Billing", f"/account?show=billing&{ids}"]]
+                                   ["Plan & billing", f"/account/billing?{ids}"]]
     # The lists mark what is open now; choosing the open conversation returns to it without a request.
     assert step(result, "relisted")["open"] == [["ResearchOpen now1 conversation", "true"]]
     space_view = step(result, "space-view")
@@ -2343,6 +2347,47 @@ def test_an_anonymous_visitor_sees_deep_locked_and_never_sends_it(browser_result
     assert step(result, "keys")["checked"] == ["balanced"]          # The keys skip Deep both ways.
     (body,) = bodies(result)
     assert body["reasoning_mode"] == "balanced"
+    assert "response_length" not in body                          # A visitor has no account preferences.
+
+
+# --- Phase 4C.3: the account's preferences in the chat ----------------------------------------------------------
+
+def test_the_account_default_mode_and_response_length_go_with_its_messages(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_concise")
+    assert step(result, "start")["checked"] == ["quick"]           # The account's default, which the plan includes.
+    first, second = bodies(result)
+    assert (first["reasoning_mode"], first["response_length"]) == ("quick", "concise")
+    # Another mode chosen in the picker applies to the next message of this conversation; the length stays.
+    assert (second["reasoning_mode"], second["response_length"]) == ("balanced", "concise")
+    assert step(result, "after")["checked"] == ["balanced"]
+    assert len(result["modeRequests"]) == 1 and len(result["meRequests"]) == 1     # Nothing more was asked.
+
+
+def test_standard_sends_exactly_what_it_sent_before(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_standard")
+    assert step(result, "start")["checked"] == ["balanced"]
+    (body,) = bodies(result)
+    assert "response_length" not in body and body["reasoning_mode"] == "balanced"
+
+
+def test_a_saved_mode_the_plan_no_longer_includes_is_never_used_and_the_note_says_why(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_lapsed")
+    start = step(result, "start")
+    assert start["checked"] == ["balanced"] and start["unavailable"] == ["deep"]
+    assert start["note"].startswith("Deep reasoning is part of Kalillac Premium. Your message will use Balanced.")
+    (body,) = bodies(result)
+    assert body["reasoning_mode"] == "balanced" and body["response_length"] == "detailed"
+
+
+def test_a_signed_in_account_gets_its_menu_and_plan_without_spaces(browser_results):
+    result = scenario(browser_results, "accounts_signed_in_menu")
+    before = step(result, "before")
+    assert before["plan"] == "Adults 18+" and before["links"] == [{"href": "/account", "text": "Account", "target": None}]
+    established = step(result, "established")
+    assert established["plan"] == "Free · adults 18+"
+    assert established["links"] == [{"href": None, "text": "Account", "target": None}]          # The menu's button.
+    assert result["planRequests"] == [{"url": "/api/account/entitlements", "method": "GET"}]
+    assert len(result["meRequests"]) == 1 and established["requestCount"] == 0      # No Spaces question, nothing else.
 
 
 # --- the refinement pass: save status, Spaces search and layout, more conversations, Learn more ---------------

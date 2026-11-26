@@ -15,7 +15,7 @@ name, as two people may. There are no public profiles, no profile discovery, no 
 
 | Piece | What it does |
 |---|---|
-| `kalillac.account_profiles` (migration `0028_account_profiles`) | One row per account: `user_id` (primary key, foreign key to `users` with `ON DELETE CASCADE`), `display_name` (1 to 32 characters, checked by the database), `created_at`, `updated_at`. Nothing else. |
+| `kalillac.account_profiles` (migration `0028_account_profiles`) | One row per account: `user_id` (primary key, foreign key to `users` with `ON DELETE CASCADE`), `display_name` (1 to 32 characters, checked by the database), `created_at`, `updated_at`. Since `0029_account_preferences` (Phase 4C.3) it also holds the account's preferences: see `ACCOUNT_PREFERENCES.md`. |
 | `kalillac_accounts/profile_names.py` | The curated generator and the authoritative validation. |
 | `kalillac_accounts/profile.py` | Authorized reads and writes of the session's own profile; the per-account limiter. |
 | `kalillac_db/repositories/profiles.py` | The three statements: read, assign if absent, save. |
@@ -132,7 +132,7 @@ a name changes nothing about an account's state, and it is never shown while the
 2. `alembic upgrade 0028_account_profiles` as the deployment's migration login. Additive: one new table and its
    grants; every existing account named; no other row changes (the 8060 rollout compares every table's row digest).
 3. Start the new release. The V1 activation binding (`KALILLAC_RELEASE_SHA`) is unchanged; the operator transition's
-   release head is now `0028_account_profiles`.
+   release head was `0028_account_profiles` (now `0029_account_preferences`: `ACCOUNT_PREFERENCES.md`).
 
 A release with this code on a database still at 0027 keeps working, without names: `/me` answers `display_name:
 null` and saving answers `503 account_unavailable`.

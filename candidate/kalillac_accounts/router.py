@@ -61,7 +61,7 @@ from .expected_account import ACCOUNT_CHANGED, expected_account, refuse_unexpect
 from .password_work import PASSWORD_WORK_GATE, PasswordWorkBusy
 from .profile import ProfileAccess, ProfileBusy, ProfileUnavailable
 from .profile_names import validate_display_name
-from kalillac_db.repositories.profiles import read_display_name_if_present
+from kalillac_db.repositories.profiles import read_display_name_if_present, read_preferences_if_present
 from .registration_rate_limit import RegistrationRateLimiter
 
 
@@ -205,9 +205,9 @@ def _unique_keys(pairs):
     return dict(pairs)
 
 
-async def _read_exact_body(request: Request, fields: set[str]) -> dict[str, Any] | JSONResponse:
+async def _read_exact_body(request: Request, fields: set[str], *, subset: bool = False) -> dict[str, Any] | JSONResponse:
     """A JSON object with exactly these keys (V1 account routes): bounded to MAX_BODY_BYTES while
-    streaming, duplicate and extra keys refused."""
+    streaming, duplicate and extra keys refused. With subset, any non-empty selection of them."""
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         return _error(415, "json_required")
     declared = request.headers.get("content-length")
@@ -226,7 +226,10 @@ async def _read_exact_body(request: Request, fields: set[str]) -> dict[str, Any]
         return _error(400, "invalid_body")
     except (ValueError, UnicodeDecodeError, RecursionError):
         return _error(400, "invalid_json")
-    if type(body) is not dict or set(body) != fields:
+    if type(body) is not dict:
+        return _error(400, "invalid_body")
+    keys_ok = (bool(body) and set(body) <= fields) if subset else set(body) == fields
+    if not keys_ok:
         return _error(400, "invalid_body")
     return body
 
@@ -288,6 +291,7 @@ def build_account_router(
     v1_security=None,
     v1_authority=None,
     profiles: ProfileAccess | None = None,
+    reasoning_modes_for=None,
 ) -> APIRouter:
     """Build the /api/account router.
 
@@ -657,6 +661,10 @@ def build_account_router(
                 result["user"]["email_verified"] = True
             # The display name (Phase 4C.2), in this same read: a SELECT, never a write.
             result["user"]["display_name"] = read_display_name_if_present(session, account.id)
+            # The account's preferences (Phase 4C.3), in this same read too: beside "user", whose keys are pinned.
+            preferences = read_preferences_if_present(session, account.id)
+            if preferences is not None:
+                result["preferences"] = preferences
             return result
 
         try:
@@ -693,6 +701,11 @@ def build_account_router(
 
             # The display name (Phase 4C.2), in this same transaction, read only.
             payload["user"]["display_name"] = read_display_name_if_present(session, user.id)
+
+            # The account's preferences (Phase 4C.3), in this same transaction, read only.
+            preferences = read_preferences_if_present(session, user.id)
+            if preferences is not None:
+                payload["preferences"] = preferences
 
             return payload
 
@@ -776,6 +789,46 @@ def build_account_router(
         except (RequestRejected, ProfileBusy, ProfileUnavailable) as error:
             return profile_refusal(error)
         return JSONResponse(content={"profile": {"display_name": saved}}, headers={"Cache-Control": "no-store"})
+
+    @router.put("/preferences")
+    async def update_preferences(request: Request):
+        """Saves the signed-in account's preferences (Phase 4C.3): a JSON object with either or both of
+        "reasoning_mode" (null for the deployment's default, or a mode this account may use now) and
+        "response_length" ("concise", "standard" or "detailed"). The account comes from the session; the
+        expected-account contract applies as for every account change. A reasoning mode is accepted only if the chat
+        would let this account use it now (the chat's own rule, reasoning_modes_for), so a preference never names a
+        mode the account is not entitled to; the chat still checks every request, so a later downgrade grants
+        nothing either. Answers {"preferences": {...}} with both values."""
+        from .auth import RequestRejected, session_token_hash
+        from kalillac_routing import reasoning_modes as modes
+        from kalillac_routing.response_length import VALUES as LENGTHS
+        body = await _read_exact_body(request, {"reasoning_mode", "response_length"}, subset=True)
+        if isinstance(body, JSONResponse):
+            return body
+        if "response_length" in body and (type(body["response_length"]) is not str
+                                          or body["response_length"] not in LENGTHS):
+            return _error(422, "invalid_response_length")
+        mode = body.get("reasoning_mode")
+        if "reasoning_mode" in body and mode is not None and (type(mode) is not str or mode not in modes.MODES):
+            return _error(422, "invalid_reasoning_mode")
+        token_hash = session_token_hash(request.cookies, settings.cookie_name)
+        if token_hash is None:
+            return _error(401, "not_authenticated")
+        if mode is not None:
+            if reasoning_modes_for is None:
+                return _error(409, "reasoning_modes_unavailable")
+            allowed, refusal = await reasoning_modes_for(request)
+            if refusal is not None:
+                return refusal
+            if allowed is None:
+                return _error(409, "reasoning_modes_unavailable")
+            if mode not in allowed:
+                return _error(403, "reasoning_mode_not_allowed")
+        try:
+            saved = await run_in_threadpool(profiles.save_preferences, token_hash, dict(body))
+        except (RequestRejected, ProfileBusy, ProfileUnavailable) as error:
+            return profile_refusal(error)
+        return JSONResponse(content={"preferences": saved}, headers={"Cache-Control": "no-store"})
 
     @router.get("/profile/suggestion")
     async def profile_suggestion(request: Request):

@@ -592,7 +592,8 @@ def build_spaces_router(
         request_id = uuid.UUID(data.client_request_id)
         message = data.message
         # The one fingerprint of this send's inputs, used at every stage (repository.request_fingerprint).
-        fingerprint = repo.request_fingerprint(message, data.file_format, data.file_ids, data.reasoning_mode)
+        fingerprint = repo.request_fingerprint(message, data.file_format, data.file_ids, data.reasoning_mode,
+                                               data.response_length)
         # Files: decided before any lease. A file send gets the file budget and lease.
         plan, send_lease = None, lease_seconds
         if file_sends is not None:
@@ -608,7 +609,8 @@ def build_spaces_router(
         inflight.add(sid, cid, budget)
         try:
             return await send_within(auth, sid, cid, request_id, message, budget, request, data.reasoning_mode,
-                                     plan=plan, send_lease=send_lease, fingerprint=fingerprint)
+                                     plan=plan, send_lease=send_lease, fingerprint=fingerprint,
+                                     response_length=data.response_length)
         except BaseException:
             # The handler stopped (cancelled, disconnected or failed): any
             # database work still running in a worker sees the cancelled
@@ -619,7 +621,7 @@ def build_spaces_router(
             inflight.remove(sid, cid, budget)
 
     async def send_within(auth, sid, cid, request_id, message, budget, request, reasoning_mode=None, *,
-                          plan=None, send_lease=None, fingerprint=None) -> Response:
+                          plan=None, send_lease=None, fingerprint=None, response_length=None) -> Response:
         # Transaction A: replay, refuse, or take a lease under a fresh
         # server attempt token, and read the context. The budget is checked
         # again once the conversation row is locked.
@@ -762,6 +764,8 @@ def build_spaces_router(
                 finalize=finalize,
                 # Passed only when the send names a mode, so a generator without modes is unchanged.
                 **({} if reasoning_mode is None else {"reasoning_mode": reasoning_mode}),
+                # Phase 4C.3: likewise passed only when the send names a response length.
+                **({} if response_length is None else {"response_length_choice": response_length}),
                 **files_arguments,
             )
         except BaseException:

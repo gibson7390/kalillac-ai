@@ -172,6 +172,8 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 749, "skipped": 0, "failures": 0, "errors": 0}:
+          # 754 (Phase 4C.3): four error-contract tests of the account's preferences and menu in the chat. The list
+          # collected 750 at 50ce7d9 already (the pin of 749 was one short before Phase 4C.3); 750 + 4 = 754.
+          if totals != {"tests": 754, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the focused anonymous allowance verification did not run completely")
           PY

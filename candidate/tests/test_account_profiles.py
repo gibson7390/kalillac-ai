@@ -469,6 +469,9 @@ PROFILE_USERS = {
     "kalillac_accounts/profile.py", "kalillac_accounts/router.py",
     "kalillac_db/models/__init__.py", "kalillac_db/models/account_profile.py", "kalillac_db/repositories/profiles.py",
     "migrations/versions/0028_account_profiles.py",
+    # Phase 4C.3: the preference columns. The chat still never reads a profile: the response length arrives with
+    # each chat request, from the signed-in customer's own page.
+    "migrations/versions/0029_account_preferences.py",
 }
 
 

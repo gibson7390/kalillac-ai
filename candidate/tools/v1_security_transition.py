@@ -49,7 +49,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-HEAD = "0028_account_profiles"
+HEAD = "0029_account_preferences"
 ADMIN_URL_FILE_ENV = "KALILLAC_V1_TRANSITION_ADMIN_URL_FILE"
 SERVICE_FILE_ENV = "KALILLAC_V1_SERVICE_CREDENTIALS_FILE"
 OPERATOR_FILE_ENV = "KALILLAC_V1_OPERATOR_CREDENTIALS_FILE"

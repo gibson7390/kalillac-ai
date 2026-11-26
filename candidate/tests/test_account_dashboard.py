@@ -222,6 +222,7 @@ def paid(status="active", ending=False, days=10):
 
 def membership(page):
     page.wait_for("document.querySelector('[data-testid=\"membership-card\"] [data-testid=\"billing-section\"]')")
+    page.wait_for("!document.querySelector('.dash-usage-skeleton')")   # The allowance follows the plan's answer.
     return page.eval("""return [...document.querySelectorAll('[data-testid="membership-facts"] > div')]
       .map(d => [d.querySelector('dt').innerText.trim(), d.querySelector('dd').innerText.trim()]);""")
 
@@ -590,3 +591,157 @@ def test_a_deployment_without_file_storage_shows_no_storage(page):
     open_my_files(page, storage=not_offered)
     assert page.text("[data-testid='storage-unavailable']") == "Your storage totals aren’t available right now."
     assert page.eval("return !!document.querySelector('[data-testid=\"button-retry-storage\"]');") is False
+
+
+# --- preferences (Phase 4C.3 integration): default reasoning and response length ------------------------------------
+
+MODES_FREE = {"modes": ["quick", "balanced"], "default": "balanced", "premium": ["deep"]}
+MODES_PAID = {"modes": ["quick", "balanced", "deep"], "default": "balanced", "premium": []}
+STANDARD = {"reasoning_mode": None, "response_length": "standard"}
+
+
+def personalization(page, preferences=STANDARD, modes=MODES_FREE, **reset):
+    page.site.api.reset(signed_in=True, preferences=preferences, **reset)
+    if modes is not None:
+        page.site.api.override("GET", "/api/chat/reasoning-modes", 200, modes)
+    page.open("/account/personalization",
+              ready="document.querySelector('[data-testid=\"length-preference\"]')?.offsetParent")
+
+
+def choices(page, testid):
+    return page.eval(f"""return [...document.querySelectorAll('[data-testid="{testid}"] [role="radio"]')].map(r => [
+        r.dataset.testid.replace('{testid}-', ''), r.getAttribute('aria-checked'), r.getAttribute('aria-disabled'),
+        r.tabIndex, r.querySelector('.dash-choice-tag')?.textContent ?? null]);""")
+
+
+def test_the_preferences_come_from_the_account_read_and_the_offer_is_asked_only_when_shown(page):
+    page.site.api.reset(signed_in=True, preferences={"reasoning_mode": "quick", "response_length": "detailed"})
+    page.site.api.override("GET", "/api/chat/reasoning-modes", 200, MODES_FREE)
+    page.open("/account", ready=DASHBOARD_READY)
+    page.wait_for("document.querySelector('[data-testid=\"summary-personalization-meta\"]')")
+    assert page.text("[data-testid='summary-personalization-meta']").startswith("Detailed responses.")
+    time.sleep(0.5)
+    assert api_calls(page, "/api/chat/reasoning-modes") == []          # Not on the overview: no extra request.
+    open_tab(page, "personalization")
+    page.wait_for("document.querySelector('[data-testid=\"choice-reasoning\"]')")
+    (call,) = api_calls(page, "/api/chat/reasoning-modes")
+    assert call["expected"] == USER_ID                                 # Asked for this account only.
+    assert choices(page, "choice-reasoning") == [["null", "false", None, -1, None], ["quick", "true", None, 0, None],
+                                                 ["balanced", "false", None, -1, None], ["deep", "false", "true", -1, "Premium"]]
+    assert choices(page, "choice-length") == [["concise", "false", None, -1, None], ["standard", "false", None, -1, None],
+                                              ["detailed", "true", None, 0, None]]
+
+
+def test_a_choice_is_shown_at_once_and_saved_once_after_a_pause(page):
+    personalization(page)
+    page.eval("document.querySelector('[data-testid=\"choice-length-standard\"]').focus(); return true;")
+    page.key("ArrowLeft", "ArrowLeft", 37)                              # Standard -> Concise
+    page.key("ArrowRight", "ArrowRight", 39)                            # -> Standard
+    page.key("ArrowRight", "ArrowRight", 39)                            # -> Detailed
+    assert choices(page, "choice-length")[2][1] == "true"               # Shown at once.
+    assert page.eval("return document.activeElement.dataset.testid;") == "choice-length-detailed"
+    page.wait_for("document.querySelector('[data-testid=\"length-preference-status\"]').textContent === 'Saved.'")
+    assert page.site.api.preference_puts == [{"response_length": "detailed"}]       # One save, not three.
+    (put,) = api_calls(page, "/api/account/preferences")
+    assert put["method"] == "PUT" and put["expected"] == USER_ID and put["content_type"] == "application/json"
+    page.dt.call("Page.reload", {}, page.session)                       # Kept by the server, not this page.
+    page.wait_for("document.querySelector('[data-testid=\"choice-length-detailed\"]')?.getAttribute('aria-checked') === 'true'")
+
+
+def test_a_mode_the_plan_does_not_include_cannot_be_chosen(page):
+    personalization(page)
+    page.wait_for("document.querySelector('[data-testid=\"choice-reasoning\"]')")
+    page.click_selector("[data-testid='choice-reasoning-deep']")
+    time.sleep(0.9)
+    assert page.site.api.preference_puts == [] and choices(page, "choice-reasoning")[3][1] == "false"
+    page.click_selector("[data-testid='choice-reasoning-quick']")
+    page.wait_for("document.querySelector('[data-testid=\"reasoning-preference-status\"]').textContent === 'Saved.'")
+    assert page.site.api.preferences["reasoning_mode"] == "quick"
+
+
+def test_a_saved_mode_the_plan_no_longer_includes_is_stated_and_never_shown_as_chosen(page):
+    personalization(page, preferences={"reasoning_mode": "deep", "response_length": "standard"})
+    page.wait_for("document.querySelector('[data-testid=\"reasoning-preference-lapsed\"]')")
+    assert page.text("[data-testid='reasoning-preference-lapsed']") == (
+        "Deep isn’t available on your current plan\nNew conversations start with Balanced instead. "
+        "Your choice is kept for when it’s available again, or you can choose another.")
+    assert [c[1] for c in choices(page, "choice-reasoning")] == ["true", "false", "false", "false"]
+
+
+def test_a_refused_save_puts_the_stored_value_back_and_says_why(page):
+    personalization(page)
+    page.site.api.override("PUT", "/api/account/preferences", 503, {"error": "account_unavailable"})
+    page.click_selector("[data-testid='choice-length-concise']")
+    page.wait_for("document.querySelector('[data-testid=\"length-preference\"] [data-testid=\"account-notice\"]')")
+    assert page.text("[data-testid='length-preference'] [data-testid='account-notice']") == (
+        "Your preference couldn’t be saved\nCheck your connection, then try again.")
+    assert [c[1] for c in choices(page, "choice-length")] == ["false", "true", "false"]
+    assert page.site.api.preferences["response_length"] == "standard"
+
+
+def test_an_ended_session_while_saving_returns_to_sign_in_for_personalization(page):
+    personalization(page)
+    page.site.api.sessions.clear()
+    page.click_selector("[data-testid='choice-length-concise']")
+    page.wait_for("location.pathname === '/account/sign-in'")
+    assert page.eval("return location.search;") == "?next=%2Faccount%2Fpersonalization"
+
+
+def test_without_reasoning_modes_only_the_response_length_is_offered(page):
+    personalization(page, modes=None)                                   # The fake answers 404: modes are off.
+    page.wait_for("!document.querySelector('[data-testid=\"reasoning-preference\"] .acct-quiet')")
+    time.sleep(0.3)
+    assert page.eval("return !!document.querySelector('[data-testid=\"reasoning-preference\"]');") is False
+    assert page.eval("return !!document.querySelector('[data-testid=\"length-preference\"]');") is True
+
+
+def test_a_server_without_preferences_shows_no_preference_controls(page):
+    page.site.api.reset(signed_in=True)                                 # /me reports no preferences.
+    page.open("/account/personalization", ready="document.querySelector('[data-testid=\"appearance-section\"]')?.offsetParent")
+    time.sleep(0.3)
+    assert page.eval("return !!document.querySelector('[data-testid=\"length-preference\"], [data-testid=\"reasoning-preference\"]');") is False
+
+
+# --- the accounting routes' refusal statuses and can_add (Phase 4C.3 integration) ------------------------------------
+
+def test_a_usage_refusal_for_the_accounts_state_shows_no_figure_and_no_retry(page):
+    """A quarantined account: usage answers 403 (its state refuses it). Nothing to retry, nothing claimed."""
+    page.site.api.reset(signed_in=True)
+    page.site.api.override("GET", "/api/account/usage", 403, {"error": "account_unavailable"})
+    page.open("/account", ready=DASHBOARD_READY)
+    assert usage_card(page)["text"] == "TODAY’S RESPONSES Details of your daily responses aren’t available here yet."
+    assert page.eval("return !!document.querySelector('[data-testid=\"button-retry-usage\"]');") is False
+
+
+def test_a_storage_refusal_as_signed_out_returns_to_sign_in_for_my_files(page):
+    """With files on, the storage route answers every refusal as not signed in (401), as GET /api/files does."""
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, files=SYNTHETIC_FILES, storage=STORAGE)
+    page.site.api.override("GET", "/api/account/me", 200, page.site.api.user())
+    page.site.api.sessions.clear()                     # Ended after the account check: every read answers 401.
+    page.open("/account/files")
+    page.wait_for("location.pathname === '/account/sign-in'")
+    assert page.eval("return location.search;") == "?next=%2Faccount%2Ffiles"
+
+
+@pytest.mark.parametrize("plan_files_tier,expected", [
+    ("paid", "Adding new files is part of Kalillac Premium. You can still download and delete the files you have."),
+    (None, "Adding new files isn’t available to this account right now. You can still download and delete the files you have."),
+])
+def test_can_add_false_is_stated_from_the_servers_own_answer(page, plan_files_tier, expected):
+    facts = json.loads(json.dumps(PLAN_FACTS))
+    if plan_files_tier is None:
+        facts.pop("files")
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, files=SYNTHETIC_FILES, storage={**STORAGE, "status": "active", "can_add": False})
+    page.site.api.override("GET", "/api/plan", 200, facts)       # After the reset, which clears overrides.
+    page.open("/account/files", ready="document.querySelector('[data-testid=\"storage-cannot-add\"]')")
+    page.wait_for("document.querySelector('[data-testid=\"storage-cannot-add\"]').textContent.includes('Adding new files')")
+    if plan_files_tier == "paid":
+        page.wait_for("document.querySelector('[data-testid=\"storage-cannot-add\"]').textContent.includes('Premium')")
+    assert page.text("[data-testid='storage-cannot-add']") == expected
+
+
+def test_can_add_true_or_unstated_says_nothing(page):
+    open_my_files(page, storage={**STORAGE, "status": "active", "can_add": True})
+    assert page.eval("return !!document.querySelector('[data-testid=\"storage-cannot-add\"]');") is False
