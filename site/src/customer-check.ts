@@ -13,14 +13,20 @@
    It decides only what the page offers (Sign in or My Spaces, Upgrade or Manage subscription). The server alone
    decides what an account may do: nothing here grants or withholds anything. */
 import { getEntitlements, getSession, logout } from '@/account/account-api';
-import { currentSession, forgetSession, registerSignOut, reportSession, setPlan } from '@/customer-session';
+import { type AccountAnswer, currentSession, forgetSession, registerSignOut, reportSession, setPlan }
+  from '@/customer-session';
 
 let latest = 0;
 let controller: AbortController | null = null;
 
-/* Asks who is signed in, and for a signed-in account its plan. The returned promise settles when this check is done
-   or has been superseded; only the latest check may change anything. */
-export async function checkCustomer(): Promise<void> {
+/* Asks who is signed in, and for a signed-in account its plan. Only the latest check may change anything.
+
+   The two answers settle separately (Phase 4C.2 account recheck correction). The returned promise settles with the
+   account answer as soon as the server has said who is signed in (or as soon as this check is overtaken), never after
+   the plan: a Send that asked for this check is bound to that answer and does not wait for the plan, which is only
+   what the page offers. The plan is then asked for separately, for the session as it is now, and setPlan drops it if
+   that session has changed by the time it comes. */
+export function checkCustomer(): Promise<AccountAnswer> {
   const mine = ++latest;
   controller?.abort();
   const own = new AbortController();
@@ -28,20 +34,24 @@ export async function checkCustomer(): Promise<void> {
   const current = () => mine === latest;
 
   const askedSession = currentSession().generation;
-  const session = await getSession(own.signal);
-  if (!current()) return;
-  reportSession(askedSession, session.state === 'signed-in' ? 'signed-in'
-    : session.state === 'signed-out' ? 'signed-out'
-    // Accounts are not mounted on this server, or the answer could not be read: sign-in stays on offer.
-    : 'unresolved', session.state === 'signed-in' ? session.user.email : null);
+  return getSession(own.signal).then((session): AccountAnswer => {
+    if (!current()) return SUPERSEDED;
+    const applied = reportSession(askedSession, session.state === 'signed-in' ? 'signed-in'
+      : session.state === 'signed-out' ? 'signed-out'
+      // Accounts are not mounted on this server, or the answer could not be read: sign-in stays on offer.
+      : 'unresolved', session.state === 'signed-in' ? session.user.email : null);
+    const now = currentSession();
+    if (now.presence === 'signed-in') void checkPlan(now.generation, own.signal, current);
+    return applied ? { kind: 'answered', generation: now.generation } : SUPERSEDED;
+  });
+}
 
-  const now = currentSession();
-  if (now.presence !== 'signed-in') return;
-  // The plan belongs to the session as it is now; setPlan drops it if that session has changed by the time it comes.
-  const askedPlan = now.generation;
-  const plan = await getEntitlements(own.signal);
+const SUPERSEDED: AccountAnswer = { kind: 'superseded' };
+
+async function checkPlan(asked: number, signal: AbortSignal, current: () => boolean) {
+  const plan = await getEntitlements(signal);
   if (!current()) return;
-  setPlan(askedPlan, plan.ok ? plan.data.tier : 'unresolved');
+  setPlan(asked, plan.ok ? plan.data.tier : 'unresolved');
 }
 
 /* A page shown again from the back/forward cache: what it showed may be out of date, and anything still being asked

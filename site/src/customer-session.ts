@@ -33,6 +33,10 @@ const CHAT = '/app/';
 let presence: Presence = 'unknown';
 let plan: Plan = 'unknown';
 let generation = 0;
+/* The generation a session answer was asked in, when that answer started the current generation (reportSession); null
+   when something else did (a sign-in or sign-out here, a restore, another window's change). A Send pressed before the
+   page had any answer is bound only to an answer to a question asked while it was pending (prepareHandoffOrigin). */
+let answeredFrom: number | null = null;
 // Which account the signed-in session belongs to, as the server named it (compared, never shown or stored).
 let account: string | null = null;
 let returnTarget: ReturnTarget | null = null;
@@ -64,9 +68,10 @@ function subscribe(listener: () => void) {
 
    Lifecycle (Phase 4C.2 submission lifecycle). A tag is prepared for the current session generation; its state is
    pending, ready or failed (a failure includes a synchronous exception and a rejected digest). A Send asks for the
-   origin with prepareHandoffOrigin and waits for it (the composer keeps the text meanwhile); the tag is spent only when
-   a handoff writes it to storage (spendHandoffOrigin), whether or not that handoff then succeeds, and a new one with a
-   new salt is prepared at once. So two handoffs never carry the same tag, and a Send never hands over "unknown". */
+   origin with prepareHandoffOrigin and waits for it (the composer keeps the text meanwhile); the tag is spent once a
+   handoff has tried to write it to storage (spendHandoffOrigin), whether or not that handoff then succeeds, and a new
+   one with a new salt is prepared at once. So two handoffs never carry the same tag, and a Send never hands over
+   "unknown". */
 type TagState = { generation: number; status: 'pending' | 'ready' | 'failed'; value: string | null };
 let handoffTag: TagState | null = null;
 const originWaiters = new Set<() => void>();
@@ -106,21 +111,46 @@ function prepareHandoffTag() {
   }
 }
 
-/* What a Send may hand over: no account ("anonymous"), or one account's tag, both for the session generation they were
-   prepared in. */
-export type HandoffOrigin = { kind: 'anonymous'; generation: number; value: 'anonymous' }
-  | { kind: 'tag'; generation: number; value: string };
+/* What a Send may hand over: no account ("anonymous"), or one account's tag. Both belong to the session generation the
+   Send was bound to, and to its deadline (expiresAt, on this page's clock). */
+export type HandoffOrigin = { kind: 'anonymous'; generation: number; expiresAt: number; value: 'anonymous' }
+  | { kind: 'tag'; generation: number; expiresAt: number; value: string };
 /* Why none could be prepared: the server could not say who is signed in ('unconfirmed'), the tag could not be made
    ('preparation'), the account changed while waiting ('changed'), or it took too long ('timeout'). */
 export type HandoffOriginFailure = { kind: 'unavailable'; reason: 'unconfirmed' | 'preparation' | 'changed' | 'timeout' };
+/* The account answer of a check (customer-check.ts checkCustomer), given as soon as the server has said who is signed
+   in, never after the plan: 'answered' with the session generation that answer left the page in, or 'superseded' when
+   a newer check or a change of session overtook it before it could be applied. */
+export type AccountAnswer = { kind: 'answered'; generation: number } | { kind: 'superseded' };
 
-/* Waits (at most limitMs) until the origin of a Send pressed now is known. A Send pressed while the page had not yet
-   heard from the server takes the first answer that arrives; once an account (or no account) was known, any change of
-   session generation while waiting fails with 'changed', so a message is never moved to an account the page was not
-   showing when Send was pressed. A failed tag is prepared afresh once per call. Never rejects. */
-export function prepareHandoffOrigin(limitMs: number): Promise<HandoffOrigin | HandoffOriginFailure> {
+const clock = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+  ? performance.now() : Date.now());
+
+/* A Send's submission intent (Phase 4C.2 account recheck correction). Called synchronously when Send is pressed. Its
+   one deadline (limitMs) starts here and covers everything the Send waits for:
+   - the account answer, including the recheck it asks for when the page could not say who is signed in;
+   - the tag;
+   - and, through expiresAt (checked by handoffOriginCurrent right before the handoff is written and again before the
+     chat is opened), the handoff itself.
+
+   The intent is bound once, to one authentication context, and never moved:
+   - signed in, or no one signed in, when Send was pressed: that session;
+   - could not say (unresolved): the account answer of the recheck this Send asked for (`recheck`). The answer counts,
+     not the plan asked for after it. A recheck overtaken by another check, or by any change of session, cancels the
+     Send;
+   - no answer yet (unknown): the first answer to a question asked while the Send was waiting. Anything else that
+     changes the session first cancels it.
+   Once bound, any change of session generation fails as 'changed', whichever account answers next, the same one
+   included. So an intent never takes a newer context, nor a tag prepared for another generation. Never rejects;
+   settles once. */
+export function prepareHandoffOrigin(limitMs: number, recheck: (() => Promise<AccountAnswer>) | null = null)
+  : Promise<HandoffOrigin | HandoffOriginFailure> {
   return new Promise((resolve) => {
-    let bound: number | null = presence === 'signed-in' || presence === 'signed-out' ? generation : null;
+    const asked = generation;
+    const expiresAt = clock() + limitMs;
+    let bound: number | null = presence === 'signed-in' || presence === 'signed-out'
+      || (presence === 'unresolved' && recheck === null) ? asked : null;
+    let rechecking = bound === null && recheck !== null;
     let retried = false;
     let done = false;
     let timer = 0;
@@ -130,23 +160,33 @@ export function prepareHandoffOrigin(limitMs: number): Promise<HandoffOrigin | H
       window.clearTimeout(timer);
       originWaiters.delete(check);
       listeners.delete(check);
-      resolve(result);
+      // Past the deadline, nothing is handed over, even an origin that became ready just now.
+      resolve(result.kind !== 'unavailable' && clock() >= expiresAt ? { kind: 'unavailable', reason: 'timeout' } : result);
     };
+    const cancelled = () => finish({ kind: 'unavailable', reason: 'changed' });
     const check = () => {
       if (done) return;
-      if (presence === 'unknown') {
-        if (bound !== null) finish({ kind: 'unavailable', reason: 'changed' });   // Forgotten: someone signed in or out.
-        return;                                                                    // Still asking: keep waiting.
+      if (bound === null) {
+        if (rechecking) {
+          // Only this Send's own recheck binds it. A session forgotten meanwhile (a restore, another window's change)
+          // has changed hands: cancelled at once, without waiting for the overtaken recheck to settle.
+          if (presence === 'unknown' && generation !== asked) cancelled();
+          return;
+        }
+        if (generation === asked) return;                                   // No answer yet: keep waiting.
+        if (generation !== asked + 1 || answeredFrom !== asked) return cancelled();
+        bound = generation;                                                 // The first answer since Send.
       }
-      if (bound === null) bound = generation;                                      // The first answer since Send.
-      if (generation !== bound) return finish({ kind: 'unavailable', reason: 'changed' });
-      if (presence === 'unresolved') return finish({ kind: 'unavailable', reason: 'unconfirmed' });
-      if (presence === 'signed-out') return finish({ kind: 'anonymous', generation, value: 'anonymous' });
-      if (account === null) return;                                               // Signed in, address still to come.
-      if (handoffTag === null || handoffTag.generation !== generation) prepareHandoffTag();
+      if (generation !== bound) return cancelled();
+      if (presence === 'unresolved' || presence === 'unknown') return finish({ kind: 'unavailable', reason: 'unconfirmed' });
+      if (presence === 'signed-out') return finish({ kind: 'anonymous', generation: bound, expiresAt, value: 'anonymous' });
+      if (account === null) return;                                         // Signed in, address still to come.
+      if (handoffTag === null || handoffTag.generation !== bound) prepareHandoffTag();
       const state = handoffTag;
-      if (state === null) return;
-      if (state.status === 'ready' && state.value !== null) return finish({ kind: 'tag', generation, value: state.value });
+      if (state === null || state.generation !== bound) return;
+      if (state.status === 'ready' && state.value !== null) {
+        return finish({ kind: 'tag', generation: bound, expiresAt, value: state.value });
+      }
       if (state.status === 'failed') {
         if (retried) return finish({ kind: 'unavailable', reason: 'preparation' });
         retried = true;
@@ -157,14 +197,31 @@ export function prepareHandoffOrigin(limitMs: number): Promise<HandoffOrigin | H
     timer = window.setTimeout(() => finish({ kind: 'unavailable', reason: 'timeout' }), limitMs);
     originWaiters.add(check);
     listeners.add(check);
+    if (rechecking && recheck !== null) {
+      let answer: Promise<AccountAnswer>;
+      try {
+        answer = recheck();                                // Asked now, in the generation of this Send.
+      } catch (error) {
+        answer = Promise.reject(error);
+      }
+      answer.then((found) => {
+        if (done) return;
+        // Its answer must be the one the session still holds; anything newer has overtaken this Send.
+        if (found.kind !== 'answered' || found.generation !== generation) return cancelled();
+        rechecking = false;
+        bound = found.generation;
+        check();
+      }, () => finish({ kind: 'unavailable', reason: 'unconfirmed' }));
+    }
     check();
   });
 }
 
-/* Whether a prepared origin may still be written now: the same session generation, and (for an account) the same
-   unspent tag. Checked synchronously right before the handoff is written. */
+/* Whether a prepared origin may still be written now: before its deadline, the same session generation, and (for an
+   account) the same unspent tag. Checked synchronously right before the handoff is written, and again before the chat
+   is opened. */
 export function handoffOriginCurrent(origin: HandoffOrigin): boolean {
-  if (origin.generation !== generation) return false;
+  if (clock() >= origin.expiresAt || origin.generation !== generation) return false;
   if (origin.kind === 'anonymous') return presence === 'signed-out';
   return presence === 'signed-in' && handoffTag !== null && handoffTag.generation === generation
     && handoffTag.status === 'ready' && handoffTag.value === origin.value;
@@ -177,8 +234,9 @@ export function spendHandoffOrigin(origin: HandoffOrigin) {
 }
 
 /* A new session generation: every answer asked about the previous one is now stale. */
-function nextGeneration(next: Presence, who: string | null) {
+function nextGeneration(next: Presence, who: string | null, from: number | null = null) {
   generation += 1;
+  answeredFrom = from;
   presence = next;
   account = who;
   plan = 'unknown';
@@ -194,7 +252,7 @@ export function reportSession(asked: number, answer: Presence, who: string | nul
   if (asked !== generation) return false;
   if (answer === 'signed-in' && presence === 'signed-in' && who !== null && who === account) return true;
   if (answer !== 'signed-in' && answer === presence) return true;
-  nextGeneration(answer, answer === 'signed-in' ? who : null);
+  nextGeneration(answer, answer === 'signed-in' ? who : null, asked);
   return true;
 }
 

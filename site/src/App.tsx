@@ -204,7 +204,9 @@ const NONCE = /^[0-9a-f]{32}$/;
    another account, is neither shown nor sent there; so this page never writes an envelope without a verified record
    beside it (Phase 4C.2 submission lifecycle): it waits for the origin first, keeping the text. */
 const HANDOFF_FROM_KEY = 'kalillac.handoff.from';
-// How long a Send waits for the account answer and the tag before it gives the text back with an explanation.
+/* One deadline for a Send, from the moment it is pressed (Phase 4C.2 account recheck correction): the account answer
+   (including a recheck), the tag and writing the handoff all fall within it, or the text is given back with an
+   explanation and only a new Send can try again. */
 const HANDOFF_PREPARE_MS = 10_000;
 
 // Writes the record and reads it back: whether it is stored exactly. (No record is ever left half-written.)
@@ -596,51 +598,61 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
   }, [draft, inputRef]);
 
   /* Send, from the button, Enter or the form alike. Without accounts the message is handed over at once, as before.
-     With accounts it first waits for its origin (who is signed in, and that account's tag) while the text stays in
-     the box, editable, with a status; a second Send meanwhile does nothing. Only a Send still current when the origin
-     is ready writes the handoff, and the box is cleared and the chat opened only after that write is confirmed. */
+     With accounts each Send is one submission intent, numbered (preparingRef), bound to the account context it was
+     pressed in and to one deadline (prepareHandoffOrigin, customer-session.ts). While it waits for its origin (who is
+     signed in, that account's tag) the text stays in the box, editable, with a status; a second Send meanwhile does
+     nothing. When the page could not say who is signed in, the intent asks again itself and is bound to that answer,
+     never to a later one, and never waits for the plan. Editing, leaving or a later showing cancels it; an account
+     change or the deadline ends it with an explanation. Only the intent still current writes the handoff, checked
+     right before writing and again before the box is cleared and the chat opened. */
   const send = () => {
     if (handingOffRef.current || preparingRef.current) return;
     const text = draftRef.current.trim();
     if (!text) return;
     if (codePoints(text) > MESSAGE_MAX_CHARS) { setNotice({ kind: 'alert', text: COPY_TOO_LONG }); return; }
     if (!ACCOUNTS_OFFERED) {
-      handOver(text, null);
+      handOver(text, null, () => true);
       return;
     }
     const mine = ++sends.current;
     preparingRef.current = mine;
     setPreparing(true);
     setNotice({ kind: 'status', text: COPY_PREPARING });
-    // An account check that could not answer is asked again for this Send; its answer is what the origin waits for.
-    const asking = currentSession().presence === 'unresolved' ? checkCustomer() : Promise.resolve();
-    void asking.then(() => prepareHandoffOrigin(HANDOFF_PREPARE_MS)).then((origin) => {
+    // An account check that could not answer is asked again by this Send, within its deadline.
+    const recheck = currentSession().presence === 'unresolved' ? checkCustomer : null;
+    void prepareHandoffOrigin(HANDOFF_PREPARE_MS, recheck).then((origin) => {
       if (preparingRef.current !== mine) return;                  // Edited, left, or shown again: cancelled.
-      preparingRef.current = 0;
-      setPreparing(false);
-      if (draftRef.current.trim() !== text) { setNotice(null); return; }
+      if (draftRef.current.trim() !== text) { endPreparing(); setNotice(null); return; }
       if (origin.kind === 'unavailable') {
+        endPreparing();
         setNotice({ kind: 'alert', text: COPY_PREPARE_FAILED[origin.reason] });
         return;
       }
-      handOver(text, origin);
+      handOver(text, origin, () => preparingRef.current === mine && handoffOriginCurrent(origin));
     });
   };
 
-  // Writes the handoff (record, then envelope, each confirmed), then clears the box and opens the chat. Any failure
-  // removes what was written and leaves the text in the box with an explanation.
-  const handOver = (text: string, origin: HandoffOrigin | null) => {
+  const endPreparing = () => {
+    preparingRef.current = 0;
+    setPreparing(false);
+  };
+
+  /* Writes the handoff (record, then envelope, each confirmed), then clears the box and opens the chat. `current` says
+     whether the Send is still the current intent with its origin still valid; it is asked right before writing and
+     again before the box is cleared and the chat opened. Any failure removes what was written and leaves the text in
+     the box with an explanation. */
+  const handOver = (text: string, origin: HandoffOrigin | null, current: () => boolean) => {
     if (handingOffRef.current) return;
-    if (origin !== null && !handoffOriginCurrent(origin)) {
+    if (!current()) {
+      endPreparing();
       setNotice({ kind: 'alert', text: COPY_PREPARE_FAILED.changed });
       return;
     }
     handingOffRef.current = true;
     const envelope: HandoffEnvelope = { v: HANDOFF_VERSION, draft: text, nonce: newNonce(), createdAt: Date.now() };
     const serialized = JSON.stringify(envelope);
-    // Before the envelope, so the chat never finds one without it; the tag is spent once written, whatever follows.
+    // Before the envelope, so the chat never finds one without it.
     const recorded = origin === null || writeHandoffAccount(envelope.nonce, origin);
-    if (origin !== null) spendHandoffOrigin(origin);
     let stored = false;
     if (recorded) {
       try {
@@ -650,11 +662,15 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
         stored = false;
       }
     }
-    if (!stored) {
+    const stillCurrent = !stored || current();
+    // Once a write was tried, the tag is spent, whatever follows.
+    if (origin !== null) spendHandoffOrigin(origin);
+    endPreparing();
+    if (!stored || !stillCurrent) {
       forgetHandoffAccount();
       try { window.sessionStorage.removeItem(HANDOFF_KEY); } catch { /* nothing was stored */ }
       handingOffRef.current = false;
-      setNotice({ kind: 'alert', text: COPY_STORAGE_FAILED });
+      setNotice({ kind: 'alert', text: stored ? COPY_PREPARE_FAILED.changed : COPY_STORAGE_FAILED });
       return;
     }
     pending.current = { draft: text, nonce: envelope.nonce, createdAt: envelope.createdAt };
@@ -706,7 +722,7 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
                 setDraft(event.target.value);
                 setNotice(null);
                 // Editing while a Send waits for its origin cancels that Send: only the text as sent was prepared.
-                if (preparingRef.current) { preparingRef.current = 0; setPreparing(false); }
+                if (preparingRef.current) endPreparing();
               }}
               onCompositionStart={() => { composing.current = true; }}
               onCompositionEnd={() => { composing.current = false; }}

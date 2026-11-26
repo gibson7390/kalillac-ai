@@ -2,7 +2,10 @@
 
 The tag is single-use (the review of c79ba18 found it reused), and since the submission-lifecycle correction a Send
 waits for its origin instead of reading "unknown" while the account answer or the tag is pending (the review of
-453f87e: HANDOFF-UX-01). The tag is spent only once a handoff writes it.
+453f87e: HANDOFF-UX-01). The tag is spent only once a handoff writes it. Since the account recheck correction (the
+review of c3432df: HANDOFF-ORIGIN-01, HANDOFF-TIMEOUT-01) a Send is bound once to one account context -- the session
+shown, its own recheck's account answer, or the first answer to a question asked while it waited -- and its deadline
+counts from the press, covering the recheck.
 
 The real TypeScript module is transpiled with the site's own esbuild and run in an isolated Node context with Node's
 WebCrypto (or a deliberately failing one); its two imports are stubbed. Synthetic address only."""
@@ -37,6 +40,7 @@ function load(crypto) {
 const email = 'synthetic.member@example.test';
 const hashes = (tag) => { const [salt, digest] = tag.split('.');
   return /^[0-9a-f]{32}$/.test(salt) && digest === createHash('sha256').update(salt + ':' + email).digest('hex'); };
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 (async () => {
   const out = {};
   const api = load(webcrypto);
@@ -80,17 +84,100 @@ const hashes = (tag) => { const [salt, digest] = tag.split('.');
 })().catch((error) => { console.error(error); process.exit(1); });
 """
 
+INTENT = PROBE.split("(async () => {")[0] + r"""
+const other = 'synthetic.other@example.test';
+const unresolved = () => { const api = load(webcrypto); api.reportSession(0, 'unresolved'); return api; };
+const answering = (api, who, delay = 0) => () => {
+  const answer = () => {
+    const applied = api.reportSession(api.currentSession().generation, who ? 'signed-in' : 'unresolved', who);
+    return applied ? {kind: 'answered', generation: api.currentSession().generation} : {kind: 'superseded'};
+  };
+  return delay ? wait(delay).then(answer) : Promise.resolve(answer());
+};
+(async () => {
+  const out = {};
+  // The recheck's account answer binds the Send: the tag of the account it named, and of no other.
+  let api = unresolved();
+  const named = await api.prepareHandoffOrigin(2000, answering(api, email));
+  out.recheckBinds = named.kind === 'tag' && hashes(named.value) && api.handoffOriginCurrent(named);
+  // A recheck overtaken by another check or a change of session.
+  api = unresolved();
+  out.superseded = (await api.prepareHandoffOrigin(2000, () => Promise.resolve({kind: 'superseded'}))).reason;
+  // The session forgotten while the recheck is out (a restore, another window): cancelled at once, and the answer
+  // that comes afterwards (whichever account) is never taken.
+  api = unresolved();
+  const held = api.prepareHandoffOrigin(2000, answering(api, email, 50));
+  api.forgetSession();
+  api.reportSession(api.currentSession().generation, 'signed-in', other);
+  out.forgottenDuringRecheck = (await held).reason;
+  // The recheck answered, then the session changed before the tag was ready: the same account included.
+  api = load({getRandomValues: (a) => webcrypto.getRandomValues(a),
+              subtle: {digest: (...args) => wait(50).then(() => webcrypto.subtle.digest(...args))}});
+  api.reportSession(0, 'unresolved');
+  const answered = api.prepareHandoffOrigin(2000, answering(api, email));
+  await wait(5);
+  api.forgetSession();
+  api.reportSession(api.currentSession().generation, 'signed-in', email);
+  out.sameAccountRevalidated = (await answered).reason;
+  // A recheck that still cannot say, or that throws.
+  api = unresolved();
+  out.stillUnresolved = (await api.prepareHandoffOrigin(2000, answering(api, null))).reason;
+  api = unresolved();
+  out.recheckThrew = (await api.prepareHandoffOrigin(2000, () => { throw new Error('synthetic'); })).reason;
+  // No answer yet at Send: the session forgotten again before any answer cancels it, rather than binding to the
+  // next answer (another account's here).
+  api = load(webcrypto);
+  const early = api.prepareHandoffOrigin(2000);
+  api.forgetSession();
+  api.reportSession(api.currentSession().generation, 'signed-in', other);
+  out.unknownForgotten = (await early).reason;
+  // One deadline from the call, covering a recheck that never answers, and one that answers too late.
+  api = unresolved();
+  let began = Date.now();
+  out.recheckNeverSettles = (await api.prepareHandoffOrigin(200, () => new Promise(() => {}))).reason;
+  out.deadlineMs = Date.now() - began;
+  api = unresolved();
+  out.lateAnswer = (await api.prepareHandoffOrigin(200, answering(api, email, 400))).reason;
+  await wait(450);
+  out.lateAnswerApplied = api.currentSession().presence;   // The page learns the session; the Send stays expired.
+  // A prepared origin stops being current at its deadline.
+  api = load(webcrypto);
+  api.reportSession(0, 'signed-in', email);
+  const brief = await api.prepareHandoffOrigin(150);
+  out.currentBefore = api.handoffOriginCurrent(brief);
+  await wait(200);
+  out.currentAfter = api.handoffOriginCurrent(brief);
+  console.log(JSON.stringify(out));
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
 
-def test_the_handoff_origin_is_prepared_once_spent_on_write_and_fails_closed(tmp_path):
+
+def run_probe(tmp_path, source):
     node = shutil.which("node")
     esbuild = SITE / "node_modules" / "esbuild"
     if node is None or not esbuild.is_dir():
         pytest.skip("node and the site's installed dependencies are required")
     script = tmp_path / "origin-probe.cjs"
-    script.write_text(PROBE, encoding="utf-8")
+    script.write_text(source, encoding="utf-8")
     run = subprocess.run([node, str(script), str(esbuild), str(MODULE)], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr
-    found = json.loads(run.stdout.strip().splitlines()[-1])
+    return json.loads(run.stdout.strip().splitlines()[-1])
+
+
+def test_a_send_is_bound_once_to_its_account_context_and_to_one_deadline(tmp_path):
+    found = run_probe(tmp_path, INTENT)
+    assert found["recheckBinds"], found
+    assert found["superseded"] == "changed" and found["forgottenDuringRecheck"] == "changed", found
+    assert found["sameAccountRevalidated"] == "changed", found                 # A new context, though the same account.
+    assert found["stillUnresolved"] == "unconfirmed" and found["recheckThrew"] == "unconfirmed", found
+    assert found["unknownForgotten"] == "changed", found                       # Never bound to a later answer.
+    assert found["recheckNeverSettles"] == "timeout" and found["deadlineMs"] < 1000, found
+    assert found["lateAnswer"] == "timeout" and found["lateAnswerApplied"] == "signed-in", found
+    assert found["currentBefore"] and not found["currentAfter"], found
+
+
+def test_the_handoff_origin_is_prepared_once_spent_on_write_and_fails_closed(tmp_path):
+    found = run_probe(tmp_path, PROBE)
     assert found["waitedForTheAnswer"] and found["noAddress"], found       # Never "unknown" while answers are pending.
     assert found["unspentIsCurrent"] and found["unspentReoffered"], found  # A failed write keeps it for a retry.
     assert found["spentNotCurrent"] and found["nextIsFresh"], found        # Written once: never handed over twice.
