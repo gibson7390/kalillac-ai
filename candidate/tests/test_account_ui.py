@@ -94,8 +94,13 @@ class FakeAccountApi:
         self.reset()
 
     def reset(self, *, enabled=True, non_json_404=False, signed_in=False, tier="free",
-              verification=None, billing=None, security=False, files=None, display_name=None):
+              verification=None, billing=None, security=False, files=None, display_name=None,
+              usage=None, storage=None):
         with self.lock:
+            # Phase 4C.3: GET /api/account/usage and /api/account/storage, as given (None: the route is not mounted).
+            # Synthetic test values only, never real customer figures.
+            self.usage = usage
+            self.storage = storage
             # The account's display name (Phase 4C.2); None: /me names none (a server without profiles).
             self.display_name = display_name
             self.suggestions = ["NovaRaven", "ArcticFalcon", "CopperBear"]
@@ -302,6 +307,11 @@ class FakeAccountApi:
                 self.deletion_requested = True
                 self.sessions.clear()
                 return 200, {"ok": True}, {"Set-Cookie": "kalillac_account=; Max-Age=0; Path=/; HttpOnly"}
+        if (method, path) in (("GET", "/api/account/usage"), ("GET", "/api/account/storage")):
+            given = self.usage if path.endswith("/usage") else self.storage
+            if given is None:
+                return 404, {"detail": "Not Found"}, {}
+            return (200, given, {}) if authed else unauth
         if path == "/api/files" or path.startswith("/api/files/"):
             if self.files is None:
                 return 404, {"detail": "Not Found"}, {}
@@ -584,6 +594,8 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
         "/api/plan",
         # The account's display name (Phase 4C.2): saved, and another one suggested, for the session's account only.
         "/api/account/profile", "/api/account/profile/suggestion",
+        # Today's responses and the stored-file space (Phase 4C.3): the server's own figures, for this account only.
+        "/api/account/usage", "/api/account/storage",
     }
     assert "'checkout.stripe.com'" in api and "'billing.stripe.com'" in api
     for name, source in account_sources().items():
@@ -595,8 +607,9 @@ def test_account_module_uses_only_fixed_same_origin_paths_and_safe_fetch_options
     # The only history change scrubs the fragment in place.
     assert pages.count("replaceState") == 1
     assert "window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)" in pages
-    # Password inputs are uncontrolled: React never mirrors them into an attribute.
-    assert "value={" not in pages and "defaultValue" not in pages
+    # Password inputs are uncontrolled: React never mirrors them into an attribute. (A select's fixed <option value>
+    # list, the file list's order and filters, is data, not a field's value.)
+    assert "value={" not in re.sub(r"<option [^>]*>", "", pages) and "defaultValue" not in pages
 
 
 def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_accounts():
@@ -657,21 +670,28 @@ def no_overflow(page):
     return page.eval("return document.documentElement.scrollWidth <= window.innerWidth;")
 
 
-ACCOUNT_TABS = ("overview", "subscription", "files", "security")
+ACCOUNT_TABS = ("overview", "personalization", "files", "subscription", "privacy", "security")
+SECTION_PATHS = {"overview": "/account", "personalization": "/account/personalization", "files": "/account/files",
+                 "subscription": "/account/billing", "privacy": "/account/privacy", "security": "/account/security"}
+SECTION_HEADINGS = {"overview": "acct-overview-heading", "personalization": "acct-personalization-heading",
+                    "files": "acct-files-heading", "subscription": "acct-billing-heading",
+                    "privacy": "acct-privacy-heading", "security": "acct-security-heading"}
 
 
 def open_tab(page, name):
-    """Select one of the account dashboard's tabs (Overview, Subscription, My Files, Security) by pressing it."""
+    """Open one of the account dashboard's sections (Overview, Personalization, My Files, Plan & billing, Privacy & data,
+    Security) by pressing its link in the account navigation."""
     page.click_selector(f"[data-testid='account-tab-{name}']")
     page.wait_for(f"document.querySelector('[data-testid=\"account-panel-{name}\"]').hidden === false")
 
 
 def dashboard_state(page):
     return page.eval("""return {
-      tabs: [...document.querySelectorAll('[role="tab"]')].map(t => [t.dataset.testid.replace('account-tab-', ''),
-        t.getAttribute('aria-selected'), t.tabIndex, t.getAttribute('aria-controls'), t.textContent.trim()]),
-      list: [document.querySelector('[role="tablist"]').getAttribute('aria-label')],
-      panels: [...document.querySelectorAll('[role="tabpanel"]')].map(p => [p.id, p.hidden, p.getAttribute('aria-labelledby')]),
+      tabs: [...document.querySelectorAll('.dash-nav a')].map(t => [t.dataset.testid.replace('account-tab-', ''),
+        t.getAttribute('aria-current'), t.getAttribute('href'), t.querySelector('.dash-tab-label').textContent.trim()]),
+      list: [document.querySelector('nav.dash-nav').getAttribute('aria-label')],
+      panels: [...document.querySelectorAll('.dash-panel')].map(p => [p.id, p.hidden, p.getAttribute('aria-labelledby')]),
+      path: location.pathname,
       focus: document.activeElement ? document.activeElement.dataset.testid || document.activeElement.id || null : null };""")
 
 
@@ -757,7 +777,7 @@ def test_a_signed_in_customer_is_shown_their_own_way_around_the_homepage(page, t
     assert len(state["downloads"]) == 4                                          # The samples stay public.
     if tier == "paid":
         assert state["premiumHeading"] == "You’re on Kalillac Premium" and state["yours"] == "plan-premium"
-        assert state["manage"] == "/account?show=billing" and state["upgrade"] is None
+        assert state["manage"] == "/account/billing" and state["upgrade"] is None
         assert "Upgrade" not in state["pageText"], state["pageText"]
     else:
         assert state["premiumHeading"] == "Upgrade to Kalillac Premium" and state["yours"] == "plan-free"
@@ -1216,7 +1236,8 @@ def test_sign_in_sends_exact_json_with_safe_fetch_options_and_reaches_the_accoun
     assert login["content_type"] == "application/json"
     assert login["fetch_site"] == "same-origin"
     for call in page.fetches():
-        assert call["url"].startswith("/api/account/")
+        # The account's own requests, and the deployment's public plan facts (Phase 4C.3), never anything else.
+        assert call["url"].startswith("/api/account/") or (call["url"], call["method"]) == ("/api/plan", "GET")
         assert (call["credentials"], call["cache"], call["redirect"]) == ("same-origin", "no-store", "error")
         assert call["contentType"] == ("application/json" if call["method"] == "POST" and call["keys"] is not None else None)
     # Later requests carry the HttpOnly session cookie the browser received.
@@ -1353,11 +1374,13 @@ def test_an_ordinary_sign_in_opens_the_chat_and_a_requested_page_is_kept(page):
     page.site.api.reset()
     page.open("/account?show=billing")
     page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
-    assert page.eval("return location.search;") == "?next=%2Faccount%3Fshow%3Dbilling"
+    # The chat's Billing asks for Plan & billing, which has its own address.
+    assert page.eval("return location.search;") == "?next=%2Faccount%2Fbilling"
     page.type_into("#email", EMAIL)
     page.type_into("#password", PASSWORD)
     page.key("Enter", "Enter", 13, "\r")
-    page.wait_for("location.pathname === '/account' && document.querySelector('[data-testid=\"account-email\"]')")
+    page.wait_for("location.pathname === '/account/billing' && document.querySelector('[data-testid=\"account-email\"]')"
+                  " && document.querySelector('[data-testid=\"account-panel-subscription\"]').hidden === false")
 
 
 @pytest.mark.parametrize("next_value", ["https%3A%2F%2Fevil.example%2F", "%2F%2Fevil.example", "%2Faccount%2Fsign-in",
@@ -1832,8 +1855,9 @@ def test_return_from_checkout_explains_confirmation_and_rechecks_the_plan(page):
     # No second purchase is offered while Stripe confirms the first.
     assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]');") is None
     assert "Upgrading opens" not in page.text("[data-testid='billing-section']")
-    # The query is removed, so a reload or a copied address does not repeat the notice.
-    assert page.eval("return location.pathname + location.search;") == "/account"
+    # The query is removed, so a reload or a copied address does not repeat the notice; Plan & billing is shown, at its
+    # own address.
+    assert page.eval("return location.pathname + location.search;") == "/account/billing"
     # Stripe confirms; the customer checks again on the same page.
     with page.site.api.lock:
         page.site.api.tier, page.site.api.billing = "paid", dict(PAID_ACTIVE)
@@ -1863,17 +1887,18 @@ def test_return_from_a_cancelled_checkout(page, tier, shown):
     assert page.eval("return location.search;") == ""
 
 
-def test_the_earlier_billing_address_and_unknown_values_land_on_the_overview(page):
+def test_the_earlier_billing_address_is_plan_and_billing_and_unknown_values_show_no_notice(page):
     page.site.api.reset(signed_in=True, verification=True, billing=dict(FREE_BILLING))
     page.open("/account/billing?checkout=success")
-    page.wait_for("location.pathname === '/account' && document.querySelector('[data-testid=\"checkout-return\"]')")
+    page.wait_for("location.pathname === '/account/billing' && document.querySelector('[data-testid=\"checkout-return\"]')")
     assert page.eval("return location.search;") == ""
-    assert page.eval("return document.title;") == "Your account — Kalillac AI"
-    # The portal's return address, and anything else, shows the overview with no notice.
-    for address in ("/account/billing", "/account?checkout=evil", "/account?checkout=SUCCESS",
-                    "/account?checkout=success&utm_source=x"):
+    assert page.eval("return document.title;") == "Plan & billing — Your account — Kalillac AI"
+    assert page.eval("return document.querySelector('[data-testid=\"account-panel-subscription\"]').hidden;") is False
+    # The portal's return address shows Plan & billing; anything else in the query shows the overview; no notice.
+    for address, path in (("/account/billing", "/account/billing"), ("/account?checkout=evil", "/account"),
+                          ("/account?checkout=SUCCESS", "/account"), ("/account?checkout=success&utm_source=x", "/account")):
         page.open(address)
-        page.wait_for("location.pathname === '/account' && document.querySelector('[data-testid=\"button-upgrade\"]')")
+        page.wait_for(f"location.pathname === '{path}' && document.querySelector('[data-testid=\"button-upgrade\"]')")
         assert page.eval("return location.search;") == ""
         assert page.eval("return document.querySelector('[data-testid=\"checkout-return\"]');") is None, address
 
@@ -1917,6 +1942,12 @@ def open_security(page, **reset):
     open_tab(page, "security")
 
 
+def open_privacy(page, **reset):
+    """The account's deletion request lives in Privacy & data (Phase 4C.3)."""
+    open_security(page, **reset)
+    open_tab(page, "privacy")
+
+
 def test_security_sections_appear_only_where_the_server_offers_them(page):
     page.site.api.reset(signed_in=True)                      # The security route is not mounted.
     page.open("/account")
@@ -1940,7 +1971,7 @@ def test_sign_out_other_sessions_keeps_this_browser_signed_in(page):
     assert page.text("[data-testid='account-notice']") == "Other sessions were signed out\nThis browser stays signed in."
     assert api_calls(page, "/api/account/sessions/revoke-others")[0]["body"] == {}
     assert len(page.site.api.sessions) == 1 and "another-device" not in page.site.api.sessions
-    assert page.eval("return location.pathname;") == "/account"
+    assert page.eval("return location.pathname;") == "/account/security"
 
 
 def test_sign_out_everywhere_returns_to_sign_in(page):
@@ -1975,7 +2006,7 @@ def test_password_change_sends_exactly_both_passwords_and_handles_a_wrong_one(pa
     assert sent["content_type"] == "application/json" and page.site.api.password == NEW_PASSWORD
     assert page.eval("return [...document.querySelectorAll('[data-testid=\"password-section\"] input')]"
                      ".map(i => i.value + '|' + (i.getAttribute('value') ?? '')).join(',');") == "|,|"
-    assert page.eval("return location.pathname;") == "/account"
+    assert page.eval("return location.pathname;") == "/account/security"
 
 
 @pytest.mark.parametrize("status, code, headers, title", [
@@ -1998,7 +2029,7 @@ def test_password_change_failures_are_explained_without_detail(page, status, cod
 def test_deletion_request_needs_the_password_and_signs_the_account_out(page):
     billing = {"subscription_status": "active", "cancel_at_period_end": False,
                "current_period_end": "2026-12-01T00:00:00+00:00", "portal_available": True}
-    open_security(page, tier="paid", billing=billing)
+    open_privacy(page, tier="paid", billing=billing)
     assert page.text("[data-testid='deletion-subscription-note']") == (
         "This request doesn’t cancel a paid subscription. Cancel it first in Manage billing.")
     # The form opens only on request, and nothing is sent without the password.
@@ -2106,6 +2137,9 @@ THEME = ("return [document.documentElement.getAttribute('data-theme'), "
 FIRST_FRAME = ("requestAnimationFrame(() => { window.__firstFrame = "
                "[document.documentElement.getAttribute('data-theme'), !!document.querySelector('link[rel=stylesheet]')]; });")
 ACCOUNT_SHOWN = "document.querySelector('[data-testid=\"appearance-section\"]')"
+# The appearance cards are in Personalization (Phase 4C.3): that section, shown.
+PERSONALIZATION_SHOWN = ("document.querySelector('[data-testid=\"appearance-section\"]')?.offsetParent"
+                         " && document.querySelector('[data-testid=\"account-panel-personalization\"]').hidden === false")
 
 
 def device_scheme(page, value):
@@ -2132,7 +2166,7 @@ return out;
 """
 DASHBOARD_TEXT = [".dash-tab", ".dash-card-label", ".dash-card-value", ".dash-card-meta", ".dash-card-link",
                   ".acct-section-title", ".acct-section-text", ".appearance-label", ".appearance-hint", ".dash-note p",
-                  ".acct-identity-email", ".acct-identity-meta"]
+                  ".acct-identity-email", ".acct-identity-meta", ".dash-section-title", ".dash-section-lede", ".dash-value"]
 
 
 def contrasts(page, selectors):
@@ -2165,7 +2199,7 @@ def test_choosing_an_appearance_applies_at_once_and_holds_across_pages(page):
     page.site.accounts_mark = True
     page.site.api.reset(signed_in=True)
     device_scheme(page, "light")
-    page.open("/account", ready=ACCOUNT_SHOWN)
+    page.open("/account/personalization", ready=PERSONALIZATION_SHOWN)
     group = page.eval("""const g = document.querySelector('[data-testid="appearance-cards"]');
       return [g.getAttribute('role'), document.getElementById(g.getAttribute('aria-labelledby')).textContent,
               [...g.querySelectorAll('[role="radio"]')].map(r => [r.dataset.appearanceChoice, r.getAttribute('aria-checked'), r.tabIndex])];""")
@@ -2272,9 +2306,9 @@ def test_layout_reflows_without_horizontal_overflow(page, size, mobile):
           const primary = document.querySelector('.acct-primary').getBoundingClientRect();
           const asideEl = document.querySelector('.acct-aside');
           const aside = asideEl ? asideEl.getBoundingClientRect() : null;
-          const tabsEl = document.querySelector('[role="tablist"]');
+          const tabsEl = document.querySelector('.dash-tabs');
           const tabs = tabsEl ? tabsEl.getBoundingClientRect() : null;
-          const panelEl = document.querySelector('[role="tabpanel"]:not([hidden])');
+          const panelEl = document.querySelector('.dash-panel:not([hidden])');
           const panel = panelEl ? panelEl.getBoundingClientRect() : null;
           const small = [...document.querySelectorAll('main button, main a, main input')]
             .filter(e => e.offsetParent !== null)
@@ -2288,10 +2322,10 @@ def test_layout_reflows_without_horizontal_overflow(page, size, mobile):
         assert geometry["scroll"] <= geometry["width"], (path, size)
         assert geometry["small"] == [], (path, size, geometry["small"])
         if path == "/account":
-            # The dashboard: no side note; its tabs are a column beside the panel on a desktop and a row above
-            # it otherwise, and every tab's panel fits the screen with full-size controls.
+            # The dashboard: no side note; its navigation is a column beside the section on a desktop and a row
+            # above it otherwise, and every section fits the screen with full-size controls.
             assert geometry["aside"] is None
-            for name in ("overview", "subscription", "security"):
+            for name in ("overview", "personalization", "subscription", "security"):
                 open_tab(page, name)
                 shown = page.eval(measure)
                 assert shown["scroll"] <= shown["width"], (name, size)
@@ -2330,28 +2364,29 @@ def test_forms_keep_their_measure_on_tablets_and_landscape_phones(page):
                 assert geometry["firstBottom"] <= geometry["height"], (path, geometry)
 
 
-def test_the_tabs_stay_beside_a_long_panel(page):
+def test_the_navigation_stays_beside_a_long_section(page):
     open_security(page, tier="paid", verification=True, billing={
         "subscription_status": "active", "cancel_at_period_end": False,
         "current_period_end": "2026-12-01T17:00:00+00:00", "portal_available": True})
     page.resize((1280, 600), False)
     open_tab(page, "security")
     # Instant: the site scrolls smoothly by default.
-    page.eval("window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });")
+    page.eval("const p = document.querySelector('.dash-panel:not([hidden])').getBoundingClientRect();"
+              " window.scrollTo({ top: scrollY + p.bottom - innerHeight, behavior: 'instant' });")
     page.eval("await new Promise(r => requestAnimationFrame(() => setTimeout(r, 50)));")
     tabs = page.eval("""
-      const tabs = document.querySelector('[role="tablist"]').getBoundingClientRect();
+      const tabs = document.querySelector('nav.dash-nav').getBoundingClientRect();
       const header = document.querySelector('.site-header').getBoundingClientRect();
-      const panel = document.querySelector('[role="tabpanel"]:not([hidden])').getBoundingClientRect();
+      const panel = document.querySelector('.dash-panel:not([hidden])').getBoundingClientRect();
       return { top: tabs.top, bottom: tabs.bottom, right: tabs.right, headerBottom: header.bottom,
                panelLeft: panel.left, height: window.innerHeight, scrolled: window.scrollY };""")
     assert tabs["scrolled"] > 300, tabs                       # the panel really is long
     assert tabs["top"] >= tabs["headerBottom"] and tabs["bottom"] <= tabs["height"], tabs
     assert tabs["right"] <= tabs["panelLeft"], tabs
-    # On a phone the tabs are an ordinary row above the panel.
+    # On a phone the navigation is an ordinary row above the section.
     page.resize(PHONE, True)
     page.eval("window.scrollTo(0, 0);")
-    assert page.eval("return getComputedStyle(document.querySelector('[role=\"tablist\"]')).position;") == "static"
+    assert page.eval("return getComputedStyle(document.querySelector('nav.dash-nav')).position;") == "static"
     assert no_overflow(page)
 
 
@@ -2359,18 +2394,19 @@ def test_every_overview_action_spans_its_section_on_a_phone(page):
     page.resize(PHONE, True)
     open_security(page, verification=False, billing=dict(FREE_BILLING))
     widths = []
-    for name in ("overview", "subscription", "security"):
+    for name in ("overview", "personalization", "subscription", "privacy", "security"):
         open_tab(page, name)
         widths += page.eval("""
           return [...document.querySelectorAll('main .acct-section')].flatMap(section => {
             const style = getComputedStyle(section);
-            const inner = section.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            const inner = section.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
             return [...section.querySelectorAll('.acct-button')].filter(b => b.offsetParent !== null)
               .map(b => [b.dataset.testid || b.textContent.trim(), Math.round(b.getBoundingClientRect().width),
                          Math.round(inner)]);
           });""")
     labels = [label for label, _, _ in widths]
-    assert "button-request-verification" in labels and "button-sign-out" in labels, labels
+    assert {"button-request-verification", "button-sign-out", "button-edit-display-name", "button-open-deletion",
+            "link-privacy-appearance"} <= set(labels), labels
     assert [w for w in widths if abs(w[1] - w[2]) > 1] == []
 
 
@@ -2520,41 +2556,76 @@ def test_a_deletion_that_fails_stays_in_the_dialog_and_says_so(page):
     assert delete_dialog(page)["error"] is None
 
 
-def test_the_account_is_a_tabbed_dashboard(page):
+def test_the_account_sections_are_addresses_with_one_vocabulary(page):
+    """UX-06: each section is a link to its own address, marked as the current page; a change of section moves focus
+    to its heading (AX-08's destination focus); Back, Forward and reload return to the section; nothing is lost or
+    asked twice in between."""
     # A Premium account: a Free one also asks /api/files once more, to learn what Premium adds (PremiumDiscovery).
     open_files(page, security=True, tier="paid", billing={
         "subscription_status": "active", "cancel_at_period_end": False,
         "current_period_end": "2026-12-01T17:00:00+00:00", "portal_available": True})
     open_tab(page, "overview")
     state = dashboard_state(page)
-    assert state["list"] == ["Account sections"]
+    assert state["list"] == ["Account sections"] and state["path"] == "/account"
     assert [tab[0] for tab in state["tabs"]] == list(ACCOUNT_TABS)
-    assert [tab[4] for tab in state["tabs"]] == ["Overview", "Subscription", "My Files", "Security"]
-    # One selected tab, the only one in the tab order; each tab names its panel and each panel its tab.
-    assert [(tab[1], tab[2]) for tab in state["tabs"]] == [("true", 0), ("false", -1), ("false", -1), ("false", -1)]
-    assert [tab[3] for tab in state["tabs"]] == [f"acct-panel-{name}" for name in ACCOUNT_TABS]
-    assert state["panels"] == [[f"acct-panel-{name}", name != "overview", f"acct-tab-{name}"] for name in ACCOUNT_TABS]
-    # Arrow keys move the selection and the focus together, in either direction, and wrap; Home and End jump.
-    page.eval("document.querySelector('[data-testid=\"account-tab-overview\"]').focus();")
-    for key, code, expected in (("ArrowRight", 39, "subscription"), ("ArrowDown", 40, "files"), ("End", 35, "security"),
-                                ("ArrowRight", 39, "overview"), ("ArrowLeft", 37, "security"), ("ArrowUp", 38, "files"),
-                                ("Home", 36, "overview")):
-        page.key(key, key, code)
-        page.wait_for(f"document.querySelector('[data-testid=\"account-tab-{expected}\"]').getAttribute('aria-selected') === 'true'")
+    assert [tab[3] for tab in state["tabs"]] == ["Overview", "Personalization", "My Files", "Plan & billing",
+                                                 "Privacy & data", "Security"]
+    assert [tab[2] for tab in state["tabs"]] == [SECTION_PATHS[name] for name in ACCOUNT_TABS]
+    # Exactly one link is the current page; every link is an ordinary tab stop; each section is named by its heading.
+    assert [tab[1] for tab in state["tabs"]] == ["page", None, None, None, None, None]
+    assert page.eval("return [...document.querySelectorAll('.dash-nav a')].every(a => a.tabIndex === 0);")
+    assert page.eval("return document.querySelectorAll('[role=\"tab\"], [role=\"tablist\"], [role=\"tabpanel\"]').length;") == 0
+    assert state["panels"] == [[f"acct-panel-{name}", name != "overview", SECTION_HEADINGS[name]] for name in ACCOUNT_TABS]
+    # Each link opens its section at its own address, with its own title, and reading continues at its heading.
+    for name in ("files", "subscription", "privacy", "personalization", "security", "overview"):
+        page.eval(f"document.querySelector('[data-testid=\"account-tab-{name}\"]').focus(); return true;")
+        page.key("Enter", "Enter", 13, text="\r")
+        page.wait_for(f"document.querySelector('[data-testid=\"account-panel-{name}\"]').hidden === false")
         state = dashboard_state(page)
-        assert state["focus"] == f"account-tab-{expected}", (key, state["focus"])
-        assert [panel[0] for panel in state["panels"] if not panel[1]] == [f"acct-panel-{expected}"], key
-    # What a section holds is found in its own panel, and stays there when another tab is opened.
-    homes = page.eval("""return ['account-email', 'billing-section', 'files-section', 'password-section', 'button-sign-out']
-      .map(t => document.querySelector(`[data-testid="${t}"]`).closest('[role="tabpanel"]').id);""")
+        assert state["path"] == SECTION_PATHS[name] and state["focus"] == SECTION_HEADINGS[name], (name, state)
+        assert [panel[0] for panel in state["panels"] if not panel[1]] == [f"acct-panel-{name}"], name
+        assert [tab[0] for tab in state["tabs"] if tab[1] == "page"] == [name]
+    assert page.eval("return document.title;") == "Your account — Kalillac AI"
+    # Back and Forward walk the sections visited, and focus follows; a reload stays on the section.
+    page.eval("history.back();")
+    page.wait_for("location.pathname === '/account/security' && "
+                  "document.querySelector('[data-testid=\"account-panel-security\"]').hidden === false")
+    page.wait_for("document.activeElement?.id === 'acct-security-heading'")
+    assert page.eval("return document.title;") == "Security — Your account — Kalillac AI"
+    page.eval("history.back();")
+    page.wait_for("location.pathname === '/account/personalization' && "
+                  "document.querySelector('[data-testid=\"account-panel-personalization\"]').hidden === false")
+    page.eval("history.forward();")
+    page.wait_for("location.pathname === '/account/security' && document.activeElement?.id === 'acct-security-heading'")
+    page.dt.call("Page.reload", {}, page.session)
+    page.wait_for("document.querySelector('[data-testid=\"button-sign-out\"]')?.offsetParent")
+    assert dashboard_state(page)["path"] == "/account/security"
+    # Pressing the section already shown adds no history entry.
+    length = page.eval("return history.length;")
+    page.click_selector("[data-testid='account-tab-security']")
+    assert page.eval("return [history.length, location.pathname, document.activeElement.id];") == [
+        length, "/account/security", "acct-security-heading"]
+    # What a section holds is found in its own section, and stays there when another section is opened.
+    homes = page.eval("""return ['account-email', 'billing-section', 'files-section', 'password-section', 'button-sign-out',
+                                 'deletion-section', 'appearance-section', 'name-section']
+      .map(t => document.querySelector(`[data-testid="${t}"]`).closest('.dash-panel').id);""")
     assert homes == ["acct-panel-overview", "acct-panel-subscription", "acct-panel-files", "acct-panel-security",
-                     "acct-panel-security"]
-    open_tab(page, "security")
+                     "acct-panel-security", "acct-panel-privacy", "acct-panel-personalization", "acct-panel-personalization"]
+    before = len(api_calls(page, "/api/files"))
     page.type_into("#security-new-password", "kept while looking elsewhere")
     open_tab(page, "files")
     open_tab(page, "security")
     assert page.eval("return document.querySelector('#security-new-password').value;") == "kept while looking elsewhere"
-    assert [c["method"] for c in api_calls(page, "/api/files")] == ["GET"]          # Loaded once, not per tab.
+    assert len(api_calls(page, "/api/files")) == before                           # Loaded once, not per section.
+
+
+@pytest.mark.parametrize("address", ["/account/files", "/account/privacy"])
+def test_an_address_for_a_section_this_deployment_does_not_have_shows_the_overview(page, address):
+    page.site.api.reset(signed_in=True)                       # No files mark, and no deletion request offered.
+    page.open(address)
+    page.wait_for("location.pathname === '/account' && "
+                  "document.querySelector('[data-testid=\"account-panel-overview\"]')?.hidden === false")
+    assert page.eval("return !!document.querySelector('[data-testid=\"account-tab-files\"], [data-testid=\"account-tab-privacy\"]');") is False
 
 
 def test_the_overview_summarises_the_account_and_leads_to_each_section(page):
@@ -2563,15 +2634,20 @@ def test_the_overview_summarises_the_account_and_leads_to_each_section(page):
         "current_period_end": "2026-12-01T17:00:00+00:00", "portal_available": True})
     open_tab(page, "overview")
     cards = page.eval("""return [...document.querySelectorAll('.dash-card')].map(c => c.innerText.replace(/\\s+/g, ' ').trim());""")
-    assert cards[0].startswith("SUBSCRIPTION Kalillac Premium Current billing period ends December 1, 2026.")
-    assert cards[1].startswith("MY FILES 2 files 183 KB stored.")
-    assert cards[2].startswith("SECURITY Your sign-in")
+    # Without the server's figures nothing is claimed: no daily figure, no storage total (never the sum of the list).
+    assert cards[0] == "TODAY’S RESPONSES Details of your daily responses aren’t available here yet."
+    assert cards[1].startswith("PLAN & BILLING Kalillac Premium Active Renews December 1, 2026 Manage plan & billing")
+    assert cards[2].startswith("MY FILES 2 files Download or delete them in My Files.")
+    assert "183 KB" not in cards[2]
+    assert cards[3].startswith("PERSONALIZATION No display name System appearance in this browser.")
+    assert cards[4].startswith("SECURITY Your sign-in")
     for testid, name in (("summary-open-files", "files"), ("summary-open-security", "security"),
-                         ("summary-open-subscription", "subscription")):
+                         ("summary-open-subscription", "subscription"), ("summary-open-personalization", "personalization")):
         open_tab(page, "overview")
         page.click_selector(f"[data-testid='{testid}']")
         page.wait_for(f"document.querySelector('[data-testid=\"account-panel-{name}\"]').hidden === false")
-        assert dashboard_state(page)["focus"] == f"account-tab-{name}"
+        state = dashboard_state(page)
+        assert state["focus"] == SECTION_HEADINGS[name] and state["path"] == SECTION_PATHS[name], (testid, state)
     assert_only_current_functionality_after = page.text("body").lower()
     assert "permanently delete" not in assert_only_current_functionality_after          # No dialog text on screen.
 
@@ -2689,11 +2765,12 @@ def test_billing_opens_the_account_at_billing(page):
     page.site.api.reset(signed_in=True, billing=dict(FREE_BILLING))
     page.resize((1280, 600), False)
     page.open("/account?show=billing", ready="document.querySelector('[data-testid=\"billing-section\"]')")
-    # The account opens on its Subscription tab, with Plan and billing on screen.
+    # The account opens on Plan & billing, at its own address, with the billing actions on screen.
+    page.wait_for("location.pathname === '/account/billing'")
     state = dashboard_state(page)
-    assert [tab[0] for tab in state["tabs"] if tab[1] == "true"] == ["subscription"]
+    assert [tab[0] for tab in state["tabs"] if tab[1] == "page"] == ["subscription"]
     assert shown(page, "billing-section") and shown(page, "billing-section")[1] < 600
-    assert page.eval("return location.pathname + location.search;") == "/account"
+    assert page.eval("return location.pathname + location.search;") == "/account/billing"
     assert page.eval("return !!document.querySelector('[data-testid=\"link-billing-nav\"]');") is False
 
 
@@ -2769,6 +2846,8 @@ def test_a_free_account_sees_what_premium_adds_only_as_this_deployment_offers_it
                          "acct-button acct-button-secondary acct-button-compact"]]
     order = page.eval("return [...document.querySelectorAll('main section')].map(s => s.dataset.testid || '');")
     assert order.index("premium-discovery") < order.index("billing-section")
+    # Plan & billing compares the plans on the Premium page and starts the upgrade there.
+    open_tab(page, "subscription")
     assert page.text("[data-testid='button-upgrade']") == "Upgrade to Kalillac Premium"
     # Where the cost is found is said plainly, and no amount is invented anywhere on the page.
     assert page.text("[data-testid='billing-upgrade-note']") == (
@@ -2838,8 +2917,8 @@ def test_explore_premium_opens_the_premium_page_with_the_deployments_own_facts(p
     assert page.eval("return document.title;") == "Kalillac Premium — Kalillac AI"
     assert page.text("[data-testid='premium-status']").startswith("You’re on the Free plan.")
     assert page.eval("return document.querySelector('[data-testid=\"link-premium-upgrade\"]').getAttribute('href');") \
-        == "/account?show=billing"
-    features = page.eval("return [...document.querySelectorAll('[data-testid=\"premium-features\"] li')]"
+        == "/account/billing"
+    features =page.eval("return [...document.querySelectorAll('[data-testid=\"premium-features\"] li')]"
                          ".map(li => li.dataset.testid);")
     assert features == ["premium-feature-deep", "premium-feature-create", "premium-feature-files"]
     assert "PDF, Word, Excel, PowerPoint, CSV and Markdown" in page.text("[data-testid='premium-feature-create']")
@@ -3361,7 +3440,10 @@ def test_the_account_greets_its_customer_by_name_on_free_and_premium(page, tier)
     assert "FoxTrout" not in state["header"]                     # The header is unchanged: no name in it.
     assert page.text("[data-testid='account-email']") == EMAIL
     assert page.text("[data-testid='account-plan']") == ("Kalillac Premium" if tier == "paid" else "Free account")
-    assert page.eval("return document.body.textContent.split('FoxTrout').length - 1;") == 1
+    # The name appears only where the account shows it to its customer (the greeting, the Personalization card and
+    # the Personalization section), each time as isolated text.
+    assert page.eval("return document.body.textContent.split('FoxTrout').length - 1;") == 3
+    assert page.eval("return [...document.querySelectorAll('bdi')].filter(b => b.textContent === 'FoxTrout').length;") == 3
     button = page.eval("""const b = document.querySelector('[data-testid="button-update-profile"]');
       return [b.textContent, b.tagName, b.getAttribute('aria-haspopup')];""")
     assert button == ["Update your profile", "BUTTON", "dialog"]

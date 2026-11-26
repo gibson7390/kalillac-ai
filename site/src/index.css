@@ -126,6 +126,12 @@
   overflow-x: hidden; overflow-x: clip; }
 .container-wide { width: min(1160px, calc(100% - 80px)); margin-inline: auto; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+/* The account pages' bypass control (Phase 4C.3, audit AX-08): off screen until it has keyboard focus. */
+.skip-link { position: absolute; left: 12px; top: 10px; z-index: 1000; display: inline-flex; align-items: center; min-height: 44px;
+  padding: 0 18px; border-radius: 10px; background: #0b1737;
+  color: #fff; font-size: 15px; font-weight: 700; text-decoration: none; transform: translateY(-160%); }
+.skip-link:focus { transform: none; outline: 3px solid #4da3ff; outline-offset: 2px; }
+main[tabindex='-1']:focus, .doc-title:focus { outline: none; }
 main section[id] { scroll-margin-top: 88px; }
 h1,h2,h3,p { overflow-wrap: break-word; }
 /* Header: an opaque white bar -- nothing behind it shows through, with or

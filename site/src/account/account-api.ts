@@ -378,6 +378,10 @@ export type StoredFile = {
   /* When it stops being available (ISO 8601); after that it can only be deleted. */
   expires_at: string;
   available: boolean;
+  /* When it was stored (ISO 8601), or null when the server did not say. Used to sort; shown as a date. */
+  created_at: string | null;
+  /* Who made it: attached by the customer, or created by Kalillac; null when the server did not say. */
+  origin: 'uploaded' | 'generated' | null;
 };
 
 const FILE_ID = /^[A-Za-z0-9_-]{22}$/;
@@ -391,10 +395,91 @@ function parseFiles(json: unknown): StoredFile[] | null {
         || typeof item.size !== 'number' || !Number.isSafeInteger(item.size) || item.size < 0
         || typeof item.expires_at !== 'string' || Number.isNaN(Date.parse(item.expires_at))
         || typeof item.available !== 'boolean') return null;
+    // Optional facts: kept only when well formed, otherwise treated as not given (never guessed).
+    const created = typeof item.created_at === 'string' && !Number.isNaN(Date.parse(item.created_at)) ? item.created_at : null;
+    const origin = item.origin === 'uploaded' || item.origin === 'generated' ? item.origin : null;
     files.push({ id: item.id, filename: item.filename, size: item.size, expires_at: item.expires_at,
-                 available: item.available });
+                 available: item.available, created_at: created, origin });
   }
   return files;
+}
+
+/* --- today's responses and stored-file space (Phase 4C.3) ----------------------------------------------------------
+   Both are the server's own accounting, read for the signed-in account only, and shown exactly as given: the page
+   never derives one of these figures from another, and never substitutes a figure of its own (such as the sum of
+   the listed file sizes) when the server gives none. */
+
+const COUNT_MAX = 1_000_000_000;
+const BYTES_MAX = Number.MAX_SAFE_INTEGER;
+
+function whole(value: unknown, max: number): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : null;
+}
+
+/* The account's daily response allowance (GET /api/account/usage, its `allowance` object). `used` counts what the
+   allowance has charged today; `reserved` is what requests still in progress are holding; `remaining` is what the
+   server says is left. `resets_at` is when a new allowance begins (ISO 8601). */
+export type DailyAllowance = { limit: number; used: number; reserved: number; remaining: number; resetsAt: string };
+
+/* 'not-enforced': the server says this deployment applies no daily allowance (allowance_status "not_enforced").
+   `null`: the server answered but reports no allowance and says nothing more (a server without the report). A malformed
+   allowance is a failure, never a partial figure. */
+export async function getUsage(account?: string): Promise<ApiResult<DailyAllowance | 'not-enforced' | null>> {
+  const result = await request('GET', '/api/account/usage', undefined, undefined, account);
+  if ('ok' in result) return result;
+  const { response, json } = result;
+  if (response.status === 200 && isRecord(json)) {
+    const a = json.allowance;
+    if (a === undefined || a === null) {
+      return { ok: true, status: 200, data: json.allowance_status === 'not_enforced' ? 'not-enforced' : null };
+    }
+    if (isRecord(a)) {
+      const limit = whole(a.limit, COUNT_MAX);
+      const used = whole(a.used, COUNT_MAX);
+      const reserved = whole(a.reserved, COUNT_MAX);
+      const remaining = whole(a.remaining, COUNT_MAX);
+      const resetsAt = typeof a.resets_at === 'string' && !Number.isNaN(Date.parse(a.resets_at)) ? a.resets_at : null;
+      if (limit !== null && limit > 0 && used !== null && reserved !== null && remaining !== null && resetsAt !== null) {
+        return { ok: true, status: 200, data: { limit, used, reserved, remaining, resetsAt } };
+      }
+    }
+    return { ok: false, status: 200, code: null, retryAfter: null };
+  }
+  return failure(response, json);
+}
+
+/* The account's stored-file space as the file store counts it (GET /api/account/storage): bytes and files used,
+   held by uploads in progress, remaining, and the limits; and, where the server says, how much of what is used is in
+   expired files that still count until they are cleared away (null when not said). */
+export type StorageSummary = {
+  usedBytes: number; limitBytes: number; reservedBytes: number; remainingBytes: number;
+  filesUsed: number; filesLimit: number; filesReserved: number; filesRemaining: number;
+  expiredBytes: number | null; expiredFiles: number | null;
+};
+
+export async function getStorage(account?: string): Promise<ApiResult<StorageSummary>> {
+  const result = await request('GET', '/api/account/storage', undefined, undefined, account);
+  if ('ok' in result) return result;
+  const { response, json } = result;
+  if (response.status === 200 && isRecord(json)) {
+    const s = isRecord(json.storage) ? json.storage : json;
+    // A deployment without file storage says so; that is no storage to show, as when the route is not mounted.
+    if (s.status === 'not_offered') return { ok: false, status: 404, code: 'not_offered', retryAfter: null };
+    const values = {
+      usedBytes: whole(s.used_bytes, BYTES_MAX), limitBytes: whole(s.limit_bytes, BYTES_MAX),
+      reservedBytes: whole(s.reserved_bytes, BYTES_MAX), remainingBytes: whole(s.remaining_bytes, BYTES_MAX),
+      filesUsed: whole(s.files_used, COUNT_MAX), filesLimit: whole(s.files_limit, COUNT_MAX),
+      filesReserved: whole(s.files_reserved, COUNT_MAX), filesRemaining: whole(s.files_remaining, COUNT_MAX),
+    };
+    if (Object.values(values).every((value) => value !== null)) {
+      const expiredBytes = whole(s.expired_bytes, BYTES_MAX);
+      const expiredFiles = whole(s.expired_files, COUNT_MAX);
+      return { ok: true, status: 200, data: { ...(values as Omit<StorageSummary, 'expiredBytes' | 'expiredFiles'>),
+        expiredBytes, expiredFiles } };
+    }
+    return { ok: false, status: 200, code: null, retryAfter: null };
+  }
+  return failure(response, json);
 }
 
 /* What Kalillac Premium would add for this signed-in Free account, as this deployment says: the reasoning

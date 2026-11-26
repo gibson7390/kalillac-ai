@@ -305,6 +305,10 @@ def switch_to_bob(b):
     b.open("/account", ready="document.querySelector('[data-testid=\"account-tab-security\"]')")
     sign_out(b)
     sign_in(b, BOB)
+    # Bob's own dashboard in B has finished its reads (the follow-on ones too), so a test that counts the requests A
+    # sends afterwards does not count B's.
+    b.wait_for("!document.querySelector('[data-testid=\"account-plan\"]')?.textContent.startsWith('Loading')")
+    follow_on_reads_settled(b)
 
 
 def notify(rogue):
@@ -506,8 +510,10 @@ def test_signing_out_everywhere_or_deleting_the_account_withdraws_everything(win
     open_alice_conversation(a)
     a.type_into("#composer-input", "Alice Zephyr draft")
     b.open("/account", ready="document.querySelector('[data-testid=\"account-greeting\"]')")
-    open_tab(b, "security")
-    # The Security section's actions appear once the server has said which it offers.
+    # The Security section's actions, and the deletion request in Privacy & data (Phase 4C.3), appear once the server
+    # has said which it offers.
+    b.wait_for("document.querySelector(\"[data-testid='button-revoke-all']\")")
+    open_tab(b, "security" if change == "sign-out-everywhere" else "privacy")
     if change == "sign-out-everywhere":
         b.wait_for("document.querySelector(\"[data-testid='button-revoke-all']\")")
         b.click_selector("[data-testid='button-revoke-all']")
@@ -868,12 +874,20 @@ ACCOUNT_READY = "document.querySelector('[data-testid=\"account-greeting\"]')"
 BOB_ON_ACCOUNT_PAGE = "document.querySelector('[data-testid=\"account-greeting\"]')?.textContent === 'Hey there, Bob Current!'"
 
 
+def follow_on_reads_settled(window):
+    """Phase 4C.3: today's responses follow the plan's answer, and the stored-file space follows the file list (at
+    most four account reads at once). A page counts as loaded once those have answered too."""
+    window.wait_for("!document.querySelector('.dash-usage-skeleton')"
+                    " && !document.querySelector('[data-testid=\"storage-summary\"][aria-busy]')")
+
+
 def account_page_without_channel(open_window):
     b = open_window()
     sign_in(b, ALICE)
     a = open_window(scripts=(NO_CHANNEL, FETCH_RECORDER))
     a.open("/account", ready=ACCOUNT_READY)
     a.wait_for("document.body.innerText.includes('2031')")   # Alice's renewal date: her billing is shown.
+    follow_on_reads_settled(a)
     return a, b
 
 
@@ -1208,13 +1222,18 @@ def exposed(window, *needles):
 
 
 def account_requests(site, start):
-    """Requests the server received since `start`, other than the session question itself."""
-    return [(c["method"], c["path"]) for c in site.api.calls[start:] if c["path"] != "/api/account/me"]
+    """Requests the server received since `start`, other than the session question itself and the deployment's public
+    plan facts (GET /api/plan: account-neutral, asked at most once per page load, and never with an account)."""
+    plan = [c for c in site.api.calls[start:] if c["path"] == "/api/plan"]
+    assert all(c["method"] == "GET" and c.get("expected") is None for c in plan), plan
+    return [(c["method"], c["path"]) for c in site.api.calls[start:] if c["path"] not in ("/api/account/me", "/api/plan")]
 
 
-# The reads a newly established account context makes for its sections (account-read ownership correction).
+# The reads a newly established account context makes for its sections (account-read ownership correction; Phase
+# 4C.3 adds today's responses and the stored-file space).
 CONTEXT_READS = {("GET", "/api/account/entitlements"), ("GET", "/api/account/billing"),
-                 ("GET", "/api/account/security"), ("GET", "/api/files")}
+                 ("GET", "/api/account/security"), ("GET", "/api/files"),
+                 ("GET", "/api/account/usage"), ("GET", "/api/account/storage")}
 
 
 def actions_since(site, start):
@@ -1445,6 +1464,7 @@ def account_files_page(open_window, site):
     site.api.account_files = {ALICE["email"]: [dict(ALICE_FILE)], BOB["email"]: [dict(BOB_FILE)]}
     a, b = account_page_without_channel(open_window)
     a.wait_for("document.querySelector('[data-testid=\"files-list\"]')")
+    follow_on_reads_settled(a)
     open_tab(a, "files")
     a.click_selector("[data-testid='button-delete-file']")
     a.wait_for(f"{DELETE_DIALOG}.open")
@@ -1555,6 +1575,7 @@ def test_no_account_action_sends_anything_while_the_account_is_confirmed(windows
     # None of the presses was sent later either. (Confirming the same account reads its sections again, for that
     # account, since the account-read ownership correction: those reads are the only requests.)
     assert actions_since(site, start) == [] and reads_named(site, start, ALICE)
+    open_tab(a, "security")                                       # Its notice is read in its own section.
     a.click_selector("[data-testid='button-revoke-others']")     # Confirmed for the same account: actions work.
     a.wait_for("document.body.innerText.includes('Other sessions were signed out')")
     assert actions_since(site, start) == [("POST", "/api/account/sessions/revoke-others")]
@@ -1675,6 +1696,8 @@ BOB_FILES = (200, {"files": [BOB_FILE], "can_add": True}, {})
 ALICE_FILES = (200, {"files": [ALICE_FILE], "can_add": True}, {})
 BOB_PLAN = entitlements(paid=False)
 NO_BILLING = (404, {"detail": "Not Found"}, {})
+# The reads a context makes at once. (Phase 4C.3's today's responses and stored-file space follow the plan's and the
+# file list's answers, so they are never in flight with these: see test_account_dashboard.)
 ACCOUNT_READS = [("GET", "/api/account/entitlements"), ("GET", "/api/account/billing"),
                  ("GET", "/api/account/security"), ("GET", "/api/files")]
 SECURITY = (200, {"security": {"sessions": True, "password_change": True, "deletion_request": True}}, {})
@@ -2024,7 +2047,9 @@ def test_every_account_read_and_action_names_its_account():
     assert {name for name, _ in bound} == {
         "getEntitlements", "getBilling", "getAccountSecurity", "listFiles", "updateProfile", "getNameSuggestion",
         "requestVerification", "logout", "revokeOtherSessions", "revokeAllSessions", "changePassword",
-        "requestAccountDeletion", "deleteFile"}, bound
+        "requestAccountDeletion", "deleteFile",
+        # Phase 4C.3: today's responses and the stored-file space, read for the current account like every other read.
+        "getUsage", "getStorage"}, bound
     for name, arguments in bound:
         assert arguments.split(",")[-1].strip() == "account", (name, arguments)      # The account is passed on.
     assert "const result = await accountCall(start);" in source
@@ -2047,6 +2072,7 @@ def test_every_account_read_and_action_names_its_account():
     assert "export const ACCOUNT_HEADER = 'X-Kalillac-Account';" in client
     for name in ("getEntitlements", "getBilling", "getAccountSecurity", "listFiles", "updateProfile",
                  "getNameSuggestion", "requestVerification", "logout", "revokeOtherSessions", "revokeAllSessions",
-                 "changePassword", "requestAccountDeletion", "deleteFile", "startCheckout", "openBillingPortal"):
+                 "changePassword", "requestAccountDeletion", "deleteFile", "startCheckout", "openBillingPortal",
+                 "getUsage", "getStorage"):
         body = re.search(rf"export (?:async )?function {name}\((.*?)\n}}", client, re.S)
         assert body and "account?: string" in body.group(1).split(")")[0] and "account)" in body.group(1), name

@@ -15,6 +15,25 @@ export const ACCOUNT_PATHS = {
   premium: '/account/premium',
 } as const;
 
+/* The dashboard's sections (Phase 4C.3): each has its own address, so Back, Forward, reload and a bookmark return to
+   it. The overview is the bare /account. Plan & billing keeps /account/billing, the address earlier staging documents
+   gave as Stripe's return. Addresses carry no account detail. */
+export const SECTION_PATHS = {
+  overview: ACCOUNT_PATHS.overview,
+  personalization: '/account/personalization',
+  files: '/account/files',
+  subscription: '/account/billing',
+  privacy: '/account/privacy',
+  security: '/account/security',
+} as const;
+
+export type SectionId = keyof typeof SECTION_PATHS;
+
+export function sectionAt(path: string): SectionId | null {
+  const found = (Object.keys(SECTION_PATHS) as SectionId[]).find((id) => SECTION_PATHS[id] === path);
+  return found ?? null;
+}
+
 export const ACCOUNT_ROBOTS = 'noindex, nofollow';
 
 export const ACCOUNT_PAGES: Record<string, { title: string; description: string }> = {
@@ -49,6 +68,26 @@ export const ACCOUNT_PAGES: Record<string, { title: string; description: string 
   [ACCOUNT_PATHS.premium]: {
     title: 'Kalillac Premium — Kalillac AI',
     description: 'What Kalillac Premium, the paid membership, includes and how it compares with the Free plan.',
+  },
+  '/account/personalization': {
+    title: 'Personalization — Your account — Kalillac AI',
+    description: 'How Kalillac greets you and how it looks in this browser.',
+  },
+  '/account/files': {
+    title: 'My Files — Your account — Kalillac AI',
+    description: 'The files stored in your Kalillac AI account.',
+  },
+  '/account/billing': {
+    title: 'Plan & billing — Your account — Kalillac AI',
+    description: 'Your Kalillac AI plan, membership and billing.',
+  },
+  '/account/privacy': {
+    title: 'Privacy & data — Your account — Kalillac AI',
+    description: 'What you can manage about the information in your Kalillac AI account.',
+  },
+  '/account/security': {
+    title: 'Security — Your account — Kalillac AI',
+    description: 'Sign-in and security settings for your Kalillac AI account.',
   },
 };
 

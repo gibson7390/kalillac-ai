@@ -5,7 +5,7 @@ import { type AroundNavHandler, Link, Route, Switch, Router as WouterRouter, use
 import { ErrorBoundary } from '@/components/error-boundary';
 import NotFound from '@/pages/not-found';
 import { updatePublicMetadata } from '@/public-identity';
-import { ACCOUNT_PATHS, isAccountPath, updateAccountMetadata } from '@/account/account-routes';
+import { ACCOUNT_PATHS, SECTION_PATHS, isAccountPath, sectionAt, updateAccountMetadata } from '@/account/account-routes';
 import { type HandoffOrigin, SPACES_HREF, chatHref, currentSession, handoffOriginCurrent, prepareHandoffOrigin,
   signOut, spendHandoffOrigin, useCustomerSession } from '@/customer-session';
 import { checkCustomer, recheckOnRestore } from '@/customer-check';
@@ -93,7 +93,7 @@ function SiteHeader() {
           {customer.signedIn ? <>
             <a href={customer.chat} className="nav-chat" data-testid="link-chat-nav"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 0 1-11.6 7.1L4 20l1-4.2A8 8 0 1 1 20 12z"/></svg>Chat</a>
             <a href={SPACES_HREF} className="nav-link" data-testid="link-spaces-nav">My Spaces</a>
-            <Link href={ACCOUNT_PATHS.overview} className="nav-link" data-testid="link-account-nav" aria-current={location === ACCOUNT_PATHS.overview ? 'page' : undefined}>Account</Link>
+            <Link href={ACCOUNT_PATHS.overview} className="nav-link" data-testid="link-account-nav" aria-current={sectionAt(location) ? 'page' : undefined}>Account</Link>
             <button type="button" className="nav-link nav-sign-out" onClick={() => void customer.leave()} aria-disabled={customer.signingOut || undefined} data-testid="button-sign-out-nav">{customer.signingOut ? 'Signing out…' : 'Sign out'}</button>
           </> : <>
           <a href="/#product" className="nav-link" data-testid="link-product-nav">Features</a>
@@ -819,7 +819,7 @@ function useViewer(): Viewer {
 /* What this deployment offers the homepage's sections (home/home-sections.tsx): its own marks, read above. */
 const OFFER: Offer = { accounts: ACCOUNTS_OFFERED, files: ACCOUNTS_OFFERED && FILES_OFFERED,
   premiumHref: ACCOUNT_PATHS.premium, createHref: ACCOUNT_PATHS.create, chatHref: CHAT_PATH,
-  billingHref: `${ACCOUNT_PATHS.overview}?show=billing`, spacesHref: SPACES_HREF };
+  billingHref: SECTION_PATHS.subscription, spacesHref: SPACES_HREF };
 
 /* The homepage, one customer journey: what Kalillac is and a way to start (the hero), the real message box with
    its examples, what Premium makes (genuine sample documents) and the three ways to use Kalillac, how it works,
@@ -908,9 +908,18 @@ function useCurrentSection(toc: [string, string][]) {
   return current;
 }
 
+/* The first page of a page load keeps the browser's own initial focus. Reached later by in-site navigation (a header,
+   footer or account link), Privacy and Terms place reading at their heading, as the account pages do (Phase 4C.3,
+   audit AX-08). The Router marks the first route rendered once its children have run their effects. */
+let firstRoute = true;
+
 function DocLayout({ title, lede, children, toc, updated }: { title: string; lede: ReactNode; children: ReactNode; toc: [string, string][]; updated: string }) {
   const current = useCurrentSection(toc);
   useCustomerCheck();
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!firstRoute && !window.location.hash) heading.current?.focus({ preventScroll: true });
+  }, []);
   return (
     <div className="site-shell">
       <SiteHeader />
@@ -918,7 +927,7 @@ function DocLayout({ title, lede, children, toc, updated }: { title: string; led
         <div className="doc-shell">
           <div className="doc-head">
             <Link href="/" className="doc-home" data-testid="link-doc-home">← Home</Link>
-            <h1 className="doc-title">{title}</h1>
+            <h1 className="doc-title" ref={heading} tabIndex={-1}>{title}</h1>
             {lede}
           </div>
           <nav className="doc-toc" aria-label="On this page"><h2>On this page</h2><ol>{toc.map(([id, label]) => <li key={id}><a href={`#${id}`} aria-current={current === id ? 'location' : undefined}>{label}</a></li>)}</ol></nav>
@@ -990,9 +999,24 @@ function FramedNotice() {
   return <main className="not-found"><p>This page cannot be displayed inside another page.</p></main>;
 }
 
+/* The account pages' bypass control: the first stop on the page, shown when focused. It moves focus to the page's main
+   content without changing the address (a fragment would reach the recovery and verification pages' link handling). */
+function SkipToContent() {
+  return (
+    <a className="skip-link" href="#main" data-testid="link-skip-to-content" onClick={(event) => {
+      const main = document.getElementById('main');
+      if (!main) return;
+      event.preventDefault();
+      if (!main.hasAttribute('tabindex')) main.setAttribute('tabindex', '-1');
+      main.focus();
+    }}>Skip to main content</a>
+  );
+}
+
 function AccountShell() {
   return (
     <div className="site-shell account-shell">
+      <SkipToContent />
       <SiteHeader />
       <Suspense fallback={<main className="account-loading" aria-busy="true" style={{ minHeight: '60vh' }} />}>
         <AccountPages />
@@ -1011,6 +1035,7 @@ function Router() {
   }, [location, isAccount]);
 
   const isHome = location === '/';
+  useEffect(() => { firstRoute = false; }, []);
 
   return (
     <ErrorBoundary resetKey={location}>
