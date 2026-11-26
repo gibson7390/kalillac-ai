@@ -358,6 +358,34 @@ class FileService:
         return content, None
 
 
+def build_storage_router(*, service: FileService) -> APIRouter:
+    """GET /api/account/storage (Phase 4C.3): the signed-in account's own storage, as its file quota counts it
+    (FileStore.usage under the owner's lock), never a sum of the listed files. Read-only.
+
+    The same access as GET /api/files (service.owner): any signed-in account may see its own storage, including one
+    that may no longer add files (can_add false, a Free account where files need Premium: files it already has still
+    count). 401 not_authenticated without a usable session, 409 account_changed when the request expects another
+    account (X-Kalillac-Account), 400 query_not_allowed with a query string, 503 storage_unavailable when the store
+    cannot be read. The owner is the session's account; nothing in the request names it."""
+    router = APIRouter(prefix="/api/account")
+
+    @router.get("/storage")
+    async def storage(request: Request):
+        if request.url.query:
+            return _error(400, "query_not_allowed")
+        found, refusal = await service.owner(request)
+        if refusal:
+            return refusal
+        try:
+            measured = await run_in_threadpool(service.store.usage, found.owner)
+        except OSError as failure:
+            print(f"WARN: FILE_STORAGE_REPORT_FAILED {type(failure).__name__}", flush=True)
+            return _error(503, "storage_unavailable")
+        return JSONResponse(content=measured.report(service.may_add(found)), headers=_NO_STORE)
+
+    return router
+
+
 def build_files_router(*, service: FileService | None = None, **options) -> APIRouter:
     service = service or FileService(**options)
     store, worker, account, owner = service.store, service.worker, service.account, service.owner

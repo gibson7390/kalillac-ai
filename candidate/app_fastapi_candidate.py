@@ -14999,6 +14999,12 @@ if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() in {
         api.add_event_handler("shutdown", _close_registration_dispatcher)
     api.include_router(build_account_router(settings=_account_settings, registration_http=_registration_http,
                                             v1_security=_v1_account_security, v1_authority=_v1_authority))
+    # Phase 4C.3: GET /api/account/storage. Where files are offered the files package serves it (the quota's own
+    # figure); without them it says so explicitly, authenticated like every account read.
+    if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        from kalillac_accounts.usage import build_storage_unavailable_router
+        api.include_router(build_storage_unavailable_router(settings=_account_settings,
+                                                            v1_security=_v1_account_security))
 
 
 # Account recovery and email verification are each default-off. While both are
@@ -15063,6 +15069,11 @@ if _financial_config is not None:
 if _provider_control_config is not None:
     provider_controls.SERVICE = provider_controls.ProviderControls(_provider_control_config, finance=_financial_config)
 
+if _usage_limits is not None:
+    from kalillac_accounts.quota import UsageQuota
+    # V1 on: a reservation is admitted only through V1-01's authorization, in its own transaction.
+    _usage_quota = UsageQuota(_usage_limits, settings=_account_settings, v1=_v1_account_security is not None)
+
 if os.getenv("KALILLAC_USAGE_METERING_ENABLED", "").strip().lower() in {
     "1", "true", "yes", "on",
 }:
@@ -15078,12 +15089,9 @@ if os.getenv("KALILLAC_USAGE_METERING_ENABLED", "").strip().lower() in {
 
     # V1 on: both resolve the account through V1-01's authorization, never the legacy lookup.
     _usage_meter = UsageMeter(settings=_account_settings, v1_security=_v1_account_security)
-    api.include_router(build_usage_router(settings=_account_settings, v1_security=_v1_account_security))
-
-if _usage_limits is not None:
-    from kalillac_accounts.quota import UsageQuota
-    # V1 on: a reservation is admitted only through V1-01's authorization, in its own transaction.
-    _usage_quota = UsageQuota(_usage_limits, settings=_account_settings, v1=_v1_account_security is not None)
+    # Phase 4C.3: the report's daily allowance comes from the quota that admits requests (None: not enforced).
+    api.include_router(build_usage_router(settings=_account_settings, v1_security=_v1_account_security,
+                                          quota=_usage_quota))
 
 
 # Optional Stripe billing (Checkout, Customer Portal, verified webhooks). Off
@@ -15403,6 +15411,9 @@ if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes
         reasoning=_file_reasoning if reasoning_modes.CONFIG is not None else None,
     )
     api.include_router(build_files_router(service=_file_service))
+    # Phase 4C.3: the account's storage as its quota counts it (same access as GET /api/files).
+    from kalillac_files.router import build_storage_router
+    api.include_router(build_storage_router(service=_file_service))
 
     _file_chat_handoff = _build_file_chat_handoff(_file_service, _wants_file, _valid_assist_request,
                                                   _valid_confirmations, _valid_menu_format, _with_menu_format)

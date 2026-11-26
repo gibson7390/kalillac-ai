@@ -223,53 +223,37 @@ class UsageMeter:
             print(f"WARN: USAGE_METER_WRITE_FAILED {type(exc).__name__}")
 
 
-def build_usage_router(
-    session_factory: SessionFactoryProvider = get_session_factory,
-    settings: AccountSettings | None = None,
-    clock: Callable[[], datetime] = _utc_now,
-    v1_security: Any = None,
-) -> APIRouter:
-    """GET /api/account/usage: the signed-in account's totals for today
-    (UTC). Read-only; no HTTP route modifies counters. With V1 account
-    security on, the account is the one V1-01 authorizes and its refusals
-    are returned as they are (401, 403), 503 account_unavailable when the
-    authorization cannot be established."""
+def _account_reader(
+    session_factory: SessionFactoryProvider,
+    settings: AccountSettings,
+    clock: Callable[[], datetime],
+    v1_security: Any,
+):
+    """read(request, describe): the signed-in account's own report, or the refusal, for a read-only account route.
 
-    settings = settings or load_account_settings()
-    router = APIRouter(prefix="/api/account")
+    describe(session, account_id) builds the payload inside the read that authenticates the request, so the report
+    and the authentication are one transaction and the report is only ever about the session's own account:
+    - no session cookie: 401 not_authenticated;
+    - V1 account security on: the account V1-01 authorizes (its refusals as they are: 401, 403, 409 account_changed;
+      503 account_unavailable when the authorization cannot be established);
+    - otherwise the session lookup (401 when it finds no live session), and the expected-account contract
+      (X-Kalillac-Account, expected_account.py: 409 account_changed) checked right after the account is resolved,
+      before anything is read for it."""
 
     def error(status: int, code: str) -> JSONResponse:
-        return JSONResponse(
-            status_code=status,
-            content={"error": code},
-            headers={"Cache-Control": "no-store"},
-        )
+        return JSONResponse(status_code=status, content={"error": code}, headers={"Cache-Control": "no-store"})
 
-    @router.get("/usage")
-    async def usage(request: Request):
+    async def read(request: Request, describe: Callable[[Session, uuid.UUID], dict[str, Any]]) -> JSONResponse:
+        from .auth import RequestRejected
+
         token = request.cookies.get(settings.cookie_name)
 
         if not token:
             return error(401, "not_authenticated")
 
         token_hash = hash_session_token(token)
-        now = clock()
-        today = now.date()
-
-        def describe(session: Session, user_id: uuid.UUID) -> dict[str, Any]:
-            row = get_daily_usage(session, user_id, today)
-
-            return {
-                "usage": {
-                    "date": today.isoformat(),
-                    "successful_chats": row.successful_chats if row else 0,
-                    "request_chars": row.request_chars if row else 0,
-                    "response_chars": row.response_chars if row else 0,
-                }
-            }
 
         if v1_security is not None:
-            from .auth import RequestRejected
             from .v1_security import V1SecurityUnavailable
 
             try:
@@ -283,7 +267,11 @@ def build_usage_router(
 
             return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
 
+        now = clock()
+
         def work() -> dict[str, Any] | None:
+            from .expected_account import refuse_unexpected_account
+
             factory = session_factory()
 
             if factory is None:
@@ -295,16 +283,101 @@ def build_usage_router(
                 if user is None:
                     return None
 
+                refuse_unexpected_account(user.id)      # Another account than the page expects: nothing is read.
                 return describe(session, user.id)
 
-        payload = await run_in_threadpool(work)
+        try:
+            payload = await run_in_threadpool(work)
+        except RequestRejected as rejected:
+            return error(rejected.status, rejected.code)
 
         if payload is None:
             return error(401, "not_authenticated")
 
-        return JSONResponse(
-            content=payload,
-            headers={"Cache-Control": "no-store"},
-        )
+        return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+
+    return read
+
+
+def build_usage_router(
+    session_factory: SessionFactoryProvider = get_session_factory,
+    settings: AccountSettings | None = None,
+    clock: Callable[[], datetime] = _utc_now,
+    v1_security: Any = None,
+    quota: Any = None,
+) -> APIRouter:
+    """GET /api/account/usage: the signed-in account's own figures for today (UTC). Read-only; no HTTP route
+    modifies counters. Authentication as _account_reader (V1 or the session lookup, the expected-account contract).
+
+    {"usage": {date, successful_chats, request_chars, response_chars},       unchanged: the meter's totals
+     "allowance": {limit, used, reserved, remaining, resets_at, tier} | null,
+     "allowance_status": "active" | "not_enforced"}
+
+    allowance (Phase 4C.3) is the daily response allowance exactly as admission enforces it (UsageQuota.allowance:
+    the same clock, day, limit and counts). It is present only where the deployment enforces a daily allowance
+    (quota given); without one there is no limit to report, so allowance is null and allowance_status says
+    "not_enforced", never a made-up number. With a quota, usage.date is the allowance's day, so both describe the same
+    UTC day."""
+
+    settings = settings or load_account_settings()
+    router = APIRouter(prefix="/api/account")
+    read = _account_reader(session_factory, settings, clock, v1_security)
+
+    def describe(session: Session, user_id: uuid.UUID) -> dict[str, Any]:
+        if quota is not None:
+            report = quota.allowance(session, user_id)
+            day, allowance, status = report["day"], report["allowance"], "active"
+        else:
+            day, allowance, status = clock().date(), None, "not_enforced"
+
+        row = get_daily_usage(session, user_id, day)
+
+        return {
+            "usage": {
+                "date": day.isoformat(),
+                "successful_chats": row.successful_chats if row else 0,
+                "request_chars": row.request_chars if row else 0,
+                "response_chars": row.response_chars if row else 0,
+            },
+            "allowance": allowance,
+            "allowance_status": status,
+        }
+
+    @router.get("/usage")
+    async def usage(request: Request):
+        return await read(request, describe)
+
+    return router
+
+
+# What GET /api/account/storage reports where the deployment offers no file storage (Phase 4C.3): the fields of the
+# storage report (kalillac_files.store.StorageUsage.report), every figure null, never a made-up zero.
+STORAGE_NOT_OFFERED: dict[str, Any] = {
+    "status": "not_offered",
+    "used_bytes": None, "limit_bytes": None, "reserved_bytes": None, "remaining_bytes": None,
+    "files_used": None, "files_limit": None, "files_reserved": None, "files_remaining": None,
+    "expired_files": None, "expired_bytes": None,
+    "can_add": False,
+}
+
+
+def build_storage_unavailable_router(
+    session_factory: SessionFactoryProvider = get_session_factory,
+    settings: AccountSettings | None = None,
+    clock: Callable[[], datetime] = _utc_now,
+    v1_security: Any = None,
+) -> APIRouter:
+    """GET /api/account/storage on a deployment without file storage (KALILLAC_FILES_ENABLED off). Authenticated
+    exactly like every account read (_account_reader), so it answers only the session's own account and keeps the
+    401/409 contracts; it then says that storage is not offered (STORAGE_NOT_OFFERED). Where files are offered, the
+    files package serves this path instead (kalillac_files.router.build_storage_router)."""
+
+    settings = settings or load_account_settings()
+    router = APIRouter(prefix="/api/account")
+    read = _account_reader(session_factory, settings, clock, v1_security)
+
+    @router.get("/storage")
+    async def storage(request: Request):
+        return await read(request, lambda session, user_id: dict(STORAGE_NOT_OFFERED))
 
     return router

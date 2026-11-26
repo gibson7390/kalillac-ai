@@ -118,6 +118,39 @@ class StoredFile:
                 "parent_id": self.parent_id}
 
 
+@dataclass(frozen=True)
+class StorageUsage:
+    """An owner's storage as the quota counts it (FileStore.usage). used_*: committed files, expired ones awaiting
+    cleanup included; reserved_*: uncommitted entries the quota also counts (never part of used_*); expired_*: the
+    part of used_* past its availability period; limit_*: the quota."""
+    used_bytes: int
+    used_files: int
+    reserved_bytes: int
+    reserved_files: int
+    expired_bytes: int
+    expired_files: int
+    limit_bytes: int
+    limit_files: int
+
+    def report(self, can_add):
+        """GET /api/account/storage's body. remaining_* is what the next upload can still take: the quota less
+        used and reserved, never negative."""
+        return {
+            "status": "active",
+            "used_bytes": self.used_bytes,
+            "limit_bytes": self.limit_bytes,
+            "reserved_bytes": self.reserved_bytes,
+            "remaining_bytes": max(0, self.limit_bytes - self.used_bytes - self.reserved_bytes),
+            "files_used": self.used_files,
+            "files_limit": self.limit_files,
+            "files_reserved": self.reserved_files,
+            "files_remaining": max(0, self.limit_files - self.used_files - self.reserved_files),
+            "expired_files": self.expired_files,
+            "expired_bytes": self.expired_bytes,
+            "can_add": bool(can_add),
+        }
+
+
 class FileStore:
     def __init__(self, root, *, max_owner_bytes=250 * 1024 * 1024, max_owner_files=300,
                  retention=timedelta(days=30), clock=None):
@@ -478,6 +511,74 @@ class FileStore:
     def list(self, owner, include_expired=False):
         return sorted(self._records(self._folder(owner), include_expired), key=lambda record: record.created_at,
                       reverse=True)
+
+    def usage(self, owner):
+        """What the owner's quota counts against the next upload, for reporting (GET /api/account/storage). Read
+        only: nothing is created, reclaimed or removed.
+
+        Taken under the owner's lock, so it is the figure put() would check at this moment, by put()'s own rules
+        (_usage): every file with a record, expired files awaiting cleanup included (reported again, separately, as
+        expired_*), and their data. Entries without a record (data whose record was never written, upload
+        temporaries) are the difference between what is committed and what is on disk:
+          * across processes (POSIX flock, the production case) no upload of this owner can be in progress while
+            the lock is held, so they are abandoned, and put() reclaims them before its check: they do not count,
+            and nothing is reserved;
+          * without flock, put() counts them (they may belong to an upload still running in another process):
+            they are reported as reserved, never also as used.
+        A record that cannot be read still counts as a file (put() counts it), but not as expired."""
+        folder = self._folder(owner)
+        if not folder.is_dir():
+            return StorageUsage(0, 0, 0, 0, 0, 0, self.max_owner_bytes, self.max_owner_files)
+        try:
+            with self._exclusive(owner, folder) as across_processes:
+                return self._measure(folder, across_processes)
+        except FileNotFoundError:                       # The folder was removed meanwhile: nothing is stored.
+            return StorageUsage(0, 0, 0, 0, 0, 0, self.max_owner_bytes, self.max_owner_files)
+
+    def _measure(self, folder, across_processes):
+        now = self.clock()
+        records, data, pending_ids, pending_bytes = set(), {}, set(), 0
+        try:
+            entries = list(os.scandir(folder))
+        except FileNotFoundError:
+            entries = []
+        for entry in entries:
+            match = _ENTRY.fullmatch(entry.name)
+            if match is None:
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            file_id, kind, temporary = match.groups()
+            if temporary:
+                pending_ids.add(file_id)
+                pending_bytes += info.st_size if kind == "bin" else 0
+            elif kind == "json":
+                records.add(file_id)
+            else:
+                data[file_id] = info.st_size
+        used_bytes = sum(size for file_id, size in data.items() if file_id in records)
+        # Data without its record is uncommitted, like a temporary; a file id counts once (as _usage does).
+        orphans = {file_id: size for file_id, size in data.items() if file_id not in records}
+        pending_ids = (pending_ids | set(orphans)) - records
+        pending_bytes += sum(orphans.values())
+        expired_files = expired_bytes = 0
+        for file_id in records:
+            try:
+                record = StoredFile(**json.loads((folder / (file_id + ".json")).read_text(encoding="utf-8")))
+                expired = datetime.fromisoformat(record.expires_at) <= now
+            except (OSError, ValueError, TypeError):
+                continue
+            if expired:
+                expired_files += 1
+                expired_bytes += data.get(file_id, 0)
+        if across_processes:
+            pending_ids, pending_bytes = set(), 0          # Abandoned: put() reclaims them before it counts.
+        return StorageUsage(used_bytes, len(records), pending_bytes, len(pending_ids), expired_bytes, expired_files,
+                            self.max_owner_bytes, self.max_owner_files)
 
     def delete(self, owner, file_id):
         """Delete one of the owner's files, expired or not: its data, then its record."""

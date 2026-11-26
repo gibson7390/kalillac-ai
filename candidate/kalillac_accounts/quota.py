@@ -88,9 +88,45 @@ class UsageQuota:
             return utc(session.scalar(select(func.clock_timestamp())))
         return datetime.now(timezone.utc)
 
-    def _limit(self, session, user_id, now):
+    def _tier_limit(self, session, user_id, now):
+        """(paid, limit): the account's effective entitlement at `now` and the daily limit admission applies."""
         access = effective_entitlement(get_entitlement(session, user_id), now)
-        return self.limits.paid_daily_chats if access.higher_usage_access else self.limits.free_daily_chats
+        paid = bool(access.higher_usage_access)
+        return paid, self.limits.paid_daily_chats if paid else self.limits.free_daily_chats
+
+    def _limit(self, session, user_id, now):
+        return self._tier_limit(session, user_id, now)[1]
+
+    def allowance(self, session, user_id):
+        """The account's daily response allowance as admission enforces it at this instant, for reporting
+        (GET /api/account/usage). Read-only: no lock, no lease expired, nothing written. Same clock (_now: the
+        database's on PostgreSQL), same day rule (the UTC day), same limit (_limit's effective entitlement) and the
+        same counts as reserve_slot / ensure_capacity (allowance_snapshot), so it cannot disagree with enforcement:
+
+            used      = settled responses + responses prepared without confirmed delivery (never refunded)
+            reserved  = unexpired in-flight requests admitted today (released if they fail, are cancelled or expire)
+            remaining = max(0, limit - used - reserved): admission refuses once used + reserved reaches the limit
+            resets_at = the next 00:00 UTC
+
+        Failed and cancelled requests release their lease and count nothing; their provider expense, if any, is
+        accounted separately (kalillac_finance) and is not a customer allowance."""
+        from kalillac_db.repositories.quota import allowance_snapshot
+        now = self._now(session)
+        day = now.date()
+        paid, limit = self._tier_limit(session, user_id, now)
+        counted = allowance_snapshot(session, user_id, day, now)
+        midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1)
+        return {
+            "day": day,
+            "allowance": {
+                "limit": limit,
+                "used": counted.charged,
+                "reserved": counted.pending,
+                "remaining": max(0, limit - counted.charged - counted.pending),
+                "resets_at": midnight.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "tier": "paid" if paid else "free",
+            },
+        }
 
     def _transaction(self, operation):
         try:

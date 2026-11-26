@@ -754,13 +754,17 @@ def test_usage_endpoint_zero_before_first_use(client, now):
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
+    # Phase 4C.3: the additive allowance; this deployment meters without enforcing a daily allowance, so there is
+    # no limit to report and it says so (null, "not_enforced"), never a made-up number.
     assert response.json() == {
         "usage": {
             "date": now.date().isoformat(),
             "successful_chats": 0,
             "request_chars": 0,
             "response_chars": 0,
-        }
+        },
+        "allowance": None,
+        "allowance_status": "not_enforced",
     }
 
 
@@ -783,7 +787,9 @@ def test_usage_endpoint_totals_after_chats(client, now, fake_chat):
             "successful_chats": 2,
             "request_chars": 8,
             "response_chars": 8,
-        }
+        },
+        "allowance": None,
+        "allowance_status": "not_enforced",
     }
 
 

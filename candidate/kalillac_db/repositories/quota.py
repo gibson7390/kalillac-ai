@@ -84,6 +84,44 @@ def capacity_breakdown(session, user_id, day):
     return completed + prepared, pending
 
 
+@dataclass(frozen=True)
+class AllowanceSnapshot:
+    """What admission counts for one account and UTC day at one instant (read-only reporting).
+
+    completed: settled responses (account_usage_daily.successful_chats);
+    prepared: responses prepared on this day whose delivery is unconfirmed (ready / uncertain leases), charged
+              exactly like completed ones and never refunded;
+    pending: unexpired in-flight leases admitted on this day, which hold capacity but are released if the request
+             fails, is cancelled or expires."""
+    completed: int
+    prepared: int
+    pending: int
+
+    @property
+    def charged(self):
+        return self.completed + self.prepared
+
+
+def allowance_snapshot(session, user_id, day, now):
+    """The counts ensure_capacity applies after reserve_slot's expire_pending, read without writing anything: a
+    pending lease that has expired by `now` is not counted (admission would release it first), and a ready lease past
+    its expiry is counted either way (admission would only mark it uncertain). One statement, so the three counts
+    come from one snapshot even under READ COMMITTED: a lease moving from pending to ready meanwhile is counted
+    once, never twice or not at all."""
+    completed = select(AccountUsageDaily.successful_chats).where(
+        AccountUsageDaily.user_id == user_id, AccountUsageDaily.usage_date == day).scalar_subquery()
+    def count(*condition):
+        return select(func.count()).select_from(AccountUsageSlot).where(
+            AccountUsageSlot.user_id == user_id, *condition).scalar_subquery()
+    row = session.execute(select(
+        func.coalesce(completed, 0),
+        count(AccountUsageSlot.completed_date == day, AccountUsageSlot.state.in_(("ready", "uncertain"))),
+        count(AccountUsageSlot.usage_date == day, AccountUsageSlot.state == "pending",
+              AccountUsageSlot.expires_at > now),
+    )).one()
+    return AllowanceSnapshot(int(row[0]), int(row[1]), int(row[2]))
+
+
 def ensure_capacity(session, user_id, day, limit):
     """Refuse when the day is full: daily_limit_reached once charged usage
     alone reaches the limit, otherwise busy while pending leases fill it."""
