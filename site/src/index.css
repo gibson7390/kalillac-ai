@@ -131,7 +131,7 @@
   padding: 0 18px; border-radius: 10px; background: #0b1737;
   color: #fff; font-size: 15px; font-weight: 700; text-decoration: none; transform: translateY(-160%); }
 .skip-link:focus { transform: none; outline: 3px solid #4da3ff; outline-offset: 2px; }
-main[tabindex='-1']:focus, .doc-title:focus { outline: none; }
+main[tabindex='-1']:focus, .doc-title:focus, .home-shell .hero h1:focus { outline: none; }
 main section[id] { scroll-margin-top: 88px; }
 h1,h2,h3,p { overflow-wrap: break-word; }
 /* Header: an opaque white bar -- nothing behind it shows through, with or

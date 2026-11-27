@@ -285,7 +285,8 @@ return {
   h1s: qa('h1').map(h => words(h)),
   heroEyebrow: (() => { const e = q('.hero .eyebrow'); return [e.tagName, e.textContent]; })(),
   // Filled calls to action (a solid, non-white background) outside the composer, where each one sits.
-  filled: qa('a, button').filter(visible).filter(e => !e.closest('.home-composer'))
+  // The bypass control (Phase 4C.3 refinement, AX-08) is shown only while it has keyboard focus: not a call to action.
+  filled: qa('a, button').filter(visible).filter(e => !e.closest('.home-composer') && !e.classList.contains('skip-link'))
     .filter(e => alpha(getComputedStyle(e).backgroundColor) > 0.5
       && getComputedStyle(e).backgroundColor !== 'rgb(255, 255, 255)')
     .map(e => [words(e), (e.closest('section, header') || {}).getAttribute ? (e.closest('section') ?

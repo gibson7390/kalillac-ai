@@ -154,6 +154,18 @@ def test_the_web_root_marks_exactly_what_the_chat_reads(tmp_path):
             assert (built / name).read_text(encoding="utf-8").count("data-kalillac") == 0
 
 
+def test_a_staging_web_root_gets_the_approved_favicon_and_the_site_ships_none(tmp_path):
+    """Phase 4C.3 refinement: production keeps its own server-owned favicon.ico (the site never ships one); a staging
+    web root, which has no server copy, gets the icon made from the approved logo's mark."""
+    from PIL import Image
+    icon = STAGING / "favicon.ico"
+    with Image.open(icon) as image:
+        assert image.format == "ICO" and {(16, 16), (32, 32)} <= set(image.info["sizes"])
+    out = webroot.build(site(tmp_path), CANDIDATE.parent / "frontend", tmp_path / "out", ["accounts", "files"])
+    assert (out / "favicon.ico").read_bytes() == icon.read_bytes()
+    assert not (CANDIDATE.parent / "site" / "public" / "favicon.ico").exists()
+
+
 @pytest.mark.parametrize("marks, message", [(["billing"], "--marks"), (["files", "files"], "--marks")])
 def test_the_builder_refuses_unknown_or_repeated_marks(tmp_path, marks, message):
     with pytest.raises(ValueError, match=message):

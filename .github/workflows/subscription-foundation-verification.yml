@@ -593,7 +593,8 @@ jobs:
           # (tests/test_local_staging.py, 1).
           # 876 (Phase 4C.3): the accounting workstream's one-snapshot allowance and storage reports on PostgreSQL (12)
           # and the account preferences: migration 0029, its grants and the V1 catalog, V1-mode saves (10).
-          assert totals == {"tests": 876, "skipped": 0, "failures": 0, "errors": 0}
+          # 877 (Phase 4C.3 refinement): a staging web root gets the approved favicon (test_staging_files.py +1).
+          assert totals == {"tests": 877, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an

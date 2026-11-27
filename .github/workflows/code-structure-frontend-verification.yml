@@ -272,7 +272,10 @@ jobs:
           # Phase 4C.3 dashboard and integration: the customer dashboard and its preferences (test_account_dashboard.py,
           # 55), account sections at their own addresses (test_account_ui.py +2), the account's preferences and menu in
           # the chat (test_frontend_error_contract.py +4): 2492 -> 2553, skips unchanged.
-          expected = {"tests": 2553, "passed": 2524, "skipped": 29, "failures": 0, "errors": 0}
+          # Phase 4C.3 visual refinement: every section in view on phones and tablets, nothing cut off at 320 px, marked
+          # filters, the storage/list difference, warning colour in both appearances, no capsules, no test fixture in
+          # the build (test_account_dashboard.py +14): 2553 -> 2567, skips unchanged.
+          expected = {"tests": 2567, "passed": 2538, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

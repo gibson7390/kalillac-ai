@@ -15,9 +15,9 @@
 import { type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Redirect, useLocation } from 'wouter';
 import {
-  AlignJustify, AlignLeft, ArrowLeft, ArrowRight, CalendarClock, CircleAlert, Clock3, CreditCard, Crown, Download, FolderOpen,
+  AlignJustify, AlignLeft, ArrowLeft, ArrowRight, CalendarClock, Check, CircleAlert, Clock3, CreditCard, Crown, Download, FolderOpen,
   HardDrive, LayoutGrid, Layers, ListTree, LockKeyhole, MessageSquareText, RefreshCw, Scale, Search, SearchX, ShieldCheck,
-  Sparkles, Trash2, UserRound, X, Zap,
+  SlidersHorizontal, Sparkles, Trash2, UserRound, X, Zap,
 } from 'lucide-react';
 import NotFound from '@/pages/not-found';
 import * as api from './account-api';
@@ -26,7 +26,7 @@ import { ACCOUNT_PATHS, CHAT_PATH, SECTION_PATHS, type SectionId, sectionAt, sig
 import {
   type Arrangement, type Choice, ChoiceCards, DEFAULT_ARRANGEMENT, FILE_GROUP_LABELS, type FileGroup, type FileOrigin,
   type FileSort, type FileState, Meter,
-  type MeterTone, Pill, SORT_LABELS, arrangeFiles, count, day, daysUntil, fileKind, fileSize, groupsPresent, initialOf, resetPhrase,
+  type MeterTone, SORT_LABELS, Status, type StatusTone, arrangeFiles, count, day, daysUntil, fileKind, fileSize, groupsPresent, initialOf, resetPhrase,
 } from './dashboard-parts';
 import { chatHref, currentSession, markSignedIn, markSignedOut, registerSignOut, reportSession, takeArrival, useCustomerSession } from '@/customer-session';
 import { type Appearance, useAppearance } from '@/appearance';
@@ -1574,6 +1574,50 @@ function AccountOverviewPage() {
   );
 }
 
+/* An email address that wraps, when it has to, before its "@" and after its dots: never inside a word of the domain.
+   The text (textContent) stays exactly the address; <wbr> adds only break opportunities. */
+function breakableEmail(email: string): ReactNode {
+  const at = email.lastIndexOf('@');
+  if (at <= 0) return email;
+  const domain = email.slice(at + 1).split('.');
+  return <>{email.slice(0, at)}<wbr />@{domain.map((part, i) => <span key={i}>{i > 0 && <>.<wbr /></>}{part}</span>)}</>;
+}
+
+/* Something that couldn't be loaded: what failed, in words, and one clear way to try again. */
+function Problem({ children, onRetry, testid, retryTestid }: {
+  children: ReactNode; onRetry: () => void; testid: string; retryTestid?: string;
+}) {
+  return (
+    <div className="dash-problem">
+      <CircleAlert size={17} strokeWidth={2} className="dash-problem-icon" aria-hidden="true" />
+      <p className="dash-problem-text" data-testid={testid}>{children}</p>
+      <button type="button" className="acct-button acct-button-secondary acct-button-compact dash-retry" onClick={onRetry}
+              data-testid={retryTestid}>
+        <RefreshCw size={15} strokeWidth={2} aria-hidden="true" />Try again
+      </button>
+    </div>
+  );
+}
+
+/* A paid membership continues after a deletion request (Phase 4C.3 refinement: said beside the action itself, with the
+   way to Plan & billing). Billing and deletion behaviour are unchanged; coordinating them is a later milestone. */
+function MembershipContinues({ membership, testid }: { membership: Membership; testid: string }) {
+  return (
+    <div className="dash-continues" data-testid="deletion-subscription">
+      <CircleAlert size={18} strokeWidth={2} className="dash-continues-icon" aria-hidden="true" />
+      <div>
+        <p className="dash-continues-title">Your Kalillac Premium membership continues</p>
+        <p className="dash-continues-text" data-testid={testid}>
+          {membership.ending && membership.periodEnd
+            ? `It’s already set to end on ${membership.periodEnd}. Requesting deletion doesn’t change billing.`
+            : 'Requesting deletion doesn’t cancel it, and billing continues until you do. Cancel it first in Plan & billing.'}
+        </p>
+        <Link href={SECTION_PATHS.subscription} className="acct-link" data-testid="link-deletion-billing">Go to Plan &amp; billing</Link>
+      </div>
+    </div>
+  );
+}
+
 /* --- the dashboard's sections (Phase 4C.3) ------------------------------------------------------------------------
    Overview, Personalization, My Files, Plan & billing, Privacy & data and Security, each at its own address
    (account-routes.ts SECTION_PATHS), so Back, Forward, reload and a bookmark return to it. A section is chosen from a
@@ -1589,16 +1633,16 @@ const CARD_ICON = { size: 18, strokeWidth: 1.9, 'aria-hidden': true } as const;
 const SECTIONS: Record<SectionId, { label: string; heading: string; lede: string | null; icon: ReactNode }> = {
   overview: { label: 'Overview', heading: 'Overview', lede: null, icon: <LayoutGrid {...NAV_ICON} /> },
   personalization: { label: 'Personalization', heading: 'Personalization',
-    lede: 'How Kalillac greets you, and how it looks in this browser.', icon: <UserRound {...NAV_ICON} /> },
+    lede: 'Choices saved to your account, and how Kalillac looks in this browser.', icon: <UserRound {...NAV_ICON} /> },
   files: { label: 'My Files', heading: 'My Files',
-    lede: 'Files you attach and documents Kalillac creates are stored in your account, even when the conversation was temporary. Download a file while it’s available, or delete it at any time.',
+    lede: 'Files you attach and documents Kalillac creates are kept in your account, even when the conversation was temporary.',
     icon: <FolderOpen {...NAV_ICON} /> },
   subscription: { label: 'Plan & billing', heading: 'Plan & billing',
-    lede: 'Your membership, what it includes and how it’s billed.', icon: <CreditCard {...NAV_ICON} /> },
+    lede: 'Your plan, its renewal and how it’s billed.', icon: <CreditCard {...NAV_ICON} /> },
   privacy: { label: 'Privacy & data', heading: 'Privacy & data',
-    lede: 'What you can manage about the information in your account.', icon: <LockKeyhole {...NAV_ICON} /> },
+    lede: 'What your account keeps, and what you can do about it.', icon: <LockKeyhole {...NAV_ICON} /> },
   security: { label: 'Security', heading: 'Security',
-    lede: 'Your sign-in, and the sessions signed in to your account.', icon: <ShieldCheck {...NAV_ICON} /> },
+    lede: 'Your password, and where your account is signed in.', icon: <ShieldCheck {...NAV_ICON} /> },
 };
 
 // Ids of each section's heading: the panel names itself by it, and focus moves to it when the section opens.
@@ -1642,7 +1686,7 @@ function useAccountFiles(onSessionEnded: () => void, context: number) {
 }
 
 /* A Premium membership's state, from the billing status Stripe reported (never assumed). */
-const SUBSCRIPTION_STATES: Record<string, { label: string; tone: 'good' | 'warn' | 'muted' }> = {
+const SUBSCRIPTION_STATES: Record<string, { label: string; tone: StatusTone }> = {
   active: { label: 'Active', tone: 'good' }, trialing: { label: 'Trial period', tone: 'good' },
   past_due: { label: 'Payment overdue', tone: 'warn' }, unpaid: { label: 'Unpaid', tone: 'warn' },
   incomplete: { label: 'Awaiting payment', tone: 'warn' }, paused: { label: 'Paused', tone: 'muted' },
@@ -1650,16 +1694,18 @@ const SUBSCRIPTION_STATES: Record<string, { label: string; tone: 'good' | 'warn'
 };
 
 type Membership = {
-  state: { label: string; tone: 'good' | 'warn' | 'muted' | 'info' } | null;
+  state: { label: string; tone: StatusTone } | null;
   /* One line for the overview: "Renews December 1, 2026" or "Premium until November 30, 2026". */
   line: string | null;
   periodEnd: string | null;
   daysLeft: number | null;
+  /* Automatic renewal (an active subscription not set to end), a scheduled end (renewal turned off), or neither. */
   renews: boolean;
+  ending: boolean;
 };
 
 function membershipOf(tier: api.Entitlements['tier'] | null, billing: Loadable<api.BillingStatus>): Membership {
-  const none: Membership = { state: null, line: null, periodEnd: null, daysLeft: null, renews: false };
+  const none: Membership = { state: null, line: null, periodEnd: null, daysLeft: null, renews: false, ending: false };
   if (tier !== 'paid' || billing.state !== 'ready') return none;
   const status = billing.value.subscription_status;
   const periodEnd = formatDate(billing.value.current_period_end, true);
@@ -1670,7 +1716,7 @@ function membershipOf(tier: api.Entitlements['tier'] | null, billing: Loadable<a
   return {
     state: ending && (status === 'active' || status === 'trialing') ? { label: 'Set to end', tone: 'info' } : known,
     line: !periodEnd ? null : ending ? `Premium until ${periodEnd}` : renews ? `Renews ${periodEnd}` : null,
-    periodEnd, daysLeft, renews,
+    periodEnd, daysLeft, renews, ending: ending && periodEnd !== null,
   };
 }
 
@@ -1820,7 +1866,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
   const initial = initialOf(user.display_name, user.email);
 
   const planBadge = plan.state === 'ready' ? (plan.value.tier === 'paid'
-      ? <><Crown size={15} strokeWidth={2.2} className="acct-premium-mark" aria-hidden="true" /><span>Kalillac Premium</span></> : 'Free account')
+      ? <><Crown size={16} strokeWidth={2.2} className="acct-premium-mark" aria-hidden="true" /><span>Kalillac Premium</span></> : 'Free account')
     : plan.state === 'loading' ? <span className="acct-quiet-inline">Loading…</span>
       : <span className="acct-inline-problem">Couldn’t load your plan. <button type="button" className="acct-text-button" onClick={onRetryPlan}>Try again</button></span>;
 
@@ -1835,17 +1881,15 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <span className="dash-tab-icon">{SECTIONS[id].icon}</span>
                 <span className="dash-tab-label">{SECTIONS[id].label}</span>
                 {id === 'files' && fileCount !== null && fileCount > 0 && (
-                  <span className="dash-tab-count"><span aria-hidden="true">{fileCount}</span><span className="sr-only">, {count(fileCount, 'file', 'files')}</span></span>
+                  <span className="dash-tab-count"><span aria-hidden="true">{fileCount.toLocaleString('en-US')}</span><span className="sr-only">, {count(fileCount, 'file', 'files')}</span></span>
                 )}
               </Link>
             </li>
           ))}
         </ul>
-        {tier && (
-          <p className={`dash-nav-plan dash-nav-plan-${tier}`} aria-hidden="true">
-            {tier === 'paid' ? <><Crown size={14} strokeWidth={2.2} />Premium member</> : 'Free plan'}
-          </p>
-        )}
+        <a className="dash-nav-chat" href={chatHref(returnTarget)} data-testid="link-dashboard-chat">
+          <MessageSquareText size={17} strokeWidth={1.9} aria-hidden="true" />Back to chat
+        </a>
       </nav>
 
       <div className="dash-panels">
@@ -1867,20 +1911,21 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <p className="acct-greeting" data-testid="account-greeting">
                   {user.display_name
                     ? <>Hey there, <bdi data-testid="account-display-name">{user.display_name}</bdi>!</>
-                    : 'Hey there!'}
+                    : 'Welcome to your Kalillac account'}
                 </p>
-                <p className="acct-identity-email" data-testid="account-email">{user.email}</p>
+                <p className="acct-identity-email" data-testid="account-email">{breakableEmail(user.email)}</p>
                 <p className="acct-identity-meta">
                   {memberSince && <span>Member since <span data-testid="account-member-since">{memberSince}</span></span>}
                   {user.email_verified === true && (
-                    <span className="acct-verified dash-hero-verified" data-testid="account-verification">Verified</span>
+                    <span className="dash-hero-verified" data-testid="account-verification">
+                      <Check size={14} strokeWidth={2.4} aria-hidden="true" />Email verified
+                    </span>
                   )}
                 </p>
               </div>
             </div>
             <div className="dash-hero-side">
               <p className="acct-plan" data-testid="account-plan">{planBadge}</p>
-              {membership.line && <p className="dash-hero-renewal" data-testid="hero-membership">{membership.line}</p>}
               <button type="button" className="acct-button acct-button-secondary acct-button-compact acct-profile-button"
                       aria-haspopup="dialog" onClick={openProfile('overview')} data-testid="button-update-profile">
                 Update your profile
@@ -1925,7 +1970,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               <p className="dash-card-value">{tier === 'paid' ? 'Kalillac Premium' : tier === 'free' ? 'Free' : '…'}</p>
               <p className="dash-card-meta">
                 {tier === 'paid'
-                  ? (membership.state ? <><Pill tone={membership.state.tone}>{membership.state.label}</Pill>{membership.line && <span>{membership.line}</span>}</>
+                  ? (membership.state ? <><Status tone={membership.state.tone}>{membership.state.label}</Status>{membership.line && <span data-testid="summary-membership">{membership.line}</span>}</>
                     : 'Your membership and billing.')
                   : tier === 'free' ? 'Compare plans, and upgrade when you’re ready.' : 'Your plan and billing.'}
               </p>
@@ -1955,6 +2000,9 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                       : 'Files you attach and documents Kalillac creates are kept here.'}
                   </p>
                 )}
+                {(stored.storage.state === 'error' || stored.storage.state === 'unavailable') && (
+                  <p className="dash-card-note" data-testid="summary-storage-unavailable">Storage totals aren’t available right now.</p>
+                )}
                 <Link href={SECTION_PATHS.files} className="dash-card-link" data-testid="summary-open-files">
                   Open My Files<ArrowRight size={15} strokeWidth={2} aria-hidden="true" />
                 </Link>
@@ -1965,7 +2013,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <span className="dash-card-icon"><UserRound {...CARD_ICON} /></span>
                 <h3 className="dash-card-label">Personalization</h3>
               </div>
-              <p className="dash-card-value">{user.display_name ? <bdi>{user.display_name}</bdi> : 'No display name'}</p>
+              <p className="dash-card-value">{user.display_name ? <bdi>{user.display_name}</bdi> : 'No display name yet'}</p>
               <p className="dash-card-meta" data-testid="summary-personalization-meta">
                 {preferences ? `${LENGTH_COPY[preferences.responseLength].label} responses. ` : ''}{APPEARANCE_NAMES[appearance]} appearance in this browser.
               </p>
@@ -1994,9 +2042,14 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
         <section {...panel('personalization')}>
           {head('personalization')}
           {profileNotice?.where === 'personalization' && <Notice notice={profileNotice.notice} focusRef={profileNoticeRef} />}
+          <div className="dash-group" role="group" aria-labelledby="acct-group-account" data-testid="preferences-account">
+          <div className="dash-group-head">
+            <p className="dash-group-title" id="acct-group-account">Saved to your account</p>
+            <p className="dash-group-text">These follow you to every device and browser you sign in to.</p>
+          </div>
           <section className="acct-section acct-setting" aria-labelledby="acct-name-heading" data-testid="name-section">
             <div className="acct-setting-head">
-              <h3 id="acct-name-heading" className="acct-section-title">Display name</h3>
+              <h3 id="acct-name-heading" className="acct-section-title">Display name <span className="dash-optional">Optional</span></h3>
               <p className="acct-section-text">Kalillac uses it to greet you. It isn’t public and isn’t used to sign in.</p>
             </div>
             <div className="acct-setting-body">
@@ -2006,7 +2059,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 </p>
                 <button type="button" className="acct-button acct-button-secondary acct-button-compact" aria-haspopup="dialog"
                         onClick={openProfile('personalization')} data-testid="button-edit-display-name">
-                  Change display name
+                  {user.display_name ? 'Change display name' : 'Add a display name'}
                 </button>
               </div>
             </div>
@@ -2015,6 +2068,12 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
             <PreferencesSection preferences={preferences} shown={section === 'personalization'} context={context}
                                 onSaved={onPreferencesSaved} onSessionEnded={onSessionEnded} />
           )}
+          </div>
+          <div className="dash-group" role="group" aria-labelledby="acct-group-browser" data-testid="preferences-browser">
+          <div className="dash-group-head">
+            <p className="dash-group-title" id="acct-group-browser">This browser only</p>
+            <p className="dash-group-text">Kept on this device, not in your account. Another browser can look different.</p>
+          </div>
           <section className="acct-section acct-setting dash-appearance" aria-labelledby="acct-appearance-heading" data-testid="appearance-section">
             <div className="acct-setting-head dash-appearance-head">
               <h3 id="acct-appearance-heading" className="acct-section-title">Appearance</h3>
@@ -2024,6 +2083,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               <AppearanceControl variant="cards" labelledBy="acct-appearance-heading" />
             </div>
           </section>
+          </div>
         </section>
         <ProfileDialog open={editingProfile} current={user.display_name} onClose={closeProfile} opener={profileOpener}
                        onSaved={profileSaved} onSessionEnded={onSessionEnded} />
@@ -2045,7 +2105,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
           <MembershipCard tier={tier} membership={membership} billing={billing} usage={usage}>
             {billing.state === 'loading' && <Pending label="Loading your plan and billing…" />}
             {billing.state === 'error' && (
-              <p className="acct-inline-problem">Billing details couldn’t be loaded. <button type="button" className="acct-text-button" onClick={onRetryBilling}>Try again</button></p>
+              <Problem onRetry={onRetryBilling} testid="billing-error">Billing details couldn’t be loaded.</Problem>
             )}
             {billing.state === 'unavailable' && (
               <section className="acct-section dash-membership-billing" aria-labelledby="acct-plan-heading" data-testid="plan-section">
@@ -2057,11 +2117,11 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               </section>
             )}
             {billing.state === 'ready' && plan.state === 'ready' && (
-              <BillingSection status={billing.value} tier={plan.value.tier} emailVerified={user.email_verified}
+              <BillingSection status={billing.value} tier={plan.value.tier} emailVerified={user.email_verified} membership={membership}
                               onSessionEnded={onSessionEnded} checkoutReturn={checkoutReturn} onRefreshPlan={onRefreshPlan} />
             )}
             {billing.state === 'ready' && plan.state !== 'ready' && (
-              <p className="acct-inline-problem">Your plan couldn’t be loaded. <button type="button" className="acct-text-button" onClick={onRetryPlan}>Try again</button></p>
+              <Problem onRetry={onRetryPlan} testid="plan-error">Your plan couldn’t be loaded.</Problem>
             )}
           </MembershipCard>
           {tier === 'free' && (
@@ -2075,6 +2135,20 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
         {(privacyOffered || section === 'privacy') && (
           <section {...panel('privacy')}>
             {head('privacy')}
+            <section className="acct-section acct-setting" aria-labelledby="acct-kept-heading" data-testid="privacy-kept">
+              <div className="acct-setting-head">
+                <h3 id="acct-kept-heading" className="acct-section-title">What your account keeps</h3>
+                <p className="acct-section-text">Temporary chats aren’t saved to your account.{FILES_OFFERED ? ' A file from a temporary chat is, as listed here.' : ''}</p>
+              </div>
+              <div className="acct-setting-body">
+                <ul className="dash-kept">
+                  <li>Your sign-in email, display name and preferences</li>
+                  <li>Your plan and its billing status (payments are handled by Stripe)</li>
+                  {FILES_OFFERED && <li>Files you attach and documents Kalillac creates{facts?.files ? `, for ${count(facts.files.keptDays, 'day', 'days')} each` : ''}</li>}
+                  <li>Conversations you keep in My Spaces</li>
+                </ul>
+              </div>
+            </section>
             {FILES_OFFERED && (
               <section className="acct-section acct-setting" aria-labelledby="acct-retention-heading" data-testid="privacy-files">
                 <div className="acct-setting-head">
@@ -2106,7 +2180,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               </div>
             </section>
             {privacyUndecided && <Pending label="Loading your account settings…" />}
-            {deletionOffered && <DeletionSection paid={tier === 'paid'} onSessionEnded={onSessionEnded} />}
+            {deletionOffered && <DeletionSection paid={tier === 'paid'} membership={membership} onSessionEnded={onSessionEnded} />}
           </section>
         )}
 
@@ -2132,10 +2206,6 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
           {securityOffers?.password_change && <PasswordSection onSessionEnded={onSessionEnded} />}
         </section>
 
-        <aside className="dash-note" aria-labelledby="acct-note-heading">
-          <h2 id="acct-note-heading">{NOTE_OVERVIEW.title}</h2>
-          <p>{NOTE_OVERVIEW.body}</p>
-        </aside>
       </div>
     </div>
   );
@@ -2287,7 +2357,7 @@ function PreferencesSection({ preferences, shown, context, onSaved, onSessionEnd
           <div className="acct-setting-body">
             {offer.state === 'loading' && <Pending label="Loading reasoning options…" />}
             {offer.state === 'error' && (
-              <p className="acct-inline-problem" data-testid="reasoning-options-error">Reasoning options couldn’t be loaded. <button type="button" className="acct-text-button" onClick={() => void loadOffer()}>Try again</button></p>
+              <Problem onRetry={() => void loadOffer()} testid="reasoning-options-error">Reasoning options couldn’t be loaded.</Problem>
             )}
             {ready && (
               <>
@@ -2310,7 +2380,7 @@ function PreferencesSection({ preferences, shown, context, onSaved, onSessionEnd
       <section className="acct-section acct-setting dash-preference" aria-labelledby="acct-length-heading" data-testid="length-preference">
         <div className="acct-setting-head">
           <h3 id="acct-length-heading" className="acct-section-title">Response length</h3>
-          <p className="acct-section-text" id="acct-length-text">A general preference, not a limit. Kalillac still follows what you ask in a message, and always gives complete code, documents and steps when a request needs them.</p>
+          <p className="acct-section-text" id="acct-length-text">A general preference for answers in the chat and in My Spaces, not a limit. Kalillac still follows what you ask in a message, and gives complete code and steps when a request needs them. Files Kalillac creates, and its short note about each, aren’t affected.</p>
         </div>
         <div className="acct-setting-body">
           <ChoiceCards choices={lengthChoices} chosen={length} onChoose={(value) => choose({ responseLength: value })}
@@ -2348,9 +2418,7 @@ function UsageSummary({ usage, onRetry, tier, premiumLimit }: {
       <p className="sr-only" role="status">Loading today’s responses…</p></>;
   }
   if (usage.state === 'error') {
-    return <>{header}<p className="dash-card-meta" data-testid="usage-error">Today’s responses couldn’t be loaded.</p>
-      <button type="button" className="dash-card-link" onClick={onRetry} data-testid="button-retry-usage">
-        <RefreshCw size={15} strokeWidth={2} aria-hidden="true" />Try again</button></>;
+    return <>{header}<Problem onRetry={onRetry} testid="usage-error" retryTestid="button-retry-usage">Today’s responses couldn’t be loaded.</Problem></>;
   }
   if (usage.state === 'ready' && usage.value === 'not-enforced') {
     return <>{header}<p className="dash-card-value">No daily limit</p>
@@ -2373,6 +2441,9 @@ function UsageSummary({ usage, onRetry, tier, premiumLimit }: {
       <p className="dash-usage-figure">
         <strong data-testid="usage-remaining">{remaining.toLocaleString('en-US')}</strong>
         <span>{remaining === 1 ? 'response' : 'responses'} left today</span>
+      </p>
+      <p className="dash-meter-caption" aria-hidden="true" data-testid="usage-meter-caption">
+        <span>Daily allowance</span><span>{(used + reserved).toLocaleString('en-US')} of {limit.toLocaleString('en-US')} counted</span>
       </p>
       <Meter label="Today’s responses" max={limit} used={used} reserved={reserved} tone={tone} valueText={valueText}
              testid="usage-meter" />
@@ -2407,25 +2478,27 @@ function MembershipCard({ tier, membership, billing, usage, children }: {
 }) {
   const allowance = usage.state === 'ready' && usage.value !== 'not-enforced' ? usage.value : null;
   const facts: [string, ReactNode, string][] = [];
-  if (tier === 'paid' && membership.state) facts.push(['Status', <Pill tone={membership.state.tone}>{membership.state.label}</Pill>, 'status']);
+  /* Three different situations, never blurred: automatic renewal (the next renewal date), a cancellation (renewal off:
+     when Premium ends and how long is left), and anything else Stripe reports (when the current period ends). */
+  if (tier === 'paid' && membership.state) facts.push(['Status', <Status tone={membership.state.tone}>{membership.state.label}</Status>, 'status']);
   if (tier === 'paid' && membership.periodEnd) {
-    facts.push([billing.state === 'ready' && billing.value.cancel_at_period_end ? 'Premium ends' : 'Current period ends',
+    facts.push([membership.ending ? 'Premium ends' : membership.renews ? 'Next renewal' : 'Current period ends',
       membership.periodEnd, 'period-end']);
+    facts.push(['Renewal', membership.renews ? 'Automatic' : membership.ending ? 'Off, won’t renew' : 'Not scheduled', 'renewal']);
   }
-  if (tier === 'paid' && membership.periodEnd) {
-    facts.push(['Renewal', membership.renews ? 'Automatic' : billing.state === 'ready' && billing.value.cancel_at_period_end ? 'Won’t renew' : 'Not scheduled', 'renewal']);
+  if (tier === 'paid' && membership.ending && membership.daysLeft !== null) {
+    facts.push(['Premium left', count(membership.daysLeft, 'day', 'days'), 'days-left']);
   }
-  if (tier === 'paid' && membership.daysLeft !== null) facts.push(['Paid access left', count(membership.daysLeft, 'day', 'days'), 'days-left']);
   if (allowance) facts.push(['Daily responses', `${allowance.limit.toLocaleString('en-US')} a day`, 'daily']);
+  void billing;
   return (
     <article className="dash-membership" data-tier={tier ?? undefined} data-testid="membership-card" aria-labelledby="acct-membership-heading">
       <div className="dash-membership-top">
         <span className="dash-membership-mark" aria-hidden="true">{tier === 'paid' ? <Crown size={22} strokeWidth={2} /> : <Sparkles size={21} strokeWidth={1.9} />}</span>
         <div>
-          <p className="dash-membership-kicker">{tier === 'paid' ? 'Membership' : 'Your plan'}</p>
+          <p className="dash-membership-kicker">Your plan</p>
           <h3 className="dash-membership-name" id="acct-membership-heading">{tier === 'paid' ? 'Kalillac Premium' : tier === 'free' ? 'Free' : 'Your plan'}</h3>
         </div>
-        {tier === 'paid' && <span className="dash-membership-tag">Premium</span>}
       </div>
       {facts.length > 0 && (
         <dl className="dash-membership-facts" data-testid="membership-facts">
@@ -2522,10 +2595,15 @@ function StorageSummaryPanel({ storage, onRetry, fileCount, premiumFiles }: {
   if (storage.state !== 'ready') {
     return (
       <div className="dash-storage dash-storage-quiet" data-testid="storage-summary">
-        <p className="dash-storage-unknown" data-testid="storage-unavailable">
-          <HardDrive {...FILE_ICON} />Your storage totals aren’t available right now.
-          {storage.state === 'error' && <> <button type="button" className="acct-text-button" onClick={onRetry} data-testid="button-retry-storage">Try again</button></>}
-        </p>
+        <div className="dash-storage-unknown">
+          <HardDrive {...FILE_ICON} />
+          <p data-testid="storage-unavailable">Your storage totals aren’t available right now.</p>
+          {storage.state === 'error' && (
+            <button type="button" className="acct-button acct-button-secondary acct-button-compact dash-retry" onClick={onRetry}
+                    data-testid="button-retry-storage"><RefreshCw size={15} strokeWidth={2} aria-hidden="true" />Try again</button>
+          )}
+        </div>
+        <p className="dash-storage-note">Your files are listed below as usual. How much space they use is shown here once it can be read.</p>
       </div>
     );
   }
@@ -2548,6 +2626,13 @@ function StorageSummaryPanel({ storage, onRetry, fileCount, premiumFiles }: {
         <Meter label="Storage" max={s.limitBytes} used={s.usedBytes} reserved={s.reservedBytes} tone={tone}
                valueText={`${fileSize(s.usedBytes)} of ${fileSize(s.limitBytes)} used, ${fileSize(s.remainingBytes)} available`}
                testid="storage-meter" />
+      )}
+      {fileCount !== null && s.filesUsed !== fileCount && (
+        <p className="dash-storage-note" data-testid="storage-count-difference">
+          Your storage counts {count(s.filesUsed, 'file', 'files')} and this list shows {fileCount.toLocaleString('en-US')}.
+          {' '}The storage total includes every item held for your account, including any that can’t be shown in the list,
+          and the two can differ for a moment while a file is being added or deleted.
+        </p>
       )}
       {(s.reservedBytes > 0 || s.filesReserved > 0) && (
         <p className="dash-storage-note" data-testid="storage-reserved">An upload in progress is holding {fileSize(s.reservedBytes)} until it finishes.</p>
@@ -2637,14 +2722,18 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
   const total = all.length;
   const groups = groupsPresent(all);
   const shown = arrangeFiles(all, arrangement);
-  const filtered = arrangement.query.trim() !== '' || arrangement.group !== 'all' || arrangement.state !== 'all'
-    || arrangement.origin !== 'all';
+  const activeFilters = [arrangement.group !== 'all', arrangement.state !== 'all', arrangement.origin !== 'all'].filter(Boolean).length;
+  const filtered = arrangement.query.trim() !== '' || activeFilters > 0;
+  // On a phone the sort and filter controls fold behind one button (search stays in view); they open by themselves
+  // while a filter is on, so an active filter is never hidden.
+  const [toolsOpen, setToolsOpen] = useState(false);
   const hasExpired = all.some((file) => !file.available);
   const hasOrigins = new Set(all.map((file) => file.origin).filter(Boolean)).size > 1;
   // A filter whose choice no longer exists (its last file was deleted) falls back to all, as the control shows.
   useEffect(() => { if (files.state === 'ready') readControls(); }, [files, readControls]);
   const resultText = !filtered ? count(total, 'file', 'files')
     : `Showing ${shown.length.toLocaleString('en-US')} of ${count(total, 'file', 'files')}`;
+  const filterText = activeFilters === 0 ? null : activeFilters === 1 ? '1 filter on' : `${activeFilters} filters on`;
 
   return (
     <section className="acct-section acct-files-section" aria-labelledby="acct-files-heading" data-testid="files-section">
@@ -2656,8 +2745,7 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
       {files.state === 'loading' && <Pending label="Loading your files…" />}
       {files.state === 'error' && (
-        <p className="acct-inline-problem">Your files couldn’t be loaded. <button type="button" className="acct-text-button"
-          onClick={() => void load()}>Try again</button></p>
+        <Problem onRetry={() => void load()} testid="files-error">Your files couldn’t be loaded.</Problem>
       )}
       {files.state === 'ready' && total === 0 && (
         <div className="acct-empty" data-testid="files-empty">
@@ -2668,20 +2756,28 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
       )}
       {files.state === 'ready' && total > 0 && (
         <>
-          <div className="dash-files-tools" role="search" aria-label="Search and filter your files" data-testid="files-tools">
-            <div className="dash-search">
+          <div className="dash-files-tools" role="search" aria-label="Search and filter your files" data-testid="files-tools"
+               data-open={toolsOpen || activeFilters > 0 || undefined}>
+            <div className="dash-search" data-active={arrangement.query.trim() !== '' || undefined}>
               <label htmlFor="files-search" className="sr-only">Search files by name</label>
               <Search size={17} strokeWidth={2} className="dash-search-icon" aria-hidden="true" />
               <input id="files-search" ref={searchRef} type="search" placeholder="Search by file name" autoComplete="off"
                      spellCheck={false} maxLength={255} onInput={readControls} data-testid="input-search-files" />
             </div>
+            <button type="button" className="acct-button acct-button-secondary acct-button-compact dash-files-toggle"
+                    aria-expanded={toolsOpen || activeFilters > 0} aria-controls="files-filters" disabled={activeFilters > 0}
+                    onClick={() => setToolsOpen((open) => !open)} data-testid="button-files-filters">
+              <SlidersHorizontal size={16} strokeWidth={2} aria-hidden="true" />
+              {filterText ? `Sort and filter (${filterText})` : 'Sort and filter'}
+            </button>
+            <div className="dash-files-filters" id="files-filters">
             <div className="dash-select">
               <label htmlFor="files-sort">Sort</label>
               <select id="files-sort" ref={sortRef} onChange={readControls} data-testid="select-sort-files">
                 {SORTS.map((sort) => <option key={sort} value={sort}>{SORT_LABELS[sort]}</option>)}
               </select>
             </div>
-            <div className="dash-select">
+            <div className="dash-select" data-active={arrangement.group !== 'all' || undefined}>
               <label htmlFor="files-type">Type</label>
               <select id="files-type" ref={groupRef} onChange={readControls} data-testid="select-type-files">
                 <option value="all">All types</option>
@@ -2689,7 +2785,7 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
               </select>
             </div>
             {hasExpired && (
-              <div className="dash-select">
+              <div className="dash-select" data-active={arrangement.state !== 'all' || undefined}>
                 <label htmlFor="files-state">Show</label>
                 <select id="files-state" ref={stateRef} onChange={readControls} data-testid="select-state-files">
                   <option value="all">All files</option>
@@ -2699,7 +2795,7 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
               </div>
             )}
             {hasOrigins && (
-              <div className="dash-select">
+              <div className="dash-select" data-active={arrangement.origin !== 'all' || undefined}>
                 <label htmlFor="files-origin">Source</label>
                 <select id="files-origin" ref={originRef} onChange={readControls} data-testid="select-origin-files">
                   <option value="all">Any source</option>
@@ -2708,9 +2804,12 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
                 </select>
               </div>
             )}
+            </div>
           </div>
           <div className="dash-files-count-row">
-            <p className="dash-files-count" role="status" data-testid="files-count">{resultText}</p>
+            <p className="dash-files-count" role="status" data-testid="files-count">
+              {resultText}{filterText && <span className="dash-files-filtered" data-testid="files-filter-state"> · {filterText}</span>}
+            </p>
             {filtered && (
               <button type="button" className="acct-text-button dash-files-clear" onClick={resetControls} data-testid="button-clear-file-filters">
                 <X size={15} strokeWidth={2} aria-hidden="true" />Clear search and filters
@@ -2722,6 +2821,10 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
               <span className="acct-empty-mark" aria-hidden="true"><SearchX size={21} strokeWidth={1.9} /></span>
               <p className="acct-empty-title">{arrangement.query.trim() ? 'No files match your search' : 'No files match these filters'}</p>
               <p className="acct-empty-text">Try another name, or clear the search and filters to see all {count(total, 'file', 'files')}.</p>
+              <button type="button" className="acct-button acct-button-secondary acct-button-compact" onClick={resetControls}
+                      data-testid="button-clear-file-filters-empty">
+                <X size={15} strokeWidth={2} aria-hidden="true" />Clear search and filters
+              </button>
             </div>
           ) : (
             <ul className="acct-files" data-testid="files-list">
@@ -2761,7 +2864,7 @@ function FileRow({ file, onDelete }: { file: api.StoredFile; onDelete: () => voi
           <span className="acct-file-meta acct-file-meta-second">
             {file.origin && <span>{file.origin === 'generated' ? 'Created by Kalillac' : 'Attached by you'}</span>}
             {added && <span>Added {added}</span>}
-            {left !== null && left <= 3 && <span><Pill tone="warn">{left === 1 ? 'Last day to download' : `${left} days left to download`}</Pill></span>}
+            {left !== null && left <= 3 && <span><Status tone="warn">{left === 1 ? 'Last day to download' : `${left} days left to download`}</Status></span>}
           </span>
         )}
       </div>
@@ -2834,7 +2937,7 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
     <section className="acct-section acct-setting" aria-labelledby="acct-sessions-heading" data-testid="sessions-section">
       <div className="acct-setting-head">
         <h3 id="acct-sessions-heading" className="acct-section-title">Signed-in sessions</h3>
-        <p className="acct-section-text">If you signed in on a device you no longer use, sign that session out here.</p>
+        <p className="acct-section-text">Sign out every other browser and device where your account is signed in, or sign out everywhere, including here. Devices aren’t listed one by one.</p>
       </div>
       <div className="acct-setting-body">
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
@@ -2924,7 +3027,7 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
   );
 }
 
-function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnded: () => void }) {
+function DeletionSection({ paid, membership, onSessionEnded }: { paid: boolean; membership: Membership; onSessionEnded: () => void }) {
   const [, navigate] = useLocation();
   const [open, setOpen] = useState(false);
   const password = useRef<HTMLInputElement>(null);
@@ -2971,14 +3074,10 @@ function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnd
         <p className="acct-section-text">
           Requesting deletion signs this account out everywhere and closes sign-in to it. It can’t be undone from this page.
         </p>
-        {paid && (
-          <p className="acct-section-text" data-testid="deletion-subscription-note">
-            This request doesn’t cancel a paid subscription. Cancel it first in Manage billing.
-          </p>
-        )}
       </div>
       <div className="acct-setting-body">
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
+      {paid && <MembershipContinues membership={membership} testid="deletion-subscription-note" />}
       {!open ? (
         <div className="acct-actions">
           <button type="button" className="acct-button acct-button-danger" onClick={() => setOpen(true)}
@@ -2990,6 +3089,7 @@ function DeletionSection({ paid, onSessionEnded }: { paid: boolean; onSessionEnd
         <form className="acct-form acct-form-inline" onSubmit={submit} noValidate aria-labelledby="acct-deletion-heading">
           <Field id="deletion-current-password" label="Current password, to confirm" kind="password"
                  autoComplete="current-password" inputRef={password} error={passwordError} />
+          {paid && <p className="dash-deletion-confirm" data-testid="deletion-subscription-confirm">Your Kalillac Premium membership isn’t cancelled by this request.</p>}
           <div className="acct-actions acct-actions-form">
             <button type="submit" className="acct-button acct-button-danger" aria-disabled={guard.pending || undefined}
                     data-pending={guard.pending || undefined} data-testid="button-request-deletion">
@@ -3024,9 +3124,9 @@ const CHECKOUT_MESSAGES: Record<string, NoticeData> = {
     body: 'Try again in a few minutes.' },
 };
 
-function BillingSection({ status, tier, emailVerified, onSessionEnded, checkoutReturn = null, onRefreshPlan }: {
-  status: api.BillingStatus; tier: api.Entitlements['tier']; emailVerified: boolean | undefined; onSessionEnded: () => void;
-  checkoutReturn?: CheckoutReturn; onRefreshPlan?: () => void;
+function BillingSection({ status, tier, emailVerified, membership, onSessionEnded, checkoutReturn = null, onRefreshPlan }: {
+  status: api.BillingStatus; tier: api.Entitlements['tier']; emailVerified: boolean | undefined; membership: Membership;
+  onSessionEnded: () => void; checkoutReturn?: CheckoutReturn; onRefreshPlan?: () => void;
 }) {
   const [notice, setNotice] = useState<NoticeData | null>(null);
   const returned = checkoutReturnNotice(checkoutReturn, tier);
@@ -3064,11 +3164,11 @@ function BillingSection({ status, tier, emailVerified, onSessionEnded, checkoutR
           )}
         </div>
       )}
-      {tier === 'paid' && periodEnd && (
+      {tier === 'paid' && periodEnd && (membership.ending || membership.renews) && (
         <p className="acct-section-text" data-testid="billing-period">
-          {status.cancel_at_period_end
-            ? <>Your plan is set to end. The current billing period ends on {periodEnd}, and it won’t renew.</>
-            : <>The current billing period ends on {periodEnd}.</>}
+          {membership.ending
+            ? <>Renewal is off. Kalillac Premium stays available until {periodEnd}; after that, this account uses the Free plan.</>
+            : <>Your membership renews automatically at the end of each billing period. To cancel it or update how you pay, use Manage billing.</>}
         </p>
       )}
       {paymentProblem && status.portal_available && (

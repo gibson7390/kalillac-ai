@@ -102,7 +102,7 @@ def test_todays_responses_are_the_servers_figures_with_the_reset_in_local_time(p
     resets = next_utc_midnight()
     overview(page, usage=allowance(limit=50, used=12, reserved=0))
     card = usage_card(page)
-    assert card["text"].startswith("TODAY’S RESPONSES 38 responses left today")
+    assert card["text"].startswith("Today’s responses 38 responses left today")
     assert "12 used" in card["text"] and "50 a day" in card["text"] and "in progress" not in card["text"]
     assert card["meter"] == ["Today’s responses", "12", "50", "12 of 50 responses used today, 38 left", "normal"]
     assert card["reset"] == f"Resets {reset_phrase(resets)}"
@@ -168,7 +168,7 @@ def test_without_usable_figures_nothing_is_claimed(page, reply, expected):
     page.site.api.override("GET", "/api/account/usage", *reply)
     page.open("/account", ready=DASHBOARD_READY)
     text = usage_card(page)["text"]
-    assert text == f"TODAY’S RESPONSES {expected}", text
+    assert text == f"Today’s responses {expected}", text
     assert page.eval("return !!document.querySelector('[data-testid=\"summary-usage\"] [role=\"meter\"]');") is False
 
 
@@ -232,16 +232,22 @@ def local_day(days_from_now, hours=2):
     return f"{moment.strftime('%B')} {moment.day}, {moment.year}"
 
 
-def test_a_premium_membership_shows_its_state_renewal_and_remaining_paid_access(page):
+def test_a_premium_membership_shows_its_state_and_automatic_renewal_once(page):
     overview(page, tier="paid", verification=True, billing=paid(days=10), usage=allowance(limit=200, used=3))
-    page.wait_for("document.querySelector('[data-testid=\"hero-membership\"]')")
-    assert page.text("[data-testid='hero-membership']") == f"Renews {local_day(10)}"
+    page.wait_for("document.querySelector('[data-testid=\"summary-membership\"]')")
+    assert page.text("[data-testid='summary-membership']") == f"Renews {local_day(10)}"
     assert page.text("[data-testid='account-plan']") == "Kalillac Premium"
+    # The identity card states the plan once; the renewal is the plan card's (no second copy, no capsule).
+    assert page.eval("return document.querySelector('[data-testid=\"account-identity\"]').innerText.includes('Renews');") is False
     open_tab(page, "subscription")
     facts = membership(page)
-    assert facts == [["STATUS", "Active"], ["CURRENT PERIOD ENDS", local_day(10)], ["RENEWAL", "Automatic"],
-                     ["PAID ACCESS LEFT", "11 days"], ["DAILY RESPONSES", "200 a day"]], facts
-    assert page.text("[data-testid='billing-period']") == f"The current billing period ends on {local_day(10)}."
+    # A renewing membership has a next renewal, not a countdown of "paid access left".
+    assert facts == [["Status", "Active"], ["Next renewal", local_day(10)], ["Renewal", "Automatic"],
+                     ["Daily responses", "200 a day"]], facts
+    assert page.text("[data-testid='billing-period']") == (
+        "Your membership renews automatically at the end of each billing period. To cancel it or update how you pay, "
+        "use Manage billing.")
+    assert page.eval("return document.querySelector('.dash-membership-tag');") is None
     # Existing billing management, unchanged; no purchase is offered to a member.
     assert page.eval("return document.querySelector('[data-testid=\"button-manage-billing\"]')?.innerText.trim();") == "Manage billing"
     assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]');") is None
@@ -249,26 +255,30 @@ def test_a_premium_membership_shows_its_state_renewal_and_remaining_paid_access(
 
 def test_a_membership_set_to_end_says_when_and_that_it_wont_renew(page):
     overview(page, tier="paid", billing=paid(ending=True, days=4))
-    page.wait_for("document.querySelector('[data-testid=\"hero-membership\"]')")
-    assert page.text("[data-testid='hero-membership']") == f"Premium until {local_day(4)}"
+    page.wait_for("document.querySelector('[data-testid=\"summary-membership\"]')")
+    assert page.text("[data-testid='summary-membership']") == f"Premium until {local_day(4)}"
     open_tab(page, "subscription")
-    assert membership(page)[:4] == [["STATUS", "Set to end"], ["PREMIUM ENDS", local_day(4)], ["RENEWAL", "Won’t renew"],
-                                    ["PAID ACCESS LEFT", "5 days"]]
+    assert membership(page)[:4] == [["Status", "Set to end"], ["Premium ends", local_day(4)], ["Renewal", "Off, won’t renew"],
+                                    ["Premium left", "5 days"]]
+    assert page.text("[data-testid='billing-period']") == (
+        f"Renewal is off. Kalillac Premium stays available until {local_day(4)}; after that, this account uses the Free plan.")
 
 
 def test_a_payment_problem_is_stated_and_never_called_active(page):
     overview(page, tier="paid", billing=paid(status="past_due", days=3))
     open_tab(page, "subscription")
     facts = dict(membership(page))
-    assert facts["STATUS"] == "Payment overdue" and "RENEWAL" in facts and facts["RENEWAL"] != "Automatic"
+    assert facts["Status"] == "Payment overdue" and facts["Renewal"] == "Not scheduled" and "Current period ends" in facts
+    assert "Premium left" not in facts and "Next renewal" not in facts
     assert page.text("[data-testid='billing-payment-problem']").startswith("Stripe couldn’t collect the last payment.")
-    assert page.eval("return document.querySelector('[data-testid=\"hero-membership\"]');") is None
+    assert page.eval("return document.querySelector('[data-testid=\"summary-membership\"]');") is None
+    assert page.eval("return document.querySelector('[data-testid=\"billing-period\"]');") is None
 
 
 def test_a_free_plan_shows_its_daily_responses_and_the_way_to_upgrade(page):
     overview(page, verification=True, billing=dict(FREE_BILLING), usage=allowance(limit=20, used=4))
     open_tab(page, "subscription")
-    assert membership(page) == [["DAILY RESPONSES", "20 a day"]]
+    assert membership(page) == [["Daily responses", "20 a day"]]
     assert page.text("[data-testid='membership-card'] .dash-membership-name") == "Free"
     assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]')?.innerText.trim();") == \
         "Upgrade to Kalillac Premium"
@@ -323,7 +333,7 @@ def test_without_the_stores_figures_no_total_is_shown(page):
     assert page.eval("return !!document.querySelector('[data-testid=\"storage-meter\"]');") is False
     open_tab(page, "overview")
     card = page.text("[data-testid='summary-files']")
-    assert card.startswith("MY FILES\n6 files") and " MB" not in card and " KB" not in card
+    assert card.startswith("My Files\n6 files") and " MB" not in card and " KB" not in card
 
 
 def test_uploads_in_progress_and_a_full_store_are_explained(page):
@@ -346,8 +356,10 @@ def test_search_is_by_name_ignoring_case_and_accents_with_an_announced_count(pag
     search(page, "zz-nothing")
     page.wait_for("document.querySelector('[data-testid=\"files-no-results\"]')")
     assert page.text("[data-testid='files-no-results']") == (
-        "No files match your search\nTry another name, or clear the search and filters to see all 6 files.")
-    page.click_selector("[data-testid='button-clear-file-filters']")
+        "No files match your search\nTry another name, or clear the search and filters to see all 6 files.\n"
+        "Clear search and filters")
+    assert page.eval("return document.querySelector('[data-testid=\"files-tools\"] .dash-search[data-active]') !== null;")
+    page.click_selector("[data-testid='button-clear-file-filters-empty']")
     page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === '6 files'")
     assert page.eval("return [document.activeElement.id, document.activeElement.value];") == ["files-search", ""]
     assert api_calls(page, "/api/files") and len(api_calls(page, "/api/files")) == 1      # Searched in the page only.
@@ -378,15 +390,15 @@ def test_filters_offer_only_the_types_present_and_combine(page):
     assert options == ["All types", "Documents (1)", "Spreadsheets and data (1)", "Presentations (1)", "PDFs (1)",
                        "Images (1)", "Text files (1)"]
     choose(page, "select-type-files", "pdf")
-    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === 'Showing 1 of 6 files'")
+    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === 'Showing 1 of 6 files · 1 filter on'")
     assert visible_names(page) == ["Contract (signed).pdf"]
     choose(page, "select-type-files", "all")
     choose(page, "select-state-files", "expired")
-    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === 'Showing 1 of 6 files'")
+    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === 'Showing 1 of 6 files · 1 filter on'")
     assert visible_names(page) == ["notes.txt"]
     choose(page, "select-state-files", "available")
     choose(page, "select-origin-files", "generated")
-    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === 'Showing 2 of 6 files'")
+    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === 'Showing 2 of 6 files · 2 filters on'")
     assert sorted(visible_names(page)) == ["Quarterly budget 2026.xlsx", "launch-plan.pptx"]
     choose(page, "select-type-files", "image")
     page.wait_for("document.querySelector('[data-testid=\"files-no-results\"]')")
@@ -473,9 +485,17 @@ def test_privacy_and_data_states_only_what_is_established(page):
     text = page.text("[data-testid='account-panel-privacy']")
     assert "Each file stays available for 30 days after it’s stored. You can delete any of them sooner." in text
     assert "A Light or Dark appearance is kept in this browser only, not in your account." in text
+    kept = page.eval("return [...document.querySelectorAll('[data-testid=\"privacy-kept\"] li')].map(l => l.textContent);")
+    assert kept == ["Your sign-in email, display name and preferences",
+                    "Your plan and its billing status (payments are handled by Stripe)",
+                    "Files you attach and documents Kalillac creates, for 30 days each",
+                    "Conversations you keep in My Spaces"], kept
+    assert "Temporary chats aren’t saved to your account." in text
     lowered = text.lower()
-    for claim in ("encrypt", "export", "download your data", "never shared", "anonymous", "spaces"):
+    for claim in ("encrypt", "export", "download your data", "never shared", "anonymous"):
         assert claim not in lowered, claim
+    # The note that repeated under every section is gone; its facts live here.
+    assert page.eval("return document.querySelector('.dash-note');") is None
     links = page.eval("return [...document.querySelectorAll('[data-testid=\"account-panel-privacy\"] a')]"
                       ".map(a => a.getAttribute('href'));")
     assert links == ["/account/files", "/account/personalization"]
@@ -496,12 +516,12 @@ def test_the_new_dashboard_text_has_contrast_in_both_appearances(page, appearanc
         usage_card(page)
         cards = contrasts(page, [".dash-card-label", ".dash-card-value", ".dash-card-meta", ".dash-card-link",
                                  ".dash-usage-figure span", ".dash-usage-legend li", ".dash-usage-reset", ".dash-usage-note",
-                                 ".dash-tab-label", ".dash-note p"])
+                                 ".dash-tab-label", ".dash-meter-caption span", ".dash-nav-chat"])
         assert len(cards) >= 15 and all(ratio >= 4.5 for _, ratio in cards), cards
         open_tab(page, "files")
         files = contrasts(page, [".dash-section-title", ".dash-section-lede", ".dash-storage-used", ".dash-storage-meta",
                                  ".dash-select label", ".dash-files-count", ".acct-file-name", ".acct-file-meta span",
-                                 ".dash-pill"])
+                                 ".dash-status", ".dash-storage-note"])
         assert len(files) >= 15 and all(ratio >= 4.5 for _, ratio in files), files
         open_tab(page, "subscription")
         plan = contrasts(page, [".dash-membership-kicker", ".dash-membership-name", ".dash-membership-facts dt",
@@ -568,7 +588,7 @@ def test_a_deployment_that_enforces_no_daily_allowance_says_so_without_a_figure(
     overview(page, usage={"usage": {"date": "2026-11-26", "successful_chats": 4, "request_chars": 1, "response_chars": 1},
                           "allowance": None, "allowance_status": "not_enforced"})
     card = usage_card(page)
-    assert card["text"] == "TODAY’S RESPONSES No daily limit No daily response limit applies to your account right now."
+    assert card["text"] == "Today’s responses No daily limit No daily response limit applies to your account right now."
     assert card["meter"] is None and card["reset"] is None
 
 
@@ -709,7 +729,7 @@ def test_a_usage_refusal_for_the_accounts_state_shows_no_figure_and_no_retry(pag
     page.site.api.reset(signed_in=True)
     page.site.api.override("GET", "/api/account/usage", 403, {"error": "account_unavailable"})
     page.open("/account", ready=DASHBOARD_READY)
-    assert usage_card(page)["text"] == "TODAY’S RESPONSES Details of your daily responses aren’t available here yet."
+    assert usage_card(page)["text"] == "Today’s responses Details of your daily responses aren’t available here yet."
     assert page.eval("return !!document.querySelector('[data-testid=\"button-retry-usage\"]');") is False
 
 
@@ -745,3 +765,186 @@ def test_can_add_false_is_stated_from_the_servers_own_answer(page, plan_files_ti
 def test_can_add_true_or_unstated_says_nothing(page):
     open_my_files(page, storage={**STORAGE, "status": "active", "can_add": True})
     assert page.eval("return !!document.querySelector('[data-testid=\"storage-cannot-add\"]');") is False
+
+
+# --- Phase 4C.3 visual and usability refinement ----------------------------------------------------------------------------
+
+TABLET_SIZE = (768, 1024)
+SECTION_TABS = ["overview", "personalization", "files", "subscription", "privacy", "security"]
+
+
+@pytest.mark.parametrize("size", [NARROW, PHONE, TABLET_SIZE])
+def test_every_account_section_and_the_way_back_to_the_chat_are_in_view_on_phones_and_tablets(page, size):
+    """Six sections as a grid of links (never a sideways strip with some out of view), each a full touch target, and
+    the chat one tap away."""
+    page.resize(size, True)
+    try:
+        page.site.files_mark = True
+        page.site.api.reset(signed_in=True, security=True, files=SYNTHETIC_FILES, storage=STORAGE)
+        page.open("/account", ready="document.querySelector('[data-testid=\"account-tab-privacy\"]')")
+        tabs = []
+        # Each section in turn is the current one (its label is then bold, so widest): every label stays inside its
+        # link's border, never across it.
+        for current in SECTION_TABS:
+            if current != "overview":
+                open_tab(page, current)
+            tabs += page.eval("""return [...document.querySelectorAll('.dash-tabs .dash-tab')].map(t => {
+                const r = t.getBoundingClientRect(), l = t.querySelector('.dash-tab-label').getBoundingClientRect();
+                const b = parseFloat(getComputedStyle(t).borderLeftWidth) || 0;
+                return [t.dataset.testid, r.left >= 0 && r.right <= innerWidth, Math.round(r.height) >= 44,
+                        l.left >= r.left + b + 1 && l.right <= r.right - b - 1]; });""")
+        tabs = tabs[:6] if all(t[1] and t[2] and t[3] for t in tabs) else tabs
+        assert [t[0] for t in tabs] == [f"account-tab-{s}" for s in SECTION_TABS], tabs
+        assert all(t[1] and t[2] and t[3] for t in tabs), tabs
+        strip = page.eval("const l = document.querySelector('.dash-tabs'); return l.scrollWidth <= l.clientWidth + 1;")
+        assert strip is True
+        chat = page.eval("""const a = document.querySelector('[data-testid="link-dashboard-chat"]'), r = a.getBoundingClientRect();
+            return [a.getAttribute('href'), a.textContent.trim(), r.top < innerHeight, Math.round(r.height) >= 44];""")
+        assert chat == ["/app/", "Back to chat", True, True], chat
+        assert no_overflow(page)
+    finally:
+        page.resize(DESKTOP, False)
+
+
+def test_at_320_pixels_no_file_fact_is_cut_off(page):
+    long_name = "Sales pipeline Q4 – regional breakdown with forecast assumptions.csv"
+    page.resize(NARROW, True)
+    try:
+        open_my_files(page, files=[file("H", long_name, 33_100, "uploaded", 12, 18), *SYNTHETIC_FILES])
+        clipped = page.eval("""const out = [];
+          for (const row of document.querySelectorAll('[data-testid="file-row"]')) {
+            const box = row.getBoundingClientRect();
+            for (const el of row.querySelectorAll('.acct-file-name, .acct-file-meta > span')) {
+              const r = el.getBoundingClientRect();
+              if (r.right > box.right + 0.5 || el.scrollWidth > el.clientWidth + 1) out.push(el.textContent);
+            }
+          }
+          return out;""")
+        assert clipped == [], clipped
+        texts = page.eval("return document.querySelector('[data-testid=\"files-list\"]').innerText;")
+        assert "Expired, no longer downloadable" in texts and "Available until" in texts
+        assert no_overflow(page)
+    finally:
+        page.resize(DESKTOP, False)
+
+
+def test_a_long_email_wraps_only_at_its_separators_and_keeps_its_exact_text(page):
+    page.resize(NARROW, True)
+    try:
+        page.site.api.reset(signed_in=True)
+        page.open("/account", ready=DASHBOARD_READY)
+        email = page.eval("""const e = document.querySelector('[data-testid="account-email"]');
+          return [e.textContent, e.querySelectorAll('wbr').length];""")
+        assert email[0] == "member@example.com" and email[1] >= 2, email
+        assert no_overflow(page)
+    finally:
+        page.resize(DESKTOP, False)
+
+
+def test_an_active_search_or_filter_is_marked_on_its_control_and_counted(page):
+    open_my_files(page)
+    assert page.eval("return document.querySelectorAll('.dash-files-tools [data-active]').length;") == 0
+    choose(page, "select-type-files", "pdf")
+    page.wait_for("document.querySelector('[data-testid=\"files-filter-state\"]')")
+    assert page.text("[data-testid='files-count']") == "Showing 1 of 6 files · 1 filter on"
+    marked = page.eval("""return [...document.querySelectorAll('.dash-files-tools [data-active]')]
+      .map(e => e.querySelector('select, input').id);""")
+    assert marked == ["files-type"], marked
+    # The marked control's border differs from an unmarked one's once its short colour transition has ended.
+    page.wait_for("getComputedStyle(document.querySelector('#files-type')).borderTopColor"
+                  " !== getComputedStyle(document.querySelector('#files-sort')).borderTopColor")
+    choose(page, "select-state-files", "expired")
+    page.wait_for("document.querySelector('[data-testid=\"files-no-results\"]')")
+    assert page.text("[data-testid='files-count']") == "Showing 0 of 6 files · 2 filters on"
+    page.click_selector("[data-testid='button-clear-file-filters-empty']")
+    page.wait_for("document.querySelector('[data-testid=\"files-count\"]').textContent === '6 files'")
+    assert page.eval("return document.querySelectorAll('.dash-files-tools [data-active]').length;") == 0
+
+
+def test_on_a_phone_sort_and_filter_fold_behind_one_button_and_open_while_a_filter_is_on(page):
+    page.resize(PHONE, True)
+    try:
+        open_my_files(page)
+        shown = "return getComputedStyle(document.querySelector('#files-filters')).display !== 'none';"
+        assert page.eval(shown) is False
+        assert page.eval("return document.querySelector('[data-testid=\"button-files-filters\"]').getAttribute('aria-expanded');") == "false"
+        page.click_selector("[data-testid='button-files-filters']")
+        page.wait_for("getComputedStyle(document.querySelector('#files-filters')).display !== 'none'")
+        page.click_selector("[data-testid='button-files-filters']")
+        page.wait_for("getComputedStyle(document.querySelector('#files-filters')).display === 'none'")
+        choose(page, "select-type-files", "pdf")
+        page.wait_for("getComputedStyle(document.querySelector('#files-filters')).display !== 'none'")
+        assert page.text("[data-testid='button-files-filters']") == "Sort and filter (1 filter on)"
+    finally:
+        page.resize(DESKTOP, False)
+
+
+def test_a_difference_between_the_list_and_the_storage_count_is_explained_from_the_servers_figures(page):
+    open_my_files(page, storage={**STORAGE, "files_used": 7})          # Six files listed.
+    assert page.text("[data-testid='storage-count-difference']").startswith(
+        "Your storage counts 7 files and this list shows 6.")
+    open_my_files(page, storage={**STORAGE, "files_used": 6})
+    assert page.eval("return document.querySelector('[data-testid=\"storage-count-difference\"]');") is None
+
+
+def test_unavailable_storage_totals_are_stated_on_the_overview_too(page):
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, files=SYNTHETIC_FILES, storage=STORAGE)
+    page.site.api.override("GET", "/api/account/storage", 503, {"error": "storage_unavailable"})
+    page.open("/account", ready=DASHBOARD_READY)
+    page.wait_for("document.querySelector('[data-testid=\"summary-storage-unavailable\"]')")
+    assert page.text("[data-testid='summary-storage-unavailable']") == "Storage totals aren’t available right now."
+    assert page.eval("return !!document.querySelector('[data-testid=\"summary-files\"] [role=\"meter\"]');") is False
+
+
+@pytest.mark.parametrize("appearance", ["light", "dark"])
+def test_a_used_up_allowance_is_marked_amber_in_both_appearances(page, appearance):
+    device_scheme(page, appearance)
+    try:
+        page.site.api.reset(signed_in=True, usage=allowance(limit=20, used=20))
+        page.open("/account", ready=DASHBOARD_READY)
+        usage_card(page)
+        fill = page.eval("return getComputedStyle(document.querySelector('[data-testid=\"usage-meter\"] .dash-meter-used')).backgroundColor;")
+        red, green, blue = [int(v) for v in fill[fill.index("(") + 1:fill.index(")")].split(",")[:3]]
+        assert red > green > blue and red - blue > 120, fill          # Amber, not the ordinary blue.
+        assert page.text("[data-testid='usage-meter-caption']") == "Daily allowance\n20 of 20 counted"
+    finally:
+        device_scheme(page, "light")
+
+
+def test_states_are_words_with_a_marker_never_capsules(page):
+    overview(page, tier="paid", verification=True, billing=paid(days=10), usage=allowance(limit=200, used=3))
+    page.wait_for("document.querySelector('[data-testid=\"summary-membership\"]')")
+    styles = page.eval("""return [...document.querySelectorAll('.dash-status, [data-testid="account-plan"], [data-testid="account-verification"]')]
+      .map(e => { const s = getComputedStyle(e); return [e.textContent.trim(), s.borderTopWidth, s.backgroundColor]; });""")
+    assert styles and all(border == "0px" and background in ("rgba(0, 0, 0, 0)", "transparent") for _, border, background in styles), styles
+    assert page.eval("return document.querySelectorAll('.dash-pill, .dash-nav-plan, .dash-membership-tag').length;") == 0
+    # The Premium avatar keeps its gold ring in the dark appearance too.
+    device_scheme(page, "dark")
+    try:
+        ring = page.eval("return getComputedStyle(document.querySelector('.dash-hero[data-tier=\"paid\"] .dash-avatar')).boxShadow;")
+        assert "243, 181, 58" in ring, ring
+    finally:
+        device_scheme(page, "light")
+
+
+def test_account_preferences_are_set_apart_from_this_browsers_appearance(page):
+    page.site.api.reset(signed_in=True, preferences={"reasoning_mode": None, "response_length": "standard"})
+    page.open("/account/personalization", ready="document.querySelector('[data-testid=\"preferences-browser\"]')?.offsetParent")
+    groups = page.eval("""return [...document.querySelectorAll('[data-testid^="preferences-"][role="group"]')].map(g => [
+        g.dataset.testid, document.getElementById(g.getAttribute('aria-labelledby')).textContent,
+        [...g.querySelectorAll('section[data-testid]')].map(s => s.dataset.testid)]);""")
+    assert groups == [["preferences-account", "Saved to your account", ["name-section", "length-preference"]],
+                      ["preferences-browser", "This browser only", ["appearance-section"]]], groups
+    assert "Files Kalillac creates, and its short note about each, aren’t affected." in page.text("[data-testid='length-preference']")
+
+
+def test_the_built_site_carries_no_test_fixture_or_capture_label():
+    from test_account_ui import SITE_DIST
+    if not (SITE_DIST / "account.html").is_file():
+        pytest.skip("site build output not found; run `npm run build` in site/ first")
+    built = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in SITE_DIST.rglob("*")
+                      if p.is_file() and p.suffix in (".js", ".css", ".html"))
+    for marker in ("Synthetic test data", "Synthetic account", "isolated integration stage", "member@example.com",
+                   "Avery Sample", "Jordan Sample", "kalillac-p4c3int", "p4c3-refine"):
+        assert marker not in built, marker

@@ -723,7 +723,7 @@ def open_tab(page, name):
 
 def dashboard_state(page):
     return page.eval("""return {
-      tabs: [...document.querySelectorAll('.dash-nav a')].map(t => [t.dataset.testid.replace('account-tab-', ''),
+      tabs: [...document.querySelectorAll('.dash-tabs a')].map(t => [t.dataset.testid.replace('account-tab-', ''),
         t.getAttribute('aria-current'), t.getAttribute('href'), t.querySelector('.dash-tab-label').textContent.trim()]),
       list: [document.querySelector('nav.dash-nav').getAttribute('aria-label')],
       panels: [...document.querySelectorAll('.dash-panel')].map(p => [p.id, p.hidden, p.getAttribute('aria-labelledby')]),
@@ -1717,7 +1717,7 @@ def test_verification_state_appears_only_when_the_server_reports_it(page):
     page.site.api.reset(signed_in=True, verification=True)
     page.open("/account")
     page.wait_for("document.querySelector('[data-testid=\"account-verification\"]')")
-    assert page.text("[data-testid='account-verification']") == "Verified"
+    assert page.text("[data-testid='account-verification']") == "Email verified"
 
 
 # --- overview, entitlements and billing -------------------------------------------------------------------------
@@ -1739,8 +1739,9 @@ def assert_only_current_functionality(page):
     text = page.text("body").lower()
     for claim in UNIMPLEMENTED_CLAIMS + RETIRED_CLAIMS:
         assert claim not in text, claim
-    # The account describes only what the backend holds today.
-    assert "your account currently holds your sign-in email, display name, verification status, plan and billing settings." in text
+    # The account describes only what the backend holds today: since the Phase 4C.3 refinement in Privacy & data
+    # ("What your account keeps"), no longer as a note repeated under every section.
+    assert "your account currently holds" not in text
 
 
 @pytest.mark.parametrize("tier,label", [("paid", "Kalillac Premium"), ("free", "Free account")])
@@ -1850,7 +1851,7 @@ def test_paid_plan_period_cancellation_and_portal(page):
     page.wait_for("document.querySelector('[data-testid=\"button-manage-billing\"]')")
     assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]');") is None
     assert page.text("[data-testid='billing-period']") == (
-        "Your plan is set to end. The current billing period ends on November 30, 2026, and it won’t renew.")
+        "Renewal is off. Kalillac Premium stays available until November 30, 2026; after that, this account uses the Free plan.")
     # 2026-12-01T00:00:00Z is still November 30 in New York: the local date is shown.
     page.click_selector("[data-testid='button-manage-billing']")
     assert page.wait_for_offsite() == ["https://billing.stripe.com/p/session/test_fake"]
@@ -1867,7 +1868,9 @@ def test_renewing_plan_and_portal_failures(page):
     page.site.api.override("POST", "/api/account/billing/portal", 200, {"portal_url": "https://checkout.stripe.com/x"})
     page.open("/account")
     page.wait_for("document.querySelector('[data-testid=\"button-manage-billing\"]')")
-    assert page.text("[data-testid='billing-period']") == "The current billing period ends on November 30, 2026."
+    assert page.text("[data-testid='billing-period']") == (
+        "Your membership renews automatically at the end of each billing period. To cancel it or update how you pay, "
+        "use Manage billing.")
     page.click_selector("[data-testid='button-manage-billing']")
     page.wait_for("document.querySelector('[data-testid=\"account-notice\"]')")
     assert page.text("[data-testid='account-notice']").startswith("There’s no billing profile for this account yet")
@@ -2067,7 +2070,16 @@ def test_deletion_request_needs_the_password_and_signs_the_account_out(page):
                "current_period_end": "2026-12-01T00:00:00+00:00", "portal_available": True}
     open_privacy(page, tier="paid", billing=billing)
     assert page.text("[data-testid='deletion-subscription-note']") == (
-        "This request doesn’t cancel a paid subscription. Cancel it first in Manage billing.")
+        "Requesting deletion doesn’t cancel it, and billing continues until you do. Cancel it first in Plan & billing.")
+    # Beside the action, with the way to Plan & billing.
+    assert page.eval("return document.querySelector('[data-testid=\"deletion-subscription\"] "
+                     "[data-testid=\"link-deletion-billing\"]').getAttribute('href');") == "/account/billing"
+    # And again in the confirmation itself, beside the final button.
+    page.click_selector("[data-testid='button-open-deletion']")
+    page.wait_for("document.querySelector('[data-testid=\"deletion-subscription-confirm\"]')")
+    assert page.text("[data-testid='deletion-subscription-confirm']") == \
+        "Your Kalillac Premium membership isn’t cancelled by this request."
+    page.click_selector("[data-testid='deletion-section'] .acct-text-button")
     # The form opens only on request, and nothing is sent without the password.
     assert page.eval("return document.querySelector('#deletion-current-password');") is None
     page.click_selector("[data-testid='button-open-deletion']")
@@ -2201,7 +2213,7 @@ for (const selector of SELECTORS) for (const el of document.querySelectorAll(sel
 return out;
 """
 DASHBOARD_TEXT = [".dash-tab", ".dash-card-label", ".dash-card-value", ".dash-card-meta", ".dash-card-link",
-                  ".acct-section-title", ".acct-section-text", ".appearance-label", ".appearance-hint", ".dash-note p",
+                  ".acct-section-title", ".acct-section-text", ".appearance-label", ".appearance-hint", ".dash-group-title", ".dash-group-text",
                   ".acct-identity-email", ".acct-identity-meta", ".dash-section-title", ".dash-section-lede", ".dash-value"]
 
 
@@ -2671,12 +2683,12 @@ def test_the_overview_summarises_the_account_and_leads_to_each_section(page):
     open_tab(page, "overview")
     cards = page.eval("""return [...document.querySelectorAll('.dash-card')].map(c => c.innerText.replace(/\\s+/g, ' ').trim());""")
     # Without the server's figures nothing is claimed: no daily figure, no storage total (never the sum of the list).
-    assert cards[0] == "TODAY’S RESPONSES Details of your daily responses aren’t available here yet."
-    assert cards[1].startswith("PLAN & BILLING Kalillac Premium Active Renews December 1, 2026 Manage plan & billing")
-    assert cards[2].startswith("MY FILES 2 files Download or delete them in My Files.")
+    assert cards[0] == "Today’s responses Details of your daily responses aren’t available here yet."
+    assert cards[1].startswith("Plan & billing Kalillac Premium Active Renews December 1, 2026 Manage plan & billing")
+    assert cards[2].startswith("My Files 2 files Download or delete them in My Files.")
     assert "183 KB" not in cards[2]
-    assert cards[3].startswith("PERSONALIZATION No display name System appearance in this browser.")
-    assert cards[4].startswith("SECURITY Your sign-in")
+    assert cards[3].startswith("Personalization No display name yet System appearance in this browser.")
+    assert cards[4].startswith("Security Your sign-in")
     for testid, name in (("summary-open-files", "files"), ("summary-open-security", "security"),
                          ("summary-open-subscription", "subscription"), ("summary-open-personalization", "personalization")):
         open_tab(page, "overview")
@@ -2696,8 +2708,8 @@ def test_no_files_a_failed_load_and_an_ended_session(page):
     page.site.api.reset(signed_in=True, files=FILES)
     page.site.api.override("GET", "/api/files", 503, {"error": "service_unavailable"})
     page.open("/account")
-    page.wait_for("document.querySelector('[data-testid=\"files-section\"] .acct-inline-problem')")
-    page.click_selector("[data-testid='files-section'] .acct-text-button")
+    page.wait_for("document.querySelector('[data-testid=\"files-section\"] [data-testid=\"files-error\"]')")
+    page.click_selector("[data-testid='files-section'] .dash-problem .dash-retry")
     page.wait_for("document.querySelector('[data-testid=\"files-list\"]')")
     open_files(page)
     page.site.api.sessions.clear()                             # Signed out elsewhere.
@@ -3492,7 +3504,7 @@ def test_without_a_usable_name_the_greeting_is_neutral(page, name):
         page.site.api.display_name = name
     page.open("/account", ready=GREETING_READY)
     state = greeting(page)
-    assert (state["text"], state["name"]) == ("Hey there!", None)
+    assert (state["text"], state["name"]) == ("Welcome to your Kalillac account", None)
 
 
 @pytest.mark.parametrize("name", ["<img src=x onerror=__p=1>", "Fox" + RTL_OVERRIDE + "Trout", "محمد"])

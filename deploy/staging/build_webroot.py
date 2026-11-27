@@ -11,6 +11,11 @@ offer Sign in and Create account), so with accounts in --marks each of the site'
 .html files) is marked the same way. Nothing else in either tree is changed, and nothing is fetched.
 It refuses an output directory that already exists, a mark it does not know, and a page whose <html>
 element is not the one it expects (so a changed page is never marked wrongly).
+
+The favicon (Phase 4C.3 refinement): production serves its own favicon.ico, a server-owned live asset the site build
+never ships (site/deployment-preserve-live-assets.txt). A staging web root has no such server copy, so its pages showed
+no icon; this adds favicon.ico, the mark of the approved Kalillac logo (site/public/assets/kalillac-ai-logo.png), from
+deploy/staging/favicon.ico. Only when the built site carries none, and never into a production release.
 """
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ import sys
 MARKS = ("accounts", "files", "images", "reasoning", "spaces")
 SITE_MARKS = ("accounts", "files")   # the marks the site reads (App.tsx: accounts; the account page: files)
 HTML = '<html lang="en">'
+FAVICON = Path(__file__).resolve().parent / "favicon.ico"
 
 
 def marked(page, marks):
@@ -51,6 +57,8 @@ def build(site, frontend, out, marks):
         raise ValueError("the built site already has an /app/ directory")
     shutil.copytree(frontend, out / "app")
     (out / "app" / "index.html").write_text(page, encoding="utf-8", newline="\n")
+    if not (out / "favicon.ico").exists():
+        shutil.copyfile(FAVICON, out / "favicon.ico")
     return out
 
 

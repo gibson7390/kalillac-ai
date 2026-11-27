@@ -831,13 +831,19 @@ function HomePage() {
   const startSession = useCallback(() => focusComposer(slotRef.current, inputRef.current), []);
   useCustomerCheck();
   const viewer = useViewer();
+  // Reached by in-site navigation (not the page load), reading starts at the page's heading, as on every other page
+  // (Phase 4C.3, audit AX-08). A fragment keeps its own target.
+  const heroHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!firstRoute && !window.location.hash) heroHeading.current?.focus({ preventScroll: true });
+  }, []);
   useEffect(() => {
     const id = window.location.hash.slice(1);
     if (!id) return;
     if (id === 'chat') { startSession(); return; }
     document.getElementById(id)?.scrollIntoView();
   }, [startSession]);
-  return <div className="site-shell home-shell" data-showcase={OFFER.files ? 'documents' : 'statement'}><SiteHeader/><main>
+  return <div className="site-shell home-shell" data-showcase={OFFER.files ? 'documents' : 'statement'}><SkipToContent /><SiteHeader/><main id="main">
     <section className="hero" aria-labelledby="hero-title" data-testid="section-hero">
       <div className="hero-backdrop" aria-hidden="true">
         <svg className="hero-lines" viewBox="0 0 1440 640" preserveAspectRatio="xMidYMid slice" focusable="false">
@@ -850,7 +856,7 @@ function HomePage() {
       <div className="container-wide hero-stage">
         <div className="hero-copy">
           <span className="eyebrow eyebrow-on-dark">A private AI assistant</span>
-          <h1 id="hero-title">{OFFER.files
+          <h1 id="hero-title" ref={heroHeading} tabIndex={-1}>{OFFER.files
             ? <><span className="h1-phrase">Research. Write. Code.</span>{' '}<span className="h1-phrase">Create Documents.</span>{' '}</>
             : <><span className="h1-phrase">Research. Write.</span>{' '}<span className="h1-phrase">Code. Learn.</span>{' '}</>}
             <span className="h1-phrase h1-accent">All in One Place.</span></h1>
@@ -922,8 +928,9 @@ function DocLayout({ title, lede, children, toc, updated }: { title: string; led
   }, []);
   return (
     <div className="site-shell">
+      <SkipToContent />
       <SiteHeader />
-      <main className="doc">
+      <main className="doc" id="main">
         <div className="doc-shell">
           <div className="doc-head">
             <Link href="/" className="doc-home" data-testid="link-doc-home">← Home</Link>
@@ -999,8 +1006,9 @@ function FramedNotice() {
   return <main className="not-found"><p>This page cannot be displayed inside another page.</p></main>;
 }
 
-/* The account pages' bypass control: the first stop on the page, shown when focused. It moves focus to the page's main
-   content without changing the address (a fragment would reach the recovery and verification pages' link handling). */
+/* Every page's bypass control (the account pages', and since Phase 4C.3 refinement (AX-08) the homepage's, Privacy's and
+   Terms'): the first stop on the page, shown when focused. It moves focus to the page's main content without changing
+   the address (a fragment would reach the recovery and verification pages' link handling, and the homepage's sections). */
 function SkipToContent() {
   return (
     <a className="skip-link" href="#main" data-testid="link-skip-to-content" onClick={(event) => {

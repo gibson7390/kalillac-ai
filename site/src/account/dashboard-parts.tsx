@@ -178,9 +178,12 @@ export function Meter({ label, valueText, max, used, reserved = 0, tone = 'norma
   );
 }
 
-/* A short, quiet label beside a value: a membership state, a file's availability. */
-export function Pill({ tone, children, testid }: { tone: 'good' | 'info' | 'warn' | 'muted' | 'premium'; children: ReactNode; testid?: string }) {
-  return <span className={`dash-pill dash-pill-${tone}`} data-testid={testid}>{children}</span>;
+/* A state in words with a small marker before it (Phase 4C.3 refinement: no capsule). The marker's shape differs by
+   tone, so the state never rests on colour alone: good a filled dot, info a ring, warn a filled diamond, muted a dash.
+   The text is the statement; the marker only supports it. */
+export type StatusTone = 'good' | 'info' | 'warn' | 'muted';
+export function Status({ tone, children, testid }: { tone: StatusTone; children: ReactNode; testid?: string }) {
+  return <span className={`dash-status dash-status-${tone}`} data-testid={testid}>{children}</span>;
 }
 
 /* The account's monogram: the first letter of the display name, or of the email when there is none. Decorative. */
