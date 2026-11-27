@@ -21,6 +21,8 @@ site/**/*.png -text
 
 # Release tooling runs on Linux: LF only, whatever core.autocrlf says.
 deploy/** text eol=lf
+# The staging favicon is an image: never altered by line-ending conversion.
+deploy/**/*.ico -text
 
 # Document fonts are verified by SHA-256: never altered by line-ending conversion.
 candidate/kalillac_files/fonts/**/*.ttf -text
