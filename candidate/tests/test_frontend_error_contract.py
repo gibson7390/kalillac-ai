@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261203-pf4c3a"
-CSS_CACHE_KEY = "20261203-pf4c3a"
+CACHE_KEY = "20261204-nc4c3b"
+CSS_CACHE_KEY = "20261204-nc4c3b"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -171,7 +171,14 @@ REASONING_SCENARIOS = ("reasoning_offered", "reasoning_free_account", "reasoning
                        "reasoning_modes_malformed", "reasoning_modes_recovers", "reasoning_modes_delayed",
                        "reasoning_server_default", "reasoning_anonymous",
                        # Phase 4C.3: the account's preferences, from the account answer.
-                       "reasoning_preferences_concise", "reasoning_preferences_standard", "reasoning_preferences_lapsed")
+                       "reasoning_preferences_concise", "reasoning_preferences_standard", "reasoning_preferences_lapsed",
+                       # Phase 4C.3 acceptance correction: a genuinely new conversation starts with the account's default.
+                       "reasoning_preferences_new_conversation", "reasoning_preferences_erase",
+                       "reasoning_preferences_delayed_choice", "reasoning_preferences_changed_default",
+                       "reasoning_preferences_begun", "reasoning_preferences_lapsed_new", "reasoning_preferences_premium_new",
+                       "reasoning_preferences_none_new", "reasoning_preferences_anonymous", "reasoning_preferences_switched",
+                       "reasoning_preferences_space", "reasoning_preferences_space_start_reuse",
+                       "reasoning_preferences_space_start_create")
 
 # Syntax highlighting of rendered fenced code (frontend presentation only).
 CODE_SCENARIOS = ("syntax_highlighting", "syntax_highlighting_360x640")
@@ -497,7 +504,9 @@ def test_every_scenario_completed(browser_results):
     # Only the two scenarios in which the server stops naming the account shown ask for the page to be replaced
     # (Phase 4C.2 protected-state correction); every other scenario stays on its own page.
     replaced = {name for name in SCENARIOS if browser_results["results"][name].get("replacements")}
-    assert replaced == {"spaces_greeting_restored", "spaces_greeting_signed_out_on_return"}, replaced
+    # The account-switch preference scenario (Phase 4C.3 acceptance correction) is the third.
+    assert replaced == {"spaces_greeting_restored", "spaces_greeting_signed_out_on_return",
+                        "reasoning_preferences_switched"}, replaced
 
 
 def test_no_request_left_the_page(browser_results):
@@ -509,8 +518,10 @@ def test_no_request_left_the_page(browser_results):
             if name.startswith("images_") and (request["url"] == "/api/files" or (
                     request["url"].startswith("/api/files/") and request["method"] == "GET")):
                 continue                      # An images deployment's upload and preview (tested below).
-            if name.startswith("spaces_") and request["url"].startswith("/api/spaces"):
+            if name.startswith(("spaces_", "reasoning_preferences_space")) and request["url"].startswith("/api/spaces"):
                 continue                      # A Spaces deployment's requests (tested below).
+            if name == "reasoning_preferences_erase" and (request["url"], request["method"]) == ("/api/chat/session/end", "POST"):
+                continue                      # End & erase, before the next conversation's default (tested below).
             if name in ("spaces_account_menu", "spaces_greeting_sign_out_pending") \
                     and (request["url"], request["method"]) == ("/api/account/logout", "POST"):
                 continue                      # The account menu's Sign out (tested below).
@@ -1748,7 +1759,7 @@ def test_untitled_conversations_are_reused_instead_of_piling_up_and_titles_reach
 
 def test_without_the_spaces_mark_the_page_asks_nothing_about_spaces(browser_results):
     for name, result in browser_results["results"].items():
-        if not name.startswith("spaces_"):
+        if not name.startswith(("spaces_", "reasoning_preferences_space")):
             assert not any("/api/spaces" in r["url"] for r in result["requests"]), name
     index = INDEX_HTML.read_text(encoding="utf-8")
     assert "data-kalillac-spaces" not in index and '<template id="spaces-button-template">' in index
@@ -2379,6 +2390,115 @@ def test_a_saved_mode_the_plan_no_longer_includes_is_never_used_and_the_note_say
     assert body["reasoning_mode"] == "balanced" and body["response_length"] == "detailed"
 
 
+# --- Phase 4C.3 acceptance correction (PREF-CONVERSATION-01): new conversations and the account's default ----------
+
+def chat_modes(result):
+    return [r["body"].get("reasoning_mode") for r in result["requests"] if r["url"] == "/api/chat"]
+
+
+def checked(result, label):
+    return step(result, label)["checked"]
+
+
+def test_a_new_conversation_starts_with_the_saved_default_not_the_last_choice(browser_results):
+    """The independent reproduction: Quick saved, Balanced chosen, New conversation, then a fresh message."""
+    result = scenario(browser_results, "reasoning_preferences_new_conversation")
+    assert checked(result, "start") == ["quick"] and checked(result, "explicit") == ["balanced"]
+    assert checked(result, "new-conversation") == ["quick"]
+    # A mode chosen in the new conversation applies to its following messages.
+    assert checked(result, "explicit-in-new") == ["balanced"] and checked(result, "after") == ["balanced"]
+    assert chat_modes(result) == ["quick", "balanced", "quick", "balanced"]
+    fresh = [r["body"] for r in result["requests"] if r["url"] == "/api/chat"][2]
+    assert fresh.get("history") in (None, []) and fresh.get("session_id") is None    # Genuinely new.
+    assert len(result["modeRequests"]) == 1                    # The page's modes are not asked again.
+
+
+def test_end_and_erase_starts_the_next_conversation_with_the_default(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_erase")
+    assert checked(result, "erased") == ["quick"]
+    assert chat_modes(result) == ["quick", "balanced", "quick"]
+
+
+def test_a_late_account_answer_never_overrides_a_mode_chosen_since(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_delayed_choice")
+    assert checked(result, "new-conversation") == ["quick"] and checked(result, "chosen") == ["balanced"]
+    assert checked(result, "settled") == ["balanced"]
+    assert chat_modes(result)[-1] == "balanced"
+    assert len(result["meRequests"]) == 2                      # New conversation asked the account once more.
+
+
+def test_a_new_conversation_with_no_choice_yet_follows_the_accounts_latest_default(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_changed_default")
+    assert checked(result, "new-conversation") == ["quick"]
+    assert checked(result, "settled") == ["balanced"]           # Saved elsewhere, confirmed by the current answer.
+    assert chat_modes(result)[-1] == "balanced"
+
+
+def test_a_message_in_flight_and_its_conversation_keep_their_mode(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_begun")
+    assert checked(result, "new-conversation") == ["quick"]
+    assert checked(result, "in-flight") == ["quick"] and checked(result, "answered") == ["quick"]
+    assert chat_modes(result) == ["quick", "balanced", "quick", "quick"]
+
+
+def test_a_saved_mode_the_plan_no_longer_includes_falls_back_in_a_new_conversation(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_lapsed_new")
+    assert checked(result, "start") == ["balanced"] and checked(result, "explicit") == ["quick"]
+    new = step(result, "new-conversation")
+    assert new["checked"] == ["balanced"] and new["unavailable"] == ["deep"]
+    assert new["note"].startswith("Deep reasoning is part of Kalillac Premium. Your message will use Balanced.")
+    assert chat_modes(result) == ["quick", "balanced"]
+    assert "deep" not in chat_modes(result)
+
+
+def test_a_premium_accounts_saved_deep_returns_in_a_new_conversation(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_premium_new")
+    assert checked(result, "start") == ["deep"] and step(result, "start")["unavailable"] == []
+    assert checked(result, "new-conversation") == ["deep"]
+    assert chat_modes(result) == ["quick", "deep"]
+
+
+def test_with_no_saved_default_and_for_a_visitor_the_selection_stays_as_before(browser_results):
+    for name in ("reasoning_preferences_none_new", "reasoning_preferences_anonymous"):
+        result = scenario(browser_results, name)
+        assert checked(result, "start") == ["balanced"], name
+        assert checked(result, "new-conversation") == ["quick"], name
+        assert chat_modes(result) == ["quick", "quick"], name
+    visitor = scenario(browser_results, "reasoning_preferences_anonymous")
+    assert all("response_length" not in r["body"] for r in visitor["requests"] if r["url"] == "/api/chat")
+
+
+def test_another_accounts_answer_never_brings_its_default(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_switched")
+    assert checked(result, "start") == ["balanced"]
+    # New conversation started with this account's Balanced; the other account's Quick is never applied.
+    assert checked(result, "after-switch") == ["balanced"]
+    assert result["replacements"] == ["/app/"]
+    assert chat_modes(result) == ["quick"]
+
+
+def test_spaces_new_conversations_start_with_the_default_and_opened_ones_keep_the_selection(browser_results):
+    result = scenario(browser_results, "reasoning_preferences_space")
+    assert checked(result, "start") == ["quick"]
+    assert checked(result, "reopened") == ["balanced"]                  # An existing conversation: as before.
+    assert checked(result, "new-space-conversation") == ["quick"]       # The Space bar's New conversation.
+    assert checked(result, "explicit-in-space") == ["balanced"]
+    assert checked(result, "left") == ["quick"]                         # Leaving: a new temporary conversation.
+    posts = [(url, body) for method, url, body in spaces_requests(result) if method == "POST"]
+    space_sends = [body for url, body in posts if url.endswith("/messages")]
+    assert [b["reasoning_mode"] for b in space_sends] == ["quick"]
+    assert [url for url, body in posts if url.endswith("/messages")] == [
+        "/api/spaces/11111111-1111-4111-8111-111111111111/conversations/44444444-4444-4444-8444-444444444444/messages"]
+    assert chat_modes(result) == ["quick"]
+
+
+def test_the_spaces_lists_start_begins_with_the_default_whether_it_reuses_or_creates(browser_results):
+    for name in ("reasoning_preferences_space_start_reuse", "reasoning_preferences_space_start_create"):
+        result = scenario(browser_results, name)
+        assert checked(result, "explicit") == ["balanced"], name
+        assert checked(result, "started") == ["quick"], name
+
+
 def test_a_signed_in_account_gets_its_menu_and_plan_without_spaces(browser_results):
     result = scenario(browser_results, "accounts_signed_in_menu")
     before = step(result, "before")
@@ -2633,8 +2753,10 @@ def test_reuse_is_the_only_empty_fast_path_left_for_created_conversations():
     # Reusing an empty conversation reads it like any other; the only entry without a read follows a 201 for a
     # conversation this page created, and only for the pending transition that created it (Phase 4B final corrections).
     assert create.count("openSpaceConversation(") == 1
-    assert "openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true);" in create
-    entry = "enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, []);"
+    # Phase 4C.3 acceptance correction: both are opened as new conversations (the trailing `fresh`), for the account's
+    # default reasoning; a reused one only if the server still holds no message in it.
+    assert "openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true, true);" in create
+    entry = "enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, [], null, true);"
     assert create.count("enterSpace(") == 1 and entry in create
     part = create[create.index("var op = beginTransition();"):]
     assert part.index('spacesRequest("POST", spaceUrl(') < part.index(

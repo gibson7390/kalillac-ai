@@ -59,6 +59,10 @@ It answers `{"preferences": {"reasoning_mode": …, "response_length": …}}`, w
   * When the server lists the account's saved mode as allowed, the picker starts with it.
   * A saved mode the account may no longer use (Premium ended) is never selected. The picker starts with the deployment's default, and the note says why ("Deep reasoning is part of Kalillac Premium. Your message will use …").
   * Choosing another mode in the picker applies to that conversation's messages only; it never saves.
+  * Every genuinely new conversation starts with the default again (Phase 4C.3 acceptance correction): New conversation (the recovery action, and the Space bar's), End & erase, leaving a Space, and the Spaces list's new conversation (created, or an empty one reused if the server still holds no message in it). Opening an existing conversation keeps the selection, as before.
+  * Once a mode has been chosen in a conversation, or a message sent in it, nothing the account answers changes that conversation's mode: a message in flight keeps the mode it was sent with, and a late account answer never overrides a choice. Until then, a current answer for the same account brings its latest default (it may have been changed on another device).
+  * With no saved mode (Kalillac's default), and for a visitor, the selection carries over to a new conversation, as before Phase 4C.3. The default is only ever read for the account the latest answer named; another account's answer replaces the page.
+  * The page's allowed modes are asked once per page: a plan that ends while the page is open is still enforced by the server (`reasoning_mode_not_allowed`), and the next page load falls back as above.
 * **Response length.**
   * Concise or Detailed is sent as `response_length` with each temporary-chat message and each Space send.
   * Standard and visitors send nothing, so their requests are byte-for-byte what they were.

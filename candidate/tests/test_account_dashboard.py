@@ -928,13 +928,37 @@ def test_states_are_words_with_a_marker_never_capsules(page):
         device_scheme(page, "light")
 
 
-def test_account_preferences_are_set_apart_from_this_browsers_appearance(page):
+# The chat's reasoning offer, as the server answers it, and the state Default reasoning settles in once it has. Not offered
+# (the default 404): no section. Offered: the section with its choices. Failed: the section with its retry.
+PREFERENCE_OFFERS = {
+    "not-offered": (None, "!document.querySelector('[data-testid=\"reasoning-preference\"]')", []),
+    "offered": ((200, MODES_FREE, {}), "document.querySelector('[data-testid=\"choice-reasoning\"]')", ["reasoning-preference"]),
+    "failed": ((503, {"error": "service_unavailable"}, {}),
+               "document.querySelector('[data-testid=\"reasoning-options-error\"]')", ["reasoning-preference"]),
+}
+
+
+@pytest.mark.parametrize("offer", list(PREFERENCE_OFFERS))
+def test_account_preferences_are_set_apart_from_this_browsers_appearance(page, offer):
+    response, settled, reasoning = PREFERENCE_OFFERS[offer]
     page.site.api.reset(signed_in=True, preferences={"reasoning_mode": None, "response_length": "standard"})
-    page.open("/account/personalization", ready="document.querySelector('[data-testid=\"preferences-browser\"]')?.offsetParent")
-    groups = page.eval("""return [...document.querySelectorAll('[data-testid^="preferences-"][role="group"]')].map(g => [
+    # The offer is held, so the loading state is seen for certain, and the groups are read only once it has settled.
+    gate = page.site.api.hold("GET", "/api/chat/reasoning-modes", response)
+    groups_js = """return [...document.querySelectorAll('[data-testid^="preferences-"][role="group"]')].map(g => [
         g.dataset.testid, document.getElementById(g.getAttribute('aria-labelledby')).textContent,
-        [...g.querySelectorAll('section[data-testid]')].map(s => s.dataset.testid)]);""")
-    assert groups == [["preferences-account", "Saved to your account", ["name-section", "length-preference"]],
+        [...g.querySelectorAll('section[data-testid]')].map(s => s.dataset.testid)]);"""
+    try:
+        page.open("/account/personalization", ready="document.querySelector('[data-testid=\"preferences-browser\"]')?.offsetParent")
+        assert gate.arrived.wait(10), "the reasoning offer was never asked"
+        # Loading: Default reasoning is shown, saying so, in the account's group.
+        assert page.eval(groups_js)[0][2] == ["name-section", "reasoning-preference", "length-preference"]
+        assert "Loading reasoning options…" in page.text("[data-testid='reasoning-preference']")
+    finally:
+        gate.release()
+    page.wait_for(settled)
+    assert page.eval("return !document.body.textContent.includes('Loading reasoning options…');") is True
+    groups = page.eval(groups_js)
+    assert groups == [["preferences-account", "Saved to your account", ["name-section", *reasoning, "length-preference"]],
                       ["preferences-browser", "This browser only", ["appearance-section"]]], groups
     assert "Files Kalillac creates, and its short note about each, aren’t affected." in page.text("[data-testid='length-preference']")
 

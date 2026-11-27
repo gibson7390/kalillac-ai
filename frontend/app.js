@@ -1256,7 +1256,7 @@
     if (outcome.action === "retry") {
       addFailureAction(exchange.shell, "retry", function () { retryExchange(exchange); });
     } else if (outcome.action === "new-conversation") {
-      addFailureAction(exchange.shell, "new-conversation", startNewConversation);
+      addFailureAction(exchange.shell, "new-conversation", newTemporaryConversation);
     }
 
     if (outcome === OUTCOME_SESSION_ENDED) SESSION_ID = null;
@@ -1550,14 +1550,16 @@
   /* The signed-in account's preferences (Phase 4C.3), from the same GET /api/account/me answer that establishes the
      account: its default reasoning mode (the picker starts with it when the account may use it) and its response
      length (sent with each message when it is Concise or Detailed; Standard sends nothing, exactly as before). Kept
-     in this page's memory only, for the account the latest answer named; a signed-out page has none. */
+     in this page's memory only, for the account the latest answer named; a signed-out page has none. The owner the
+     answer named is kept with them: the default reasoning is only ever read for that same account. */
   var accountPreferences = null;
   var RESPONSE_LENGTHS = ["concise", "standard", "detailed"];
 
-  function rememberPreferences(data) {
+  function rememberPreferences(data, owner) {
     var p = data && typeof data === "object" ? data.preferences : null;
     if (!p || typeof p !== "object") { accountPreferences = null; return; }
     accountPreferences = {
+      owner: owner,
       reasoning_mode: typeof p.reasoning_mode === "string" && Object.prototype.hasOwnProperty.call(MODE_NAMES, p.reasoning_mode)
         ? p.reasoning_mode : null,
       response_length: RESPONSE_LENGTHS.indexOf(p.response_length) !== -1 ? p.response_length : "standard"
@@ -1889,7 +1891,7 @@
     if (owner === ACCOUNT_SIGNED_OUT) accountSignedIn = false;     // No more questions until a change is heard.
     else if (owner !== null) accountSignedIn = true;
     // Phase 4C.3: this current answer's preferences (only an account's own answer has any).
-    if (owner !== null && owner !== ACCOUNT_SIGNED_OUT) rememberPreferences(data);
+    if (owner !== null && owner !== ACCOUNT_SIGNED_OUT) rememberPreferences(data, owner);
     else if (owner === ACCOUNT_SIGNED_OUT) accountPreferences = null;
     if (accountHeld) {
       settleWithheld(owner, data, asked, question);
@@ -1938,6 +1940,7 @@
     var first = accountOwner === null && owner !== null;
     if (owner !== null) accountOwner = owner;
     greetFrom(data, asked);
+    followAccountMode();            // A new conversation no mode was chosen in: this same account's current default.
     if (first) {
       // Phase 4C.3: the account menu and the plan follow the account answer itself, whether or not Spaces is offered.
       if (owner === ACCOUNT_SIGNED_OUT) showPlan("free");
@@ -2157,6 +2160,7 @@
     syncSendEnabled();
     syncAccountLinks();
     if (emptyState && emptyState.parentNode) greetFrom(data, asked);
+    followAccountMode();
     // The account's own answers: asked again (the plan always, the rest if an answer was dropped).
     if (accountSignedIn) loadAccountPlan();
     else if (ACCOUNTS_OFFERED && accountOwner === ACCOUNT_SIGNED_OUT) showPlan("free");
@@ -2474,21 +2478,63 @@
       }
       option.appendChild(hint);
     });
-    // Phase 4C.3: the signed-in account's default mode, when the server says this browser may use it now. A saved
-    // mode it may not use (its Premium plan ended) is never selected: the deployment's default is, and the note says
-    // why, visibly. Choosing another mode in the picker applies to this conversation's messages only.
-    var preferred = accountPreferences && expectedAccount() !== null && expectedAccount() !== "anonymous"
-      ? accountPreferences.reasoning_mode : null;
-    if (preferred && allowed.indexOf(preferred) !== -1) {
-      selectMode(preferred, false);
-    } else if (allowed.indexOf(reasoningMode) === -1) {
-      var fallback = allowed.indexOf(data.default) !== -1 ? data.default : allowed[0];
-      selectMode(fallback, false);
-    }
-    if (preferred && allowed.indexOf(preferred) === -1 && unavailableModes.indexOf(preferred) !== -1) {
-      showModeNote(preferred, false);
-    } else if (unavailableModes.length) showModeNote(unavailableModes[0], true);
+    allowedModes = allowed;
+    fallbackMode = allowed.indexOf(data.default) !== -1 ? data.default : allowed[0];
+    if (allowed.indexOf(reasoningMode) === -1) selectMode(fallbackMode, false);
+    if (unavailableModes.length) showModeNote(unavailableModes[0], true);
+    selectAccountMode();
     return true;
+  }
+
+  /* Phase 4C.3: the signed-in account's default reasoning, for a new conversation.
+       * The picker starts with the saved mode when the server says this browser may use it now. A saved mode it may
+         not use (its Premium plan ended) is never selected: the deployment's default is, and the note says why,
+         visibly. An account with no saved mode, and a signed-out visitor, keep the selection as it is (as before).
+       * It is applied when the page's modes are first known, and again whenever a genuinely new conversation starts:
+         New conversation (after a failure, or in a Space), End & erase, leaving a Space, and a Space conversation
+         created (or an empty one reused) for "new conversation". Opening an existing conversation changes nothing.
+       * Choosing a mode in the picker applies to the conversation on screen only and never saves. Once a mode has
+         been chosen in it, or a message sent in it, nothing the account answers changes the selection: a message
+         keeps the mode it was sent with, and a later (or delayed) account answer never overrides the choice. Until
+         then, a current answer for this same account brings its latest default (it may have changed elsewhere).
+       * Only the account the latest answer named, and only while the page shows that account: never a visitor, and
+         never another account's (a different account's answer replaces the page). */
+  var allowedModes = [];        // The modes the server says this browser may use (once known).
+  var fallbackMode = null;      // The deployment's default among them.
+  var modeFollowsAccount = true;   // The conversation on screen is new, and no mode was chosen or message sent in it.
+
+  function savedModePreference() {
+    var who = expectedAccount();
+    if (!accountPreferences || who === null || who === "anonymous" || accountPreferences.owner !== accountOwner) return null;
+    return accountPreferences.reasoning_mode;
+  }
+
+  function selectAccountMode() {
+    var preferred = savedModePreference();
+    if (!modesKnown || !preferred) return;
+    if (allowedModes.indexOf(preferred) !== -1) {
+      selectMode(preferred, false);
+      if (unavailableModes.length) showModeNote(unavailableModes[0], true);
+    } else {
+      selectMode(fallbackMode, false);
+      if (unavailableModes.indexOf(preferred) !== -1) showModeNote(preferred, false);
+    }
+  }
+
+  // A genuinely new conversation is on screen: it starts with the account's default.
+  function conversationModeFromAccount() {
+    modeFollowsAccount = true;
+    selectAccountMode();
+  }
+
+  // The conversation on screen has its own mode now (chosen, sent with, or an existing conversation opened).
+  function keepConversationMode() {
+    modeFollowsAccount = false;
+  }
+
+  // A current account answer for the account on screen, while the new conversation still follows its default.
+  function followAccountMode() {
+    if (modeFollowsAccount && REASONING_OFFERED && modePicker) selectAccountMode();
   }
 
   var modesAskedIn = -1;         // The authentication generation the modes were last asked in.
@@ -2520,6 +2566,7 @@
           return;
         }
         selectMode(option.getAttribute("data-mode"), false);
+        keepConversationMode();                              // Chosen for this conversation: kept.
         showModeNote(unavailableModes[0] || null, true);     // Out of sight again; still reachable by Tab.
       });
       option.addEventListener("keydown", function (event) {
@@ -2532,6 +2579,7 @@
           var next = all[(index + step * hop + all.length * hop) % all.length];
           if (modeAvailable(next)) {
             selectMode(next.getAttribute("data-mode"), true);
+            keepConversationMode();
             return;
           }
         }
@@ -3114,6 +3162,7 @@
     var shell = addAssistantShell();
     var exchange = newExchange(text, history, userRow, shell);
     exchange.fileFormat = fileFormat;
+    keepConversationMode();            // Begun: no later account answer changes the mode this conversation uses.
     requestReply(exchange).then(focusComposer);
   }
 
@@ -3170,7 +3219,7 @@
      again. The composer draft is kept. No request is sent; the next message
      starts a new server session because no session id is sent. */
   function startNewConversation() {
-    if (inFlight) return;
+    if (inFlight) return false;
 
     TURNS.length = 0;
     SESSION_ID = null;
@@ -3187,6 +3236,12 @@
     autoGrow();
     syncSendEnabled();
     input.focus();
+    return true;
+  }
+
+  // New conversation (the recovery action): a new temporary conversation, with the account's default reasoning.
+  function newTemporaryConversation() {
+    if (startNewConversation()) conversationModeFromAccount();
   }
 
   function stop() {
@@ -3926,7 +3981,7 @@
           // It was empty when this list was read. It may not be now (another tab, another device): it is
           // opened like any existing conversation, with what the server holds. Only a conversation this page
           // has just created is entered without a read.
-          openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true);
+          openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true, true);
           return;
         }
       }
@@ -3943,7 +3998,7 @@
         }
         spacesNewName.value = "";
         // A new conversation has no messages: it opens without another request.
-        enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, []);
+        enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, [], null, true);
       }, function () {
         if (endTransition(op)) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
       });
@@ -3999,17 +4054,19 @@
     setTransitionBusy(false);
   }
 
-  function openSpaceConversation(space, conversation, load, confirmed) {
+  // fresh: opened as a new conversation (an empty one reused); it starts with the account's default reasoning only if
+  // the server still holds no message in it.
+  function openSpaceConversation(space, conversation, load, confirmed, fresh) {
     if (inFlight || transition) return;
     if (!confirmed) {
-      confirmLeavingTemporary(function () { openSpaceConversation(space, conversation, load, true); });
+      confirmLeavingTemporary(function () { openSpaceConversation(space, conversation, load, true, fresh); });
       return;
     }
     var op = beginTransition();
     if (!op) return;
     if (!load) {
       endTransition(op);
-      enterSpace(space, conversation, []);
+      enterSpace(space, conversation, [], null, fresh);
       return;
     }
     setSpacesStatus("Opening…");
@@ -4027,7 +4084,7 @@
         if (current && current.id === conversation.id && validName(current.title, SPACE_TITLE_MAX)) {
           conversation = { id: conversation.id, title: current.title };
         }
-        enterSpace(space, conversation, r.data.messages, earlierCursor(r.data.next_before_seq));
+        enterSpace(space, conversation, r.data.messages, earlierCursor(r.data.next_before_seq), fresh);
       }, function () {
         if (endTransition(op)) setSpacesStatus(COPY_SPACES_FAILED);
       });
@@ -4115,7 +4172,7 @@
         setSpacesStatus(COPY_SPACES_CREATE_FAILED);
         return;
       }
-      enterSpace(open.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, []);
+      enterSpace(open.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, [], null, true);
     }, function () {
       spaceNew.disabled = false;
       if (SPACE === open) {
@@ -4413,12 +4470,16 @@
     leaveDialog.addEventListener("close", function () { if (!leaveDialog.open) leavePending = null; });
   }
 
-  function enterSpace(space, conversation, messages, earlier) {
+  // fresh: a conversation started as new (created, or an empty one reused). Any other is an existing conversation:
+  // the reasoning selection stays as it is.
+  function enterSpace(space, conversation, messages, earlier, fresh) {
     var restore = SPACE ? SPACE.restore : {
       picker: modePicker ? modePicker.hidden : null
     };
     SPACE = null;
     startNewConversation();          // The temporary conversation leaves the screen (as New conversation).
+    if (fresh && !(messages && messages.length)) conversationModeFromAccount();
+    else keepConversationMode();
     SPACE = { space: space, conversation: conversation, restore: restore, earlier: earlier || null };
     spaceBarName.textContent = space.name;
     spaceBarTitle.textContent = conversation.title ? " · " + conversation.title : "";
@@ -4459,6 +4520,7 @@
     setFileFormat(null);
     clearAttached();
     startNewConversation();
+    conversationModeFromAccount();     // A new temporary conversation.
     syncAccountLinks();
   }
 
@@ -4860,6 +4922,7 @@
 
     input.value = "";
     draftRevision++;
+    conversationModeFromAccount();     // A new temporary conversation; the erased one's request keeps its own mode.
     stickToBottom = true;
     setBusy(false);
     autoGrow();

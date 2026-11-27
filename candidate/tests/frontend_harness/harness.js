@@ -99,6 +99,12 @@
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
 
+  // Phase 4C.3 acceptance correction: the account's default reasoning in Spaces' new conversations.
+  if (scenarioName.indexOf("reasoning_preferences_space") === 0) {
+    document.documentElement.setAttribute("data-kalillac-spaces", "on");
+    queue.push({ status: 200, json: { spaces: [], next_cursor: null } });
+  }
+
   // Accounts scenarios: the page is marked as an accounts deployment before app.js runs.
   if (scenarioName.indexOf("accounts_") === 0) {
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
@@ -276,7 +282,7 @@
   var modeRequests = [];
   var FREE_MODES = scenarioName === "reasoning_free_account" || scenarioName.indexOf("reasoning_learn_more") === 0 ||
                    scenarioName.indexOf("reasoning_keyboard") === 0 || scenarioName === "reasoning_anonymous" ||
-                   scenarioName.indexOf("reasoning_preferences") === 0;
+                   (scenarioName.indexOf("reasoning_preferences") === 0 && scenarioName.indexOf("_premium") === -1);
   var FREE_ANSWER = { status: 200, json: { modes: ["quick", "balanced"], default: "balanced", premium: ["deep"] } };
   var MODES_ANSWERS = {
     // The availability question fails every time it is asked: the proxy's own 500, as when the application
@@ -316,7 +322,7 @@
   // here too, and recorded on its own. By default the account has no name, so the workspace is as before; the
   // greeting scenarios name it (a list answers the requests in turn, its last entry any later one).
   var meRequests = [];
-  var ME_NAMED = null, setPageVisibility = null;
+  var ME_NAMED = null, ME_NAMED_PREFERRING = null, setPageVisibility = null;
   var ACCOUNT = { id: "0f0e0d0c-0b0a-4909-8807-060504030201", email: "member@example.test", created_at: "2026-03-14T09:30:00+00:00" };
   function named(name) {
     var user = { id: ACCOUNT.id, email: ACCOUNT.email, created_at: ACCOUNT.created_at };
@@ -358,7 +364,28 @@
   ME_ANSWERS.reasoning_preferences_standard = preferring("balanced", "standard");
   ME_ANSWERS.reasoning_preferences_lapsed = preferring("deep", "detailed");
   ME_ANSWERS.accounts_signed_in_menu = preferring(null, "standard");
+  // Phase 4C.3 acceptance correction: a genuinely new conversation starts with the account's current default.
+  ME_ANSWERS.reasoning_preferences_new_conversation = preferring("quick", "standard");
+  ME_ANSWERS.reasoning_preferences_erase = preferring("quick", "standard");
+  ME_ANSWERS.reasoning_preferences_delayed_choice = [preferring("quick", "standard"), { defer: "me" }];
+  ME_ANSWERS.reasoning_preferences_changed_default = [preferring("quick", "standard"), { defer: "me" }];
+  ME_ANSWERS.reasoning_preferences_begun = [preferring("quick", "standard"), { defer: "me" }];
+  ME_ANSWERS.reasoning_preferences_lapsed_new = preferring("deep", "detailed");
+  ME_ANSWERS.reasoning_preferences_premium_new = preferring("deep", "standard");
+  ME_ANSWERS.reasoning_preferences_none_new = preferring(null, "standard");
+  ME_ANSWERS.reasoning_preferences_anonymous = { status: 401, json: { error: "not_authenticated" } };
+  // Another account than the one shown answers: the page is replaced, and that account's default never reaches it.
+  (function () {
+    var other = preferring("quick", "concise");
+    other.json.user.id = "1a2b3c4d-5e6f-4a0b-9c1d-2e3f4a5b6c7d";
+    other.json.user.email = "other@example.test";
+    ME_ANSWERS.reasoning_preferences_switched = [preferring("balanced", "standard"), other];
+  })();
+  ME_ANSWERS.reasoning_preferences_space = preferring("quick", "standard");
+  ME_ANSWERS.reasoning_preferences_space_start_reuse = preferring("quick", "standard");
+  ME_ANSWERS.reasoning_preferences_space_start_create = preferring("quick", "standard");
   var ME_ANSWER = ME_ANSWERS[scenarioName] || named(undefined);
+  ME_NAMED_PREFERRING = preferring;
   ME_NAMED = named;
 
   // The greeting scenarios control the page's visibility (a hidden or shown tab), as the browser reports it.
@@ -3467,6 +3494,215 @@
     a.respondWith(ok("Answer.", "s-1"));
     await a.send("question");
     a.snap("sent");
+  };
+
+  /* Phase 4C.3 acceptance correction (PREF-CONVERSATION-01): a genuinely new conversation starts with the account's
+     saved default; a mode chosen in a conversation stays with it. "history_too_long" offers New conversation. */
+  var TOO_LONG = { status: 422, json: { error: "history_too_long" } };
+
+  // The independent reproduction: Quick saved, Balanced chosen, New conversation, a fresh message.
+  SCENARIOS.reasoning_preferences_new_conversation = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(ok("First reply.", "s-1"), TOO_LONG, ok("New reply.", "s-2"), ok("Another reply.", "s-2"));
+    await a.send("first question");
+    await a.clickMode("balanced");
+    a.modes("explicit");
+    await a.send("one more question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.send("fresh question");
+    await a.clickMode("balanced");                 // Chosen in the new conversation: it stays with it.
+    a.modes("explicit-in-new");
+    await a.send("and another");
+    a.modes("after");
+    a.snap("after");
+  };
+
+  // End & erase: the temporary conversation is erased and a new one starts with the default.
+  SCENARIOS.reasoning_preferences_erase = async function (a) {
+    await a.wait(120);
+    a.respondWith(ok("Answer one.", "s-1"), ok("Answer two.", "s-1"), ENDED("removed"), ok("Fresh.", "s-2"));
+    await a.send("question one");
+    await a.clickMode("balanced");
+    await a.send("question two");
+    await a.clickErase();
+    await a.confirmErase();
+    a.modes("erased");
+    await a.send("a new question");
+    a.snap("after");
+  };
+
+  // New conversation asks the account again; its answer arrives after a mode was chosen: the choice stays.
+  SCENARIOS.reasoning_preferences_delayed_choice = async function (a) {
+    await a.wait(120);
+    a.respondWith(ok("First reply.", "s-1"), TOO_LONG, ok("New reply.", "s-2"));
+    await a.send("first question");
+    await a.clickMode("balanced");
+    await a.send("one more question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.clickMode("balanced");
+    a.modes("chosen");
+    await a.settle("me", ME_NAMED_PREFERRING("quick", "standard"));
+    a.modes("settled");
+    await a.send("fresh question");
+    a.snap("after");
+  };
+
+  // The account's default changed elsewhere; the answer arrives while the new conversation still has no choice: the
+  // new conversation starts with the latest default.
+  SCENARIOS.reasoning_preferences_changed_default = async function (a) {
+    await a.wait(120);
+    a.respondWith(ok("First reply.", "s-1"), TOO_LONG, ok("New reply.", "s-2"));
+    await a.send("first question");
+    await a.clickMode("balanced");
+    await a.send("one more question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.settle("me", ME_NAMED_PREFERRING("balanced", "standard"));
+    a.modes("settled");
+    await a.send("fresh question");
+    a.snap("after");
+  };
+
+  // A message is in flight when the answer naming another default arrives: the message keeps its mode, and so does the
+  // conversation it began.
+  SCENARIOS.reasoning_preferences_begun = async function (a) {
+    await a.wait(120);
+    a.respondWith(ok("First reply.", "s-1"), TOO_LONG, { defer: "reply" }, ok("Next reply.", "s-2"));
+    await a.send("first question");
+    await a.clickMode("balanced");
+    await a.send("one more question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.send("fresh question");
+    await a.settle("me", ME_NAMED_PREFERRING("balanced", "standard"));
+    a.modes("in-flight");
+    await a.settle("reply", ok("Fresh reply.", "s-2"));
+    a.modes("answered");
+    await a.send("next question");
+    a.snap("after");
+  };
+
+  // A saved mode the plan no longer includes: a new conversation falls back to the deployment's default, and says why.
+  SCENARIOS.reasoning_preferences_lapsed_new = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(TOO_LONG, ok("New reply.", "s-2"));
+    await a.clickMode("quick");
+    a.modes("explicit");
+    await a.send("first question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.send("fresh question");
+    a.snap("after");
+  };
+
+  // Premium, with Deep saved: a new conversation starts with Deep again.
+  SCENARIOS.reasoning_preferences_premium_new = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(TOO_LONG, ok("New reply.", "s-2"));
+    await a.clickMode("quick");
+    await a.send("first question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.send("fresh question");
+    a.snap("after");
+  };
+
+  // No saved default (Kalillac's default): the selection stays as it is, as before Phase 4C.3.
+  SCENARIOS.reasoning_preferences_none_new = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(TOO_LONG, ok("New reply.", "s-2"));
+    await a.clickMode("quick");
+    await a.send("first question");
+    await a.clickAction("New conversation");
+    a.modes("new-conversation");
+    await a.send("fresh question");
+    a.snap("after");
+  };
+
+  // A visitor (signed out): no account default; the selection stays as it is, and no preference is sent.
+  SCENARIOS.reasoning_preferences_anonymous = SCENARIOS.reasoning_preferences_none_new;
+
+  // New conversation asks the account; another account answers: the page is replaced, and that account's default is
+  // never applied here.
+  SCENARIOS.reasoning_preferences_switched = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    a.respondWith(TOO_LONG);
+    await a.clickMode("quick");
+    await a.send("first question");
+    await a.clickAction("New conversation");
+    await a.wait(120);
+    a.modes("after-switch");
+    a.snap("after");
+  };
+
+  // Spaces: an existing conversation opened keeps the selection; the Space bar's New conversation starts with the
+  // default; a mode chosen there stays until the Space is left, and leaving starts a new temporary conversation.
+  SCENARIOS.reasoning_preferences_space = async function (a) {
+    await a.wait(120);
+    a.modes("start");
+    await a.clickMode("balanced");
+    openResearchPlan(a);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    await until(function () { return !$("space-bar").hidden; }, "space bar");
+    a.modes("reopened");
+    a.respondWith({ status: 201, json: { conversation: { id: CONV_B, title: null } } });
+    $("space-new").click();
+    await a.wait(120);
+    a.modes("new-space-conversation");
+    a.respondWith({ status: 200, json: { user_message: savedMessage(1, "user", "fresh question"),
+                                         assistant_message: savedMessage(2, "assistant", "fresh answer"),
+                                         conversation: { id: CONV_B } } });
+    await a.send("fresh question");
+    await a.wait(60);
+    await a.clickMode("balanced");
+    a.modes("explicit-in-space");
+    await a.leaveSpace();
+    a.modes("left");
+    a.respondWith(ok("Temporary reply.", "s-9"));
+    await a.send("temporary question");
+    a.snap("after");
+  };
+
+  // The Spaces list's Start, reusing the Space's empty conversation (read first: still empty) or creating one.
+  SCENARIOS.reasoning_preferences_space_start_reuse = async function (a) {
+    await a.wait(120);
+    await a.clickMode("balanced");
+    a.modes("explicit");
+    a.respondWith(
+      spacesList([{ id: SPACE_A, name: "Research", conversation_count: 2, updated_at: AT }]),
+      conversationsList([{ id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
+                         { id: CONV_B, title: null, message_count: 0, last_message_at: null, updated_at: AT }]),
+      { status: 200, json: { conversation: { id: CONV_B, title: null }, next_before_seq: null, messages: [] } });
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.createInSpaces("");
+    await until(function () { return !$("space-bar").hidden; }, "space bar");
+    a.modes("started");
+    a.snap("after");
+  };
+  SCENARIOS.reasoning_preferences_space_start_create = async function (a) {
+    await a.wait(120);
+    await a.clickMode("balanced");
+    a.modes("explicit");
+    a.respondWith(
+      spacesList([{ id: SPACE_A, name: "Research", conversation_count: 1, updated_at: AT }]),
+      conversationsList([{ id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT }]),
+      { status: 201, json: { conversation: { id: CONV_B, title: null } } });
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.createInSpaces("");
+    await until(function () { return !$("space-bar").hidden; }, "space bar");
+    a.modes("started");
+    a.snap("after");
   };
 
   SCENARIOS.reasoning_anonymous = async function (a) {
