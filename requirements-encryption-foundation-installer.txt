@@ -1,0 +1,8 @@
+# The installer of the dedicated encryption-foundation CI job: pip 26.2.2, pinned by its PyPI SHA-256.
+#
+# The job's image (CPython 3.12.15) bundles pip 25.0.1 in ensurepip. That seed only creates the virtual
+# environment. This one wheel is then downloaded with --require-hashes, re-hashed by the job's checker, and
+# installed from that local file with --no-index, before any dependency is installed. The checker's bootstrap
+# command refuses this file unless it pins exactly this version and this hash.
+pip==26.2.2 \
+    --hash=sha256:fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70

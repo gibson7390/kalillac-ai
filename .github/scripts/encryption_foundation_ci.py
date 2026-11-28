@@ -1,6 +1,7 @@
 """Checks for the dedicated encryption-foundation CI job (.github/workflows/encryption-foundation-verification.yml).
 
     python -I -B .github/scripts/encryption_foundation_ci.py bootstrap [--image] [--report OUT]
+    python -I -B .github/scripts/encryption_foundation_ci.py installer --stage seed|obtained|final [--wheel-dir DIR] [--report OUT]
     python -I -B .github/scripts/encryption_foundation_ci.py environment --requirements FILE [--exact] [--report OUT]
     python -I -B .github/scripts/encryption_foundation_ci.py vectors [--require-git-tree] [--report OUT]
     python -I -B .github/scripts/encryption_foundation_ci.py junit FILE [--report OUT]
@@ -10,9 +11,15 @@ Run from the repository root. Standard library only, except `environment`, which
 cryptography library which OpenSSL it uses and whether AES-GCM-SIV is available. Each command prints a JSON report
 (and writes it with --report) and exits 1 on any failed check; `metadata` only records.
 
-* bootstrap (the image's interpreter, before the virtual environment exists): CPython 3.12.15; ensurepip bundles pip
-  26.2.2 and the bundled wheel has the SHA-256 PyPI publishes for it. With --image, also the pinned image's userspace:
-  Debian 12 (bookworm), glibc 2.36, x86_64.
+* bootstrap (the image's interpreter, before the virtual environment exists): CPython 3.12.15; its ensurepip seed is
+  pip 25.0.1, the only bundled wheel, with the SHA-256 PyPI publishes for it; the installer requirements file pins
+  exactly pip 26.2.2 by its PyPI SHA-256. With --image, also the pinned image's userspace: Debian 12 (bookworm),
+  glibc 2.36, x86_64.
+* installer (inside the virtual environment). The seed and the installer are different versions on purpose:
+  - seed: a fresh virtual environment holding only the bundled seed, pip 25.0.1;
+  - obtained: the --wheel-dir holds exactly the pinned installer wheel, pip-26.2.2-py3-none-any.whl, with its pinned
+    SHA-256 and matching internal metadata, and nothing else is installed yet;
+  - final: the environment holds only pip 26.2.2, installed from that wheel (WHEEL tag py3-none-any).
 * environment (inside the virtual environment): exact Python; every pinned distribution at exactly its pin and
   installed from exactly the selected wheel (its WHEEL tags); the OpenSSL that cryptography uses; AES-GCM-SIV present.
   With --exact, also: nothing installed but the pinned distributions and pip 26.2.2; a virtual environment that
@@ -46,9 +53,18 @@ import xml.etree.ElementTree as ET
 
 PYTHON_VERSION = (3, 12, 15)
 OPENSSL_VERSION_TEXT = "OpenSSL 4.0.3 29 Sep 2026"   # bundled in the pinned cryptography 50.0.2 wheel
-PIP_VERSION = "26.2.2"                               # the wheel CPython 3.12.15's ensurepip bundles
-PIP_BUNDLED_WHEEL = "pip-26.2.2-py3-none-any.whl"
-PIP_BUNDLED_SHA256 = "fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"   # = PyPI's published hash
+# The seed: the pip wheel CPython 3.12.15's ensurepip bundles (_PIP_VERSION in Lib/ensurepip/__init__.py at tag
+# v3.12.15). Its SHA-256 equals PyPI's published digest, the v3.12.15 tag's file and the file in the pinned image's
+# CPython layer (sha256:9ee7ac9b7521ae913f0bec5c38380b39941ed804c424af0e5aa1813c88436bc0). It only seeds the venv.
+PIP_SEED_VERSION = "25.0.1"
+PIP_SEED_WHEEL = "pip-25.0.1-py3-none-any.whl"
+PIP_SEED_SHA256 = "c46efd13b6aa8279f33f2864459c8ce587ea6a1a59ee20de055868d8f7688f7f"
+# The installer: pip 26.2.2 installs the pinned wheels. It is not bundled; it is downloaded by hash, re-hashed here,
+# and installed from that local file only, before any dependency is installed.
+PIP_VERSION = "26.2.2"
+PIP_INSTALLER_WHEEL = "pip-26.2.2-py3-none-any.whl"
+PIP_INSTALLER_SHA256 = "fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"   # = PyPI's published digest
+INSTALLER_REQUIREMENTS = pathlib.Path("requirements-encryption-foundation-installer.txt")
 IMAGE_OS = {"ID": "debian", "VERSION_ID": "12", "VERSION_CODENAME": "bookworm"}
 IMAGE_GLIBC = "2.36"
 IMAGE_MACHINE = "x86_64"
@@ -143,27 +159,140 @@ def _os_release() -> dict:
     return values
 
 
-def check_bootstrap(args) -> dict:
+def _installer_pin(requirements: pathlib.Path) -> dict | None:
+    """The installer requirements file, parsed: exactly one requirement and its hashes, or None if unreadable."""
+    try:
+        text = requirements.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    logical, current = [], ""
+    for raw in text.splitlines():
+        line = re.sub(r"(^|\s)#.*$", "", raw).strip()
+        if line.endswith("\\"):
+            current += line[:-1] + " "
+            continue
+        current += line
+        if current.strip():
+            logical.append(current.split())
+        current = ""
+    if current.strip():
+        logical.append(current.split())
+    parsed = {"requirements": [], "hashes": [], "other_options": []}
+    for words in logical:
+        parsed["requirements"].append(words[0])
+        for word in words[1:]:
+            (parsed["hashes"] if word.startswith("--hash=") else parsed["other_options"]).append(word)
+    return parsed
+
+
+def gather_bootstrap(args) -> dict:
+    """The observed facts for `bootstrap` (separate from their evaluation, so the evaluation can be audited)."""
     import ensurepip
 
-    checks, details = {}, {}
-    checks["python_version"] = tuple(sys.version_info[:3]) == PYTHON_VERSION
-    checks["cpython"] = sys.implementation.name == "cpython"
-    details["python"] = sys.version
-    details["ensurepip_version"] = ensurepip.version()
-    checks["ensurepip_bundles_pinned_pip"] = details["ensurepip_version"] == PIP_VERSION
-    bundled = pathlib.Path(ensurepip.__file__).parent / "_bundled" / PIP_BUNDLED_WHEEL
-    details["bundled_wheel_sha256"] = _sha256(bundled.read_bytes()) if bundled.is_file() else None
-    checks["bundled_pip_wheel_sha256"] = details["bundled_wheel_sha256"] == PIP_BUNDLED_SHA256
+    bundled_dir = pathlib.Path(ensurepip.__file__).parent / "_bundled"
+    facts = {"python_version": list(sys.version_info[:3]), "implementation": sys.implementation.name,
+             "python": sys.version, "ensurepip_version": ensurepip.version(),
+             "bundled": {p.name: _sha256(p.read_bytes()) for p in sorted(bundled_dir.iterdir()) if p.is_file()}
+             if bundled_dir.is_dir() else {},
+             "installer_requirements": _installer_pin(INSTALLER_REQUIREMENTS)}
     if args.image:
         osr = _os_release()
-        details["os_release"] = {k: osr.get(k) for k in IMAGE_OS}
-        checks["image_os"] = details["os_release"] == IMAGE_OS
-        details["libc"] = list(platform.libc_ver())
-        checks["image_glibc"] = details["libc"] == ["glibc", IMAGE_GLIBC]
-        details["machine"] = platform.machine()
-        checks["image_machine"] = details["machine"] == IMAGE_MACHINE
-    return {"checks": checks, "details": details}
+        facts.update(os_release={k: osr.get(k) for k in IMAGE_OS}, libc=list(platform.libc_ver()),
+                     machine=platform.machine())
+    return facts
+
+
+def evaluate_bootstrap(facts: dict, image: bool) -> dict:
+    checks = {
+        "python_version": tuple(facts["python_version"]) == PYTHON_VERSION,
+        "cpython": facts["implementation"] == "cpython",
+        "ensurepip_seed_version": facts["ensurepip_version"] == PIP_SEED_VERSION,
+        "bundled_seed_is_the_only_wheel": sorted(facts["bundled"]) == [PIP_SEED_WHEEL],
+        "bundled_seed_sha256": facts["bundled"].get(PIP_SEED_WHEEL) == PIP_SEED_SHA256,
+        "installer_requirements_pinned": facts["installer_requirements"] == {
+            "requirements": [f"pip=={PIP_VERSION}"], "hashes": [f"--hash=sha256:{PIP_INSTALLER_SHA256}"],
+            "other_options": []},
+    }
+    if image:
+        checks["image_os"] = facts.get("os_release") == IMAGE_OS
+        checks["image_glibc"] = facts.get("libc") == ["glibc", IMAGE_GLIBC]
+        checks["image_machine"] = facts.get("machine") == IMAGE_MACHINE
+    return checks
+
+
+def check_bootstrap(args) -> dict:
+    facts = gather_bootstrap(args)
+    return {"checks": evaluate_bootstrap(facts, args.image), "details": facts}
+
+
+def gather_installer(args) -> dict:
+    import importlib.metadata as metadata
+    import importlib.util
+
+    prefix, base = pathlib.Path(sys.prefix).resolve(), pathlib.Path(sys.base_prefix).resolve()
+    dists = {}
+    for dist in metadata.distributions():
+        text = dist.read_text("WHEEL") or ""
+        dists[_canonical(dist.metadata["Name"])] = {
+            "version": dist.version,
+            "tags": sorted(line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("Tag:"))}
+    spec = importlib.util.find_spec("pip")
+    pip_file = pathlib.Path(spec.origin).resolve() if spec and spec.origin else None
+    facts = {"prefix": str(prefix), "base_prefix": str(base), "pyvenv_cfg": (prefix / "pyvenv.cfg").is_file(),
+             "distributions": dists, "pip_module": str(pip_file) if pip_file else None,
+             "pip_module_in_environment": bool(pip_file) and prefix != base and prefix in pip_file.parents}
+    if args.wheel_dir:
+        wheel_dir = pathlib.Path(args.wheel_dir)
+        files = sorted(p for p in wheel_dir.iterdir()) if wheel_dir.is_dir() else []
+        facts["wheel_dir"] = {p.name: (_sha256(p.read_bytes()) if p.is_file() else "not-a-file") for p in files}
+        wheel = wheel_dir / PIP_INSTALLER_WHEEL
+        facts["wheel_metadata"] = _wheel_metadata(wheel) if wheel.is_file() else None
+    return facts
+
+
+def _wheel_metadata(wheel: pathlib.Path) -> dict | None:
+    """Version and tags declared inside a wheel (read as a zip archive; nothing in it is executed)."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            names = archive.namelist()
+            info = [n for n in names if re.fullmatch(r"[^/]+\.dist-info/(METADATA|WHEEL)", n)]
+            read = {n.rsplit("/", 1)[1]: (n.split("/", 1)[0], archive.read(n).decode("utf-8")) for n in info}
+    except (OSError, zipfile.BadZipFile, KeyError, UnicodeDecodeError):
+        return None
+    meta, tags = read.get("METADATA"), read.get("WHEEL")
+    version = re.search(r"^Version: (.+)$", meta[1], re.M) if meta else None
+    return {"dist_info": sorted({v[0] for v in read.values()}),
+            "version": version.group(1).strip() if version else None,
+            "tags": sorted(line.split(":", 1)[1].strip() for line in tags[1].splitlines()
+                           if line.startswith("Tag:")) if tags else []}
+
+
+def evaluate_installer(stage: str, facts: dict) -> dict:
+    dists = facts["distributions"]
+    in_env = facts["pyvenv_cfg"] and facts["prefix"] != facts["base_prefix"]
+    checks = {"virtual_environment": in_env}
+    if stage in ("seed", "obtained"):
+        checks["only_the_seed_installed"] = {n: d["version"] for n, d in dists.items()} == {"pip": PIP_SEED_VERSION}
+        checks["pip_imported_from_environment"] = facts["pip_module_in_environment"]
+    if stage == "obtained":
+        checks["only_the_pinned_installer_wheel_obtained"] = facts.get("wheel_dir") == {
+            PIP_INSTALLER_WHEEL: PIP_INSTALLER_SHA256}
+        checks["installer_wheel_declares_pinned_version"] = facts.get("wheel_metadata") == {
+            "dist_info": [f"pip-{PIP_VERSION}.dist-info"], "version": PIP_VERSION, "tags": ["py3-none-any"]}
+    if stage == "final":
+        checks["only_the_pinned_installer_installed"] = dists == {"pip": {"version": PIP_VERSION,
+                                                                         "tags": ["py3-none-any"]}}
+        checks["pip_imported_from_environment"] = facts["pip_module_in_environment"]
+    return checks
+
+
+def check_installer(args) -> dict:
+    if args.stage == "obtained" and not args.wheel_dir:
+        return {"checks": {"wheel_dir_given": False}, "details": {}}
+    facts = gather_installer(args)
+    return {"checks": evaluate_installer(args.stage, facts), "details": facts}
 
 
 def check_environment(args) -> dict:
@@ -193,7 +322,7 @@ def check_environment(args) -> dict:
     if args.exact:
         checks["no_unpinned_distributions"] = not extra
         details["pip"] = installed.get("pip")
-        checks["pip_version"] = installed.get("pip") == PIP_VERSION
+        checks["pip_version"] = installed.get("pip") == PIP_VERSION   # the installer, not the seed
         prefix, base = pathlib.Path(sys.prefix).resolve(), pathlib.Path(sys.base_prefix).resolve()
         cfg = {}
         try:
@@ -331,6 +460,9 @@ def record_metadata(args) -> dict:
         "libc": list(platform.libc_ver()), "machine": platform.machine(), "kernel": platform.release(),
         "python": sys.version, "executable": sys.executable, "prefix": sys.prefix, "base_prefix": sys.base_prefix,
         "temporary_root": os.environ.get("FOUNDATION_TMP"),
+        "pip_seed_expected": {"version": PIP_SEED_VERSION, "wheel": PIP_SEED_WHEEL, "sha256": PIP_SEED_SHA256},
+        "pip_installer_expected": {"version": PIP_VERSION, "wheel": PIP_INSTALLER_WHEEL,
+                                   "sha256": PIP_INSTALLER_SHA256},
         "github": {k: os.environ.get(k) for k in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME",
                                                   "GITHUB_SHA", "GITHUB_REF", "RUNNER_OS", "RUNNER_ARCH",
                                                   "ImageOS", "ImageVersion")},
@@ -353,6 +485,9 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     boot = sub.add_parser("bootstrap")
     boot.add_argument("--image", action="store_true")
+    inst = sub.add_parser("installer")
+    inst.add_argument("--stage", required=True, choices=("seed", "obtained", "final"))
+    inst.add_argument("--wheel-dir")
     env = sub.add_parser("environment")
     env.add_argument("--requirements", required=True)
     env.add_argument("--exact", action="store_true")
@@ -361,10 +496,11 @@ def main(argv=None) -> int:
     junit = sub.add_parser("junit")
     junit.add_argument("file")
     meta = sub.add_parser("metadata")
-    for p in (boot, env, vec, junit, meta):
+    for p in (boot, inst, env, vec, junit, meta):
         p.add_argument("--report")
     args = parser.parse_args(argv)
-    handler = {"bootstrap": check_bootstrap, "environment": check_environment, "vectors": check_vectors,
+    handler = {"bootstrap": check_bootstrap, "installer": check_installer, "environment": check_environment,
+               "vectors": check_vectors,
                "junit": check_junit, "metadata": record_metadata}[args.command]
     result = handler(args)
     result["command"] = args.command

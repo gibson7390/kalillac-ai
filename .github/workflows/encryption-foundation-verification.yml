@@ -5,10 +5,13 @@
 # * Pinned execution userspace: the job runs in the official image python:3.12.15-bookworm, referenced by its
 #   immutable index digest (the tag in the comment is informational; Docker resolves the digest only). The image
 #   supplies CPython 3.12.15 and git; the JavaScript actions run inside it. No setup-python download is needed.
-# * Pinned bootstrap and installer: the job verifies the image's CPython, its ensurepip-bundled pip 26.2.2 wheel
-#   (SHA-256 equal to PyPI's), Debian 12, glibc 2.36 and x86_64, then creates a fresh virtual environment from that
-#   bundled wheel (offline). Into it, pip installs exactly 18 distributions, one hash-pinned wheel each, with
-#   --isolated --require-hashes --only-binary=:all: --no-deps --no-cache-dir. Every action is pinned by commit SHA.
+# * Pinned seed, pinned installer: the job verifies the image's CPython, Debian 12, glibc 2.36 and x86_64, and its
+#   ensurepip seed: pip 25.0.1, the only bundled wheel, with PyPI's SHA-256 for it (the same bytes as the CPython
+#   v3.12.15 tag and the pinned image's CPython layer). The seed creates a fresh virtual environment (offline). The
+#   installer is a different, separately pinned artifact: pip 26.2.2, downloaded with --require-hashes, re-hashed by
+#   the checker, and installed from that local file only (--no-index) before any dependency. Then pip 26.2.2 installs
+#   exactly 18 distributions, one hash-pinned wheel each, with --isolated --require-hashes --only-binary=:all:
+#   --no-deps --no-cache-dir. Every action is pinned by commit SHA.
 # * Isolated execution: the virtual environment excludes system and user site-packages and is verified to; the
 #   tests run under an emptied environment, `python -I`, a fresh temporary root ($RUNNER_TEMP), pytest's
 #   --basetemp inside it, no configuration file (-c /dev/null), explicit rootdir and confcutdir, no plugin autoload
@@ -62,16 +65,39 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify the image's interpreter, bundled installer and userspace
+      - name: Verify the image's interpreter, bundled seed, installer pin and userspace
         run: |
           mkdir -p "$EVIDENCE"
           python -I -B .github/scripts/encryption_foundation_ci.py bootstrap --image \
             --report "$EVIDENCE/bootstrap-check.json"
 
-      - name: Create the isolated virtual environment from the bundled pip wheel
+      - name: Create the isolated virtual environment from the bundled pip seed
         run: |
           echo "FOUNDATION_VENV=$RUNNER_TEMP/foundation-venv" >> "$GITHUB_ENV"
           python -I -m venv --clear "$RUNNER_TEMP/foundation-venv"
+          "$RUNNER_TEMP/foundation-venv/bin/python" -I -B .github/scripts/encryption_foundation_ci.py installer \
+            --stage seed --report "$EVIDENCE/installer-seed-check.json"
+
+      - name: Obtain the pinned installer wheel by hash and verify it
+        run: |
+          echo "FOUNDATION_INSTALLER=$RUNNER_TEMP/foundation-installer" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/foundation-installer"
+          "$FOUNDATION_VENV/bin/python" -I -m pip download \
+            --isolated --no-cache-dir --require-hashes --only-binary=:all: --no-deps \
+            --index-url https://pypi.org/simple --dest "$RUNNER_TEMP/foundation-installer" \
+            -r requirements-encryption-foundation-installer.txt
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py installer \
+            --stage obtained --wheel-dir "$RUNNER_TEMP/foundation-installer" \
+            --report "$EVIDENCE/installer-obtained-check.json"
+
+      - name: Replace the seed with the verified installer from the local wheel only
+        run: |
+          "$FOUNDATION_VENV/bin/python" -I -m pip install \
+            --isolated --no-cache-dir --require-hashes --only-binary=:all: --no-deps \
+            --no-index --find-links "$FOUNDATION_INSTALLER" \
+            -r requirements-encryption-foundation-installer.txt
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py installer \
+            --stage final --report "$EVIDENCE/installer-final-check.json"
 
       - name: Install exactly the pinned, hash-verified wheels
         run: >-
