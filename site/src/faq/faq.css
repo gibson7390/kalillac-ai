@@ -1,0 +1,77 @@
+/* The FAQ (/faq): the Privacy and Terms reading shell (index.css .doc-*) plus search, disclosures and the empty
+   state. Only design-system tokens (--k-*) carry colour, so Dark (index.css redefines them under
+   :root[data-theme="dark"] .site-shell) needs no separate rules except on the navy band, which is the same in both. */
+
+/* --- the navy band: lede links and the search ------------------------------------------------------------------ */
+.faq .doc-lede a { color: #a3cdff; text-underline-offset: 3px; }
+.faq .doc-lede a:hover { color: #fff; }
+.faq-search { max-width: 40rem; margin-top: 26px; }
+.faq-search-label { display: block; margin-bottom: 8px; color: #dbe5f8; font-size: 14px; font-weight: 600; }
+.faq-search-field { position: relative; display: flex; align-items: center; }
+.faq-search-icon { position: absolute; left: 14px; color: #5d6b84; pointer-events: none; }
+.faq-search-field input {
+  width: 100%; min-height: var(--k-control); padding: 0 48px 0 44px; border: 1px solid #7b8aa6; border-radius: var(--k-radius-md);
+  background: #fff; color: #0b1737; font: inherit; font-size: 16px; }
+.faq-search-field input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.faq-search-field input:focus-visible { outline: 3px solid #4da3ff; outline-offset: 2px; }
+.faq-search-clear {
+  position: absolute; right: 4px; display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 10px;
+  background: transparent; color: #3a4a6b; cursor: pointer; }
+.faq-search-clear:hover { background: #eef4ff; color: #0b1737; }
+.faq-search-clear:focus-visible { outline: 3px solid #0057d5; outline-offset: -3px; }
+.faq-search-status { min-height: 1.5em; margin: 10px 0 0; color: #c9d5ee; font-size: 14px; }
+
+/* --- categories ---------------------------------------------------------------------------------------------- */
+.faq-toc a { align-items: baseline; }
+.faq-toc a > span:first-child { flex: 1 1 auto; }
+.faq-toc-count { flex: none; min-width: 1.75em; padding: 0 6px; border-radius: 999px; background: var(--k-surface-tint);
+  color: var(--k-blue-ink); font-size: 12px; font-weight: 700; text-align: center; }
+.faq-unavailable { color: var(--k-ink-soft); }
+
+/* --- questions and answers ----------------------------------------------------------------------------------- */
+.faq-category h2:focus { outline: none; }
+.faq-category h2:focus-visible { outline: 3px solid var(--k-focus); outline-offset: 4px; border-radius: 4px; }
+.faq-item { scroll-margin-top: calc(var(--k-header-h, 72px) + 16px); border-bottom: 1px solid var(--k-line-soft); }
+.faq-item:last-child { border-bottom: 0; }
+.doc-section .faq-question { margin: 0; font-size: 16px; }
+.faq-question button {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; width: 100%; min-height: 48px; padding: 14px 4px;
+  border: 0; background: transparent; color: var(--k-ink); font: inherit; font-size: 16px; font-weight: 650; line-height: 1.45;
+  text-align: left; cursor: pointer; border-radius: 6px; }
+.faq-question button:hover { color: var(--k-blue-ink); }
+.faq-question button:focus-visible { outline: 3px solid var(--k-focus); outline-offset: 0; }
+.faq-chevron { flex: none; color: var(--k-ink-muted); transition: transform var(--k-dur) var(--k-ease); }
+.faq-item[data-open] .faq-chevron { transform: rotate(180deg); }
+.faq-excerpt { margin: -6px 0 0; padding: 0 4px 14px; color: var(--k-ink-soft); font-size: 14.5px; line-height: 1.6; }
+.faq-answer { padding: 0 4px 18px; }
+.faq-answer[hidden] { display: none; }
+.doc-section .faq-answer p:first-child { margin-top: 0; }
+.faq-permalink { display: inline-flex; align-items: center; min-height: 44px; margin-top: 6px; font-size: 14px; }
+.faq mark { padding: 0 1px; border-radius: 3px; background: #ffe58f; color: #0b1737; }
+
+/* --- empty search -------------------------------------------------------------------------------------------- */
+.faq-empty { margin-top: 44px; padding: 24px; border: 1px solid var(--k-line); border-radius: var(--k-radius-md); background: var(--k-surface); }
+.faq-empty h2 { margin: 0; color: var(--k-ink); font-size: 20px; font-weight: 700; line-height: 1.3; }
+.faq-empty p { margin: 10px 0 0; color: var(--k-ink-2); }
+.faq-empty-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 18px; }
+.faq-button {
+  display: inline-flex; align-items: center; min-height: 44px; padding: 0 18px; border: 1px solid var(--k-line-strong); border-radius: 10px;
+  background: var(--k-surface-raised); color: var(--k-ink); font: inherit; font-size: 15px; font-weight: 600; cursor: pointer; }
+.faq-button:hover { border-color: var(--k-blue); color: var(--k-blue-ink); }
+.faq-button:focus-visible, .faq-link:focus-visible { outline: 3px solid var(--k-focus); outline-offset: 2px; }
+.faq-link { display: inline-flex; align-items: center; min-height: 44px; color: var(--k-blue-ink); font-weight: 600; }
+
+/* --- Dark: the answer text and highlight (the band and the field stay as they are) ------------------------------ */
+:root[data-theme="dark"] .site-shell:not(.home-shell) .faq mark { background: #6b5a12; color: #fff8dc; }
+
+/* --- phones: categories become a wrapped row of links instead of a long numbered list ---------------------------- */
+@media (max-width: 720px) {
+  .faq-search { margin-top: 20px; }
+  .faq-toc ol { display: flex; flex-wrap: wrap; gap: 8px; }
+  .faq-toc li { display: block; }
+  .faq-toc a { padding: 8px 12px; border: 1px solid var(--k-line); border-radius: 999px; }
+  .faq-toc a::before { content: none; }
+  .faq-toc a[aria-current] { border-color: var(--k-blue); }
+  .faq-question button { font-size: 15.5px; }
+}
+@media (prefers-reduced-motion: reduce) { .faq-chevron { transition: none; } }
