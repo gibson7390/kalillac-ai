@@ -27,3 +27,12 @@ deploy/**/*.ico -text
 # Document fonts are verified by SHA-256: never altered by line-ending conversion.
 candidate/kalillac_files/fonts/**/*.ttf -text
 candidate/kalillac_files/fonts/**/*.otf -text
+
+# The encryption foundation's CI checks these inputs by SHA-256 and Git blob ID: LF in every working copy,
+# whatever core.autocrlf says. Exactly the five vector files and the expected-test inventory.
+candidate/tests/vectors/encryption_foundation/kalillac_golden_vectors.json text eol=lf
+candidate/tests/vectors/encryption_foundation/rfc4231_hmac_sha256.json text eol=lf
+candidate/tests/vectors/encryption_foundation/rfc5869_hkdf_sha256.json text eol=lf
+candidate/tests/vectors/encryption_foundation/rfc8452_aes256_gcm_siv.json text eol=lf
+candidate/tests/vectors/encryption_foundation/wycheproof_aes256_gcm_siv.json text eol=lf
+.github/encryption-foundation/expected-tests.txt text eol=lf

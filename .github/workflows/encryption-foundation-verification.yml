@@ -2,19 +2,26 @@
 # exact runtime the foundation was independently accepted on. The package is dormant: no application module
 # imports it (the isolation tests prove that), so this job verifies the package alone and no application path.
 #
-# * Pinned: the Python patch release, every installed distribution (by version and wheel SHA-256, installed with
-#   --require-hashes --only-binary=:all: --no-deps), and every action (by full commit SHA; the tag is in the
-#   comment). The job asserts the versions and the OpenSSL that cryptography uses before running anything.
+# * Pinned execution userspace: the job runs in the official image python:3.12.15-bookworm, referenced by its
+#   immutable index digest (the tag in the comment is informational; Docker resolves the digest only). The image
+#   supplies CPython 3.12.15 and git; the JavaScript actions run inside it. No setup-python download is needed.
+# * Pinned bootstrap and installer: the job verifies the image's CPython, its ensurepip-bundled pip 26.2.2 wheel
+#   (SHA-256 equal to PyPI's), Debian 12, glibc 2.36 and x86_64, then creates a fresh virtual environment from that
+#   bundled wheel (offline). Into it, pip installs exactly 18 distributions, one hash-pinned wheel each, with
+#   --isolated --require-hashes --only-binary=:all: --no-deps --no-cache-dir. Every action is pinned by commit SHA.
+# * Isolated execution: the virtual environment excludes system and user site-packages and is verified to; the
+#   tests run under an emptied environment, `python -I`, a fresh temporary root ($RUNNER_TEMP), pytest's
+#   --basetemp inside it, no configuration file (-c /dev/null), explicit rootdir and confcutdir, no plugin autoload
+#   and no cache. candidate/tests/conftest.py refuses every non-loopback connection.
 # * Exact: the run must execute exactly the 618 accepted test identities listed in
 #   .github/encryption-foundation/expected-tests.txt (69 + 360 + 6 + 183), every one passing, with no failure,
-#   error or skip, nothing missing and nothing unexpected. The five vector files must keep their accepted SHA-256.
-# * Isolated: no secret, credential, database, provider or deployment is used; permissions are read-only; the
-#   checkout keeps no credential; candidate/tests/conftest.py refuses every non-loopback connection.
-# * Evidence: the JUnit report, the full log and the three check reports are uploaded as an artifact.
+#   error or skip, nothing missing and nothing unexpected. The five vector files must keep their accepted SHA-256
+#   and Git blob IDs, both in the working copy and in the commit's tree.
+# * No secret, credential, database, provider or deployment is used; permissions are read-only; the checkout keeps
+#   no credential. The JUnit report, log, check reports and run metadata are uploaded as evidence.
 #
 # No path filter: the package's directory cannot be named in a workflow file without breaking the accepted
-# isolation test, which forbids any file outside the package and its own tests from referring to it. The job is
-# small, so it runs on every pull request and every feature-branch push.
+# isolation test, which forbids any file outside the package and its own tests from referring to it.
 name: encryption-foundation-verification
 
 on:
@@ -35,62 +42,89 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    container:
+      # python:3.12.15-bookworm (linux/amd64 manifest sha256:dc0705844ae55b4c07e4c06de75c4e706ca7debfbb9ce017bdceeb3922ea5c29)
+      image: python@sha256:14a4933e6cef421424f7a66d89a3f4eafcbd0d90e0a822251f298e05132dc735
     env:
+      FOUNDATION_CI_IMAGE: python@sha256:14a4933e6cef421424f7a66d89a3f4eafcbd0d90e0a822251f298e05132dc735
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
       PIP_NO_INPUT: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
       EVIDENCE: ${{ github.workspace }}/foundation-evidence
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12.15
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12.15"
+      - name: Verify the image's interpreter, bundled installer and userspace
+        run: |
+          mkdir -p "$EVIDENCE"
+          python -I -B .github/scripts/encryption_foundation_ci.py bootstrap --image \
+            --report "$EVIDENCE/bootstrap-check.json"
+
+      - name: Create the isolated virtual environment from the bundled pip wheel
+        run: |
+          echo "FOUNDATION_VENV=$RUNNER_TEMP/foundation-venv" >> "$GITHUB_ENV"
+          python -I -m venv --clear "$RUNNER_TEMP/foundation-venv"
 
       - name: Install exactly the pinned, hash-verified wheels
         run: >-
-          python -m pip install
-          --require-hashes --only-binary=:all: --no-deps
+          "$FOUNDATION_VENV/bin/python" -I -m pip install
+          --isolated --no-cache-dir --require-hashes --only-binary=:all: --no-deps
+          --index-url https://pypi.org/simple
           -r requirements-encryption-foundation-ci.txt
 
       - name: Check dependency consistency
-        run: python -m pip check
+        run: '"$FOUNDATION_VENV/bin/python" -I -m pip --isolated check'
 
-      - name: Assert the runtime, the pinned versions and the OpenSSL in use
-        run: |
-          mkdir -p "$EVIDENCE"
-          python -B -I .github/scripts/encryption_foundation_ci.py environment \
-            --requirements requirements-encryption-foundation-ci.txt --exact \
-            --report "$EVIDENCE/environment-check.json"
-
-      - name: Assert the accepted test-vector hashes
+      - name: Assert the runtime, the installed closure, its wheels and the OpenSSL in use
         run: >-
-          python -B -I .github/scripts/encryption_foundation_ci.py vectors
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py environment
+          --requirements requirements-encryption-foundation-ci.txt --exact
+          --report "$EVIDENCE/environment-check.json"
+
+      - name: Assert the accepted test-vector hashes and Git blob IDs
+        run: >-
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py vectors --require-git-tree
           --report "$EVIDENCE/vectors-check.json"
 
-      - name: Run the four foundation test files
+      - name: Run the four foundation test files in an isolated environment
         working-directory: candidate
         run: |
           set -o pipefail
-          python -B -m pytest -p no:cacheprovider -rA --rootdir=. \
-            --junitxml="$EVIDENCE/foundation-junit.xml" \
-            tests/test_encryption_foundation_vectors.py \
-            tests/test_encryption_foundation_formats.py \
-            tests/test_encryption_foundation_isolation.py \
-            tests/test_encryption_foundation_key_boundaries.py \
+          FOUNDATION_TMP="$(mktemp -d "$RUNNER_TEMP/foundation-tmp.XXXXXXXX")"
+          echo "FOUNDATION_TMP=$FOUNDATION_TMP" >> "$GITHUB_ENV"
+          mkdir "$FOUNDATION_TMP/home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME="$FOUNDATION_TMP/home" \
+            TMPDIR="$FOUNDATION_TMP" TMP="$FOUNDATION_TMP" TEMP="$FOUNDATION_TMP" \
+            PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+            "$FOUNDATION_VENV/bin/python" -I -B -m pytest -c /dev/null --rootdir=. --confcutdir=. \
+              -p no:cacheprovider -rA --basetemp="$FOUNDATION_TMP/pytest" \
+              --junitxml="$EVIDENCE/foundation-junit.xml" \
+              tests/test_encryption_foundation_vectors.py \
+              tests/test_encryption_foundation_formats.py \
+              tests/test_encryption_foundation_isolation.py \
+              tests/test_encryption_foundation_key_boundaries.py \
             2>&1 | tee "$EVIDENCE/foundation-pytest.log"
 
       - name: Assert exactly the 618 accepted tests ran and passed
         if: ${{ !cancelled() }}
         run: >-
-          python -B -I .github/scripts/encryption_foundation_ci.py junit "$EVIDENCE/foundation-junit.xml"
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py junit "$EVIDENCE/foundation-junit.xml"
           --report "$EVIDENCE/junit-check.json"
+
+      - name: Record the execution identity
+        if: ${{ always() }}
+        run: |
+          mkdir -p "$EVIDENCE"
+          PY="$FOUNDATION_VENV/bin/python"; [ -x "$PY" ] || PY=python
+          "$PY" -I -B .github/scripts/encryption_foundation_ci.py metadata --report "$EVIDENCE/run-metadata.json" > /dev/null
 
       - name: Keep the execution evidence
         if: ${{ always() }}
