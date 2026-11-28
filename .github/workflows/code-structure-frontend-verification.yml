@@ -282,7 +282,10 @@ jobs:
           # FAQ: the customer FAQ at /faq (test_faq.py, 22), and /faq in the existing route lists (test_public_identity.py
           # +3: canonical identity and the footer on desktop and phone; test_homepage_handoff.py +1: same-origin
           # requests): 2580 -> 2606, skips unchanged.
-          expected = {"tests": 2606, "passed": 2577, "skipped": 29, "failures": 0, "errors": 0}
+          # FAQ acceptance corrections (test_faq.py +4: malformed and unknown links, the server contracts the
+          # conditional answers rely on, wording that assumed a capability, answers true in every configuration):
+          # 2606 -> 2610, skips unchanged.
+          expected = {"tests": 2610, "passed": 2581, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

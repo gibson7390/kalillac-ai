@@ -87,6 +87,18 @@ function excerpt(text: string, terms: string[]): string | null {
   return `${start > 0 ? '…' : ''}${text.slice(start, end).trim()}${end < text.length ? '…' : ''}`;
 }
 
+/* The id a fragment names, or null. The fragment is the visitor's own address, so it can be anything: a malformed
+   percent-escape makes decodeURIComponent throw, and is treated as naming nothing. */
+function fragmentId(hash: string): string | null {
+  const raw = hash.replace(/^#/, '');
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function useCurrentCategory(ids: string[]) {
   const [current, setCurrent] = useState<string | null>(null);
   const key = ids.join(' ');
@@ -147,9 +159,11 @@ export default function FaqPage({ offer, focusHeading }: { offer: Offer; focusHe
     return () => window.clearTimeout(timer);
   }, [searching, matches, query]);
 
-  /* Opens a linked question or scrolls to a linked category, clearing a search that would hide it. */
+  /* Opens a linked question or scrolls to a linked category, clearing a search that would hide it. A fragment that
+     names nothing here (unknown, not offered on this deployment, or not decodable at all, such as "#%") is ignored:
+     the page, its search, what is open and the focus stay exactly as they were. */
   const reveal = useCallback((hash: string) => {
-    const id = decodeURIComponent(hash.replace(/^#/, ''));
+    const id = fragmentId(hash);
     if (!id) return false;
     const group = groups.find((candidate) => candidate.id === id);
     const owner = groups.find((candidate) => candidate.items.some((item) => item.id === id));

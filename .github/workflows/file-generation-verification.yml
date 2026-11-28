@@ -206,6 +206,8 @@ jobs:
       # without write permission, a failing unlock, every descriptor closed after an error, an interruption and a
       # timeout, a lock file that persists and is reused, three processes on one inode, a waiter on a replaced lock
       # file not proceeding on it, a killed holder): 1352.
+      # The FAQ acceptance corrections added 1 (tests/test_files_menu_and_notices.py: with KALILLAC_FILES_TIER=any
+      # a Free account may add files, and /api/plan says so): 1353.
       # The worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         run: |
@@ -216,6 +218,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1352, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1353, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the file verification did not run completely")
           PY

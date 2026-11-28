@@ -135,6 +135,107 @@ def test_content_makes_none_of_the_claims_the_product_does_not():
         assert not re.search(r"localStorage|sessionStorage", path.read_text(encoding="utf-8")), path
 
 
+def answers_of(entry_id):
+    """Every answer text of one entry (base and variants), as one string per answer field."""
+    body = [b for i, _, b in entries() if i == entry_id][0]
+    fields = {}
+    for name, start in [(m.group(1), m.end()) for m in re.finditer(r"\b(answer|accounts|files): \[", body)]:
+        depth, at = 1, start
+        while depth:                      # to the field's closing bracket, skipping over string literals
+            if body[at] == "'":
+                at = body.index("'", at + 1)
+            elif body[at] in "[]":
+                depth += 1 if body[at] == "[" else -1
+            at += 1
+        fields[name] = " ".join(re.findall(r"'((?:[^'\\]|\\.)*)'", body[start:at - 1]))
+    return fields
+
+
+def test_the_server_contracts_the_conditional_answers_rely_on():
+    """Read from the accepted server source, independently of the FAQ: the deployment settings that make an account
+    capability vary while the accounts/files marks stay the same. The FAQ's wording is conditional because of each;
+    if one of these contracts changes, the answers named here must be reviewed."""
+    app = (REPO / "candidate/app_fastapi_candidate.py").read_text(encoding="utf-8")
+    router = (REPO / "candidate/kalillac_files/router.py").read_text(encoding="utf-8")
+    accounts = (REPO / "candidate/kalillac_accounts/router.py").read_text(encoding="utf-8")
+    store = (REPO / "candidate/kalillac_files/store.py").read_text(encoding="utf-8")
+    retention = (REPO / "candidate/kalillac_files/retention.py").read_text(encoding="utf-8")
+    spaces = (REPO / "candidate/kalillac_spaces/config.py").read_text(encoding="utf-8")
+    pages = (SITE / "src/account/account-pages.tsx").read_text(encoding="utf-8")
+    # F4: adding files needs Premium only with KALILLAC_FILES_TIER=paid; "any" lets every signed-in account add them
+    # (documents-plan, create-documents, upload-files, free-and-premium).
+    assert 'if _files_tier not in {"paid", "any"}:' in app
+    assert 'return self.required_tier == "any" or found.paid is True' in router
+    # F2: two registration flows (create-an-account), self-service deletion only with account security
+    # (delete-account), Spaces admission by an allowlist that admits nobody when empty (Spaces answers), checkout
+    # asking for verification only where the server reports it (verify-email, upgrade), password reset and
+    # verification that may be unavailable (forgot-password).
+    assert '"contract": "email-first-v1" if registration_http is not None else "legacy-v1"' in accounts
+    assert "const deletionOffered = !!securityOffers?.deletion_request;" in pages
+    assert "An empty KALILLAC_SPACES_BETA_ACCOUNT_IDS grants access to nobody." in spaces
+    assert "const needsVerification = tier === 'free' && emailVerified === false;" in pages
+    assert "'Password reset isn’t available right now'" in pages
+    # F3: five searches per rolling ten minutes, per temporary session, and per account across Space conversations.
+    assert "SESSION_SEARCH_LIMIT = 5" in app and "SESSION_SEARCH_WINDOW = 600" in app
+    assert 'return SESSION_STATE.setdefault(sid, {"memory": [], "search_times": []})' in app
+    assert 'return _SPACE_SEARCH_STATE.setdefault(user_id, {"memory": [], "search_times": []})' in app
+    # F5: 30 days of availability, then removal by the scheduled cleanup after the configured delay (0 days unless
+    # set) plus a one-hour safety margin, not at the end of the 30 days.
+    assert "retention=timedelta(days=30)" in store and "SAFETY_MARGIN = timedelta(hours=1)" in retention
+    assert 'os.getenv("KALILLAC_FILES_DELETE_AFTER_EXPIRY_DAYS", "0")' in app
+
+
+# Wording the acceptance found assumed an account capability the marks do not establish (F2, F4), a search allowance
+# per conversation in Spaces (F3), or file retention of exactly 30 days (F5). None may return in any answer.
+ASSUMPTIONS = [
+    "you need it before starting a paid plan", "You’ll need a verified email address first",
+    "Spaces are part of every Kalillac account", "An account adds [My Spaces]", "A free account adds My Spaces",
+    "A free account includes temporary chat and My Spaces", "Yes, with Kalillac Premium",
+    "Creating and uploading files are part of Kalillac Premium", "Kalillac Premium adds creating",
+    "In [Privacy & data](/account/privacy), choose Request account deletion", "Yes. In [Personalization]",
+    "A conversation can make up to five searches", "for 30 days each",
+]
+
+
+def test_no_answer_assumes_a_capability_the_deployment_may_not_have():
+    text = customer_text()
+    assert [a for a in ASSUMPTIONS if a in text] == []
+
+
+def test_answers_are_true_in_every_supported_configuration():
+    # F2: both registration flows (legacy-v1: email and password at once; email-first-v1: an emailed link first).
+    create = answers_of("create-an-account")["answer"]
+    assert "choose a password straight away" in create and "first emails you a link" in create
+    # F2: availability that no public contract establishes is stated conditionally.
+    assert "may not be available to every account" in answers_of("what-are-spaces")["answer"]
+    assert "doesn’t depend on Free or Premium" in answers_of("spaces-plan")["answer"]
+    assert answers_of("delete-account")["answer"].startswith("If your account’s [Privacy & data]")
+    assert "If your address isn’t verified" in answers_of("verify-email")["answer"]
+    assert "Where [Plan & billing](/account/billing) offers it" in answers_of("upgrade")["answer"]
+    assert "isn’t available on this service right now, that page says so" in answers_of("forgot-password")["answer"]
+    assert answers_of("default-mode")["answer"].startswith("Where your account’s [Personalization]")
+    assert answers_of("response-length")["files"].startswith("Where your account’s [Personalization]")
+    assert answers_of("limits-with-account")["answer"].startswith("Where this service sets daily limits")
+    # F4: either tier.
+    plan = answers_of("documents-plan")["answer"]
+    assert "part of Kalillac Premium or included with every account" in plan and "[My Files](/account/files)" in plan
+    for entry in ("create-documents", "upload-files"):
+        assert "[which plans do](#documents-plan) depends on this service" in answers_of(entry)["answer"], entry
+    # F3: per temporary conversation; per account across Space conversations, with no new allowance.
+    for entry in ("web-search", "search-limit"):
+        fields = answers_of(entry)
+        assert "each conversation can make up to five searches in any ten minutes" in fields["answer"], entry
+        assert "Spaces" not in fields["answer"], entry                        # production has no Spaces
+        assert "In Spaces, the limit belongs to your account" in fields["accounts"], entry
+        assert "starting another Space conversation doesn’t add searches" in fields["accounts"], entry
+    # F5: availability, then inaccessible, then a later scheduled removal, with no erasure promise.
+    for entry, field in (("what-is-kept", "files"), ("how-long-files", "answer")):
+        text = answers_of(entry)[field]
+        assert "available for 30 days" in text and "can no longer be downloaded" in text, entry
+        assert "isn’t removed at that moment: a later scheduled cleanup removes it from storage" in text, entry
+    assert "aren’t a promise to erase every copy" in answers_of("how-long-files")["answer"]
+
+
 def test_page_reads_no_deployment_mark_itself():
     """Only App.tsx reads the deployment marks (test_staging_files): the FAQ receives them."""
     for path in (CONTENT, PAGE_SOURCE):
@@ -372,6 +473,67 @@ def test_links_to_questions_and_categories_are_stable(browser, tmp_path_factory)
     assert seen["question"] == [True, True] and seen["category"] is True
     assert seen["cleared"] == "" and seen["permalink"] == "#message-length"
     assert seen["absent"] == [None, 0]
+
+
+MALFORMED = ["%", "%E0%A4%A", "%ZZ", "what-is-kalillac%", "%E0%A4"]
+ERRORS = ("window.__faqErrors = []; addEventListener('error', e => __faqErrors.push(String(e.message)));"
+          "addEventListener('unhandledrejection', e => __faqErrors.push(String(e.reason)));")
+PAGE_STATE = """return { faq: !!document.querySelector('[data-testid="faq-page"] .doc-updated'),
+  failed: /Something went wrong/.test(document.body.innerText), header: !!document.querySelector('header'),
+  items: document.querySelectorAll('.faq-item').length, errors: window.__faqErrors,
+  open: [...document.querySelectorAll('.faq-item')].filter(i => !i.querySelector('.faq-answer').hidden).map(i => i.id),
+  active: document.activeElement && (document.activeElement.id || document.activeElement.tagName),
+  query: document.getElementById('faq-search-input')?.value, y: Math.round(scrollY) };"""
+
+
+def test_malformed_and_unknown_fragments_never_break_the_page(browser, tmp_path_factory):
+    """A fragment is the visitor's own address: a malformed percent-escape (F1), an unknown id or an answer this
+    deployment does not show is ignored, on arrival and while the FAQ is open, with nothing thrown, the page and its
+    shell intact, and the search, open answers and focus left as they were; valid links and Back/Forward still work."""
+    def check(page, origin):
+        page.dt.call("Runtime.enable", {}, page.session)
+        page.dt.call("Page.addScriptToEvaluateOnNewDocument", {"source": ERRORS}, page.session)
+        out = {"direct": {}, "mounted": {}}
+        for fragment in MALFORMED + ["no-such-question", "create-an-account"]:
+            page.open(origin + "/privacy", ready="document.querySelector('.doc-updated')")
+            page.open(origin + "/faq#" + fragment)
+            time.sleep(0.3)
+            out["direct"][fragment] = page.eval(PAGE_STATE)
+        page.open(origin + "/faq")
+        page.eval("document.getElementById('cookies-question').click(); return true;")
+        page.eval("document.getElementById('faq-search-input').focus(); return true;")
+        page.type("cookie")
+        page.eval("document.getElementById('cookies-question').focus(); return true;")
+        for fragment in MALFORMED + ["no-such-question"]:
+            page.eval(f"location.hash = {fragment!r}; return true;")
+            time.sleep(0.3)
+            out["mounted"][fragment] = page.eval(PAGE_STATE)
+        page.eval("location.hash = 'end-and-erase'; return true;")
+        page.wait_for("document.activeElement && document.activeElement.id === 'end-and-erase-question'")
+        page.eval("location.hash = 'usage-limits'; return true;")
+        page.wait_for("document.activeElement && document.activeElement.id === 'usage-limits-title'")
+        page.eval("history.back(); return true;")
+        page.wait_for("document.activeElement && document.activeElement.id === 'end-and-erase-question'")
+        out["back"] = page.eval(PAGE_STATE)
+        page.eval("history.forward(); return true;")
+        page.wait_for("document.activeElement && document.activeElement.id === 'usage-limits-title'")
+        out["forward"] = page.eval(PAGE_STATE)
+        out["thrown"] = [e["params"]["exceptionDetails"].get("text") for e in page.dt.events
+                         if e.get("method") == "Runtime.exceptionThrown"]
+        return out
+    seen = run(browser, tmp_path_factory, check)
+    shown = len([e for e in entries() if e[1] is None])
+    for fragment, state in seen["direct"].items():
+        assert state["faq"] and state["header"] and not state["failed"], fragment
+        assert state["items"] == shown and state["open"] == [] and state["errors"] == [], fragment
+        assert state["y"] == 0 and state["active"] == "BODY", fragment       # A fresh load, at the page's top.
+    for fragment, state in seen["mounted"].items():
+        assert state["faq"] and not state["failed"] and state["errors"] == [], fragment
+        assert state["open"] == ["cookies"] and state["query"] == "cookie", fragment
+        assert state["active"] == "cookies-question", fragment
+    assert sorted(seen["back"]["open"]) == ["cookies", "end-and-erase"] and seen["back"]["query"] == ""
+    assert seen["forward"]["active"] == "usage-limits-title" and seen["forward"]["errors"] == []
+    assert seen["thrown"] == []
 
 
 @pytest.mark.parametrize("viewport", ["desktop", "mobile"])
