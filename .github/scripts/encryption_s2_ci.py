@@ -9,6 +9,11 @@ uploaded and never printed. Everything this script prints or publishes is *const
 * package identities that the repository's own requirement files declare, with validated version strings;
 * bounded integers, booleans, validated version and runtime fields, and SHA-256 hashes.
 
+Every required input is read strictly before anything is constructed from it: strict UTF-8, JSON without duplicate
+members or NaN, exact JSON types (a boolean is never an integer), whole-string formats, required keys present,
+lists valid as a whole (never filtered), subprocess output accepted only from a process that exited 0, and all three
+reviewed requirement files present with non-null matching digests. Missing evidence is never a default success.
+
 No exception message, exception type, application label, statement, parameter, registration identifier, path from
 raw input or other free text is ever copied. Malformed input produces a fixed category, never its contents; every
 command catches every exception and prints only a fixed line. The publication is built in a private temporary
@@ -70,7 +75,13 @@ _ACTION = re.compile(r"^[A-Za-z0-9_.\-]{1,64}/[A-Za-z0-9_.\-]{1,64}@[0-9a-f]{40}
 _IMAGE_OS = re.compile(r"^ubuntu[0-9]{2}$")
 _IMAGE_VERSION = re.compile(r"^[0-9]{8}\.[0-9]{1,4}(\.[0-9]{1,3})?$")
 APPROVED_ACTIONS = frozenset({"actions/checkout", "actions/setup-python", "actions/upload-artifact"})
-_SERVER = re.compile(r"^postgres \(PostgreSQL\) (16\.[0-9]{1,3})$")
+# `postgres --version`: the upstream form, or a Debian/Ubuntu package build of the same release, for example
+# `postgres (PostgreSQL) 16.11 (Ubuntu 16.11-1.pgdg24.04+1)` or `... 16.2 (Debian 16.2-1.pgdg120+2)`. Only major 16;
+# a suffix must name the same minor (a contradictory suffix is refused). Only the bare `16.x` is ever published.
+_SERVER = re.compile(r"^postgres \(PostgreSQL\) (16\.[0-9]{1,3})"
+                     r"(?: \((?:Ubuntu|Debian) (16\.[0-9]{1,3})-[0-9A-Za-z.+~]{1,40}\))?$")
+_PY_VERSION = re.compile(r"^3\.[0-9]{1,2}\.[0-9]{1,2}$")
+_PG_VARIABLE = re.compile(r"^PG[A-Za-z0-9_]{0,126}$")
 
 
 class Malformed(Exception):
@@ -85,13 +96,47 @@ def _read_text(path: Path, category: str) -> str:
         raise Malformed(category) from None
 
 
+def _strict_json(text: str, category: str):
+    """JSON with no duplicate member at any depth and no NaN/Infinity: a contradictory duplicate is never resolved
+    by keeping the last value."""
+    def unique(pairs):
+        out = {}
+        for key, value in pairs:
+            if key in out:
+                raise Malformed(category)
+            out[key] = value
+        return out
+
+    def no_constant(name):
+        raise Malformed(category)
+    try:
+        return json.loads(text, object_pairs_hook=unique, parse_constant=no_constant)
+    except ValueError:
+        raise Malformed(category) from None
+
+
+def _server_minor(value):
+    """The PostgreSQL 16 minor (`16.x`) of a `postgres --version` line, or None."""
+    if type(value) is not str:
+        return None
+    m = _SERVER.fullmatch(value)
+    if not m or (m.group(2) is not None and m.group(2) != m.group(1)):
+        return None
+    return m.group(1)
+
+
+def _exact_object(value, spec: dict) -> bool:
+    """An object with exactly the keys of `spec`, each of exactly the given type (bool is not int)."""
+    return type(value) is dict and set(value) == set(spec) and all(type(value[k]) is t for k, t in spec.items())
+
+
 def _exit_status(path: Path):
-    """The recorded exit status of a step's subprocess: exactly one decimal integer line, else None."""
+    """The recorded exit status of a step's subprocess: exactly one canonical decimal line, else None."""
     try:
         text = _read_text(path, "exit")
     except (Malformed, OSError):
         return None
-    m = re.fullmatch(r"([0-9]{1,3})\n?", text)
+    m = re.fullmatch(r"(0|[1-9][0-9]{0,2})\n?", text)
     return int(m.group(1)) if m else None
 
 
@@ -103,16 +148,21 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
-def _count(text):
-    """A bounded non-negative integer from a raw field, or Malformed."""
-    s = str(text).strip()
-    if not _DIGITS.match(s) or int(s) > MAX_COUNT:
+def _count(value):
+    """A bounded non-negative integer: an int (not bool) or a string of digits only (no sign, space or newline)."""
+    if type(value) is int:
+        text = str(value)
+    elif type(value) is str:
+        text = value
+    else:
         raise Malformed("count")
-    return int(s)
+    if not _DIGITS.fullmatch(text) or int(text) > MAX_COUNT:
+        raise Malformed("count")
+    return int(text)
 
 
 def _version_or_none(value):
-    return value if isinstance(value, str) and _VERSION.match(value) else None
+    return value if type(value) is str and _VERSION.fullmatch(value) else None
 
 
 # --- inventory and approved identities ----------------------------------------------------------------------------------
@@ -131,14 +181,28 @@ def _expected(path: Path):
     return tests, worlds
 
 
+def _requirement_texts(problems=None):
+    """Each reviewed requirement file's text. A missing or undecodable input is a problem, never skipped silently."""
+    texts = {}
+    for f in REQUIREMENT_FILES:
+        path = REPO / f
+        if not path.is_file():
+            if problems is not None:
+                problems.append({"category": "dependency-requirement-missing"})
+            continue
+        try:
+            texts[f] = _read_text(path, "dependency-requirement-undecodable")
+        except Malformed as m:
+            if problems is not None:
+                problems.append({"category": m.args[0]})
+    return texts
+
+
 def _requirement_roots(problems=None):
     """The reviewed requirement files' exact pins: normalized name -> version (`name==version`, extras ignored)."""
     roots = {}
-    for f in REQUIREMENT_FILES:
-        path = REPO / f
-        if not path.exists():
-            continue
-        for line in path.read_text(encoding="utf-8").splitlines():
+    for f, text in _requirement_texts(problems).items():
+        for line in text.splitlines():
             m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)(\[[^\]]*\])?\s*==\s*([^\s;#]+)", line)
             if m:
                 name, version = _norm(m.group(1)), m.group(3)
@@ -149,28 +213,22 @@ def _requirement_roots(problems=None):
 
 
 def _requirement_digests():
-    return {f: hashlib.sha256((REPO / f).read_bytes()).hexdigest() if (REPO / f).exists() else None
+    """The current SHA-256 of each reviewed requirement file (None for a missing one, which is never a match)."""
+    return {f: hashlib.sha256((REPO / f).read_bytes()).hexdigest() if (REPO / f).is_file() else None
             for f in REQUIREMENT_FILES}
 
 
 def _checkout_head():
     """The workspace checkout's commit at the time of the call (None outside a Git checkout)."""
     head = _run("git", "-C", str(REPO), "rev-parse", "HEAD")
-    return head if _HEX40.match(head or "") else None
+    return head if _HEX40.fullmatch(head or "") else None
 
 
 def _approved_packages():
     """The approved package identities: every name the repository's requirement files declare, and the dependency
     closure of those names (Requires-Dist of the installed distributions, extras included). An installed package
     that no declared requirement reaches is not approved."""
-    roots = set()
-    for f in REQUIREMENT_FILES:
-        p = REPO / f
-        if p.exists():
-            for line in p.read_text(encoding="utf-8").splitlines():
-                m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)(\[[^\]]*\])?\s*==", line)
-                if m:
-                    roots.add(_norm(m.group(1)))
+    roots = set(_requirement_roots())
     from importlib import metadata
     approved, pending = set(), list(roots)
     while pending:                                             # bounded: each name is expanded at most once
@@ -191,39 +249,71 @@ def _approved_packages():
 
 # --- provenance -------------------------------------------------------------------------------------------------------
 def _run(*cmd):
+    """A probe's output, only when the process exited 0; otherwise (nonzero, timeout, not runnable) nothing."""
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError, ValueError):
         return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def _approved_action(a) -> bool:
-    return isinstance(a, str) and bool(_ACTION.match(a)) and a.split("@")[0] in APPROVED_ACTIONS
+    return isinstance(a, str) and bool(_ACTION.fullmatch(a)) and a.split("@")[0] in APPROVED_ACTIONS
+
+
+# Every required raw provenance field: exact JSON type, exact keys for nested objects, exact format. A field that is
+# missing, null, of another type (bool is not int), malformed or partly malformed fails as a whole: nothing is
+# filtered, coerced or defaulted. Unknown extra top-level keys are ignored (and never published).
+_PROVENANCE_RAW = {
+    "python": lambda v: type(v) is str and bool(_PY_VERSION.fullmatch(v)),
+    "pip": lambda v: type(v) is str and bool(re.match(r"pip ([0-9][0-9.]{0,20})(?: |$)", v))
+                     and _VERSION.fullmatch(re.match(r"pip ([0-9][0-9.]{0,20})", v).group(1)) is not None,
+    "runner": lambda v: _exact_object(v, {"ImageOS": str, "ImageVersion": str}),
+    "github": lambda v: _exact_object(v, {"GITHUB_SHA": str, "GITHUB_RUN_ID": str, "GITHUB_RUN_ATTEMPT": str}),
+    "git_head": lambda v: type(v) is str and bool(_HEX40.fullmatch(v)),
+    "ambient_pg_variable_names": lambda v: type(v) is list and len(set(map(repr, v))) == len(v) and all(
+        type(x) is str and bool(_PG_VARIABLE.fullmatch(x)) for x in v),
+    "setup_python": lambda v: _exact_object(v, {"python_version": str}),
+    "actions": lambda v: type(v) is list and all(type(x) is str for x in v),
+    "distributions": lambda v: _exact_object(v, {k: str for k in PINNED_DISTRIBUTIONS}),
+    "psycopg_impl": lambda v: type(v) is str,
+    "pq_module": lambda v: type(v) is str,
+    "libpq": lambda v: type(v) is int and 0 < v < 10 ** 7,
+    "pins_ok": lambda v: type(v) is bool,
+    "server_version": lambda v: _server_minor(v) is not None,
+    "requirements_sha256": lambda v: _exact_object(v, {f: str for f in REQUIREMENT_FILES}) and all(
+        _HEX64.fullmatch(x) for x in v.values()),
+    "passed": lambda v: type(v) is bool,
+    "problems": lambda v: type(v) is list and all(type(x) is str for x in v),
+}
+
+
+def _provenance_raw_problems(raw: dict) -> list:
+    return [field for field, valid in _PROVENANCE_RAW.items() if field not in raw or not valid(raw[field])]
 
 
 def _validated_provenance(raw: dict) -> dict:
     """The published projection of provenance: validated fields only."""
     def pick(value, pattern):
-        return value if isinstance(value, str) and pattern.match(value) else None
+        return value if type(value) is str and pattern.fullmatch(value) else None
     dists = raw.get("distributions") if isinstance(raw.get("distributions"), dict) else {}
     pip = raw.get("pip") if isinstance(raw.get("pip"), str) else ""
     m = re.match(r"^pip ([0-9][0-9.]{0,20})(?: |$)", pip)
-    server = raw.get("server_version") if isinstance(raw.get("server_version"), str) else ""
-    sm = _SERVER.match(server)
     github = raw.get("github") if isinstance(raw.get("github"), dict) else {}
     runner = raw.get("runner") if isinstance(raw.get("runner"), dict) else {}
     actions = raw.get("actions") if isinstance(raw.get("actions"), list) else []
+    # The ambient list is valid as a whole or not at all: a malformed element is never filtered away.
     ambient = raw.get("ambient_pg_variable_names")
-    ambient = [v for v in ambient if isinstance(v, str)] if isinstance(ambient, list) else None   # missing != none
+    ambient = ambient if _PROVENANCE_RAW["ambient_pg_variable_names"](ambient) else None
     return {
-        "python": pick(raw.get("python"), re.compile(r"^3\.[0-9]{1,2}\.[0-9]{1,2}$")),
-        "pip": m.group(1) if m and _VERSION.match(m.group(1)) else None,
+        "python": pick(raw.get("python"), _PY_VERSION),
+        "pip": m.group(1) if m and _VERSION.fullmatch(m.group(1)) else None,
         "distributions": {k: _version_or_none(dists.get(k)) for k in PINNED_DISTRIBUTIONS},
         "psycopg_impl": raw.get("psycopg_impl") if raw.get("psycopg_impl") in ("binary", "c", "python") else None,
         "pq_module_is_binary": raw.get("pq_module") == "psycopg_binary.pq",
-        "libpq": raw.get("libpq") if isinstance(raw.get("libpq"), int) and 0 < raw.get("libpq") < 10 ** 7 else None,
+        "libpq": raw.get("libpq") if _PROVENANCE_RAW["libpq"](raw.get("libpq")) else None,
         "pins_ok": raw.get("pins_ok") is True,
-        "server_version": sm.group(1) if sm else None,
+        "server_version": _server_minor(raw.get("server_version")),
         "actions": [a for a in actions if _approved_action(a)],
         "actions_all_immutable": bool(actions) and all(_approved_action(a) for a in actions),
         "libpq_connection_variables_set": None if ambient is None else sorted(
@@ -238,7 +328,7 @@ def _validated_provenance(raw: dict) -> dict:
         "image_version": pick(runner.get("ImageVersion"), _IMAGE_VERSION),
         "setup_python_version": pick((raw.get("setup_python") or {}).get("python_version")
                                      if isinstance(raw.get("setup_python"), dict) else None,
-                                     re.compile(r"^3\.[0-9]{1,2}\.[0-9]{1,2}$")),
+                                     _PY_VERSION),
         "requirements_sha256": {f: pick((raw.get("requirements_sha256") or {}).get(f), _HEX64)
                                 if isinstance(raw.get("requirements_sha256"), dict) else None
                                 for f in REQUIREMENT_FILES},
@@ -269,7 +359,9 @@ def _provenance_field_problems(v: dict) -> list:
         "image_os": v.get("image_os") is not None,
         "image_version": v.get("image_version") is not None,
         "setup_python_version": v.get("setup_python_version") == PINNED_PYTHON,
-        "requirements_sha256": v.get("requirements_sha256") == _requirement_digests(),
+        # every reviewed input present (no null digest on either side) and unchanged since the runtime record
+        "requirements_sha256": None not in _requirement_digests().values()
+                               and v.get("requirements_sha256") == _requirement_digests(),
     }
     bad += [field for field, ok in expect.items() if not ok]
     if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -305,7 +397,8 @@ def provenance(report: Path) -> int:
                 libpq=psycopg.pq.version(), pins_ok=governed.PINS_OK)
     info["server_version"] = _run(os.path.join(os.environ.get("KALILLAC_GOVERNED_PGBIN", ""), "postgres"),
                                   "--version")
-    problems = _provenance_field_problems(_validated_provenance({**info, "passed": True}))
+    problems = list(dict.fromkeys(_provenance_raw_problems({**info, "passed": True, "problems": []}) +
+                                  _provenance_field_problems(_validated_provenance({**info, "passed": True}))))
     info["passed"] = not problems
     info["problems"] = problems
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -463,22 +556,24 @@ def _dependencies(raw: Path, problems: list, provenance_pip):
         try:
             data_text = _read_text(report, "dependency-install-report-undecodable")
             out["install_report_sha256"] = _sha(data_text)
-            data = json.loads(data_text)
-            if not isinstance(data, dict):
+            data = _strict_json(data_text, "dependency-install-report-malformed")
+            if type(data) is not dict:
                 raise Malformed("dependency-install-report-malformed")
-            if data.get("version") not in PIP_REPORT_VERSIONS:
+            version = data.get("version")
+            if type(version) is not str or version not in PIP_REPORT_VERSIONS:   # any type, never a TypeError
                 problems.append({"category": "dependency-install-report-schema-unsupported"})
             else:
-                out["install_report_version"] = data["version"]
+                out["install_report_version"] = version
             out["pip_version"] = _version_or_none(data.get("pip_version"))
             if out["pip_version"] is None:
                 problems.append({"category": "dependency-pip-version-missing"})
             env = data.get("environment")
-            out["report_python_matches"] = isinstance(env, dict) and env.get("python_full_version") == PINNED_PYTHON
+            out["report_python_matches"] = type(env) is dict and type(env.get("python_full_version")) is str \
+                and env["python_full_version"] == PINNED_PYTHON
             if not out["report_python_matches"]:
                 problems.append({"category": "dependency-report-environment-mismatch"})
             items = data.get("install")
-            if not isinstance(items, list) or not items:
+            if type(items) is not list or not items:
                 raise Malformed("dependency-install-report-malformed")
         except Malformed as m:
             problems.append({"category": m.args[0]})
@@ -490,7 +585,7 @@ def _dependencies(raw: Path, problems: list, provenance_pip):
             meta = item.get("metadata") if isinstance(item, dict) else None
             name = _norm(meta.get("name")) if isinstance(meta, dict) and isinstance(meta.get("name"), str) else None
             version = _version_or_none(meta.get("version")) if isinstance(meta, dict) else None
-            if not name or not _NAME.match(name) or version is None:
+            if not name or not _NAME.fullmatch(name) or version is None:
                 problems.append({"category": "dependency-install-entry-malformed"})
                 continue
             if name in installed:
@@ -513,7 +608,7 @@ def _dependencies(raw: Path, problems: list, provenance_pip):
             archive = info.get("archive_info") if isinstance(info.get("archive_info"), dict) else {}
             hashes = archive.get("hashes")
             sha = hashes.get("sha256") if isinstance(hashes, dict) else None
-            if isinstance(sha, str) and _HEX64.match(sha):
+            if isinstance(sha, str) and _HEX64.fullmatch(sha):
                 out["hash_count"] += 1
                 if "hash" in archive and archive.get("hash") != f"sha256={sha}":
                     out["hash_inconsistent_count"] += 1
@@ -536,11 +631,10 @@ def _dependencies(raw: Path, problems: list, provenance_pip):
             text = None
         if text is not None:
             out["freeze_present"], out["freeze_sha256"] = True, _sha(text)
-            for line in (l.strip() for l in text.splitlines()):
-                if not line:
-                    continue
-                m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._\-]{0,99})==([^\s]{1,40})$", line)
-                if m and _VERSION.match(m.group(2)):
+            # Lines exactly as pip writes them (LF-separated, no surrounding space, no CR): nothing is normalized.
+            for line in text.split("\n")[:-1] if text.endswith("\n") else text.split("\n"):
+                m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._\-]{0,99})==([^\s]{1,40})", line)
+                if m and _VERSION.fullmatch(m.group(2)):
                     key = _norm(m.group(1))
                     if key in frozen:
                         out["duplicate_freeze_entries"] += 1     # never overwritten: the gate fails instead
@@ -560,8 +654,8 @@ def _dependencies(raw: Path, problems: list, provenance_pip):
         problems.append({"category": "dependency-check-missing"})
     else:
         try:
-            out["pip_check_passed"] = _read_text(check, "dependency-check-undecodable").strip() == \
-                "No broken requirements found."
+            out["pip_check_passed"] = re.fullmatch(r"No broken requirements found\.\n?", _read_text(
+                check, "dependency-check-undecodable")) is not None
         except Malformed as m:
             problems.append({"category": m.args[0]})
         if not out["pip_check_passed"]:
@@ -593,24 +687,28 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
     tests, worlds = _expected(expected_file)
     problems, results = [], {}
     prov = raw / "provenance.json"
+    # The published provenance always has the same fields: the projection of the record, or of nothing (every field
+    # null/false) when the record is missing or malformed, with `present` and `valid` saying which.
     if not prov.exists():
         problems.append({"category": "provenance-missing"})
-        results["provenance"] = {"present": False}
+        results["provenance"] = {**_validated_provenance({}), "present": False, "valid": False}
     else:
         try:
-            p = json.loads(_read_text(prov, "provenance-malformed"))
-            if not isinstance(p, dict):
+            p = _strict_json(_read_text(prov, "provenance-malformed"), "provenance-malformed")
+            if type(p) is not dict:
                 raise ValueError
-            results["provenance"] = _validated_provenance(p)
-            # The recorded verdict is necessary but never sufficient: every required field is validated again here.
-            for field in _provenance_field_problems(results["provenance"]):
+            results["provenance"] = {**_validated_provenance(p), "present": True, "valid": True}
+            # The recorded verdict is necessary but never sufficient: every required raw field is validated for its
+            # exact type and format, and every projected field again here.
+            for field in dict.fromkeys(_provenance_raw_problems(p) +
+                                       _provenance_field_problems(results["provenance"])):
                 problems.append({"category": "provenance-field-invalid", "field": field})
             if not results["provenance"]["passed"] or p.get("problems") != []:
                 problems.append({"category": "provenance-failed"})
         except (ValueError, Malformed):
             problems.append({"category": "provenance-malformed"})
-            results["provenance"] = {"present": True, "valid": False}
-    results["dependencies"] = _dependencies(raw, problems, (results["provenance"] or {}).get("pip"))
+            results["provenance"] = {**_validated_provenance({}), "present": True, "valid": False}
+    results["dependencies"] = _dependencies(raw, problems, results["provenance"]["pip"])
     results["junit"] = {}
     for report in REPORTS:
         wanted = tests.get(report)
@@ -656,8 +754,8 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
                 if not line.strip():
                     continue
                 try:
-                    r = json.loads(line)
-                    if not (isinstance(r, dict) and isinstance(r.get("test"), str)
+                    r = _strict_json(line, "worlds-malformed")
+                    if not (type(r) is dict and type(r.get("test")) is str
                             and type(r.get("attempts")) is int):
                         raise Malformed("worlds")
                     records.append((r["test"], _count(r["attempts"])))
@@ -686,25 +784,24 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
             problems.append({"category": "cluster-report-missing", "cluster": name})
             continue
         try:
-            record = json.loads(_read_text(path, "cluster-report-malformed"))
-            if not isinstance(record, dict):
+            record = _strict_json(_read_text(path, "cluster-report-malformed"), "cluster-report-malformed")
+            if type(record) is not dict:
                 raise Malformed("record")
             port = record["port"]
             if type(port) is not int or not 0 < port < 65536:
                 raise Malformed("port")
             directory = record["dir"]
-            if not isinstance(directory, str):
+            if type(directory) is not str:
                 raise Malformed("dir")
         except (ValueError, KeyError, TypeError, Malformed):
             problems.append({"category": "cluster-report-malformed", "cluster": name})
             continue
-        sm = _SERVER.match(record.get("server_version") or "") if isinstance(record.get("server_version"),
-                                                                             str) else None
+        server_minor = _server_minor(record.get("server_version"))
         published = {"port": port, "dir_sha256": _sha(directory),
-                     "dir_is_disposable": bool(re.match(r"^/tmp/kalillac-e0x-s2-[A-Za-z0-9_]{1,32}$", directory)),
+                     "dir_is_disposable": bool(re.fullmatch(r"/tmp/kalillac-e0x-s2-[A-Za-z0-9_]{1,32}", directory)),
                      "loopback_only": record.get("listen_addresses") == "127.0.0.1",
                      "removed": record.get("removed") is True,
-                     "server_version": sm.group(1) if sm else None,
+                     "server_version": server_minor,
                      "password_field": any(re.search(r"(?i)pass", str(k)) for k in record)}
         results["clusters"][name] = published
         for flag, category in (("loopback_only", "cluster-not-loopback"), ("removed", "cluster-teardown-unverified"),
@@ -767,7 +864,9 @@ CATEGORIES = frozenset({
     "dependency-pip-version-missing", "dependency-report-environment-mismatch", "dependency-install-duplicate",
     "dependency-direct-install", "dependency-hash-inconsistent", "dependency-freeze-undecodable",
     "dependency-freeze-duplicate", "dependency-check-undecodable", "dependency-freeze-exit-nonzero-or-missing",
-    "dependency-pip-version-inconsistent", "dependency-requirement-mismatch", "dependency-requirement-conflict"})
+    "dependency-pip-version-inconsistent", "dependency-requirement-mismatch", "dependency-requirement-conflict",
+    # S2 evidence validation closure
+    "dependency-requirement-missing", "dependency-requirement-undecodable"})
 FIELDS = frozenset({
     # provenance
     "python", "pip", "distributions", "psycopg_impl", "pq_module_is_binary", "libpq", "pins_ok", "server_version",
@@ -792,7 +891,9 @@ FIELDS = frozenset({
     "install_report_version", "pip_version", "report_python_matches", "duplicate_install_entries",
     "direct_install_count", "hash_inconsistent_count", "duplicate_freeze_entries", "freeze_exit",
     "pip_versions_agree", "requirement_roots", "requirement_mismatch_count", "requirements_sha256", "checkout",
-    "field", "decodable"})
+    "field", "decodable",
+    # S2 evidence validation closure: raw provenance field names (problem fields only, never raw values)
+    "pq_module", "ambient_pg_variable_names", "runner", "github", "setup_python"})
 STATUSES = frozenset({"passed", "failed", "error", "skipped", "duplicate"})
 IMPLEMENTATIONS = frozenset({"binary", "c", "python"})
 _TYPED = (re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9]{1,20}$"), _VERSION,
@@ -803,7 +904,7 @@ def _allowed_string(value, known):
     return (value in known or value in CATEGORIES or value in STATUSES or value in IMPLEMENTATIONS
             or value in FIELDS
             or value in RULES or value in KEYWORDS or value in LIBPQ_CONNECTION_VARIABLES or _approved_action(value)
-            or any(p.match(value) for p in _TYPED))
+            or any(p.fullmatch(value) for p in _TYPED))
 
 
 def _validate(value, known):

@@ -167,9 +167,12 @@ def _tree(tmp_path, tok, *, fail=(), skip=(), suite_override=None, drop_cluster=
     if "pip-freeze.txt" not in drop:
         text = freeze if freeze is not None else "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n" \
                                                  "pytest==8.4.2\n"
-        (raw / "pip-freeze.txt").write_text(text if freeze_exact else _complete_freeze(text))
+        # exact bytes, as pip writes them on the runner (LF; a lone surrogate stands for an invalid UTF-8 byte)
+        (raw / "pip-freeze.txt").write_bytes((text if freeze_exact else _complete_freeze(text)).encode(
+            "utf-8", "surrogateescape"))
     if "pip-check.txt" not in drop:
-        (raw / "pip-check.txt").write_text(pip_check if pip_check is not None else "No broken requirements found.\n")
+        (raw / "pip-check.txt").write_bytes((pip_check if pip_check is not None else
+                                             "No broken requirements found.\n").encode("utf-8", "surrogateescape"))
     for name, status in zip(("pip-install-exit.txt", "pip-check-exit.txt", "pip-freeze-exit.txt"), exits):
         if name not in drop:
             # exact bytes, as `echo "$rc" > file` writes them on the runner (no platform newline translation)
@@ -664,3 +667,358 @@ def test_s2a_the_workflow_records_and_enforces_the_freeze_exit_status():
     workflow = (REPO / ".github" / "workflows" / "encryption-s2-governed-verification.yml").read_text()
     assert 'freeze=$?; echo "$freeze" > "$RAW/pip-freeze-exit.txt"' in workflow
     assert '[ "$rc" -eq 0 ] && [ "$check" -eq 0 ] && [ "$freeze" -eq 0 ]' in workflow
+
+
+# --- S2 evidence validation closure: the systematic evidence-schema campaign --------------------------------------
+# One table per required evidence input. For every required field, every applicable case is generated: missing, null,
+# each other JSON type (bool is never an int), invalid formats (including a trailing newline, which `$` would
+# accept), contradictory values, and a contradictory DUPLICATE member placed before the valid one (a last-wins parser
+# would silently keep the valid value). Each case runs the real gate and must produce its fixed category, and the
+# result must still be publishable (schema-valid, no fresh value). The expectations are written independently of the
+# script's own validators.
+OTHER_TYPES = {
+    str: [None, True, 0, 1.5, [], {}],
+    int: [None, True, False, "180006", 1.5, [], {}],
+    bool: [None, 0, 1, "true", [], {}],
+    list: [None, "x", 0, True, {}],
+    dict: [None, "x", 0, True, []],
+}
+_MISSING = object()
+
+
+def _contradiction(value):
+    if type(value) is bool:
+        return not value
+    if type(value) is int:
+        return value + 1
+    if type(value) is str:
+        return value + "-contradiction"
+    return [] if type(value) is list else {}
+
+
+def _json_with_duplicate(obj, path):
+    """`obj` as JSON text with the member at `path` duplicated: a contradictory value first, the valid one last."""
+    def emit(o, cur):
+        if type(o) is dict:
+            parts = []
+            for k, v in o.items():
+                if cur + (k,) == path:
+                    parts.append(f"{json.dumps(k)}: {json.dumps(_contradiction(v))}")
+                parts.append(f"{json.dumps(k)}: {emit(v, cur + (k,))}")
+            return "{" + ", ".join(parts) + "}"
+        if type(o) is list:
+            return "[" + ", ".join(emit(v, cur + (i,)) for i, v in enumerate(o)) + "]"
+        return json.dumps(o)
+    return emit(obj, ())
+
+
+def _set_path(obj, path, value):
+    *parents, last = path
+    for key in parents:
+        obj = obj[key]
+    if value is _MISSING:
+        del obj[last]
+    else:
+        obj[last] = value
+
+
+def _json_file_case(rel, path, value=_MISSING, duplicate=False, line=None):
+    """Mutate one member of a JSON evidence file (or of one line of a JSON-lines file) written by `_tree`."""
+    def apply(raw, monkeypatch):
+        target = raw / rel
+        text = target.read_bytes().decode("utf-8")
+        lines = text.split("\n") if line is not None else None
+        obj = json.loads(lines[line] if line is not None else text)
+        if duplicate:
+            out = _json_with_duplicate(obj, path)
+        else:
+            _set_path(obj, path, value)
+            out = json.dumps(obj)
+        if line is not None:
+            lines[line] = out
+            out = "\n".join(lines)
+        target.write_bytes(out.encode("utf-8"))
+    return apply
+
+
+def _bytes_case(rel, data):
+    def apply(raw, monkeypatch):
+        (raw / rel).write_bytes(data)
+    return apply
+
+
+def _field_cases(target, rel, field_path, expected_type, extra, expected, duplicate_expected, line=None,
+                 optional_missing_ok=False):
+    """missing, null, every other type, the extra invalid/contradictory values, and a contradictory duplicate."""
+    name = "/".join(str(p) for p in field_path)
+    if not optional_missing_ok:
+        yield f"{target}:{name}:missing", _json_file_case(rel, field_path, _MISSING, line=line), expected
+    for value in OTHER_TYPES[expected_type]:
+        yield (f"{target}:{name}:type-{type(value).__name__}-{json.dumps(value)}",
+               _json_file_case(rel, field_path, value, line=line), expected)
+    for value, override in extra:
+        yield (f"{target}:{name}:value-{json.dumps(value)[:40]}",
+               _json_file_case(rel, field_path, value, line=line), override or expected)
+    yield f"{target}:{name}:duplicate-member", _json_file_case(rel, field_path, duplicate=True, line=line), \
+        duplicate_expected
+
+
+def _prov(field):
+    return {"category": "provenance-field-invalid", "field": field}
+
+
+_DIGESTS = ci._requirement_digests()
+PROVENANCE_TABLE = {
+    # raw field: (type, [(invalid or contradictory value, expected problem when not the raw field itself)])
+    "python": (str, [("3.12", None), ("3.12.15\n", None), ("3.11.9", None)]),
+    "pip": (str, [("", None), ("pip", None), ("pip x.y from /p", None), ("25.0.1", None)]),
+    "runner": (dict, [({"ImageOS": "ubuntu24"}, None), ({"ImageOS": "ubuntu24", "ImageVersion": 20261123}, None),
+                      ({"ImageOS": "ubuntu24", "ImageVersion": "20261123.1", "x": "y"}, None),
+                      ({"ImageOS": "Ubuntu-24", "ImageVersion": "20261123.1"}, _prov("image_os")),
+                      ({"ImageOS": "ubuntu24", "ImageVersion": "20261123.1\n"}, _prov("image_version"))]),
+    "github": (dict, [({"GITHUB_SHA": FIXTURE_SHA, "GITHUB_RUN_ID": "1"}, None),
+                      ({"GITHUB_SHA": FIXTURE_SHA, "GITHUB_RUN_ID": 1, "GITHUB_RUN_ATTEMPT": "1"}, None),
+                      ({"GITHUB_SHA": FIXTURE_SHA.upper(), "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1"},
+                       _prov("github_sha")),
+                      ({"GITHUB_SHA": FIXTURE_SHA, "GITHUB_RUN_ID": "1\n", "GITHUB_RUN_ATTEMPT": "1"},
+                       _prov("run_id"))]),
+    "git_head": (str, [("", None), (FIXTURE_SHA[:39], None), (FIXTURE_SHA + "\n", None),
+                       ("f" * 40, _prov("git_head"))]),
+    "ambient_pg_variable_names": (list, [([1], None), ([None], None), ([{"name": "PGHOST"}], None),
+                                         (["HOME"], None), (["PGTZ", "PGTZ"], None), (["PG\n"], None),
+                                         (["PGHOST"], _prov("libpq_connection_variables_set"))]),
+    "setup_python": (dict, [({}, None), ({"python_version": 3.12}, None),
+                            ({"python_version": "3.12.14"}, _prov("setup_python_version"))]),
+    "actions": (list, [([1], None), ([], _prov("actions")), (WORKFLOW_ACTIONS[:2], _prov("actions")),
+                       (WORKFLOW_ACTIONS + ["actions/checkout@v4"], _prov("actions_all_immutable"))]),
+    "distributions": (dict, [({}, None), ({"psycopg": "3.3.6", "psycopg-binary": "3.3.6"}, None),
+                             ({"psycopg": 3.36, "psycopg-binary": "3.3.6", "sqlalchemy": "2.0.54"}, None),
+                             ({"psycopg": "3.3.6", "psycopg-binary": "3.3.5", "sqlalchemy": "2.0.54"},
+                              _prov("distributions"))]),
+    "psycopg_impl": (str, [("python", None), ("", None)]),
+    "pq_module": (str, [("psycopg.pq", _prov("pq_module_is_binary"))]),
+    "libpq": (int, [(0, None), (-1, None), (10 ** 7, None)]),
+    "pins_ok": (bool, [(False, _prov("pins_ok"))]),
+    "server_version": (str, [("postgres (PostgreSQL) 15.5", None), ("postgres (PostgreSQL) 16", None),
+                             ("postgres (PostgreSQL) 16.2\n", None), ("PostgreSQL 16.2", None),
+                             ("postgres (PostgreSQL) 16.2 (Ubuntu 16.3-1.pgdg24.04+1)", None),
+                             ("postgres (PostgreSQL) 17.1 (Ubuntu 17.1-1.pgdg24.04+1)", None),
+                             ("postgres (PostgreSQL) 16.2 (Fedora 16.2-1)", None)]),
+    "requirements_sha256": (dict, [({}, None), ({f: None for f in _DIGESTS}, None),
+                                   ({f: "0" * 64 for f in _DIGESTS}, _prov("requirements_sha256")),
+                                   ({f: d.upper() for f, d in _DIGESTS.items()}, None),
+                                   ({f: d + "\n" for f, d in _DIGESTS.items()}, None)]),
+    "passed": (bool, [(False, {"category": "provenance-failed"})]),
+    "problems": (list, [(["pins_ok"], {"category": "provenance-failed"}), ([1], None)]),
+}
+
+
+def _provenance_cases():
+    for field, (kind, extra) in PROVENANCE_TABLE.items():
+        nested = next(iter(_provenance("x")[field])) if kind is dict else None
+        for label, apply, expected in _field_cases("provenance", "provenance.json", (field,), kind, extra,
+                                                   _prov(field), {"category": "provenance-malformed"}):
+            yield label, apply, expected
+        if nested is not None:                           # a contradictory duplicate inside the nested object
+            yield (f"provenance:{field}/{nested}:duplicate-member",
+                   _json_file_case("provenance.json", (field, nested), duplicate=True),
+                   {"category": "provenance-malformed"})
+
+
+def _report_cases():
+    rel = "pip-install-report.json"
+    malformed = {"category": "dependency-install-report-malformed"}
+    yield from _field_cases("report", rel, ("version",), str, [("2", None), ("1\n", None)],
+                            {"category": "dependency-install-report-schema-unsupported"}, malformed)
+    yield from _field_cases("report", rel, ("pip_version",), str,
+                            [("", None), ("x", None), (FIXTURE_PIP + "\n", None),
+                             ("25.0.2", {"category": "dependency-pip-version-inconsistent"})],
+                            {"category": "dependency-pip-version-missing"}, malformed)
+    env = {"category": "dependency-report-environment-mismatch"}
+    yield from _field_cases("report", rel, ("environment",), dict, [], env, malformed)
+    yield from _field_cases("report", rel, ("environment", "python_full_version"), str,
+                            [("3.12.14", None), ("3.12.15\n", None)], env, malformed)
+    yield from _field_cases("report", rel, ("install",), list, [([], None)], malformed, malformed)
+    entry = {"category": "dependency-install-entry-malformed"}
+    for value in ("x", None, [], 1):
+        yield f"report:install/0:type-{json.dumps(value)}", _json_file_case(rel, ("install", 0), value), entry
+    yield from _field_cases("report", rel, ("install", 0, "metadata", "name"), str, [("", None)], entry, malformed)
+    yield from _field_cases("report", rel, ("install", 0, "metadata", "version"), str,
+                            [("", None), ("3.3.6\n", None), ("v3", None)], entry, malformed)
+    yield from _field_cases("report", rel, ("install", 0, "is_direct"), bool, [(True, None)],
+                            {"category": "dependency-direct-install"}, malformed)
+    yield from _field_cases("report", rel, ("install", 0, "download_info", "url"), str,
+                            [("http://files.pythonhosted.org/packages/x.whl", None),
+                             ("https://mirror.invalid/x.whl", None),
+                             ("https://user@files.pythonhosted.org/x.whl", None)],
+                            {"category": "dependency-unapproved-source"}, malformed)
+    yield from _field_cases("report", rel, ("install", 0, "download_info", "archive_info", "hashes", "sha256"), str,
+                            [("abc", None), ("A" * 64, None), ("a" * 64 + "\n", None)],
+                            {"category": "dependency-hash-missing"}, malformed)
+
+
+def _cluster_cases():
+    rel = "governed/cluster-config.json"
+    malformed = {"category": "cluster-report-malformed", "cluster": "governed"}
+    yield from _field_cases("cluster", rel, ("port",), int, [(0, None), (65536, None), (-1, None)],
+                            malformed, malformed)
+    yield from _field_cases("cluster", rel, ("dir",), str,
+                            [("/tmp/other", {"category": "cluster-directory-not-disposable", "cluster": "governed"}),
+                             ("/tmp/kalillac-e0x-s2-governed\n",
+                              {"category": "cluster-directory-not-disposable", "cluster": "governed"})],
+                            malformed, malformed)
+    loopback = {"category": "cluster-not-loopback", "cluster": "governed"}
+    yield from _field_cases("cluster", rel, ("listen_addresses",), str, [("*", None), ("127.0.0.1\n", None)],
+                            loopback, malformed)
+    removed = {"category": "cluster-teardown-unverified", "cluster": "governed"}
+    yield from _field_cases("cluster", rel, ("removed",), bool, [(False, None)], removed, malformed)
+    pg16 = {"category": "cluster-not-postgresql-16", "cluster": "governed"}
+    yield from _field_cases("cluster", rel, ("server_version",), str,
+                            [("postgres (PostgreSQL) 15.5", None), ("postgres (PostgreSQL) 16.2\n", None),
+                             ("postgres (PostgreSQL) 16.2 (Debian 16.3-1.pgdg120+2)", None)], pg16, malformed)
+
+
+def _world_cases():
+    rel = "spaces-governed/governed-world-attempts.jsonl"
+    malformed = {"category": "worlds-malformed", "count": 1}
+    yield from _field_cases("world", rel, ("test",), str, [], malformed, malformed, line=0)
+    yield from _field_cases("world", rel, ("attempts",), int, [(-1, None)], malformed, malformed, line=0)
+
+
+def _exit_cases():
+    for rel, category in (("pip-install-exit.txt", "dependency-install-exit-nonzero-or-missing"),
+                          ("pip-check-exit.txt", "dependency-check-exit-nonzero-or-missing"),
+                          ("pip-freeze-exit.txt", "dependency-freeze-exit-nonzero-or-missing")):
+        for data in (b"", b"00\n", b"0 \n", b" 0\n", b"+0\n", b"0\r\n", b"1\n", b"0\n0\n", b"\xff\n", b"0x0\n"):
+            yield f"exit:{rel}:{data!r}", _bytes_case(rel, data), {"category": category}
+
+        def drop(raw, monkeypatch, rel=rel):
+            (raw / rel).unlink()
+        yield f"exit:{rel}:missing", drop, {"category": category}
+
+
+def _junit_cases():
+    for value in ("", " 0", "0 ", "-1", "true", "0x0", "1.0"):
+        def apply(raw, monkeypatch, value=value):
+            text = (raw / "static.xml").read_text()
+            (raw / "static.xml").write_bytes(text.replace('failures="0"', f'failures="{value}"', 1).encode())
+        yield f"junit:failures:{value!r}", apply, {"category": "report-suite-attribute-malformed",
+                                                    "report": "static.xml"}
+
+    def duplicate(raw, monkeypatch):
+        text = (raw / "static.xml").read_text()
+        (raw / "static.xml").write_bytes(text.replace('failures="0"', 'failures="1" failures="0"', 1).encode())
+    yield "junit:failures:duplicate-attribute", duplicate, {"category": "report-unparsable", "report": "static.xml"}
+
+    def missing(raw, monkeypatch):
+        text = (raw / "static.xml").read_text()
+        (raw / "static.xml").write_bytes(text.replace(' failures="0"', "", 1).encode())
+    yield "junit:failures:missing", missing, {"category": "report-suite-attribute-missing", "report": "static.xml"}
+
+
+def _requirement_cases():
+    """The three reviewed requirement inputs: each must exist and decode; the recorded digests must match."""
+    for f in ci.REQUIREMENT_FILES:
+        for variant in ("missing", "undecodable"):
+            def apply(raw, monkeypatch, f=f, variant=variant):
+                copy = raw.parent / "repo-copy"
+                copy.mkdir(exist_ok=True)
+                for name in ci.REQUIREMENT_FILES:
+                    if name != f:
+                        (copy / name).write_bytes((ci.REPO / name).read_bytes())
+                if variant == "undecodable":
+                    (copy / f).write_bytes((ci.REPO / f).read_bytes() + b"\n# \xff\n")
+                monkeypatch.setattr(ci, "REPO", copy)
+            category = "dependency-requirement-missing" if variant == "missing" else \
+                "dependency-requirement-undecodable"
+            yield f"requirements:{f}:{variant}", apply, {"category": category}
+            yield f"requirements:{f}:{variant}:recorded-digest", apply, _prov("requirements_sha256")
+
+
+CAMPAIGN = {"provenance": _provenance_cases, "report": _report_cases, "cluster": _cluster_cases,
+            "world": _world_cases, "exit": _exit_cases, "junit": _junit_cases, "requirements": _requirement_cases}
+
+
+def _known():
+    return set(ci.REPORTS) | set(ci.CLUSTERS) | ci._approved_packages() | {
+        line.split(" ", 2)[-1] for line in EXPECTED.splitlines()}
+
+
+def _campaign_case(tmp_path, monkeypatch, index, apply, expected, known):
+    """Run one case through the real gate. Returns (met, categories): met when a problem carries every expected key
+    and value, the result is still a valid publication and the case's fresh value appears nowhere in it."""
+    tok = fresh()
+    base = tmp_path / f"case-{index}"
+    base.mkdir()
+    expected_file, raw = _tree(base, tok)
+    with monkeypatch.context() as m:
+        apply(raw, m)
+        problems, results = ci.evaluate(expected_file, raw, REPO / "candidate")
+        for value in (results["provenance"], results["dependencies"], results["junit"], results["clusters"],
+                      results["server_logs"], results["worlds"], {"passed": not problems, "problems": problems}):
+            ci._validate(value, known)                   # still a valid, publishable structure
+    met = any(expected.items() <= p.items() for p in problems) and tok not in json.dumps([problems, results])
+    return met, sorted({p["category"] for p in problems})
+
+
+@pytest.mark.parametrize("target", sorted(CAMPAIGN))
+def test_s2v_evidence_schema_campaign(tmp_path, monkeypatch, no_boundary_scan, target):
+    cases = list(CAMPAIGN[target]())
+    assert cases
+    unmet, known = [], _known()
+    for index, (label, apply, expected) in enumerate(cases):
+        met, categories = _campaign_case(tmp_path, monkeypatch, index, apply, expected, known)
+        if not met:
+            unmet.append((label, expected, categories))
+    assert not unmet, unmet
+
+
+def test_s2v_the_unmodified_campaign_baseline_passes(tmp_path, no_boundary_scan):
+    """The fixture every campaign case starts from is complete, consistent evidence that passes the gate."""
+    expected_file, raw = _tree(tmp_path, fresh())
+    problems, _ = ci.evaluate(expected_file, raw, REPO / "candidate")
+    assert problems == []
+
+
+@pytest.mark.parametrize("variant", ["upstream", "ubuntu-pgdg", "ubuntu-archive", "debian-pgdg"])
+def test_s2v_postgresql_16_distribution_version_strings_are_accepted(tmp_path, no_boundary_scan, variant):
+    """Synthetic strings in the documented package formats (the runner binary itself is not available locally)."""
+    version = {"upstream": "postgres (PostgreSQL) 16.11",
+               "ubuntu-pgdg": "postgres (PostgreSQL) 16.11 (Ubuntu 16.11-1.pgdg24.04+1)",
+               "ubuntu-archive": "postgres (PostgreSQL) 16.11 (Ubuntu 16.11-0ubuntu0.24.04.1)",
+               "debian-pgdg": "postgres (PostgreSQL) 16.2 (Debian 16.2-1.pgdg120+2)"}[variant]
+    tok = fresh()
+    expected_file, raw = _tree(tmp_path, tok, provenance=_provenance(tok, server_version=version),
+                               cluster_edit={c: {"server_version": version} for c in ci.CLUSTERS})
+    problems, results = ci.evaluate(expected_file, raw, REPO / "candidate")
+    minor = version.split()[2]
+    assert problems == [] and results["provenance"]["server_version"] == minor
+    assert all(c["server_version"] == minor for c in results["clusters"].values())
+
+
+def test_s2v_a_failed_probe_supplies_no_output():
+    plausible = "print('postgres (PostgreSQL) 16.2')"
+    assert ci._run(sys.executable, "-I", "-B", "-c", plausible) == "postgres (PostgreSQL) 16.2"
+    assert ci._run(sys.executable, "-I", "-B", "-c", plausible + "; raise SystemExit(23)") == ""
+    assert ci._run(str(REPO / "no-such-binary")) == ""
+
+
+def test_s2v_provenance_records_nothing_from_failed_probes(tmp_path, monkeypatch, capsys):
+    """Every probe (pip, PostgreSQL, the checkout) prints plausible output but exits nonzero: none is recorded and
+    each becomes a provenance problem."""
+    real = subprocess.run
+    outputs = {"pip": "pip 25.0.1 from /x (python 3.12)", "postgres": "postgres (PostgreSQL) 16.2",
+               "git": FIXTURE_SHA}
+
+    def failing(cmd, *a, **k):
+        name = next((key for key in outputs if any(key in str(part) for part in cmd)), None)
+        if name is None:
+            return real(cmd, *a, **k)
+        return subprocess.CompletedProcess(cmd, 23, stdout=outputs[name] + "\n", stderr="")
+    monkeypatch.setattr(ci.subprocess, "run", failing)
+    report = tmp_path / "provenance.json"
+    assert ci.provenance(report) == 1
+    record = json.loads(report.read_text())
+    assert record["pip"] == "" and record["server_version"] == "" and record["git_head"] is None
+    assert {"pip", "server_version", "git_head"} <= set(record["problems"])
+    capsys.readouterr()
