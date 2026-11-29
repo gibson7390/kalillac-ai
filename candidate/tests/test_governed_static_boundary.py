@@ -79,6 +79,34 @@ PLANTED = {
     "governed-aliased-attribute": "from kalillac_db import governed as g\ndef f():\n    return g.TEST_HOOKS\n",
     "governed-module-attribute": "import kalillac_db.governed\ndef f():\n    return kalillac_db.governed.CONTROLS\n",
     "governed-relative-import": "from . import governed\ndef f():\n    return governed.GovernedEngine\n",
+    # S2 correction (S2-2): every ordinary registration form, and execution interception.
+    "listener-imported-alias": "from sqlalchemy.event import listen as register\ndef f(e, h):\n"
+                               "    register(e, 'do_execute', h)\n",
+    "listener-keywords": "from sqlalchemy import event\ndef f(e, h):\n"
+                         "    event.listen(target=e, identifier='checkout', fn=h)\n",
+    "listener-keywords-unresolved-module": "def f(ev, e, h):\n    ev.listen(target=e, identifier='checkout', fn=h)\n",
+    "listener-dict-unpacking": "from sqlalchemy import event\ndef f(e, h):\n"
+                               "    event.listen(**{'target': e, 'identifier': 'checkout', 'fn': h})\n",
+    "listener-star-unpacking": "from sqlalchemy import event\ndef f(args):\n    event.listen(*args)\n",
+    "listener-qualified": "import sqlalchemy.event\ndef f(e, h):\n"
+                          "    sqlalchemy.event.listen(e, 'before_cursor_execute', h)\n",
+    "listener-module-alias": "import sqlalchemy.event as sae\ndef f(e, h):\n    sae.listen(e, 'commit', h)\n",
+    "listener-event-alias": "from sqlalchemy import event as ev\ndef f(e, h):\n    ev.listen(e, 'connect', h)\n",
+    "listener-rebound-name": "from sqlalchemy import event\nregister = event.listen\ndef f(e, h):\n"
+                             "    register(e, 'do_executemany', h)\n",
+    "listener-aliased-decorator": "from sqlalchemy.event import listens_for as on\ndef f(e):\n"
+                                  "    @on(e, identifier='checkout')\n    def g(*a):\n        return None\n",
+    "listener-dynamic-event": "from sqlalchemy import event\ndef f(e, name, h):\n    event.listen(e, name, h)\n",
+    "listener-orm-execution-event": "from sqlalchemy import event\ndef f(s, h):\n    event.listen(s, 'do_orm_execute', h)\n",
+    "listener-getattr": "from sqlalchemy import event\ndef f():\n    return getattr(event, 'listen')\n",
+    "listener-dispatch": "def f(e, h):\n    e.dispatch.before_cursor_execute.append(h)\n",
+    "listener-star-import": "from sqlalchemy.event import *\n",
+    "interception-assignment": "from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg\ndef f(h):\n"
+                               "    PGDialect_psycopg.do_execute = h\n",
+    "interception-setattr": "def f(d, h):\n    setattr(d, 'do_commit', h)\n",
+    "interception-override": "class D:\n    def do_execute(self, cursor, statement, parameters, context=None):\n"
+                             "        return None\n",
+    "interception-cursor-execute": "def f(c, h):\n    c.execute = h\n",
 }
 
 
@@ -109,9 +137,10 @@ def test_negative_control_a_stale_allow_list_entry_fails(tmp_path):
     _copy_runtime(tmp_path)
     target = tmp_path / "kalillac_accounts" / "registration_startup.py"
     text = target.read_text(encoding="utf-8-sig")
-    assert "\"checkout\"" in text or "'checkout'" in text
-    target.write_text(text.replace("\"checkout\"", "\"pool_checkout_removed\"")
-                      .replace("'checkout'", "'pool_checkout_removed'"), encoding="utf-8")
+    registration = '@event.listens_for(engine,"checkout")'
+    assert text.count(registration) == 1
+    # Remove the registration itself (any registration counts, whatever its event, so renaming would not do).
+    target.write_text(text.replace(registration, "@(lambda function: function)"), encoding="utf-8")
     violations, _ = boundary.scan(tmp_path)
     assert violations == ["kalillac_accounts/registration_startup.py: allow-list entry listener checkout no longer "
                           "matches (0 found, 1 allowed): tighten the allow-list"]
@@ -123,7 +152,8 @@ def test_negative_control_public_governed_names_are_allowed(tmp_path):
         "from kalillac_db.governed import GovernedSessionFactory, run_space_transaction\n"
         "from kalillac_db import governed\n"
         "def f():\n    return governed.get_governed_engine, governed.dispose_governed_engine, "
-        "governed.load_governed_params\n", encoding="utf-8")
+        "governed.load_governed_params\n"
+        "def g(sock, emitter, d):\n    sock.listen(5)\n    emitter.dispatch()\n    d.remove(1)\n", encoding="utf-8")
     violations, _ = boundary.scan(tmp_path)
     assert violations == []
 
@@ -134,3 +164,68 @@ def test_an_unparsable_runtime_file_fails_closed(tmp_path):
     violations, _ = boundary.scan(tmp_path)
     assert len(violations) == 1 and violations[0].startswith("kalillac_db/planted_broken.py:")
     assert "unparsable" in violations[0]
+
+
+# --- CI trigger coverage (S2-2): an edit anywhere in the scanned tree or the verification inputs runs the gate ----
+REPO = CANDIDATE.parent
+WORKFLOW = REPO / ".github" / "workflows" / "encryption-s2-governed-verification.yml"
+VERIFICATION_INPUTS = ("requirements-production-lock.txt", "requirements-dev.txt", "requirements-database.txt",
+                       ".github/workflows/encryption-s2-governed-verification.yml",
+                       ".github/encryption-s2/expected-tests.txt", ".github/scripts/encryption_s2_ci.py")
+
+
+def _github_glob(pattern: str):
+    import re
+    out, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out)
+
+
+def _trigger_paths():
+    import yaml
+    data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    on = data.get("on", data.get(True))                       # YAML 1.1 reads a bare `on` key as True
+    return {event: on[event]["paths"] for event in ("pull_request", "push")}, on
+
+
+def _inputs():
+    files = sorted(p.relative_to(REPO).as_posix() for p in CANDIDATE.rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts)
+    return files + [f for f in VERIFICATION_INPUTS if (REPO / f).exists()]
+
+
+def _uncovered(paths, files):
+    regexes = [_github_glob(p) for p in paths]
+    return [f for f in files if not any(r.fullmatch(f) for r in regexes)]
+
+
+def test_ci_triggers_cover_the_whole_scanned_tree_and_every_verification_input():
+    filters, on = _trigger_paths()
+    files = _inputs()
+    scanned = {f"candidate/{rel}" for _, rel in boundary.runtime_files(CANDIDATE)}
+    assert scanned <= set(files) and len(scanned) >= 168
+    assert set(VERIFICATION_INPUTS) <= set(files)                # every named input exists in the tree
+    for event, paths in filters.items():
+        assert _uncovered(paths, files) == [], event
+    assert on["push"]["branches"] == ["feat/**"] and "workflow_dispatch" in on
+
+
+def test_negative_control_the_original_narrow_triggers_leave_scanned_files_uncovered():
+    original = ["candidate/kalillac_db/**", "candidate/kalillac_spaces/**", "candidate/kalillac_routing/request_budget.py",
+                "candidate/app_fastapi_candidate.py", "candidate/tools/check_governed_boundary.py",
+                "candidate/tools/run_with_disposable_postgres.py", "candidate/tests/test_governed_*.py",
+                "candidate/tests/governed_pg_support.py", "candidate/tests/registration_test_support.py",
+                "candidate/tests/space_files_pg_support.py", "requirements-database.txt",
+                ".github/workflows/encryption-s2-governed-verification.yml"]
+    missing = _uncovered(original, _inputs())
+    assert "candidate/kalillac_accounts/v1_security.py" in missing           # scanned, but not a trigger
+    assert "candidate/kalillac_files/package.py" in missing
+    assert "requirements-production-lock.txt" in missing

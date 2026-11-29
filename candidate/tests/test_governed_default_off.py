@@ -236,20 +236,37 @@ def test_a_test_controls_value_other_than_1_does_not_enable_test_mode():
     assert out == {"test_mode": False, "type": "mappingproxy"}
 
 
-@pytest.mark.parametrize("mismatch", ["psycopg-version", "sqlalchemy-version", "signature"])
-def test_a_pin_mismatch_installs_no_wrapper_and_every_governed_engine_refuses(mismatch):
-    tamper = {
-        "psycopg-version": "import psycopg; psycopg.__version__ = '3.3.7'",
-        "sqlalchemy-version": "import sqlalchemy; sqlalchemy.__version__ = '2.0.55'",
-        "signature": ("from psycopg import _cursor_base\n"
-                      "_orig = _cursor_base.BaseCursor._start_query\n"
-                      "def _start_query(self, query=None, extra=None):\n"
-                      "    return _orig(self, query)\n"
-                      "_cursor_base.BaseCursor._start_query = _start_query"),
-    }[mismatch]
-    out = _run(tamper + """
+_TAMPER = {
+    "psycopg-version": "import psycopg; psycopg.__version__ = '3.3.7'",
+    "sqlalchemy-version": "import sqlalchemy; sqlalchemy.__version__ = '2.0.55'",
+    "signature": ("from psycopg import _cursor_base\n"
+                  "_orig = _cursor_base.BaseCursor._start_query\n"
+                  "def _start_query(self, query=None, extra=None):\n"
+                  "    return _orig(self, query)\n"
+                  "_cursor_base.BaseCursor._start_query = _start_query"),
+    # S2 correction (S2-3): the distributions, the active backend and its module identity.
+    "psycopg-binary-distribution": ("import importlib.metadata as m\n_v = m.version\n"
+                                    "m.version = lambda n: '3.3.5' if n == 'psycopg-binary' else _v(n)"),
+    "psycopg-binary-missing": ("import importlib.metadata as m\n_v = m.version\n"
+                               "def version(n):\n"
+                               "    if n == 'psycopg-binary':\n"
+                               "        raise m.PackageNotFoundError(n)\n"
+                               "    return _v(n)\n"
+                               "m.version = version"),
+    "sqlalchemy-distribution": ("import importlib.metadata as m\n_v = m.version\n"
+                                "m.version = lambda n: '2.0.53' if n == 'SQLAlchemy' else _v(n)"),
+    "implementation-name": "import psycopg; psycopg.pq.__impl__ = 'python'",
+    "backend-module": ("import psycopg\n"
+                       "class PGconn: pass\n"
+                       "PGconn.__module__ = 'psycopg.pq.pq_ctypes'\n"
+                       "psycopg.pq.PGconn = PGconn"),
+    "binary-module-version": "import psycopg, psycopg_binary; psycopg_binary.__version__ = '3.3.5'",
+}
+
+_PROBE = """
 before = wrapped()
 from kalillac_db import governed
+from kalillac_db.config import DatabaseConfigError
 r = {"pins_ok": governed.PINS_OK, "problems": list(governed.PIN_PROBLEMS), "same": before == wrapped()}
 try:
     governed.GovernedEngine({"host": "127.0.0.1", "hostaddr": "127.0.0.1", "port": "5432", "dbname": "x",
@@ -258,8 +275,65 @@ try:
     r["engine"] = "constructed"
 except governed.GovernedError as e:
     r["engine"] = type(e).__name__
+try:
+    governed.load_governed_params()
+    r["startup"] = "accepted"
+except DatabaseConfigError as e:
+    r["startup"] = str(e)
 print(json.dumps(r))
-""")
-    assert out["pins_ok"] is False and len(out["problems"]) == 1
+"""
+
+_STARTUP_ENV = {**_DB, "KALILLAC_DB_HOSTADDR": "192.0.2.10", "KALILLAC_DB_SSLMODE": "verify-full"}
+
+
+@pytest.mark.parametrize("mismatch", sorted(_TAMPER))
+def test_a_pin_mismatch_installs_no_wrapper_and_every_governed_engine_refuses(mismatch):
+    out = _run(_TAMPER[mismatch] + _PROBE, **_STARTUP_ENV)
+    assert out["pins_ok"] is False and len(out["problems"]) == 1, out["problems"]
     assert out["same"] is True                       # not one class-level method was replaced
     assert out["engine"] != "constructed"
+    # Start-up with the flag on refuses before anything governed starts, naming the problem, never a secret.
+    assert out["startup"].startswith("KALILLAC_GOVERNED_SPACES requires the pinned database runtime")
+    assert out["problems"][0] in out["startup"]
+    assert "synthetic-not-a-secret" not in out["startup"] and "192.0.2.10" not in out["startup"]
+
+
+def test_the_exact_installed_stack_satisfies_every_pin():
+    out = _run("""
+        import importlib.metadata as m, psycopg, psycopg_binary, sqlalchemy
+        before = wrapped()
+        from kalillac_db import governed
+        print(json.dumps({"pins_ok": governed.PINS_OK, "problems": list(governed.PIN_PROBLEMS),
+                          "impl": psycopg.pq.__impl__, "module": psycopg.pq.PGconn.__module__,
+                          "dists": {d: m.version(d) for d in governed.PINNED_DISTRIBUTIONS},
+                          "binary": psycopg_binary.__version__, "libpq": psycopg.pq.version(),
+                          "installed": set(wrapped().values()) == {"kalillac_db.governed"}}))
+    """)
+    assert out["pins_ok"] is True and out["problems"] == []
+    assert out["impl"] == "binary" and out["module"] == "psycopg_binary.pq" and out["binary"] == "3.3.6"
+    assert out["dists"] == {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "SQLAlchemy": "2.0.54"}
+    assert out["installed"] is True
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the substituted backend uses the Linux wheel's libpq")
+def test_a_real_substituted_backend_is_refused_with_no_wrapper_installed(tmp_path):
+    """The real alternative: psycopg's pure-Python ctypes backend (PSYCOPG_IMPL=python), loaded against the
+    psycopg-binary wheel's own bundled libpq through a temporary symlink. Nothing is installed."""
+    import glob
+    import importlib.util
+    spec = importlib.util.find_spec("psycopg_binary")             # located, not imported
+    libs = os.path.join(os.path.dirname(os.path.dirname(spec.origin)), "psycopg_binary.libs")
+    libpq = sorted(glob.glob(os.path.join(libs, "libpq*.so*")))
+    assert libpq, "the psycopg-binary wheel bundles libpq"
+    os.symlink(libpq[0], tmp_path / "libpq.so")
+    out = _run(textwrap.dedent("""
+        import psycopg
+        loaded = {"impl": psycopg.pq.__impl__, "module": psycopg.pq.PGconn.__module__}
+    """) + _PROBE.replace('r = {"pins_ok"', 'r = {**loaded, "pins_ok"'),
+               PSYCOPG_IMPL="python", LD_LIBRARY_PATH=f"{tmp_path}{os.pathsep}{libs}", **_STARTUP_ENV)
+    assert out["impl"] == "python" and out["module"] == "psycopg.pq.pq_ctypes"   # really the other backend
+    assert out["pins_ok"] is False
+    assert any("implementation 'python'" in p for p in out["problems"])
+    assert any("backend module" in p for p in out["problems"])
+    assert out["same"] is True and out["engine"] == "Ungovernable"
+    assert out["startup"].startswith("KALILLAC_GOVERNED_SPACES requires the pinned database runtime")

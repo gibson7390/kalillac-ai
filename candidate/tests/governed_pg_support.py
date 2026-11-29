@@ -107,6 +107,15 @@ shared_buffers = 32MB
         return psycopg.connect(host=self.sock, port=self.port, user="postgres", dbname=dbname, autocommit=True,
                                application_name="observer")
 
+    def config_record(self) -> dict:
+        """Evidence of the disposable endpoint and its sanitized configuration (never the generated password)."""
+        with open(os.path.join(self.data, "pg_hba.conf")) as hba:
+            hba_lines = [line.strip() for line in hba if line.strip() and not line.startswith("#")]
+        version = self._run("postgres", "--version").stdout.strip()
+        return {"dir": self.dir, "port": self.port, "listen_addresses": "127.0.0.1", "socket_dir": self.sock,
+                "pg_hba": hba_lines, "server_binary": os.path.join(self.pgbin, "postgres"), "server_version": version,
+                "settings": ["log_statement = 'all'", "log_connections = on", "fsync = off", "max_connections = 120"]}
+
     @property
     def admin_url(self) -> str:
         return f"postgresql+psycopg://postgres:{self.password}@127.0.0.1:{self.port}/postgres"
@@ -485,6 +494,8 @@ def cluster():
             os.makedirs(evidence, exist_ok=True)
             with open(os.path.join(evidence, "versions.json"), "w") as f:
                 json.dump(versions, f, indent=2)
+            with open(os.path.join(evidence, "cluster-config.json"), "w") as f:
+                json.dump(c.config_record(), f, indent=2)
         yield c
     finally:
         if previous is None:

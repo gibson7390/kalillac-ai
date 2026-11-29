@@ -36,11 +36,13 @@ import ipaddress
 import math
 import os
 import re
+import sys
 import threading
 import time
 import types
 import weakref
 from dataclasses import dataclass, field
+from importlib import metadata as _metadata
 
 import psycopg
 import sqlalchemy
@@ -56,7 +58,12 @@ from sqlalchemy.pool import QueuePool
 from sqlalchemy.util import queue as sqla_queue
 
 # --- Pins -----------------------------------------------------------------------------------------------------
+# The accepted runtime: these distributions at exactly these versions, and psycopg running its binary backend (the
+# psycopg-binary wheel's compiled pq module). Every wrapper below and every governed engine depends on all of them.
 PINNED = {"psycopg": "3.3.6", "sqlalchemy": "2.0.54"}
+PINNED_DISTRIBUTIONS = {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "SQLAlchemy": "2.0.54"}
+PINNED_IMPL = "binary"
+PINNED_PQ_MODULE = "psycopg_binary.pq"
 PINNED_SIGNATURES = {
     "BaseCursor._execute_send": (_cursor_base.BaseCursor._execute_send,
         "(self, query: 'PostgresQuery', *, force_extended: 'bool' = False, binary: 'bool | None' = None) -> 'None'"),
@@ -83,12 +90,37 @@ PINNED_SIGNATURES = {
 }
 
 
+def _distribution_version(name: str):
+    try:
+        return _metadata.version(name)
+    except _metadata.PackageNotFoundError:
+        return None
+
+
 def _pin_problems() -> list[str]:
+    """Every way the running stack differs from the accepted one. Messages carry versions and identifiers only."""
     problems = []
     if psycopg.__version__ != PINNED["psycopg"]:
         problems.append(f"psycopg {psycopg.__version__} (pinned {PINNED['psycopg']})")
     if sqlalchemy.__version__ != PINNED["sqlalchemy"]:
         problems.append(f"sqlalchemy {sqlalchemy.__version__} (pinned {PINNED['sqlalchemy']})")
+    for dist, want in PINNED_DISTRIBUTIONS.items():
+        got = _distribution_version(dist)
+        if got != want:
+            problems.append(f"distribution {dist} {got or 'missing'} (pinned {want})")
+    impl = getattr(pq, "__impl__", None)
+    if impl != PINNED_IMPL:
+        problems.append(f"psycopg implementation {impl!r} (pinned {PINNED_IMPL!r})")
+    # The backend actually in use, not only its self-reported name: the libpq wrapper classes must come from the
+    # psycopg-binary wheel's compiled module, and that wheel must report the pinned version.
+    pq_module = getattr(getattr(pq, "PGconn", None), "__module__", None)
+    if pq_module != PINNED_PQ_MODULE:
+        problems.append(f"psycopg backend module {pq_module!r} (pinned {PINNED_PQ_MODULE!r})")
+    binary = sys.modules.get("psycopg_binary")
+    binary_version = getattr(binary, "__version__", None) if binary is not None else None
+    if binary_version != PINNED_DISTRIBUTIONS["psycopg-binary"]:
+        problems.append(f"psycopg_binary module {binary_version or 'not loaded'} "
+                        f"(pinned {PINNED_DISTRIBUTIONS['psycopg-binary']})")
     for name, (fn, expected) in PINNED_SIGNATURES.items():
         try:
             actual = str(inspect.signature(fn))
@@ -140,12 +172,29 @@ def reset_test_controls() -> None:
     TEST_HOOKS.update(_DEFAULT_HOOKS)
 
 
+# Diagnostics (the opt-in trace, refusal messages, governed exception messages and reprs) use a closed vocabulary:
+# constant phrases, phases, numbers, type names and one of these statement keywords. They never carry SQL text,
+# parameter values, credentials, customer content or connection targets. A statement whose first word is not one
+# of these keywords is labelled OTHER, so not even a single word of free text can reach a diagnostic.
+_KEYWORDS = frozenset({
+    "ABORT", "ALTER", "ANALYZE", "BEGIN", "CALL", "CHECKPOINT", "CLOSE", "CLUSTER", "COMMENT", "COMMIT", "COPY",
+    "CREATE", "DEALLOCATE", "DECLARE", "DELETE", "DISCARD", "DO", "DROP", "END", "EXECUTE", "EXPLAIN", "FETCH",
+    "GRANT", "IMPORT", "INSERT", "LISTEN", "LOAD", "LOCK", "MERGE", "MOVE", "NOTIFY", "PREPARE", "REASSIGN",
+    "REFRESH", "REINDEX", "RELEASE", "RESET", "REVOKE", "ROLLBACK", "SAVEPOINT", "SECURITY", "SELECT", "SET",
+    "SHOW", "START", "TABLE", "TRUNCATE", "UNLISTEN", "UPDATE", "VACUUM", "VALUES", "WITH"})
+
+
 def _kw(statement) -> str:
-    """The first keyword only: refusal messages and traces never carry SQL text, parameters or targets."""
+    """The statement's first keyword from a closed vocabulary (or OTHER, or ? for none): never its text."""
     if isinstance(statement, (bytes, bytearray)):
         statement = bytes(statement).decode("ascii", "replace")
-    m = re.match(r"\s*([A-Za-z]+)", statement or "")
-    return m.group(1).upper() if m else "?"
+    if not isinstance(statement, str):
+        return "OTHER"
+    m = re.match(r"\s*([A-Za-z]+)", statement)
+    if not m:
+        return "?"
+    word = m.group(1).upper()
+    return word if word in _KEYWORDS else "OTHER"
 
 
 _SETLOCAL_ANY_LIMIT = re.compile(r"\s*SET\s+LOCAL\s+(lock_timeout|statement_timeout)\b", re.I)
@@ -201,7 +250,7 @@ def current_attempt():
     return _CURRENT.get()
 
 
-@dataclass
+@dataclass(repr=False)
 class Approval:
     cursor: weakref.ref
     statement: object
@@ -210,8 +259,11 @@ class Approval:
     converted: object = None
     begin_ok: bool = False
 
+    def __repr__(self):                         # never the statement, its parameters or the converted query
+        return f"Approval({_kw(self.statement)}, begin_ok={self.begin_ok})"
 
-@dataclass
+
+@dataclass(repr=False)
 class Attempt:
     engine: "GovernedEngine"
     kind: str = "request"                 # request | cleanup | startup
@@ -222,6 +274,7 @@ class Attempt:
     budget: object = None                 # a RequestBudget: its absolute deadline, clock and cancellation govern
     deadline_error: object = None         # exception class raised on expiry (the budget's own, for Space requests)
     cancel_error: object = None           # exception class raised on cancellation
+    absolute_deadline: float | None = None  # without a budget: one absolute deadline shared by warm-up and work
     # state
     phase: str = "acquire"                # setup | acquire | active | committing | commit_admitted | done
     record: object = None
@@ -248,12 +301,19 @@ class Attempt:
     post_ack_failures: list = field(default_factory=list)
     _ineligible: tuple | None = None      # (reason, first failure); write-once, never cleared in this attempt
 
+    def __repr__(self):
+        # Content-free: no approval, trace, stored failure, budget or connection object is rendered (S2-4).
+        return (f"Attempt(kind={self.kind}, phase={self.phase}, admissions={self.active_admissions}, "
+                f"outcome={self.outcome_evidence()}, refusals={len(self.refusals)})")
+
     def __post_init__(self):
         if self.budget is not None:
             budget = self.budget
             self.clock = budget.clock
             self.cancelled = lambda: budget.cancelled
             self.deadline = budget.deadline           # the request's absolute deadline, never reset
+        elif self.absolute_deadline is not None:
+            self.deadline = self.absolute_deadline
         else:
             self.deadline = self.clock() + self.deadline_s
         self.limit_values = {}
@@ -389,6 +449,8 @@ class Attempt:
     def release(self, force_dispose: bool = False):
         """Fix evidence, unbind, then return or invalidate. Never raises after a verified commit."""
         self.released = True
+        if getattr(self.engine, "closed", False):
+            force_dispose = True                  # after shutdown nothing is returned to the pool
         conn, dbapi = self.sa_conn, self.current
         outcome = self.outcome_evidence()
         clean = (not force_dispose and not self.refusals and not self.cancel_sent and dbapi is not None
@@ -553,9 +615,12 @@ class GovernedConnection(psycopg.Connection):
                     a.ended = True
                 a.note("admit", "ROLLBACK", "acknowledged" if a.rollback_ack else "")
             return result
+        # The label is derived before any check, so every refusal below (expiry, cancellation, interface) and its
+        # trace carry the keyword only, never the command text (S2-4).
+        label = "command " + _kw(cmd if cmd is not None else command)
         if a is None or a.current is not self:
             _dispose_refusal(self, "command on an unowned or non-current governed connection")
-        a.check_time(f"command {cmd!r}")
+        a.check_time(label)
         if cmd is not None and cmd == self._get_tx_start_command():
             if a.phase in ("setup", "acquire"):
                 if a.phase in a.begun:
@@ -594,7 +659,7 @@ class GovernedConnection(psycopg.Connection):
             a.ended = True
             a.note("ack", "COMMIT", repr(a.commit_result))
             return result
-        a.refuse(f"connection command not allowed: {_kw(command if isinstance(command, bytes) else b'')}")
+        a.refuse("connection command not allowed: " + label)
 
     # entry points refused before any state change or send
     def _refuse_entry(self, what):
@@ -887,6 +952,8 @@ class GovernedQueuePool(QueuePool):
         if a.checkout_started:
             a.refuse("second checkout inside one attempt")
         a.checkout_started = True
+        if eng.closed:
+            a.refuse("checkout from a closed governed engine")
         if not eng.warmed and a.kind != "startup":
             a.refuse("request attempt on an engine that has not completed warm-up")
         started = time.monotonic()
@@ -1004,6 +1071,8 @@ class GovernedEngine:
         self.connect_timeout = connect_timeout
         self.role_checks = frozenset(role_checks)
         self.warmed = False
+        self.closed = False                        # set by close() at shutdown; a closed engine admits nothing
+        self._warm_lock = threading.Lock()         # one first-use gate per engine, shared by every factory wrapper
         self.attempts = 0                          # request and cleanup attempts started (evidence, not control)
         self.connect_log = []
         self.sa = create_engine("postgresql+kalillacgoverned://", creator=self._connect,
@@ -1057,14 +1126,29 @@ class GovernedEngine:
             a.phase = "acquire"
             a.note("phase", "acquire (after first-connect)")
 
-    def warm_up(self, deadline_s=5.0):
-        with Attempt(self, kind="startup", deadline_s=deadline_s, cap=deadline_s) as a:
+    def warm_up(self, deadline_s=5.0, **bounds):
+        """The startup attempt: the first physical connection and SQLAlchemy's first-connect initialization.
+
+        `bounds` bind it to the caller (S2-1): a Space request passes its RequestBudget (absolute deadline, clock,
+        cancellation and error classes), cleanup passes its absolute deadline. Then the late-connect check refuses a
+        connection returned after expiry or cancellation before any listener runs, and G1/G2 refuse BEGIN and every
+        initialization probe after expiry or cancellation. Without bounds (tests, tools) the deadline is now plus
+        deadline_s."""
+        bounds.setdefault("cap", deadline_s)
+        with Attempt(self, kind="startup", deadline_s=deadline_s, **bounds) as a:
+            if self.closed:
+                a.refuse("warm-up of a closed governed engine")
             a.checkout()
             a.release()
             if self.sa.dialect.server_version_info is None:
                 raise Refused("warm-up did not complete first-connect")
         self.warmed = True
         return a
+
+    def close(self):
+        """Shutdown: admit nothing more and close idle connections; checked-out ones are invalidated on release."""
+        self.closed = True
+        self.sa.dispose()
 
 
 # --- The owner: the Space runner's shape -----------------------------------------------------------------------
@@ -1076,12 +1160,15 @@ class GovernedSession(Session):
         raise Refused("Session.commit() on a governed session")
 
 
-@dataclass
+@dataclass(repr=False)
 class Outcome:
     outcome: str
     result: object = None
     error: BaseException | None = None
     attempt: Attempt | None = None
+
+    def __repr__(self):                         # never the work's result or the stored failure's text
+        return f"Outcome({self.outcome}, error={type(self.error).__name__ if self.error else None})"
 
 
 def _owned_transaction(a: Attempt, steps):
@@ -1163,6 +1250,34 @@ def run_governed(engine: GovernedEngine, work, *, deadline_s=5.0, cap=3.0, cance
         return Outcome(outcome, result, failure, a)
 
 
+def _ensure_warm(engine: GovernedEngine, bounds: dict) -> None:
+    """Complete the engine's first-use initialization inside the caller's own bounds (S2-1).
+
+    Lazy, as P1's pool is: nothing connects before the first Space transaction, so no runtime-role session exists
+    while V1 ingress is closed. One gate per engine: a caller that finds another warming waits in slices of at most
+    SLICE, and its wait ends at its own deadline (504 for a request), its cancellation (499) or engine shutdown
+    (503). If the warmer failed, the next caller warms within its own bounds."""
+    if engine.closed:
+        raise Refused("governed engine is closed")
+    if engine.warmed:
+        return
+    gate = Attempt(engine, kind="startup", **bounds)          # not entered: its deadline, clock and cancellation only
+    while not engine._warm_lock.acquire(timeout=max(0.0, min(SLICE, gate.remaining()))):
+        gate.check_time("waiting for warm-up")
+        if engine.closed:
+            raise Refused("governed engine is closed")
+        if engine.warmed:
+            return
+    try:
+        gate.check_time("warm-up admission")
+        if engine.closed:
+            raise Refused("governed engine is closed")
+        if not engine.warmed:
+            engine.warm_up(**bounds)
+    finally:
+        engine._warm_lock.release()
+
+
 def run_space_transaction(engine: GovernedEngine, work, budget, cap: float, phased: bool, bound_phase):
     """The Space runner's transaction under governance (kalillac_spaces.router.run_transaction).
 
@@ -1173,11 +1288,14 @@ def run_space_transaction(engine: GovernedEngine, work, budget, cap: float, phas
     now plus the cap, and a refusal is a database failure (503). Returns the work's result."""
     from kalillac_routing.request_budget import RequestCancelled, RequestDeadlineExceeded
     if budget is not None:
-        attempt = Attempt(engine, kind="request", cap=cap, budget=budget,
-                          deadline_error=RequestDeadlineExceeded, cancel_error=RequestCancelled)
+        bounds = {"cap": cap, "budget": budget, "deadline_error": RequestDeadlineExceeded,
+                  "cancel_error": RequestCancelled}
+        kind = "request"
     else:
-        attempt = Attempt(engine, kind="cleanup", deadline_s=cap, cap=cap)
-    with attempt as a:
+        bounds = {"cap": cap, "absolute_deadline": time.monotonic() + cap}   # warm-up and cleanup share it
+        kind = "cleanup"
+    _ensure_warm(engine, bounds)                          # first use: inside this caller's deadline and cancellation
+    with Attempt(engine, kind=kind, **bounds) as a:
         def steps(session):
             session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
             bound_phase(session, budget, cap)
@@ -1200,21 +1318,16 @@ class GovernedSessionFactory:
     transaction there instead.
 
     Like P1's own pool, the governed engine opens its first connection lazily: the warm-up (the startup attempt
-    that completes first-connect) runs on the first Space transaction, not when the factory is built."""
+    that completes first-connect) runs inside the first Space transaction's own deadline and cancellation
+    (run_space_transaction), never when the factory is built or this property is read."""
 
     def __init__(self, factory, engine: GovernedEngine):
         self._factory = factory
         self._engine = engine
-        self._warm_lock = threading.Lock()
 
     @property
     def governed_engine(self) -> GovernedEngine:
-        engine = self._engine
-        if not engine.warmed:
-            with self._warm_lock:
-                if not engine.warmed:
-                    engine.warm_up()
-        return engine
+        return self._engine
 
     def __call__(self, *args, **kwargs):
         return self._factory(*args, **kwargs)
@@ -1231,6 +1344,10 @@ def load_governed_params(environ=None) -> dict:
     Raises DatabaseConfigError naming the setting, never its value."""
     from .config import DatabaseConfigError, load_database_config, load_database_url
     environ = os.environ if environ is None else environ
+    if not PINS_OK:
+        # The accepted runtime is required before anything governed starts (versions and identifiers only).
+        raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires the pinned database runtime ("
+                                  + "; ".join(PIN_PROBLEMS) + ").")
     if load_database_url() is not None:
         raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires the component database settings "
                                   "(KALILLAC_DB_HOST, KALILLAC_DB_HOSTADDR, ...), not KALILLAC_DATABASE_URL.")
@@ -1269,9 +1386,10 @@ _ENGINE_LOCK = threading.Lock()
 
 
 def get_governed_engine() -> GovernedEngine:
-    """The process's governed Space engine, created (without any connection) on first use. GovernedSessionFactory
-    warms it up on the first Space transaction; a failed warm-up raises there and is retried by the next one, and
-    request attempts refuse on an engine that has not completed warm-up."""
+    """The process's governed Space engine, created (without any connection) on first use. The first Space
+    transaction warms it up inside its own deadline and cancellation (run_space_transaction); a failed warm-up raises
+    there and is retried by the next transaction, and request attempts refuse on an engine that has not completed
+    warm-up."""
     global _ENGINE
     with _ENGINE_LOCK:
         if _ENGINE is None:
@@ -1280,9 +1398,10 @@ def get_governed_engine() -> GovernedEngine:
 
 
 def dispose_governed_engine() -> None:
-    """Shutdown: close the governed pool's idle connections (checked-out ones are released by their owners)."""
+    """Shutdown: the engine admits nothing more (new and waiting Space transactions are refused, 503), its idle
+    connections are closed, and connections still checked out are invalidated when their owners release them."""
     global _ENGINE
     with _ENGINE_LOCK:
         engine, _ENGINE = _ENGINE, None
     if engine is not None:
-        engine.sa.dispose()
+        engine.close()
