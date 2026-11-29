@@ -661,3 +661,228 @@ def test_an_interrupted_child_epoch_draw_never_reuses_the_parents_epoch():
     assert result == {"ok": True, "value": {"epoch": None, "record": "interrupted", "wrap": "interrupted",
                                             "file": "interrupted", "inherited": "foreign_process",
                                             "after_recovery": [True] * 5}}
+
+
+# ---------------------------------------------------------------- the operation lifecycle under real forks
+
+def _fork_at(k, operation):
+    """Run operation() with a trace that raises SIGUSR1 at its k-th line event inside the authority module; the
+    signal handler forks - a supported Python fork while the operation is in progress (k = 0: count only).
+    Returns (operation result or ["refused", code], child pid or None, line events seen)."""
+    authority_file, state = ea.__file__, {"n": 0, "pid": None}
+
+    def handler(signum, frame):
+        state["pid"] = os.fork()
+
+    def local(frame, event, arg):
+        if event == "line" and state["pid"] is None:
+            state["n"] += 1
+            if state["n"] == k:
+                signal.raise_signal(signal.SIGUSR1)
+        return local
+
+    def global_trace(frame, event, arg):
+        return local if frame.f_code.co_filename == authority_file else None
+
+    previous = signal.signal(signal.SIGUSR1, handler)
+    sys.settrace(global_trace)
+    try:
+        try:
+            result = operation()
+        except (ea.TicketRefused, ea.BudgetUnavailable) as error:
+            result = ["refused", error.code]
+    finally:
+        sys.settrace(None)
+        signal.signal(signal.SIGUSR1, previous)
+    return result, state["pid"], state["n"]
+
+
+def _split_at(k, operation, child_view, parent_view):
+    """_fork_at, then both processes look at the result; the child reports through a pipe within a deadline and is
+    reaped in every case."""
+    read, write = os.pipe()
+    result, pid, events = _fork_at(k, operation)
+    if pid == 0:
+        try:
+            os.close(read)
+            signal.alarm(4)
+            os.write(write, json.dumps(child_view(result)).encode())
+        finally:
+            os._exit(0)
+    os.close(write)
+    parent = parent_view(result)
+    if pid is None:
+        os.close(read)
+        return {"forked": False, "events": events, "parent": parent}
+    try:
+        if not select.select([read], [], [], 5.0)[0]:
+            os.kill(pid, signal.SIGKILL)
+            child = {"deadline": True}
+        else:
+            data = os.read(read, 1 << 20)
+            child = json.loads(data) if data else {"no_observation": True}
+    finally:
+        os.close(read)
+        os.waitpid(pid, 0)
+    return {"forked": True, "parent": parent, "child": child}
+
+
+def _sealed(kind, ticket, ident=None):
+    """["sealed", epoch hex or None, output hex] on an output proven to authenticate, or ["refused", code]."""
+    ident = ident or ACCT
+    try:
+        if kind == "record":
+            out = ticket.seal_record(0x0601, {}, "N")
+            assert ef.open_record_with_dek(out, DEK, DEP, ident, 0x0601, {}) == "N"
+            return ["sealed", ef.parse_kr3(out, 0x0601).epoch.hex(), out.hex()]
+        if kind == "wrap":
+            out = ticket.wrap_dek(ACCT, 1, DEK)
+            assert ef.unwrap_dek(out, KEK, ident if ident != ACCT else DEP, ACCT, 1) == DEK
+            return ["sealed", out.wrap_epoch.hex(), (out.wrap_nonce + out.wrapped_dek).hex()]
+        out = ticket.seal_file(FILE_ID, b"F")
+        generation = ef.parse_kf2_header(out, len(out)).generation
+        master = ef.derive_file_master(DEK, DEP, ACCT, 1)
+        assert ef.open_file(out, master, FILE_ID, expected_generation=generation) == b"F"
+        return ["sealed", None, out.hex()]
+    except (ea.TicketRefused, ea.BudgetUnavailable) as error:
+        return ["refused", error.code]
+
+
+def _issued(authority, kind, ident=None):
+    ident = ident or ACCT
+    if kind == "record":
+        return authority.record_ticket(DEK, DEP, ident, 1)
+    if kind == "wrap":
+        return authority.wrap_ticket(KEK, ident if ident != ACCT else DEP, "kek-v1")
+    return authority.file_ticket(DEK, DEP, ACCT, 1)
+
+
+@needs_fork
+@pytest.mark.parametrize("kind", ["record", "wrap", "file"])
+def test_a_fork_during_issuance_never_transfers_the_reservation_or_readiness_decision(kind):
+    """Lifecycle: a real signal handler forks at every line event of the issuance (entry, validation and snapshots,
+    readiness, reservation, epoch and counter selection, ticket construction), one child per boundary, cap 1. The
+    parent always completes. The child may only ever seal under an operation it began itself: never a second output
+    under the parent's key and epoch, and never a KF2 file (its epoch source always fails, so it has no readiness)."""
+    parent_pid = os.getpid()
+
+    def source(n):
+        if kind == "file" and os.getpid() != parent_pid:
+            raise OSError("synthetic: the child's epoch source is unavailable")
+        return os.urandom(n)
+
+    def run(k):
+        authority = ea.EpochAuthority(cap=1, random=source)
+
+        def view(ticket):
+            return ["not_issued", ticket[1]] if isinstance(ticket, list) else _sealed(kind, ticket)
+        return _split_at(k, lambda: _issued(authority, kind), view, view)
+
+    total = run(0)["events"]
+    assert total >= 10
+    problems = []
+    for k in range(1, total + 1):
+        if len(problems) >= 3:
+            break
+        r = run(k)
+        parent, child = r["parent"], r.get("child")
+        if not r["forked"] or not isinstance(child, list):
+            problems.append((k, "no observation", r))
+        elif parent[0] != "sealed":
+            problems.append((k, "parent did not complete", parent))
+        elif kind == "file" and child[0] == "sealed":
+            problems.append((k, "the child sealed a file without readiness of its own"))
+        elif kind != "file" and child[0] == "sealed" and child[1] == parent[1]:
+            problems.append((k, "two outputs under one key and epoch at cap 1"))
+    assert problems == []
+
+
+@needs_fork
+@pytest.mark.parametrize("kind", ["record", "wrap", "file"])
+def test_a_fork_during_sealing_never_publishes_a_second_encryption(kind, monkeypatch):
+    """Lifecycle: a real signal handler forks at every line event of the seal (ticket consumption, encryption,
+    result publication), one child per boundary. The child never returns an output other than a byte-identical copy
+    of the parent's single encryption (a fork after publication). An encryption computed in the child is never
+    published, and the window in which the child can compute one at all is a single boundary."""
+    parent_pid, computed = os.getpid(), {"in_child": 0}
+    name = {"record": "seal_record", "wrap": "wrap_dek", "file": "seal_file"}[kind]
+    real = getattr(ef, name)
+
+    def counted(*args):
+        if os.getpid() != parent_pid:
+            computed["in_child"] += 1
+        return real(*args)
+
+    monkeypatch.setattr(ef, name, counted)
+
+    def run(k):
+        ticket = _issued(ea.EpochAuthority(cap=1), kind)
+        return _split_at(k, lambda: _sealed(kind, ticket), lambda res: [res, computed["in_child"]], lambda res: res)
+
+    total = run(0)["events"]
+    assert total >= 5
+    problems, computed_in_child = [], []
+    for k in range(1, total + 1):
+        if len(problems) >= 3:
+            break
+        r = run(k)
+        parent, child = r["parent"], r.get("child")
+        if not r["forked"] or not isinstance(child, list):
+            problems.append((k, "no observation", r))
+            continue
+        result, child_encryptions = child
+        if parent[0] != "sealed":
+            problems.append((k, "parent did not complete", parent))
+        elif result[0] == "sealed" and result[2] != parent[2]:
+            problems.append((k, "the child published a second encryption"))
+        if result[0] == "refused" and child_encryptions:
+            computed_in_child.append(k)
+    assert problems == [] and len(computed_in_child) <= 1
+
+
+@needs_fork
+@pytest.mark.parametrize("kind", ["record", "wrap"])
+def test_a_fork_inside_the_epoch_source_never_publishes_a_usable_budget(kind):
+    """Lifecycle: the epoch source is caller code. Here it draws a value and then forks during a roll-over at cap 1,
+    so both processes hold the same new epoch bytes. In the child the resumed operation is refused and publishes
+    nothing, so the child's authority stays usable and draws its own epoch; no key and epoch is used in both
+    processes (actual outputs, second identity), and the parent completes normally."""
+    armed, forked = [False], {"pid": None}
+
+    def source(n):
+        value = os.urandom(n)
+        if armed[0]:
+            armed[0] = False
+            forked["pid"] = os.fork()
+        return value
+
+    authority = ea.EpochAuthority(cap=1, random=source)
+    assert _sealed(kind, _issued(authority, kind))[0] == "sealed"
+    armed[0] = True
+    read, write = os.pipe()
+    try:
+        ticket, outcome = _issued(authority, kind), "issued"           # cap reached: the roll-over draws and forks
+    except (ea.BudgetUnavailable, ea.TicketRefused) as error:
+        ticket, outcome = None, error.code
+    if forked["pid"] == 0:
+        try:
+            os.close(read)
+            signal.alarm(4)
+            view = {"resumed": outcome, "second": _sealed(kind, _issued(authority, kind, IDS[1]), IDS[1])}
+            os.write(write, json.dumps(view).encode())
+        finally:
+            os._exit(0)
+    os.close(write)
+    parent = {"resumed": outcome, "resumed_seal": _sealed(kind, ticket) if ticket else None,
+              "second": _sealed(kind, _issued(authority, kind, IDS[1]), IDS[1])}
+    try:
+        child = json.loads(os.read(read, 1 << 20) or b"{}") if select.select([read], [], [], 5.0)[0] else {"deadline": True}
+        if child.get("deadline"):
+            os.kill(forked["pid"], signal.SIGKILL)
+    finally:
+        os.close(read)
+        os.waitpid(forked["pid"], 0)
+    assert parent["resumed"] == "issued" and parent["resumed_seal"][0] == "sealed"
+    assert child.get("resumed") == "process_changed"
+    assert child["second"][0] == parent["second"][0] == "sealed"
+    assert child["second"][1] != parent["second"][1]

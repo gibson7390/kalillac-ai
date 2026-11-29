@@ -565,3 +565,79 @@ def test_a_budget_drawn_in_another_process_is_never_used():
         with pytest.raises(ea.BudgetUnavailable, match="process_changed"):
             issue()
     assert authority.current_epoch() is None
+
+
+# ---------------------------------------------------------------- the operation lifecycle (simulated on every platform)
+
+def _issue_kind(authority, kind):
+    if kind == "record":
+        return authority.record_ticket(DEK, DEP, ACCT, 1)
+    if kind == "wrap":
+        return authority.wrap_ticket(KEK, DEP, "kek-v1")
+    return authority.file_ticket(DEK, DEP, ACCT, 1)
+
+
+def _seal_kind(kind, ticket):
+    """Seal with the ticket and prove the output authenticates; returns the output's epoch (None for KF2)."""
+    if kind == "record":
+        out = ticket.seal_record(0x0601, {}, "N")
+        assert ef.open_record_with_dek(out, DEK, DEP, ACCT, 0x0601, {}) == "N"
+        return ef.parse_kr3(out, 0x0601).epoch
+    if kind == "wrap":
+        out = ticket.wrap_dek(ACCT, 1, DEK)
+        assert ef.unwrap_dek(out, KEK, DEP, ACCT, 1) == DEK
+        return out.wrap_epoch
+    out = ticket.seal_file(FILE_ID, b"F")
+    generation = ef.parse_kf2_header(out, len(out)).generation
+    assert ef.open_file(out, ef.derive_file_master(DEK, DEP, ACCT, 1), FILE_ID, expected_generation=generation) == b"F"
+    return None
+
+
+@pytest.mark.parametrize("kind", ["record", "wrap", "file"])
+def test_an_operation_keeps_its_originating_process_across_a_transition(kind, monkeypatch):
+    """Lifecycle, simulated on every platform: right after the reservation (record, wrap) or the readiness decision
+    (file), the process changes - os.getpid reports another process and the fork hook's quiesce runs, exactly as in
+    a child. The ticket the operation then constructs must name the reserving process, not the authority's new one:
+    refused where the process reports another identity, usable back in the reserving process (actual output)."""
+    authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
+    other = os.getpid() + 1
+    name = "_admit_locked" if kind == "file" else "_consume"
+    original = getattr(ea.EpochAuthority, name)
+
+    def then_transition(self, *args):
+        result = original(self, *args)
+        monkeypatch.setattr(os, "getpid", lambda: other)
+        self._quiesce_in_child()
+        return result
+
+    monkeypatch.setattr(ea.EpochAuthority, name, then_transition)
+    ticket = _issue_kind(authority, kind)
+    with pytest.raises(ea.TicketRefused, match="foreign_process"):
+        _seal_kind(kind, ticket)
+    monkeypatch.undo()                                       # back in the reserving process
+    epoch = _seal_kind(kind, ticket)
+    assert epoch == (None if kind == "file" else EPOCHS[0])
+
+
+@pytest.mark.parametrize("kind", ["record", "wrap", "file"])
+def test_a_result_is_published_only_in_the_process_that_reserved_it(kind, monkeypatch):
+    """Lifecycle, simulated on every platform: the process changes after the ticket was spent, while the encryption
+    runs. The result is not returned there, and the ticket stays spent: there is no second use anywhere."""
+    authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
+    ticket = _issue_kind(authority, kind)
+    other = os.getpid() + 1
+    name = {"record": "seal_record", "wrap": "wrap_dek", "file": "seal_file"}[kind]
+    real = getattr(ef, name)
+
+    def encrypt_then_transition(*args):
+        output = real(*args)
+        monkeypatch.setattr(os, "getpid", lambda: other)
+        return output
+
+    monkeypatch.setattr(ef, name, encrypt_then_transition)
+    with pytest.raises(ea.TicketRefused, match="foreign_process"):
+        _seal_kind(kind, ticket)
+    monkeypatch.undo()
+    assert ticket.spent
+    with pytest.raises(ea.TicketRefused, match="spent"):
+        _seal_kind(kind, ticket)

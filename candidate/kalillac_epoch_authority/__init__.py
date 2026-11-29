@@ -38,6 +38,18 @@ accessor, constructing an authority, issuing any ticket, spending a ticket, the 
 the current process **before** touching any inherited lock, and refuses (``process_changed`` / ``foreign_process``)
 permanently in that process. Nothing is reset or created on that path.
 
+Operation lifecycle. An operation (issuing a ticket, or sealing with one) belongs to the process it began in: the
+process is taken once, at entry, and every later step is bound to it rather than to the authority's current state -
+the readiness decision, any budget it draws (a draw that returns in another process publishes nothing), the
+reservation, the ticket (tagged with the reservation's process, never re-tagged), spending the ticket, and returning
+the sealed result. A supported fork while an operation is in progress (for example from a signal handler, or inside
+the epoch source) therefore never transfers it: in the child the resumed operation is refused (``process_changed`` /
+``foreign_process``) and nothing it produces is returned there, while the parent completes it normally. Stated limit:
+if the fork lands after the ticket was spent and before the encryption primitive returns, the child may compute that
+one encryption, but its result is discarded inside the call and never published; only results returned by the
+reserving process are counted uses. Forking from code that runs inside an authority call is not a supported way to
+create workers (see the S3 lifecycle contract in the stage evidence).
+
 Not claimed: protection against hostile code in this process, uniqueness of random epochs beyond their 128-bit
 collision bound, or any bound across processes other than that each process has its own epochs.
 """
@@ -147,13 +159,14 @@ class EpochAuthority:
     def __init__(self, *, cap: int = CAP, random=os.urandom) -> None:
         if type(cap) is not int or not 1 <= cap <= CAP:
             raise ValueError("cap")
+        origin = os.getpid()                       # the process this construction belongs to, for its whole lifetime
         _require_process(_STATE_PID)              # no new authority in a process forked without the hook
         self._cap = cap
         self._random = random
         self._lock = threading.Lock()
         self._generation = 1
-        self._budget: _Budget | None = _Budget(_draw_epoch(random), os.getpid())   # BudgetUnavailable: none exists
-        self._pid = os.getpid()
+        self._budget: _Budget | None = _Budget(_draw_epoch(random), origin)   # BudgetUnavailable: none exists
+        self._pid = origin
         _LIVE.add(self)
 
     # A copy would hold a second counter for the same epoch keys (EP-4: the counter cannot be copied).
@@ -198,27 +211,45 @@ class EpochAuthority:
             return
         self._budget = budget
 
-    # -- counting (EP-3, EP-4) --
-    def _admit_locked(self) -> _Budget:
-        # Under self._lock. Readiness for every admission path (record, wrap, file): an epoch drawn by THIS process,
-        # or one drawn now. An epoch drawn by another process is never used, whatever else was reset (EP-5).
-        budget = self._budget
-        if budget is None:
-            budget = _Budget(_draw_epoch(self._random), os.getpid())
-            self._budget = budget
-        elif budget.pid != os.getpid():
+    # -- the operation lifecycle (EP-5). Every operation takes its originating process once, at entry, and binds
+    # everything it decides, reserves, publishes or constructs to it: the readiness decision, a budget it draws, the
+    # reservation, the ticket. Nothing an operation began is ever re-tagged with a later process's identity, so a
+    # process transition in the middle of an operation cannot transfer it (see the module docstring).
+    def _require_origin(self, origin: int) -> None:
+        # Before any lock: the operation is still in the process it began in, and this authority belongs to it.
+        # (An authority forked without the hook still names the parent: refused here, before its inherited lock.)
+        if self._pid != origin or os.getpid() != origin:
+            raise BudgetUnavailable("process_changed")
+
+    def _drawn(self, origin: int) -> _Budget:
+        # A fresh budget for the operation's own process. The epoch source is caller code and may run anything,
+        # including a fork: a draw that returns in another process publishes nothing.
+        budget = _Budget(_draw_epoch(self._random), origin)
+        if os.getpid() != origin:
             raise BudgetUnavailable("process_changed")
         return budget
 
-    def _consume(self, identity: tuple) -> tuple[bytes, int]:
+    # -- counting (EP-3, EP-4) --
+    def _admit_locked(self, origin: int) -> _Budget:
+        # Under self._lock. Readiness for every admission path (record, wrap, file): an epoch drawn by the
+        # operation's own process, or one drawn now. An epoch of any other process is never used (EP-5).
+        budget = self._budget
+        if budget is None:
+            budget = self._drawn(origin)
+            self._budget = budget
+        elif budget.pid != origin:
+            raise BudgetUnavailable("process_changed")
+        return budget
+
+    def _consume(self, identity: tuple, origin: int) -> tuple[bytes, int]:
         # Forked without the hook having run (for example a native fork): this process's epoch and counters are the
         # parent's copies, so no epoch can be safely established here.
-        _require_process(self._pid)
+        self._require_origin(origin)
         with self._lock:
-            budget = self._admit_locked()
+            budget = self._admit_locked(origin)
             used = budget.counts.get(identity, 0)
             if used >= self._cap:
-                budget = _Budget(_draw_epoch(self._random), os.getpid())   # raises before anything changes
+                budget = self._drawn(origin)       # raises before anything changes
                 self._budget = budget
                 self._generation += 1
                 used = 0
@@ -229,38 +260,41 @@ class EpochAuthority:
     # for a request is the one the foundation itself would report.
     def record_ticket(self, dek: bytes, deployment_id, account_id, dek_version: int) -> "RecordTicket":
         """A permission for one KR3 seal under the current record epoch key of (deployment, account, version)."""
+        origin = os.getpid()                                                  # this operation's process, throughout
         dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)
         _check_dek_version(dek_version)
         dek = _frozen_material(dek)
         _ef.derive_record_key(dek, dep, acct, dek_version, _ZERO_EPOCH)       # validate; consumes nothing
         identity = ("record", dep, acct, dek_version)
-        epoch, sequence = self._consume(identity)
+        epoch, sequence = self._consume(identity, origin)
         key = _ef.derive_record_key(dek, dep, acct, dek_version, epoch)       # the same frozen values that were counted
-        return RecordTicket(key, epoch, sequence, self._pid)
+        return RecordTicket(key, epoch, sequence, origin)                     # the reservation's process, not the current one
 
     def wrap_ticket(self, kek: bytes, deployment_id, kek_version: str) -> "WrapTicket":
         """A permission for one DEK wrap (or rewrap) under the current wrap epoch key of (deployment, KEK version)."""
+        origin = os.getpid()                                                  # this operation's process, throughout
         dep = _frozen_uuid(deployment_id)
         kek = _frozen_material(kek)
         version = _frozen_text(kek_version)
         _ef.derive_wrap_key(kek, dep, version, _ZERO_EPOCH)                   # validate; consumes nothing
         identity = ("wrap", dep, version)
-        epoch, sequence = self._consume(identity)
+        epoch, sequence = self._consume(identity, origin)
         key = _ef.derive_wrap_key(kek, dep, version, epoch)                   # the same frozen values that were counted
-        return WrapTicket(key, epoch, sequence, self._pid)
+        return WrapTicket(key, epoch, sequence, origin)                       # the reservation's process, not the current one
 
     def file_ticket(self, dek: bytes, deployment_id, account_id, dek_version: int) -> "FileTicket":
         """A permission for one KF2 seal. KF2 has no epoch; each seal draws a fresh generation, so its one-time
         file key is used once by construction (EP-3). The ticket still allows exactly one seal. It is admitted exactly
         where record and wrap tickets are: in this process, with an epoch (EP-1, EP-8); it consumes no counter."""
+        origin = os.getpid()                                                  # this operation's process, throughout
         dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)
         _check_dek_version(dek_version)
         dek = _frozen_material(dek)
         master = _ef.derive_file_master(dek, dep, acct, dek_version)          # validates
-        _require_process(self._pid)
+        self._require_origin(origin)
         with self._lock:
-            self._admit_locked()
-        return FileTicket(master, self._pid)
+            self._admit_locked(origin)
+        return FileTicket(master, origin)                                     # the readiness decision's process
 
 
 class _Ticket:
@@ -313,21 +347,32 @@ class _Ticket:
             if self._spent:
                 raise TicketRefused("spent")
             object.__setattr__(self, "_spent", True)   # spent before the seal: a failed seal is never retried
+        # Checked again once spent: a fork while spending (after the check above) never hands the child the secret.
+        if os.getpid() != self._pid:
+            raise TicketRefused("foreign_process")
         return self._secret
+
+    def _published(self, output):
+        # Result publication: what was sealed with this ticket is returned only in the process that reserved it. A
+        # fork after the ticket was spent therefore cannot hand the child a second encryption under the parent's
+        # reservation (the child's computation, if it ran, is discarded here and never leaves this call).
+        if os.getpid() != self._pid:
+            raise TicketRefused("foreign_process")
+        return output
 
 
 class RecordTicket(_Ticket):
     __slots__ = ()
 
     def seal_record(self, purpose_code: int, context: dict, value) -> bytes:
-        return _ef.seal_record(self._spend(), purpose_code, context, value)
+        return self._published(_ef.seal_record(self._spend(), purpose_code, context, value))
 
 
 class WrapTicket(_Ticket):
     __slots__ = ()
 
     def wrap_dek(self, account_id, dek_version: int, dek: bytes):
-        return _ef.wrap_dek(self._spend(), account_id, dek_version, dek)
+        return self._published(_ef.wrap_dek(self._spend(), account_id, dek_version, dek))
 
 
 class FileTicket(_Ticket):
@@ -337,7 +382,7 @@ class FileTicket(_Ticket):
         super().__init__(master, None, None, pid)
 
     def seal_file(self, file_id: str, plaintext: bytes) -> bytes:
-        return _ef.seal_file(self._spend(), file_id, plaintext)
+        return self._published(_ef.seal_file(self._spend(), file_id, plaintext))
 
 
 _PROCESS: EpochAuthority | None = None

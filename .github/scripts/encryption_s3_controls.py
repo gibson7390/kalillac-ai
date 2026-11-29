@@ -32,6 +32,7 @@ import argparse
 import ast
 import collections
 import copy
+import importlib.util
 import json
 import pathlib
 import shutil
@@ -40,10 +41,17 @@ import sys
 import time
 import xml.etree.ElementTree as ET
 
+# The JUnit reader and its consistency rules are shared with the S3 gate (one implementation of the requirement).
+_SPEC = importlib.util.spec_from_file_location("encryption_s3_junit",
+                                               pathlib.Path(__file__).resolve().with_name("encryption_s3_junit.py"))
+_junit = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(_junit)
+
 AUTHORITY = pathlib.Path("candidate/kalillac_epoch_authority/__init__.py")
 S3_INVENTORY = pathlib.Path(".github/encryption-s3/expected-tests.txt")
 S1_INVENTORY = pathlib.Path(".github/encryption-foundation/expected-tests.txt")
 S3_GATE = pathlib.Path(".github/scripts/encryption_s3_ci.py")
+S3_JUNIT = pathlib.Path(".github/scripts/encryption_s3_junit.py")
 TEST_FILES = ["tests/test_epoch_authority_tickets.py", "tests/test_epoch_authority_concurrency.py",
               "tests/test_epoch_authority_probes.py", "tests/test_epoch_authority_isolation.py",
               "tests/test_encryption_foundation_isolation.py"]
@@ -60,6 +68,11 @@ NATIVE_ACCESSOR = C + "test_a_native_fork_is_refused_by_the_process_accessor_bef
 NATIVE_PATHS = C + "test_a_native_fork_refuses_every_admission_path_before_any_inherited_lock"
 SWEEP = C + "test_an_interruption_at_any_point_of_the_child_reset_never_makes_inherited_state_usable"
 INTERRUPTED_DRAW = C + "test_an_interrupted_child_epoch_draw_never_reuses_the_parents_epoch"
+LIFECYCLE_SIMULATED = T + "test_an_operation_keeps_its_originating_process_across_a_transition"
+PUBLICATION_SIMULATED = T + "test_a_result_is_published_only_in_the_process_that_reserved_it"
+FORK_ISSUANCE = C + "test_a_fork_during_issuance_never_transfers_the_reservation_or_readiness_decision"
+FORK_SEALING = C + "test_a_fork_during_sealing_never_publishes_a_second_encryption"
+FORK_SOURCE = C + "test_a_fork_inside_the_epoch_source_never_publishes_a_usable_budget"
 SHAPE = ISO + "test_the_authority_imports_only_the_standard_library_and_the_foundation_and_does_no_io"
 ALLOW_LIST = ISO + "test_the_foundation_isolation_allow_list_names_exactly_this_stage"
 S1_GUARD = F + "test_nothing_outside_the_package_and_its_tests_references_it"
@@ -68,12 +81,12 @@ S1_GUARD = F + "test_nothing_outside_the_package_and_its_tests_references_it"
 REVIEWED_RECORD = (
     "        _ef.derive_record_key(dek, deployment_id, account_id, dek_version, _ZERO_EPOCH)   # validate\n"
     "        identity = (\"record\", _uuid16(deployment_id), _uuid16(account_id), dek_version)\n"
-    "        epoch, sequence = self._consume(identity)\n"
+    "        epoch, sequence = self._consume(identity, origin)\n"
     "        key = _ef.derive_record_key(dek, deployment_id, account_id, dek_version, epoch)\n")
 REVIEWED_WRAP = (
     "        _ef.derive_wrap_key(kek, deployment_id, kek_version, _ZERO_EPOCH)                 # validate\n"
     "        identity = (\"wrap\", _uuid16(deployment_id), kek_version)\n"
-    "        epoch, sequence = self._consume(identity)\n"
+    "        epoch, sequence = self._consume(identity, origin)\n"
     "        key = _ef.derive_wrap_key(kek, deployment_id, kek_version, epoch)\n")
 RECORD_FROZEN = (
     "        dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)\n"
@@ -81,7 +94,7 @@ RECORD_FROZEN = (
     "        dek = _frozen_material(dek)\n"
     "        _ef.derive_record_key(dek, dep, acct, dek_version, _ZERO_EPOCH)       # validate; consumes nothing\n"
     "        identity = (\"record\", dep, acct, dek_version)\n"
-    "        epoch, sequence = self._consume(identity)\n"
+    "        epoch, sequence = self._consume(identity, origin)\n"
     "        key = _ef.derive_record_key(dek, dep, acct, dek_version, epoch)       # the same frozen values that were"
     " counted\n")
 WRAP_FROZEN = (
@@ -90,7 +103,7 @@ WRAP_FROZEN = (
     "        version = _frozen_text(kek_version)\n"
     "        _ef.derive_wrap_key(kek, dep, version, _ZERO_EPOCH)                   # validate; consumes nothing\n"
     "        identity = (\"wrap\", dep, version)\n"
-    "        epoch, sequence = self._consume(identity)\n"
+    "        epoch, sequence = self._consume(identity, origin)\n"
     "        key = _ef.derive_wrap_key(kek, dep, version, epoch)                   # the same frozen values that were"
     " counted\n")
 ACCESSOR = ("    _require_process(_STATE_PID)\n    with _PROCESS_LOCK:\n        if _PROCESS is None:\n"
@@ -120,15 +133,15 @@ MECHANISMS = [
      [("    os.register_at_fork(after_in_child=_after_fork_in_child)", "    pass", 1)],
      [C + "test_a_forked_child_gets_a_fresh_epoch_and_empty_counters", P + "test_corrected_fork_with_hook_fresh_epoch"]),
     ("lock_removed", "EP-4: counter without its lock",
-     [("        with self._lock:\n            budget = self._admit_locked()\n            used",
-       "        if True:\n            budget = self._admit_locked()\n            used", 1)],
+     [("        with self._lock:\n            budget = self._admit_locked(origin)\n            used",
+       "        if True:\n            budget = self._admit_locked(origin)\n            used", 1)],
      [C + "test_a_deterministic_race_at_the_cap_cannot_issue_an_extra_ticket"]),
     ("count_not_consumed", "EP-4: the counter is never incremented",
      [("budget.counts[identity] = used + 1", "budget.counts[identity] = used", 1)],
      [T + "test_a_ticket_is_counted_when_issued_even_if_never_used", T + "test_the_cap_rolls_the_process_over_to_a_new_epoch"]),
     ("ticket_refund", "EP-4: a failed seal returns the ticket (refund)",
-     [("        return _ef.seal_record(self._spend(), purpose_code, context, value)",
-       "        secret = self._spend()\n        try:\n            return _ef.seal_record(secret, purpose_code, context, value)\n"
+     [("        return self._published(_ef.seal_record(self._spend(), purpose_code, context, value))",
+       "        secret = self._spend()\n        try:\n            return self._published(_ef.seal_record(secret, purpose_code, context, value))\n"
        "        except Exception:\n            object.__setattr__(self, \"_spent\", False)\n            raise", 1)],
      [T + "test_a_failed_seal_spends_the_ticket_and_refunds_nothing",
       T + "test_an_interruption_after_sealing_consumes_the_use_and_the_ticket"]),
@@ -153,9 +166,11 @@ MECHANISMS = [
     ("authority_copyable", "EP-4: the authority (and its counters) can be copied",
      [("raise TypeError(\"authority_not_copyable\")", "return NotImplemented", 3)],
      [T + "test_the_authority_cannot_be_copied"]),
-    ("ticket_pid_check_removed", "EP-5: a parent ticket is usable in the child",
-     [("        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n", "", 1)],
-     [C + "test_a_parent_ticket_is_refused_in_the_child_even_while_its_lock_is_held", NATIVE_PATHS + "[free]"]),
+    ("ticket_pid_check_removed", "EP-5: a parent ticket's lock is touched in the child (no check before the lock)",
+     [("        # released there, and must be refused without touching it.\n"
+       "        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n",
+       "        # released there, and must be refused without touching it.\n", 1)],
+     [C + "test_a_parent_ticket_is_refused_in_the_child_even_while_its_lock_is_held", NATIVE_PATHS + "[held]"]),
     ("child_keeps_parent_lock", "EP-5: the child reuses the parent's lock",
      [(QUIESCE, QUIESCE.replace("        self._lock = threading.Lock()\n", ""), 1)],
      [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
@@ -167,7 +182,7 @@ MECHANISMS = [
      [(CHILD_DRAW, "        return\n", 1)],
      [C + "test_the_process_authority_is_reset_in_the_child"]),
     ("inherited_budget_admitted", "B1: an epoch drawn by another process is used",
-     [("        elif budget.pid != os.getpid():\n            raise BudgetUnavailable(\"process_changed\")\n", "", 1)],
+     [("        elif budget.pid != origin:\n            raise BudgetUnavailable(\"process_changed\")\n", "", 1)],
      [FOREIGN_BUDGET]),
     ("quiesce_keeps_inherited_budget", "B1: the child does not discard the inherited epoch before the draw",
      [(QUIESCE, QUIESCE.replace("        self._budget = None\n", ""), 1)],
@@ -233,8 +248,8 @@ MECHANISMS = [
      [("    if type(value) is uuid.UUID:\n        return value.bytes\n", "", 1)],
      [SUPPORTED + "[exact_uuid]", SUPPORTED + "[mixed]"]),
     ("hookless_fork_accepted", "EP-8: a process forked without the hook keeps issuing",
-     [("        _require_process(self._pid)\n        with self._lock:\n            budget = self._admit_locked()",
-       "        with self._lock:\n            budget = self._admit_locked()", 1)],
+     [("        self._require_origin(origin)\n        with self._lock:\n            budget = self._admit_locked(origin)",
+       "        with self._lock:\n            budget = self._admit_locked(origin)", 1)],
      [T + "test_a_process_forked_without_the_hook_is_refused", NATIVE_PATHS + "[held]"]),
     ("accessor_reviewed_behaviour", "S3-2: the accessor takes the inherited lock first and re-creates the authority",
      [(ACCESSOR, REVIEWED_ACCESSOR, 1), (NEW_AUTHORITY_CHECK, "", 1)],
@@ -247,10 +262,36 @@ MECHANISMS = [
        "        with self._lock:\n            budget = self._budget\n", 1)],
      [NATIVE_PATHS + "[held]", NATIVE_PATHS + "[free]"]),
     ("file_admitted_without_epoch", "S3-3: a KF2 file ticket is issued while no epoch exists (the 6ff73ea code)",
-     [("        _require_process(self._pid)\n        with self._lock:\n            self._admit_locked()\n"
-       "        return FileTicket", "        _require_process(self._pid)\n        return FileTicket", 1)],
+     [("        self._require_origin(origin)\n        with self._lock:\n            self._admit_locked(origin)\n"
+       "        return FileTicket", "        self._require_origin(origin)\n        return FileTicket", 1)],
      [T + "test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn",
       C + "test_a_failed_child_epoch_draw_refuses_records_wraps_and_files_until_an_epoch_is_drawn"]),
+    ("ticket_tagged_with_instance_pid", "Lifecycle: record and wrap tickets name the authority's current process (the faefbd2 code)",
+     [("        return RecordTicket(key, epoch, sequence, origin)", "        return RecordTicket(key, epoch, sequence, self._pid)", 1),
+      ("        return WrapTicket(key, epoch, sequence, origin)", "        return WrapTicket(key, epoch, sequence, self._pid)", 1)],
+     [FORK_ISSUANCE + "[record]", FORK_ISSUANCE + "[wrap]", LIFECYCLE_SIMULATED + "[record]", LIFECYCLE_SIMULATED + "[wrap]"]),
+    ("file_ticket_tagged_with_instance_pid", "Lifecycle: a file ticket names the authority's current process (the faefbd2 code)",
+     [("        return FileTicket(master, origin)", "        return FileTicket(master, self._pid)", 1)],
+     [FORK_ISSUANCE + "[file]", LIFECYCLE_SIMULATED + "[file]"]),
+    ("publication_check_removed", "Lifecycle: a sealed result is returned in any process",
+     [("        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n        return output\n",
+       "        return output\n", 1)],
+     [PUBLICATION_SIMULATED + "[record]", PUBLICATION_SIMULATED + "[wrap]", PUBLICATION_SIMULATED + "[file]",
+      FORK_SEALING + "[record]", FORK_SEALING + "[wrap]", FORK_SEALING + "[file]"]),
+    ("spend_recheck_removed", "Lifecycle: a fork while spending hands the child the secret",
+     [("        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n        return self._secret\n",
+       "        return self._secret\n", 1)],
+     [FORK_SEALING + "[record]", FORK_SEALING + "[wrap]", FORK_SEALING + "[file]"]),
+    ("drawn_budget_tagged_with_current_pid", "Lifecycle: a draw that returns in a child publishes a budget the child uses",
+     [("        budget = _Budget(_draw_epoch(self._random), origin)\n        if os.getpid() != origin:\n"
+       "            raise BudgetUnavailable(\"process_changed\")\n        return budget\n",
+       "        return _Budget(_draw_epoch(self._random), os.getpid())\n", 1)],
+     [FORK_SOURCE + "[record]", FORK_SOURCE + "[wrap]"]),
+    ("drawn_budget_published_across_fork", "Lifecycle: a draw that returns in a child publishes the parent's budget there",
+     [("        budget = _Budget(_draw_epoch(self._random), origin)\n        if os.getpid() != origin:\n"
+       "            raise BudgetUnavailable(\"process_changed\")\n        return budget\n",
+       "        return _Budget(_draw_epoch(self._random), origin)\n", 1)],
+     [FORK_SOURCE + "[record]", FORK_SOURCE + "[wrap]"]),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"
@@ -293,6 +334,10 @@ GATE_CASES = [
     ("errored_case", 1, {"every_case_passed", "no_errors"}),
     ("failed_case", 1, {"every_case_passed", "no_failures"}),
     ("duplicated_case", 1, {"no_duplicates", "no_missing_tests"}),
+    ("inconsistent_suite_counts", 1, {"no_errors", "report_consistent"}),
+    ("non_integer_suite_count", 1, {"report_consistent", "suite_tests_total"}),
+    ("unreadable_report", 1, {"report_consistent", "suite_tests_total", "no_failures", "no_errors", "no_skips",
+                              "every_case_passed", "no_missing_tests", "per_file_counts"}),
     ("changed_inventory", 1, {"expected_list_blob", "expected_list_pinned", "expected_list_size", "no_missing_tests"}),
 ]
 
@@ -316,35 +361,29 @@ def expected_identities() -> list[str]:
 # ---------------------------------------------------------------- reports and their evaluation
 
 def read_report(path: pathlib.Path) -> dict:
-    """Every <testcase> of a JUnit file, in order and with duplicates kept, with its outcome: "passed", or the sorted
-    '+'-joined set of its failure / error / skipped children."""
-    if not path.is_file():
-        return {"readable": False, "problem": "report_missing", "cases": []}
-    try:
-        root = ET.parse(path).getroot()
-    except ET.ParseError:
-        return {"readable": False, "problem": "report_unreadable", "cases": []}
-    cases = []
-    for case in root.iter("testcase"):
-        tags = sorted({child.tag for child in case} & {"failure", "error", "skipped"})
-        cases.append([f"{case.get('classname')}::{case.get('name')}", "+".join(tags) or "passed"])
-    if not cases:
-        return {"readable": False, "problem": "report_without_cases", "cases": []}
-    return {"readable": True, "problem": None, "cases": cases}
+    """Every <testcase> of a JUnit file (in order, duplicates kept) with its outcome, plus the report's declared and
+    observed counts and whether they agree: the shared reader of encryption_s3_junit.py."""
+    return _junit.read(path)
 
 
 def _identity_checks(run: dict, expected: set) -> dict:
     ids = [i for i, _ in run["report"]["cases"]]
     counts = collections.Counter(ids)
     return {"report_readable": run["report"]["readable"] and not run.get("timed_out"),
+            "report_consistent": run["report"].get("consistent") is True,
             "no_missing_identities": expected <= set(ids), "no_unexpected_identities": set(ids) <= expected,
             "one_result_per_identity": all(n == 1 for n in counts.values())}
+
+
+def _unsuccessful(outcomes) -> bool:
+    return any("failure" in o or "error" in o for o in outcomes)
 
 
 def evaluate_baseline(run: dict, expected: set) -> dict:
     outcomes = [o for _, o in run["report"]["cases"]]
     checks = _identity_checks(run, expected)
-    checks.update(exit_zero=run["exit"] == 0, every_case_passed=bool(outcomes) and all(o == "passed" for o in outcomes))
+    checks.update(exit_zero=run["exit"] == 0, every_case_passed=bool(outcomes) and all(o == "passed" for o in outcomes),
+                  status_matches_outcomes=(run["exit"] == 0) == (not _unsuccessful(outcomes)))
     return {"checks": checks, "accepted": all(checks.values())}
 
 
@@ -353,6 +392,7 @@ def evaluate_mutant(run: dict, expected: set, intended: list) -> dict:
     outcomes = [o for _, o in run["report"]["cases"]]       # every result, duplicates included
     checks = _identity_checks(run, expected)
     checks.update(exit_one=run["exit"] == 1, intended_are_pinned=set(intended) <= expected,
+                  status_matches_outcomes=(run["exit"] == 1) == _unsuccessful(outcomes),
                   no_skips=not any("skipped" in o for o in outcomes),
                   no_errors=not any("error" in o for o in outcomes),
                   intended_failed=all(outcome.get(t) == "failure" for t in intended))
@@ -404,12 +444,13 @@ class Runner:
             except subprocess.TimeoutExpired:
                 exit_code, timed_out, stdout = None, True, ""
             report = read_report(junit)
+            raw = junit.read_text(encoding="utf-8", errors="replace") if junit.is_file() else None
         finally:
             shutil.rmtree(base, ignore_errors=True)
         lines = stdout.strip().splitlines()
         summary = [line[:240] for line in lines if line.startswith(("FAILED ", "ERROR ", "SKIPPED "))][:60]
         return {"exit": exit_code, "timed_out": timed_out, "report": report, "seconds": round(time.monotonic() - started, 1),
-                "last_line": lines[-1][:240] if lines else "", "summary": summary}
+                "last_line": lines[-1][:240] if lines else "", "summary": summary, "xml": raw}
 
 
 def apply_edits(path: pathlib.Path, edits) -> str | None:
@@ -439,6 +480,7 @@ class Gate:
         (self.dir / S3_GATE.parent).mkdir(parents=True)
         (self.dir / S3_INVENTORY.parent).mkdir(parents=True)
         shutil.copy2(S3_GATE, self.dir / S3_GATE)
+        shutil.copy2(S3_JUNIT, self.dir / S3_JUNIT)
         shutil.copy2(S3_INVENTORY, self.dir / S3_INVENTORY)
 
     def call(self, path: pathlib.Path) -> tuple:
@@ -482,12 +524,23 @@ class Gate:
             s.append(copy.deepcopy(s.find("testcase")))
             s.remove(s.findall("testcase")[1])
 
+        def contradict_errors(s):                         # the independently found case: a count no testcase shows
+            s.set("errors", str(int(s.get("errors")) + 1))
+
+        def non_integer_tests(s):
+            s.set("tests", "many")
+
+        unreadable = self.dir / "unreadable.xml"
+        unreadable.write_text("<testsuites><testsuite", encoding="utf-8")
         files = {"missing_case": self.variant("missing", drop_first),
                  "unexpected_case": self.variant("added", add_case),
                  "skipped_case": self.variant("skipped", mark_first("skipped", "skipped")),
                  "errored_case": self.variant("errored", mark_first("error", "errors")),
                  "failed_case": self.variant("failed", mark_first("failure", "failures")),
-                 "duplicated_case": self.variant("duplicated", duplicate_first)}
+                 "duplicated_case": self.variant("duplicated", duplicate_first),
+                 "inconsistent_suite_counts": self.variant("inconsistent", contradict_errors),
+                 "non_integer_suite_count": self.variant("non-integer", non_integer_tests),
+                 "unreadable_report": unreadable}
         results = [real]
         for case, expected_exit, expected_failed in GATE_CASES[1:]:
             if case == "changed_inventory":
@@ -542,7 +595,9 @@ def integrity_controls(runner: Runner, expected: set, baseline: dict, problem_re
     cases = baseline["report"]["cases"]
 
     def with_cases(new_cases, exit_code):
-        return {"exit": exit_code, "timed_out": False, "report": {"readable": True, "problem": None, "cases": new_cases}}
+        # In-memory reports whose metadata agrees with their cases; the metadata itself is exercised below on files.
+        return {"exit": exit_code, "timed_out": False,
+                "report": {"readable": True, "problem": None, "cases": new_cases, "consistent": True}}
 
     control("baseline_genuine", "synthetic", "accepted", evaluate_baseline(with_cases(cases, 0), expected)["accepted"])
     control("baseline_duplicate_identity", "synthetic", "rejected",
@@ -599,6 +654,112 @@ def integrity_controls(runner: Runner, expected: set, baseline: dict, problem_re
         expected_skip)["as_expected"])
     control("gate_wrong_exit", "synthetic", "rejected", evaluate_gate(0, good, 1, expected_skip)["as_expected"])
     control("gate_no_result", "synthetic", "rejected", evaluate_gate(None, "", 1, expected_skip)["as_expected"])
+    out.extend(_consistency_controls(runner, expected, baseline))
+    return out
+
+
+def _consistency_controls(runner: Runner, expected: set, baseline: dict) -> list[dict]:
+    """Report metadata against its own testcases: documents derived from the genuine baseline XML and read with the
+    shared reader, so suite totals, nested suites, a root total and malformed counts are all exercised for real."""
+    raw = baseline.get("xml")
+    if not raw:
+        raise SystemExit("the genuine baseline report text is unavailable for the consistency controls")
+    scratch = runner.work / "integrity-consistency"
+    scratch.mkdir()
+    out = []
+
+    def suite(root):
+        return root if root.tag == "testsuite" else root.find("testsuite")
+
+    def document(name, *edits):
+        root = ET.fromstring(raw)
+        for edit in edits:
+            edit(root)
+        path = scratch / f"{name}.xml"
+        path.write_text(ET.tostring(root, encoding="unicode"), encoding="utf-8")
+        return read_report(path)
+
+    def bump(attr, delta=1):
+        def edit(root):
+            suite(root).set(attr, str(int(suite(root).get(attr)) + delta))
+        return edit
+
+    def put(attr, value):
+        def edit(root):
+            suite(root).set(attr, value)
+        return edit
+
+    def drop(attr):
+        def edit(root):
+            del suite(root).attrib[attr]
+        return edit
+
+    def root_totals(errors):
+        def edit(root):                                  # a <testsuites> total over all cases (all of them pass)
+            root.set("tests", str(len(list(root.iter("testcase")))))
+            root.set("failures", "0")
+            root.set("errors", str(errors))
+            root.set("skipped", "0")
+        return edit
+
+    def second_suite(errors):
+        # Split the cases over two suites with correct counts, then let the second claim `errors` errors.
+        def edit(root):
+            first = suite(root)
+            cases = first.findall("testcase")
+            moved = cases[len(cases) // 2:]
+            second = ET.SubElement(root, "testsuite", name="pytest-second", tests=str(len(moved)), failures="0",
+                                   errors=str(errors), skipped="0")
+            for case in moved:
+                first.remove(case)
+                second.append(case)
+            first.set("tests", str(len(cases) - len(moved)))
+        return edit
+
+    def fail_first(count_it):
+        def edit(root):
+            ET.SubElement(suite(root).find("testcase"), "failure", message="control failure")
+            if count_it:
+                suite(root).set("failures", str(int(suite(root).get("failures")) + 1))
+        return edit
+
+    def control(cid, must, verdict):
+        observed = "accepted" if verdict["accepted"] else "rejected"
+        out.append({"id": cid, "kind": "synthetic-report", "must_be": must, "observed": observed,
+                    "as_expected": observed == must,
+                    "detail": sorted(k for k, v in verdict["checks"].items() if not v)})
+
+    def baseline_run(report):
+        return {"exit": 0, "timed_out": False, "report": report}
+
+    first = suite(ET.fromstring(raw)).find("testcase")
+    target = [f"{first.get('classname')}::{first.get('name')}"]
+    try:
+        control("report_genuine_xml", "accepted", evaluate_baseline(baseline_run(document("genuine")), expected))
+        for cid, edits in (("suite_errors_without_error_case", [bump("errors")]),
+                           ("suite_failures_without_failure_case", [bump("failures")]),
+                           ("suite_skipped_without_skipped_case", [bump("skipped")]),
+                           ("suite_tests_understated", [bump("tests", -1)]),
+                           ("suite_tests_overstated", [bump("tests", 1)]),
+                           ("root_total_contradicts_cases", [root_totals(1)]),
+                           ("second_suite_contradicts_its_cases", [second_suite(1)]),
+                           ("non_integer_count", [put("tests", "many")]),
+                           ("count_attribute_missing", [drop("skipped")])):
+            control(f"baseline_{cid}", "rejected", evaluate_baseline(baseline_run(document(cid, *edits)), expected))
+        control("baseline_consistent_root_total_and_two_suites", "accepted", evaluate_baseline(
+            baseline_run(document("two-suites", second_suite(0), root_totals(0))), expected))
+        mutant = {"exit": 1, "timed_out": False}
+        control("mutant_consistent_xml", "accepted",
+                evaluate_mutant({**mutant, "report": document("m-ok", fail_first(True))}, expected, target))
+        control("mutant_failure_not_counted_by_suite", "rejected",
+                evaluate_mutant({**mutant, "report": document("m-uncounted", fail_first(False))}, expected, target))
+        control("mutant_suite_errors_without_error_case", "rejected", evaluate_mutant(
+            {**mutant, "report": document("m-errors", fail_first(True), bump("errors"))}, expected, target))
+        control("mutant_exit_two_with_failures", "rejected",
+                evaluate_mutant({"exit": 2, "timed_out": False, "report": document("m-exit2", fail_first(True))},
+                                expected, target))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     return out
 
 
