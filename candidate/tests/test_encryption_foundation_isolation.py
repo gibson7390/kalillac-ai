@@ -1,7 +1,8 @@
 """Encryption foundation: the isolation boundary is enforced, not just documented.
 
 * No application, migration, tool, deployment or frontend module references the package: it adds no
-  runtime dependency to the existing application path.
+  runtime dependency to the existing application path. The only other files admitted are the reviewed dormant
+  consumers listed below, which no application module imports either.
 * The package imports only the standard library and pyca/cryptography (already pinned at 50.0.2 in
   requirements-database.txt), and performs no file, network, database, environment or process access.
 * No public function has a default for any key, nonce, epoch or generation parameter.
@@ -25,6 +26,13 @@ OWN_TESTS = {"test_encryption_foundation_vectors.py", "test_encryption_foundatio
              "encryption_foundation_reference.py",
              "encryption_foundation_generate_vectors.py"}
 SKIP_DIRS = {"node_modules", ".venv", "__pycache__", ".git", "dist"}
+# Reviewed dormant consumers (Phase 4C.3B stage S3): the process key-epoch and usage-budget authority and its own
+# tests, the first module that must derive keys through this package. They are themselves dormant: no application
+# module imports them (asserted by their own isolation test). Every entry is an exact path; nothing else is admitted.
+DORMANT_CONSUMER_DIRS = {CANDIDATE / "kalillac_epoch_authority"}
+DORMANT_CONSUMER_FILES = {CANDIDATE / "tests" / name for name in (
+    "test_epoch_authority_tickets.py", "test_epoch_authority_concurrency.py",
+    "test_epoch_authority_probes.py", "test_epoch_authority_isolation.py")}
 
 
 def _sources():
@@ -34,6 +42,8 @@ def _sources():
         if path.suffix not in {".py", ".ts", ".tsx", ".js", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".txt", ".sh"}:
             continue
         if PACKAGE in path.parents or (path.parent == CANDIDATE / "tests" and path.name in OWN_TESTS):
+            continue
+        if path in DORMANT_CONSUMER_FILES or (path.suffix == ".py" and path.parent in DORMANT_CONSUMER_DIRS):
             continue
         yield path
 
