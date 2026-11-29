@@ -36,7 +36,9 @@ REPORT_CASES = {
     "static.xml": [("tests.test_a", "test_one"), ("tests.test_a", "test_two[x]")],
     "governed.xml": [("tests.test_g", "test_g1")],
     "spaces-ungoverned.xml": [("tests.test_s", "test_s1")],
-    "spaces-governed.xml": [("tests.test_s", "test_s1")],
+    # As in the real inventory, every governed world is a case of the governed Space report.
+    "spaces-governed.xml": [("tests.test_s", "test_s1"), ("tests.test_w", "test_governed"),
+                            ("tests.test_w", "test_auth_only")],
 }
 EXPECTED = "".join(f"{r} {c.replace('.', '/')}.py::{n}\n" for r, cases in REPORT_CASES.items() for c, n in cases) + \
     "world positive tests/test_w.py::test_governed\nworld zero tests/test_w.py::test_auth_only\n"
@@ -1022,3 +1024,280 @@ def test_s2v_provenance_records_nothing_from_failed_probes(tmp_path, monkeypatch
     assert record["pip"] == "" and record["server_version"] == "" and record["git_head"] is None
     assert {"pip", "server_version", "git_head"} <= set(record["problems"])
     capsys.readouterr()
+
+
+# --- S2 evidence consistency closure: the supported JUnit structure and cross-report consistency ------------------
+import xml.etree.ElementTree as ET  # noqa: E402
+
+
+def _rewrite_report(rel, edit):
+    """A case that rewrites one JUnit report: edit(text) returns new bytes (or text, written as UTF-8)."""
+    def apply(raw, monkeypatch):
+        path = raw / rel
+        out = edit(path.read_bytes().decode("utf-8"))
+        path.write_bytes(out if isinstance(out, bytes) else out.encode("utf-8"))
+    return apply
+
+
+def _xml_tree_case(rel, edit):
+    """A case that edits a JUnit report's element tree, written back compactly as UTF-8."""
+    def apply(raw, monkeypatch):
+        path = raw / rel
+        root = ET.fromstring(path.read_bytes())
+        edit(root)
+        path.write_bytes(ET.tostring(root, encoding="utf-8"))
+    return apply
+
+
+def _move_cases_to_root(count):
+    def edit(root):
+        suite = root.find("testsuite")
+        for case in list(suite.findall("testcase"))[:count]:
+            suite.remove(case)
+            root.append(case)
+    return edit
+
+
+def _nest_first_case(root):
+    suite = root.find("testsuite")
+    first, second = suite.findall("testcase")[:2]
+    suite.remove(second)
+    first.append(second)
+
+
+def _split_suites(swap):
+    def edit(root):
+        suite = root.find("testsuite")
+        cases = suite.findall("testcase")
+        other = ET.SubElement(root, "testsuite", dict(suite.attrib))
+        suite.remove(cases[-1])
+        other.append(cases[-1])
+        # consistent: each suite declares its own count; swapped: the totals add up but describe the other suite
+        first, second = (len(cases) - 1, 1) if not swap else (len(cases), 0)
+        suite.set("tests", str(first))
+        other.set("tests", str(second))
+    return edit
+
+
+def _set_attr(tag, attr, value, index=0):
+    def edit(root):
+        target = list(root.iter(tag))[index]
+        if value is None:
+            del target.attrib[attr]
+        else:
+            target.set(attr, value)
+    return edit
+
+
+def _add_child(tag, child):
+    def edit(root):
+        ET.SubElement(list(root.iter(tag))[0], child)
+    return edit
+
+
+def _junit_structure_cases():
+    r = "static.xml"
+
+    def cat(c):
+        return {"category": c, "report": r}
+    declaration = '<?xml version="1.0" encoding="{}"?>'
+    yield ("junit-structure:latin1-declaration-and-bytes", _rewrite_report(r, lambda t: (declaration.format(
+        "ISO-8859-1") + t.replace('name="test_one"', 'name="test_oneé"')).encode("latin-1")),
+        cat("report-undecodable"))
+    yield ("junit-structure:invalid-utf8-no-declaration",
+           _rewrite_report(r, lambda t: t.encode("utf-8").replace(b"test_one", b"test_\xffone")),
+           cat("report-undecodable"))
+    yield ("junit-structure:latin1-declaration-ascii-content",
+           _rewrite_report(r, lambda t: declaration.format("ISO-8859-1") + t), cat("report-encoding-unsupported"))
+    yield ("junit-structure:unknown-encoding-declaration",
+           _rewrite_report(r, lambda t: declaration.format("x-" + fresh()) + t), cat("report-encoding-unsupported"))
+    yield ("junit-structure:utf16-declaration",
+           _rewrite_report(r, lambda t: declaration.format("UTF-16") + t), cat("report-encoding-unsupported"))
+    yield ("junit-structure:malformed-declaration",
+           _rewrite_report(r, lambda t: '<?xml version="1.1" encoding="utf-8"?>' + t),
+           cat("report-encoding-unsupported"))
+    yield "junit-structure:byte-order-mark", _rewrite_report(r, lambda t: "﻿" + t), \
+        cat("report-structure-unsupported")
+    yield ("junit-structure:doctype-entity", _rewrite_report(r, lambda t: '<!DOCTYPE t [<!ENTITY e "x">]>' + t),
+           cat("report-structure-unsupported"))
+    yield ("junit-structure:processing-instruction",
+           _rewrite_report(r, lambda t: t.replace("<testsuite ", "<?pi x?><testsuite ", 1)),
+           cat("report-structure-unsupported"))
+    yield "junit-structure:truncated", _rewrite_report(r, lambda t: t[:-20]), cat("report-unparsable")
+    yield "junit-structure:other-root", _rewrite_report(r, lambda t: "<report>" + t + "</report>"), \
+        cat("report-structure-unsupported")
+    yield ("junit-structure:empty-testsuites", _rewrite_report(r, lambda t: "<testsuites></testsuites>"),
+           cat("report-without-suite"))
+    yield "junit-structure:all-cases-moved-to-root", _xml_tree_case(r, _move_cases_to_root(99)), \
+        cat("report-testcase-misplaced")
+    yield "junit-structure:one-case-moved-to-root", _xml_tree_case(r, _move_cases_to_root(1)), \
+        cat("report-testcase-misplaced")
+    yield "junit-structure:case-nested-in-case", _xml_tree_case(r, _nest_first_case), cat("report-testcase-misplaced")
+    yield "junit-structure:nested-suite", _xml_tree_case(r, _add_child("testsuite", "testsuite")), \
+        cat("report-structure-unsupported")
+    yield "junit-structure:unknown-suite-child", _xml_tree_case(r, _add_child("testsuite", "foo")), \
+        cat("report-structure-unsupported")
+    yield "junit-structure:unknown-case-child", _xml_tree_case(r, _add_child("testcase", "foo")), \
+        cat("report-structure-unsupported")
+    yield ("junit-structure:text-in-suite",
+           _rewrite_report(r, lambda t: t.replace("<testcase ", "stray<testcase ", 1)),
+           cat("report-structure-unsupported"))
+    yield "junit-structure:case-without-name", _xml_tree_case(r, _set_attr("testcase", "name", None)), \
+        cat("report-testcase-malformed")
+    yield "junit-structure:case-without-classname", _xml_tree_case(r, _set_attr("testcase", "classname", None)), \
+        cat("report-testcase-malformed")
+    yield "junit-structure:case-empty-classname", _xml_tree_case(r, _set_attr("testcase", "classname", "")), \
+        cat("report-testcase-malformed")
+    yield "junit-structure:declared-failure-without-element", \
+        _xml_tree_case(r, _set_attr("testsuite", "failures", "1")), cat("report-suite-count-mismatch")
+    yield "junit-structure:declared-tests-exceed-elements", \
+        _xml_tree_case(r, _set_attr("testsuite", "tests", "3")), cat("report-suite-count-mismatch")
+
+    def duplicate_case(root):
+        suite = root.find("testsuite")
+        suite.append(ET.fromstring(ET.tostring(suite.find("testcase"))))
+    yield "junit-structure:extra-element-same-identity", _xml_tree_case(r, duplicate_case), \
+        cat("report-suite-count-mismatch")
+    yield "junit-structure:two-suites-with-swapped-totals", _xml_tree_case(r, _split_suites(swap=True)), \
+        cat("report-suite-count-mismatch")
+    yield "junit-structure:aggregate-attribute-disagrees", \
+        _xml_tree_case(r, lambda root: root.set("tests", "7")), cat("report-suite-count-mismatch")
+    yield "junit-structure:aggregate-attribute-malformed", \
+        _xml_tree_case(r, lambda root: root.set("failures", " 0")), cat("report-suite-attribute-malformed")
+
+
+def _cross_report_cases():
+    def cluster_version(names, version):
+        def apply(raw, monkeypatch):
+            for name in names:
+                path = raw / name / "cluster-config.json"
+                record = json.loads(path.read_text())
+                record["server_version"] = version
+                path.write_bytes(json.dumps(record).encode())
+        return apply
+    for name in ci.CLUSTERS:
+        yield (f"cross-report:cluster-{name}-other-minor", cluster_version([name], "postgres (PostgreSQL) 16.12"),
+               {"category": "cluster-postgresql-version-mismatch", "cluster": name})
+    yield ("cross-report:all-clusters-agree-but-differ-from-runtime",
+           cluster_version(list(ci.CLUSTERS), "postgres (PostgreSQL) 16.12 (Ubuntu 16.12-1.pgdg24.04+1)"),
+           {"category": "cluster-postgresql-version-mismatch", "cluster": "governed"})
+    yield ("cross-report:runtime-probe-version-invalid",
+           _json_file_case("provenance.json", ("server_version",), "postgres (PostgreSQL) 15.5"),
+           {"category": "cluster-postgresql-version-mismatch", "cluster": "governed"})
+    yield ("cross-report:runtime-probe-version-missing", _json_file_case("provenance.json", ("server_version",)),
+           {"category": "cluster-postgresql-version-mismatch", "cluster": "spaces-governed"})
+
+    def drop_world_case(test_name):
+        def apply(raw, monkeypatch):
+            path = raw / "spaces-governed.xml"
+            root = ET.fromstring(path.read_bytes())
+            suite = root.find("testsuite")
+            for case in suite.findall("testcase"):
+                if case.get("name") == test_name:
+                    suite.remove(case)
+            suite.set("tests", str(len(suite.findall("testcase"))))
+            path.write_bytes(ET.tostring(root, encoding="utf-8"))
+        return apply
+    for test_name in ("test_governed", "test_auth_only"):
+        yield (f"cross-report:world-{test_name}-absent-from-governed-space-report", drop_world_case(test_name),
+               {"category": "worlds-not-in-report", "test_id": f"tests/test_w.py::{test_name}"})
+    # Relationships already enforced by earlier corrections, exercised here as cross-report contradictions.
+    yield ("cross-report:report-python-differs-from-runtime",
+           _json_file_case("pip-install-report.json", ("environment", "python_full_version"), "3.12.14"),
+           {"category": "dependency-report-environment-mismatch"})
+    yield ("cross-report:report-pip-differs-from-runtime",
+           _json_file_case("pip-install-report.json", ("pip_version",), "25.0.2"),
+           {"category": "dependency-pip-version-inconsistent"})
+    yield ("cross-report:runtime-distribution-differs-from-freeze",
+           _json_file_case("provenance.json", ("distributions", "sqlalchemy"), "2.0.53"),
+           {"category": "provenance-field-invalid", "field": "distributions"})
+    yield ("cross-report:checkout-differs-from-trigger",
+           _json_file_case("provenance.json", ("git_head",), "e" * 40),
+           {"category": "provenance-field-invalid", "field": "git_head"})
+
+
+CONSISTENCY_CAMPAIGN = {"junit-structure": _junit_structure_cases, "cross-report": _cross_report_cases}
+CAMPAIGN.update(CONSISTENCY_CAMPAIGN)             # one table for the evidence report (campaign_report.py)
+
+
+@pytest.mark.parametrize("target", sorted(CONSISTENCY_CAMPAIGN))
+def test_s2c_evidence_consistency_campaign(tmp_path, monkeypatch, no_boundary_scan, target):
+    """The supported JUnit structure and the cross-report relationships, case by case through the real gate."""
+    cases = list(CONSISTENCY_CAMPAIGN[target]())
+    assert cases
+    unmet, known = [], _known()
+    for index, (label, apply, expected) in enumerate(cases):
+        met, categories = _campaign_case(tmp_path, monkeypatch, index, apply, expected, known)
+        if not met:
+            unmet.append((label, expected, categories))
+    assert not unmet, unmet
+
+
+ACCEPTED_VARIANTS = {
+    "utf8-declaration-lowercase": _rewrite_report("static.xml", lambda t: '<?xml version="1.0" encoding="utf-8"?>' + t),
+    "utf8-declaration-uppercase": _rewrite_report("static.xml", lambda t: '<?xml version="1.0" encoding="UTF-8"?>' + t),
+    "no-declaration": _rewrite_report("static.xml", lambda t: t),
+    "single-root-testsuite": _rewrite_report("static.xml", lambda t: t.replace("<testsuites>", "").replace(
+        "</testsuites>", "")),
+    "two-suites-each-consistent": _xml_tree_case("static.xml", _split_suites(swap=False)),
+    "aggregate-attributes-consistent": _xml_tree_case("static.xml", lambda root: [root.set(k, v) for k, v in (
+        ("tests", "2"), ("failures", "0"), ("errors", "0"), ("skipped", "0"))]),
+    "testsuite-properties": _xml_tree_case("static.xml", _add_child("testsuite", "properties")),
+    "testcase-properties-and-capture": _xml_tree_case("static.xml", lambda root: [
+        ET.SubElement(list(root.iter("testcase"))[0], t) for t in ("properties", "system-out", "system-err")]),
+    "upstream-cluster-with-ubuntu-runtime": lambda raw, mp: (
+        _json_file_case("provenance.json", ("server_version",),
+                        "postgres (PostgreSQL) 16.2 (Ubuntu 16.2-1.pgdg24.04+1)")(raw, mp)),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(ACCEPTED_VARIANTS))
+def test_s2c_supported_report_and_version_variants_pass(tmp_path, monkeypatch, no_boundary_scan, variant):
+    expected_file, raw = _tree(tmp_path, fresh())
+    ACCEPTED_VARIANTS[variant](raw, monkeypatch)
+    problems, _ = ci.evaluate(expected_file, raw, REPO / "candidate")
+    assert problems == [], problems
+
+
+def test_s2c_class_based_testcases_map_to_their_exact_node_identities():
+    known = {"tests/test_probe.py::TestK::test_m", "tests/test_probe.py::test_ok"}
+    assert ci._case_identity("tests.test_probe.TestK", "test_m", known) == "tests/test_probe.py::TestK::test_m"
+    assert ci._case_identity("tests.test_probe", "test_ok", known) == "tests/test_probe.py::test_ok"
+    assert ci._case_identity("tests.test_probe", "test_new", known) == "tests/test_probe.py::test_new"  # unknown
+    with pytest.raises(ci.Malformed):
+        ci._case_identity("a.b", "t", {"a/b.py::t", "a.py::b::t"})                            # ambiguous
+
+
+@pytest.mark.parametrize("variant", ["unknown-encoding", "non-utf8", "cases-outside-suite"])
+def test_s2c_a_malformed_report_keeps_the_complete_diagnostic_publication(tmp_path, variant):
+    """Through the real command line (and the real boundary scan): a malformed report is one fixed category; the
+    other reports' sanitized evidence, the eight files and the upload marker are kept."""
+    tok = fresh()
+    expected_file, raw = _tree(tmp_path, tok)
+    report = raw / "governed.xml"
+    text = report.read_bytes().decode("utf-8")
+    if variant == "unknown-encoding":
+        report.write_bytes((f'<?xml version="1.0" encoding="{tok}"?>' + text).encode())
+    elif variant == "non-utf8":
+        report.write_bytes(('<?xml version="1.0" encoding="ISO-8859-1"?>' + text.replace(
+            'name="test_g1"', 'name="test_g1é"')).encode("latin-1"))
+    else:
+        root = ET.fromstring(report.read_bytes())
+        suite = root.find("testsuite")
+        for case in list(suite.findall("testcase")):
+            suite.remove(case)
+            root.append(case)
+        report.write_bytes(ET.tostring(root, encoding="utf-8"))
+    out, gh = tmp_path / "published", tmp_path / "github-output"
+    run = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "publish", "--expected", str(expected_file),
+                          "--raw", str(raw), "--out", str(out), "--candidate", str(REPO / "candidate"),
+                          "--github-output", str(gh)], capture_output=True, text=True, timeout=120)
+    assert run.returncode == 1 and run.stderr == "" and gh.read_text() == "published=true\n"
+    assert sorted(p.name for p in out.iterdir()) == sorted(ci.PUBLISHABLE)
+    assert tok not in run.stdout + "".join(p.read_text() for p in out.iterdir())
+    check = json.loads((out / "check.json").read_text())
+    category = {"unknown-encoding": "report-encoding-unsupported", "non-utf8": "report-undecodable",
+                "cases-outside-suite": "report-testcase-misplaced"}[variant]
+    assert {"category": category, "report": "governed.xml"} in check["problems"]
+    junit = json.loads((out / "junit-summary.json").read_text())
+    assert set(junit) == set(ci.REPORTS) - {"governed.xml"}            # the other reports' evidence is kept
