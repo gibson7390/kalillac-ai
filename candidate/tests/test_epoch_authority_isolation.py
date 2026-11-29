@@ -92,10 +92,13 @@ def test_the_authority_imports_only_the_standard_library_and_the_foundation_and_
 
 def test_exactly_one_fork_hook_is_registered_at_import():
     tree = ast.parse((PACKAGE / "__init__.py").read_text(encoding="utf-8"))
-    hooks = [n for n in tree.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
-             and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "register_at_fork"]
-    assert len(hooks) == 1
-    assert [(k.arg, k.value.id) for k in hooks[0].value.keywords] == [("after_in_child", "_after_fork_in_child")]
+    # At module level, guarded only by the platform's support for fork hooks.
+    guards = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "hasattr(os, 'register_at_fork')"]
+    assert len(guards) == 1 and not guards[0].orelse
+    hooks = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "register_at_fork"]
+    assert len(hooks) == 1 and hooks[0] in {c for c in ast.walk(guards[0])}
+    assert [(k.arg, k.value.id) for k in hooks[0].keywords] == [("after_in_child", "_after_fork_in_child")]
 
 
 def test_production_defaults_are_os_urandom_and_the_full_cap():

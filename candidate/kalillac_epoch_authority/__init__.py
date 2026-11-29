@@ -259,4 +259,8 @@ def _after_fork_in_child() -> None:
         authority._reset_in_child()
 
 
-os.register_at_fork(after_in_child=_after_fork_in_child)
+# Where the platform forks (POSIX), a child would otherwise inherit this process's epochs, counters and locks.
+# Where it cannot (Windows), every child process is a fresh interpreter that creates its own authority, so there
+# is nothing to reset.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
