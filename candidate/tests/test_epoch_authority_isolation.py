@@ -1,0 +1,119 @@
+"""S3 epoch authority: dormancy, imports, no I/O, and the single path to new-encryption keys (EP-6).
+
+* No application module imports the authority: S3 activates nothing.
+* The authority imports only the standard library and the accepted foundation, and performs no file, network,
+  database, environment or subprocess access.
+* Outside the foundation package (and its own tests), this package and its tests, no source in candidate/ uses the
+  foundation's new-encryption entry points, so every future seal must go through a ticket.
+"""
+from __future__ import annotations
+
+import ast
+import warnings
+from pathlib import Path
+
+import kalillac_epoch_authority as ea
+
+CANDIDATE = Path(__file__).resolve().parents[1]
+PACKAGE = CANDIDATE / "kalillac_epoch_authority"
+NAME = "kalillac_epoch_authority"
+FOUNDATION = CANDIDATE / "kalillac_encryption_foundation"
+S3_TESTS = {"test_epoch_authority_tickets.py", "test_epoch_authority_concurrency.py",
+            "test_epoch_authority_probes.py", "test_epoch_authority_isolation.py"}
+FOUNDATION_TESTS = {"test_encryption_foundation_vectors.py", "test_encryption_foundation_formats.py",
+                    "test_encryption_foundation_isolation.py", "test_encryption_foundation_key_boundaries.py",
+                    "encryption_foundation_reference.py", "encryption_foundation_generate_vectors.py"}
+SKIP_DIRS = {"node_modules", ".venv", "__pycache__", ".git", "dist"}
+ENTRY_POINTS = {"seal_record", "wrap_dek", "seal_file", "derive_record_key", "derive_wrap_key",
+                "_seal_record_for_vectors", "_seal_file_for_vectors", "_wrap_dek_for_vectors"}
+
+
+def _python_sources():
+    for path in CANDIDATE.rglob("*.py"):
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        yield path
+
+
+def _excluded(path, *, allow_s3_tests=True):
+    tests = CANDIDATE / "tests"
+    return (PACKAGE in path.parents or FOUNDATION in path.parents
+            or (path.parent == tests and path.name in FOUNDATION_TESTS)
+            or (allow_s3_tests and path.parent == tests and path.name in S3_TESTS))
+
+
+def test_no_application_module_imports_the_authority():
+    users = sorted(str(p.relative_to(CANDIDATE)) for p in _python_sources()
+                   if not _excluded(p) and NAME in p.read_text(encoding="utf-8", errors="replace"))
+    assert users == []
+    for entry in (CANDIDATE / "app_fastapi_candidate.py", CANDIDATE / "kalillac_server.py"):
+        tree = ast.parse(entry.read_text(encoding="utf-8"))
+        names = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module} | {
+            a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        assert not any(name.startswith(NAME) for name in names)
+
+
+def test_only_this_package_uses_the_foundations_new_encryption_entry_points():
+    users = {}
+    for path in _python_sources():
+        if _excluded(path):
+            continue
+        # utf-8-sig: a file that starts with a byte-order mark is still parsed and scanned, never skipped. Baseline
+        # files' own syntax warnings (for example an invalid escape sequence) are not this guard's concern.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(path.read_text(encoding="utf-8-sig", errors="replace"))
+        found = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {
+            n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
+            a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+        if found & ENTRY_POINTS:
+            users[str(path.relative_to(CANDIDATE))] = sorted(found & ENTRY_POINTS)
+    assert users == {}
+
+
+ALLOWED_IMPORTS = {"__future__", "os", "threading", "weakref", "kalillac_encryption_foundation"}
+FORBIDDEN_CALLS = {"open", "eval", "exec", "compile", "__import__", "input", "print"}
+ALLOWED_OS_ATTRIBUTES = {"urandom", "getpid", "register_at_fork"}
+
+
+def test_the_authority_imports_only_the_standard_library_and_the_foundation_and_does_no_io():
+    tree = ast.parse((PACKAGE / "__init__.py").read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert {a.name.split(".")[0] for a in node.names} <= ALLOWED_IMPORTS
+        elif isinstance(node, ast.ImportFrom) and not node.level:
+            assert node.module.split(".")[0] in ALLOWED_IMPORTS, node.module
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in FORBIDDEN_CALLS, node.func.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
+            assert node.attr in ALLOWED_OS_ATTRIBUTES, node.attr
+    assert sorted(p.name for p in PACKAGE.iterdir() if p.is_file()) == ["__init__.py"]
+
+
+def test_exactly_one_fork_hook_is_registered_at_import():
+    tree = ast.parse((PACKAGE / "__init__.py").read_text(encoding="utf-8"))
+    hooks = [n for n in tree.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+             and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "register_at_fork"]
+    assert len(hooks) == 1
+    assert [(k.arg, k.value.id) for k in hooks[0].value.keywords] == [("after_in_child", "_after_fork_in_child")]
+
+
+def test_production_defaults_are_os_urandom_and_the_full_cap():
+    tree = ast.parse((PACKAGE / "__init__.py").read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "EpochAuthority")
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    defaults = {a.arg: ast.unparse(d) for a, d in zip(init.args.kwonlyargs, init.args.kw_defaults)}
+    assert defaults == {"cap": "CAP", "random": "os.urandom"}
+    factory = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "process_authority")
+    calls = [n for n in ast.walk(factory) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "EpochAuthority"]
+    assert len(calls) == 1 and not calls[0].args and not calls[0].keywords
+    assert ea.CAP == 2 ** 32
+
+
+def test_the_foundation_isolation_allow_list_names_exactly_this_stage():
+    tree = ast.parse((CANDIDATE / "tests" / "test_encryption_foundation_isolation.py").read_text(encoding="utf-8"))
+    source = ast.unparse(tree)
+    assert "DORMANT_CONSUMER_DIRS = {CANDIDATE / 'kalillac_epoch_authority'}" in source
+    listed = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+              and n.value.startswith("test_epoch_authority_")}
+    assert listed == S3_TESTS
