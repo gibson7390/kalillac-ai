@@ -157,6 +157,11 @@ class RequestBudget:
         with self._lock:
             return self._used[SEARCH_ATTEMPT]
 
+    @property
+    def clock(self) -> Callable[[], float]:
+        """The monotonic clock the deadline is measured on (read-only)."""
+        return self._clock
+
     def cancel(self) -> None:
         """Refuse every later admission. Running work is not interrupted."""
 

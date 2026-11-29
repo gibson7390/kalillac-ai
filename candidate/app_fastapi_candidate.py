@@ -17290,6 +17290,15 @@ if os.getenv("KALILLAC_SPACES_ENABLED", "").strip().lower() in {
 
     # Raises SpacesConfigError naming the bad setting (never its value).
     _spaces_config = load_spaces_config()
+    # Phase 4C.3B S2 (default off): with KALILLAC_GOVERNED_SPACES on, Space transactions run on the dedicated
+    # governed engine. Its target is validated here, at startup, raising DatabaseConfigError naming the setting
+    # (never its value); its pool is closed at shutdown. Off, nothing is imported and nothing changes.
+    from kalillac_db.config import governed_spaces_enabled as _governed_spaces_enabled
+    if _governed_spaces_enabled():
+        from kalillac_db.governed import dispose_governed_engine as _dispose_governed_engine
+        from kalillac_db.governed import load_governed_params as _load_governed_params
+        _load_governed_params()
+        api.add_event_handler("shutdown", _dispose_governed_engine)
     api.include_router(
         build_spaces_router(
             config=_spaces_config,

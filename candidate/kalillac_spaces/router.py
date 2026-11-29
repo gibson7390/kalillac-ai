@@ -66,7 +66,7 @@ from kalillac_accounts.auth import (
     resolve_account,
     session_token_hash,
 )
-from kalillac_db.engine import get_session_factory
+from kalillac_db.engine import get_spaces_session_factory
 from kalillac_routing.request_budget import RequestBudget, RequestBudgetError, RequestCancelled
 
 from . import repository as repo
@@ -234,12 +234,23 @@ def run_transaction(session_factory: Callable[[], Any], work: Callable[..., Any]
     cancellation that arrives once the commit has begun cannot be honoured;
     that outcome is uncertain to the client and is reconciled by the
     request's idempotency key. Connection acquisition is bounded by the
-    engine (pool_timeout, connect_timeout)."""
+    engine (pool_timeout, connect_timeout).
+
+    With governed Spaces on (KALILLAC_GOVERNED_SPACES), the factory carries
+    the dedicated governed engine and the same sequence runs there under the
+    ND-5F owner protocol (kalillac_db.governed.run_space_transaction): the
+    budget's absolute deadline and cancellation govern every admission, and
+    only the owner's root COMMIT after the final flush is admitted."""
     if budget is not None:
         budget.ensure_open()
     factory = session_factory()
     if factory is None:
         raise RuntimeError("database disabled")
+    # Only a factory whose class declares the governed_engine property is governed (GovernedSessionFactory); an
+    # ordinary sessionmaker, or any stand-in answering every attribute, takes the baseline path below.
+    if isinstance(getattr(type(factory), "governed_engine", None), property):
+        from kalillac_db.governed import run_space_transaction
+        return run_space_transaction(factory.governed_engine, work, budget, cap, phased, bound_phase)
     with factory() as session:
         transaction = session.begin()
         try:
@@ -265,7 +276,7 @@ def build_spaces_router(
     cookie_name: str,
     generate: Generate,
     lease_seconds: int,
-    session_factory: Callable[[], Any] = get_session_factory,
+    session_factory: Callable[[], Any] = get_spaces_session_factory,
     clock: Callable[[], datetime] = utc_now,
     new_budget: Callable[[], RequestBudget] | None = None,
     cleanup_seconds: float = CLEANUP_SECONDS,

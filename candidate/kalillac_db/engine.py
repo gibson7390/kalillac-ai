@@ -114,3 +114,20 @@ def get_session_factory() -> sessionmaker[Session] | None:
         return None
 
     return _SESSION_FACTORY
+
+
+def get_spaces_session_factory():
+    """The Space router's session factory.
+
+    Exactly get_session_factory() unless KALILLAC_GOVERNED_SPACES is on. Then it is the same P1 factory for every
+    ordinary caller, carrying the dedicated governed engine that kalillac_spaces.router.run_transaction uses for
+    its transactions (Phase 4C.3B S2). The governed module is imported only in that case."""
+
+    factory = get_session_factory()
+    if factory is None:
+        return None
+    from .config import governed_spaces_enabled
+    if not governed_spaces_enabled():
+        return factory
+    from . import governed
+    return governed.GovernedSessionFactory(factory, governed.get_governed_engine())

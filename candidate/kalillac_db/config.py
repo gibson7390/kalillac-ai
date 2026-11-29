@@ -28,6 +28,12 @@ def database_enabled() -> bool:
     return value.strip().lower() in _TRUE_VALUES
 
 
+def governed_spaces_enabled() -> bool:
+    """Phase 4C.3B S2: the Space transaction runner uses the dedicated governed engine (default off)."""
+    value = os.getenv("KALILLAC_GOVERNED_SPACES", "")
+    return value.strip().lower() in _TRUE_VALUES
+
+
 def _read_password() -> str | None:
     credentials_directory = os.getenv("CREDENTIALS_DIRECTORY")
 

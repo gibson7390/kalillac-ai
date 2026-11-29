@@ -103,12 +103,30 @@ def postgres_world(monkeypatch,*,active=True,preexisting_access=()):
         engines.extend([w.engine,w.runtime_engine])
         w.factory=sessionmaker(bind=w.engine,expire_on_commit=False)
         w.runtime_factory=sessionmaker(bind=w.runtime_engine,expire_on_commit=False)
+        w.governed_engine=None
+        if os.getenv("KALILLAC_TEST_GOVERNED_SPACES")=="1":
+            # Phase 4C.3B S2 (opt-in, tests only): the same runtime role and database through the dedicated governed
+            # engine, so every Space router built on w.runtime_factory runs its transactions governed. Every other
+            # caller of w.runtime_factory still gets the ordinary sessionmaker (GovernedSessionFactory delegates).
+            from kalillac_db import governed as _governed
+            w.governed_engine=_governed.GovernedEngine({"host":"127.0.0.1","hostaddr":"127.0.0.1","port":str(url.port or 5432),
+                "dbname":database,"user":names["app"],"password":passwords["app"],"target_session_attrs":"any",
+                "load_balance_hosts":"disable","gssencmode":"disable","sslmode":"disable",
+                "application_name":"kalillac-spaces-governed-test"},**_governed.GOVERNED_POOL)
+            engines.append(w.governed_engine.sa)   # warmed on the first Space transaction, like P1's lazy pool
+            w.runtime_factory=_governed.GovernedSessionFactory(w.runtime_factory,w.governed_engine)
         w.migration=migration;w.names=names;w.ring=Keyring.parse(key_bytes());w.gateway=FakeEmail();w.mono=[0.]
         w.limits=RegistrationLimits(clock=lambda:w.mono[0]);w.markers=IssuanceMap(clock=lambda:w.mono[0])
         w.authority=RegistrationAuthority(w.factory,w.ring,w.gateway,"https://registration.invalid/account/create/confirm",
             role=names["registration"],production=active,limits=w.limits,markers=w.markers,monotonic=lambda:w.mono[0])
         yield w
     finally:
+        if getattr(w,"governed_engine",None) is not None and os.getenv("KALILLAC_GOVERNED_EVIDENCE_DIR"):
+            # Evidence that the governed path really ran: request/cleanup attempts made on this world's engine.
+            import json as _json
+            with open(os.path.join(os.environ["KALILLAC_GOVERNED_EVIDENCE_DIR"],"governed-world-attempts.jsonl"),"a") as _f:
+                _f.write(_json.dumps({"test":os.getenv("PYTEST_CURRENT_TEST","").split(" ")[0],
+                                      "attempts":w.governed_engine.attempts})+"\n")
         for engine in engines:engine.dispose()
         with admin.connect() as c:
             c.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=:d AND pid<>pg_backend_pid()"),{"d":database})

@@ -60,10 +60,30 @@ def make_postgres_world(admin_url):
             users[key] = user.id
     world = World(engine=engine, factory=factory, users=users)
     world.backend, world.admin, world.database = "postgres", admin, name
+    world.governed_engine = None
+    if os.environ.get("KALILLAC_TEST_GOVERNED_SPACES") == "1":
+        # Phase 4C.3B S2 (opt-in, tests only): the Space router's transactions run on a dedicated governed engine
+        # for this database; every other use of world.factory still gets the ordinary sessionmaker.
+        from kalillac_db import governed
+        u = make_url(admin_url)
+        world.governed_engine = governed.GovernedEngine(
+            {"host": "127.0.0.1", "hostaddr": "127.0.0.1", "port": str(u.port or 5432), "dbname": name,
+             "user": u.username, "password": u.password or "", "target_session_attrs": "any",
+             "load_balance_hosts": "disable", "gssencmode": "disable", "sslmode": "disable",
+             "application_name": "kalillac-spaces-governed-test"}, **governed.GOVERNED_POOL)
+        world.factory = governed.GovernedSessionFactory(factory, world.governed_engine)
     return world
 
 
 def drop_postgres_world(world):
+    if getattr(world, "governed_engine", None) is not None:
+        if os.environ.get("KALILLAC_GOVERNED_EVIDENCE_DIR"):
+            import json
+            with open(os.path.join(os.environ["KALILLAC_GOVERNED_EVIDENCE_DIR"], "governed-world-attempts.jsonl"),
+                      "a") as f:
+                f.write(json.dumps({"test": os.environ.get("PYTEST_CURRENT_TEST", "").split(" ")[0],
+                                    "attempts": world.governed_engine.attempts}) + "\n")
+        world.governed_engine.sa.dispose()
     world.engine.dispose()
     with world.admin.connect() as connection:
         connection.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
