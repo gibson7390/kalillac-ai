@@ -56,7 +56,9 @@ LIBPQ_CONNECTION_VARIABLES = frozenset({
 KEYWORDS = ("BEGIN", "COMMIT", "ROLLBACK", "SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "SET", "SHOW", "CREATE",
             "ALTER", "DROP", "GRANT", "REVOKE", "COPY", "LOCK", "TRUNCATE", "VALUES", "EXECUTE")
 RULES = ("psycopg-import", "driver-attribute", "connection-chain", "driver-entry", "listener", "interception",
-         "governed-internal", "event-api", "event-api-escape", "analysis-incomplete", "unparsable", "allow-list")
+         "governed-internal", "event-api", "event-api-escape", "event-api-noncanonical", "scope-unresolved",
+         "analysis-incomplete", "unparsable", "allow-list")
+PIP_REPORT_VERSIONS = frozenset({"1"})          # pip's installation report format version(s) this gate understands
 MAX_COUNT = 10_000_000
 
 _VERSION = re.compile(r"^[0-9]{1,4}(\.[0-9]{1,6}){0,4}([a-z]{1,5}[0-9]{0,6})?(\.post[0-9]{1,4})?(\.dev[0-9]{1,4})?$")
@@ -73,6 +75,24 @@ _SERVER = re.compile(r"^postgres \(PostgreSQL\) (16\.[0-9]{1,3})$")
 
 class Malformed(Exception):
     """Raised for unusable input; carries a fixed category only, never input contents."""
+
+
+def _read_text(path: Path, category: str) -> str:
+    """Strict UTF-8: undecodable evidence is malformed evidence, never repaired by substitution."""
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise Malformed(category) from None
+
+
+def _exit_status(path: Path):
+    """The recorded exit status of a step's subprocess: exactly one decimal integer line, else None."""
+    try:
+        text = _read_text(path, "exit")
+    except (Malformed, OSError):
+        return None
+    m = re.fullmatch(r"([0-9]{1,3})\n?", text)
+    return int(m.group(1)) if m else None
 
 
 def _norm(name: str) -> str:
@@ -109,6 +129,34 @@ def _expected(path: Path):
         else:
             tests.setdefault(kind, []).append(rest)
     return tests, worlds
+
+
+def _requirement_roots(problems=None):
+    """The reviewed requirement files' exact pins: normalized name -> version (`name==version`, extras ignored)."""
+    roots = {}
+    for f in REQUIREMENT_FILES:
+        path = REPO / f
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)(\[[^\]]*\])?\s*==\s*([^\s;#]+)", line)
+            if m:
+                name, version = _norm(m.group(1)), m.group(3)
+                if roots.get(name, version) != version and problems is not None:
+                    problems.append({"category": "dependency-requirement-conflict"})
+                roots.setdefault(name, version)
+    return roots
+
+
+def _requirement_digests():
+    return {f: hashlib.sha256((REPO / f).read_bytes()).hexdigest() if (REPO / f).exists() else None
+            for f in REQUIREMENT_FILES}
+
+
+def _checkout_head():
+    """The workspace checkout's commit at the time of the call (None outside a Git checkout)."""
+    head = _run("git", "-C", str(REPO), "rev-parse", "HEAD")
+    return head if _HEX40.match(head or "") else None
 
 
 def _approved_packages():
@@ -165,7 +213,8 @@ def _validated_provenance(raw: dict) -> dict:
     github = raw.get("github") if isinstance(raw.get("github"), dict) else {}
     runner = raw.get("runner") if isinstance(raw.get("runner"), dict) else {}
     actions = raw.get("actions") if isinstance(raw.get("actions"), list) else []
-    ambient = raw.get("ambient_pg_variable_names") if isinstance(raw.get("ambient_pg_variable_names"), list) else []
+    ambient = raw.get("ambient_pg_variable_names")
+    ambient = [v for v in ambient if isinstance(v, str)] if isinstance(ambient, list) else None   # missing != none
     return {
         "python": pick(raw.get("python"), re.compile(r"^3\.[0-9]{1,2}\.[0-9]{1,2}$")),
         "pip": m.group(1) if m and _VERSION.match(m.group(1)) else None,
@@ -177,8 +226,10 @@ def _validated_provenance(raw: dict) -> dict:
         "server_version": sm.group(1) if sm else None,
         "actions": [a for a in actions if _approved_action(a)],
         "actions_all_immutable": bool(actions) and all(_approved_action(a) for a in actions),
-        "libpq_connection_variables_set": sorted(v for v in ambient if v in LIBPQ_CONNECTION_VARIABLES),
-        "other_pg_variables_count": len([v for v in ambient if v not in LIBPQ_CONNECTION_VARIABLES]),
+        "libpq_connection_variables_set": None if ambient is None else sorted(
+            v for v in ambient if v in LIBPQ_CONNECTION_VARIABLES),
+        "other_pg_variables_count": None if ambient is None else len(
+            [v for v in ambient if v not in LIBPQ_CONNECTION_VARIABLES]),
         "github_sha": pick(github.get("GITHUB_SHA"), _HEX40),
         "run_id": pick(github.get("GITHUB_RUN_ID"), _DIGITS),
         "run_attempt": pick(github.get("GITHUB_RUN_ATTEMPT"), _DIGITS),
@@ -188,8 +239,44 @@ def _validated_provenance(raw: dict) -> dict:
         "setup_python_version": pick((raw.get("setup_python") or {}).get("python_version")
                                      if isinstance(raw.get("setup_python"), dict) else None,
                                      re.compile(r"^3\.[0-9]{1,2}\.[0-9]{1,2}$")),
+        "requirements_sha256": {f: pick((raw.get("requirements_sha256") or {}).get(f), _HEX64)
+                                if isinstance(raw.get("requirements_sha256"), dict) else None
+                                for f in REQUIREMENT_FILES},
         "passed": raw.get("passed") is True,
     }
+
+
+def _provenance_field_problems(v: dict) -> list:
+    """Every required runtime field, validated independently of any recorded verdict: the names of the fields that
+    are missing, malformed or contradictory. Used by the provenance step and, again, by the final gate."""
+    bad = []
+    expect = {
+        "python": v.get("python") == PINNED_PYTHON,
+        "pip": v.get("pip") is not None,
+        "distributions": v.get("distributions") == PINNED_DISTRIBUTIONS,
+        "psycopg_impl": v.get("psycopg_impl") == "binary",
+        "pq_module_is_binary": v.get("pq_module_is_binary") is True,
+        "libpq": v.get("libpq") is not None,
+        "pins_ok": v.get("pins_ok") is True,
+        "server_version": v.get("server_version") is not None,
+        "actions": sorted(a.split("@")[0] for a in v.get("actions") or []) == sorted(APPROVED_ACTIONS),
+        "actions_all_immutable": v.get("actions_all_immutable") is True,
+        "libpq_connection_variables_set": v.get("libpq_connection_variables_set") == [],
+        "github_sha": v.get("github_sha") is not None,
+        "git_head": v.get("git_head") is not None and v.get("git_head") == v.get("github_sha"),
+        "run_id": v.get("run_id") is not None,
+        "run_attempt": v.get("run_attempt") is not None,
+        "image_os": v.get("image_os") is not None,
+        "image_version": v.get("image_version") is not None,
+        "setup_python_version": v.get("setup_python_version") == PINNED_PYTHON,
+        "requirements_sha256": v.get("requirements_sha256") == _requirement_digests(),
+    }
+    bad += [field for field, ok in expect.items() if not ok]
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # On the runner the checkout itself is re-read now: it must still be the recorded, triggering commit.
+        if not (_checkout_head() == v.get("git_head") == os.environ.get("GITHUB_SHA")):
+            bad.append("checkout")
+    return bad
 
 
 def provenance(report: Path) -> int:
@@ -197,10 +284,11 @@ def provenance(report: Path) -> int:
     info = {"python": platform.python_version(),
             "runner": {k: os.environ.get(k) for k in ("ImageOS", "ImageVersion")},
             "github": {k: os.environ.get(k) for k in ("GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT")},
-            "git_head": _run("git", "-C", str(REPO), "rev-parse", "HEAD"),
+            "git_head": _checkout_head(),
             "pip": _run(sys.executable, "-m", "pip", "--version"),
             "ambient_pg_variable_names": sorted(k for k in os.environ if k.startswith("PG")),
-            "setup_python": {"python_version": os.environ.get("S2_SETUP_PYTHON_VERSION")}}
+            "setup_python": {"python_version": os.environ.get("S2_SETUP_PYTHON_VERSION")},
+            "requirements_sha256": _requirement_digests()}
     workflow = REPO / ".github" / "workflows" / "encryption-s2-governed-verification.yml"
     info["actions"] = re.findall(r"uses:\s*(\S+)", workflow.read_text(encoding="utf-8")) if workflow.exists() else []
     dists = {}
@@ -217,26 +305,7 @@ def provenance(report: Path) -> int:
                 libpq=psycopg.pq.version(), pins_ok=governed.PINS_OK)
     info["server_version"] = _run(os.path.join(os.environ.get("KALILLAC_GOVERNED_PGBIN", ""), "postgres"),
                                   "--version")
-    v = _validated_provenance({**info, "passed": True})
-    problems = []
-    if v["image_os"] is None and os.environ.get("GITHUB_ACTIONS") == "true":
-        problems.append("runner-image")
-    if v["python"] != PINNED_PYTHON:
-        problems.append("python-version")
-    if not v["pins_ok"]:
-        problems.append("governed-pins")
-    if v["psycopg_impl"] != "binary" or not v["pq_module_is_binary"]:
-        problems.append("psycopg-backend")
-    if v["distributions"] != PINNED_DISTRIBUTIONS:
-        problems.append("pinned-distribution")
-    if v["server_version"] is None:
-        problems.append("postgresql-16-binary")
-    if v["libpq_connection_variables_set"]:
-        problems.append("ambient-libpq-variables")
-    if not v["actions_all_immutable"]:
-        problems.append("mutable-action-reference")
-    if v["pip"] is None:
-        problems.append("pip-version")
+    problems = _provenance_field_problems(_validated_provenance({**info, "passed": True}))
     info["passed"] = not problems
     info["problems"] = problems
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -290,9 +359,11 @@ def _junit(path: Path, known: set):
     if not suites:
         raise Malformed("report-without-suite")
     totals = {}
+    if any(s.get(k) is None for s in suites for k in ("tests", "failures", "errors", "skipped")):
+        raise Malformed("report-suite-attribute-missing")
     try:
         for k in ("tests", "failures", "errors", "skipped"):
-            totals[k] = sum(_count(s.get(k, "0") or "0") for s in suites)
+            totals[k] = sum(_count(s.get(k)) for s in suites)
     except Malformed:
         raise Malformed("report-suite-attribute-malformed") from None
     cases, unknown = {}, []
@@ -347,43 +418,72 @@ def _server_log_summary(path: Path):
         return {"present": False}
     counts = {k: 0 for k in KEYWORDS}
     other, connections = 0, 0
-    with open(path, errors="replace") as f:
-        for line in f:
-            m = _LOG.search(line)
-            if m:
-                kw = m.group(1).upper()
-                if kw in counts:
-                    counts[kw] += 1
-                else:
-                    other += 1
-            elif "LOG:  connection authorized" in line:
-                connections += 1
-    return {"present": True, "connections_authorized": connections, "statement_keywords": counts,
-            "other_statements": other}
+    try:
+        lines = _read_text(path, "server-log-undecodable").splitlines()
+    except Malformed:
+        return {"present": True, "decodable": False}
+    for line in lines:
+        m = _LOG.search(line)
+        if m:
+            kw = m.group(1).upper()
+            if kw in counts:
+                counts[kw] += 1
+            else:
+                other += 1
+        elif "LOG:  connection authorized" in line:
+            connections += 1
+    return {"present": True, "decodable": True, "connections_authorized": connections,
+            "statement_keywords": counts, "other_statements": other}
 
 
 # --- dependency evidence ------------------------------------------------------------------------------------------------
-def _dependencies(raw: Path, problems: list):
+def _dependencies(raw: Path, problems: list, provenance_pip):
+    """The installation evidence, validated completely: supported report schema and pip version, unique normalized
+    identities in the report and in the freeze, approved identities, versions, sources and hashes, strict UTF-8,
+    the actual exit status of install, check and freeze, and agreement between the report, the freeze, the runtime
+    provenance and the reviewed requirement files. Any missing, malformed, duplicate or contradictory evidence is a
+    fixed-category problem; nothing is overwritten or repaired."""
     approved = _approved_packages()
-    out = {"install_report_present": False, "install_report_sha256": None, "installed": [],
+    roots = _requirement_roots(problems)
+    out = {"install_report_present": False, "install_report_sha256": None, "install_report_version": None,
+           "pip_version": None, "report_python_matches": False, "installed": [], "duplicate_install_entries": 0,
            "unapproved_package_count": 0, "approved_source_count": 0, "unapproved_source_count": 0,
-           "hash_count": 0, "freeze_present": False, "freeze_sha256": None, "freeze_entries": 0,
-           "freeze_malformed_lines": 0, "pip_check_passed": False, "install_exit": None, "check_exit": None,
-           "pinned_versions_agree": False, "report_freeze_agree": False}
+           "direct_install_count": 0, "hash_count": 0, "hash_inconsistent_count": 0, "freeze_present": False,
+           "freeze_sha256": None, "freeze_entries": 0, "freeze_malformed_lines": 0, "duplicate_freeze_entries": 0,
+           "pip_check_passed": False, "install_exit": None, "check_exit": None, "freeze_exit": None,
+           "pinned_versions_agree": False, "report_freeze_agree": False, "pip_versions_agree": False,
+           "requirement_roots": len(roots), "requirement_mismatch_count": 0}
     report = raw / "pip-install-report.json"
     installed = {}
     if not report.exists():
         problems.append({"category": "dependency-install-report-missing"})
     else:
-        data_text = report.read_text(encoding="utf-8", errors="replace")
         out["install_report_present"] = True
-        out["install_report_sha256"] = _sha(data_text)
+        items = []
         try:
+            data_text = _read_text(report, "dependency-install-report-undecodable")
+            out["install_report_sha256"] = _sha(data_text)
             data = json.loads(data_text)
-            items = data["install"]
+            if not isinstance(data, dict):
+                raise Malformed("dependency-install-report-malformed")
+            if data.get("version") not in PIP_REPORT_VERSIONS:
+                problems.append({"category": "dependency-install-report-schema-unsupported"})
+            else:
+                out["install_report_version"] = data["version"]
+            out["pip_version"] = _version_or_none(data.get("pip_version"))
+            if out["pip_version"] is None:
+                problems.append({"category": "dependency-pip-version-missing"})
+            env = data.get("environment")
+            out["report_python_matches"] = isinstance(env, dict) and env.get("python_full_version") == PINNED_PYTHON
+            if not out["report_python_matches"]:
+                problems.append({"category": "dependency-report-environment-mismatch"})
+            items = data.get("install")
             if not isinstance(items, list) or not items:
-                raise Malformed("install")
-        except (ValueError, KeyError, TypeError, Malformed):
+                raise Malformed("dependency-install-report-malformed")
+        except Malformed as m:
+            problems.append({"category": m.args[0]})
+            items = []
+        except ValueError:
             problems.append({"category": "dependency-install-report-malformed"})
             items = []
         for item in items:
@@ -393,10 +493,16 @@ def _dependencies(raw: Path, problems: list):
             if not name or not _NAME.match(name) or version is None:
                 problems.append({"category": "dependency-install-entry-malformed"})
                 continue
+            if name in installed:
+                out["duplicate_install_entries"] += 1             # never overwritten: the gate fails instead
+                continue
             if name not in approved:
                 out["unapproved_package_count"] += 1
                 problems.append({"category": "dependency-unapproved-package"})
                 continue
+            if item.get("is_direct") is not False:
+                out["direct_install_count"] += 1
+                problems.append({"category": "dependency-direct-install"})
             info = item.get("download_info") if isinstance(item.get("download_info"), dict) else {}
             url = info.get("url") if isinstance(info.get("url"), str) else ""
             m = re.match(r"^https://([A-Za-z0-9.\-]{1,100})/", url)
@@ -404,49 +510,65 @@ def _dependencies(raw: Path, problems: list):
             out["approved_source_count" if source_ok else "unapproved_source_count"] += 1
             if not source_ok:
                 problems.append({"category": "dependency-unapproved-source"})
-            hashes = (info.get("archive_info") or {}).get("hashes") if isinstance(info.get("archive_info"),
-                                                                                  dict) else None
+            archive = info.get("archive_info") if isinstance(info.get("archive_info"), dict) else {}
+            hashes = archive.get("hashes")
             sha = hashes.get("sha256") if isinstance(hashes, dict) else None
             if isinstance(sha, str) and _HEX64.match(sha):
                 out["hash_count"] += 1
+                if "hash" in archive and archive.get("hash") != f"sha256={sha}":
+                    out["hash_inconsistent_count"] += 1
+                    problems.append({"category": "dependency-hash-inconsistent"})
             else:
                 problems.append({"category": "dependency-hash-missing"})
             installed[name] = version
+        if out["duplicate_install_entries"]:
+            problems.append({"category": "dependency-install-duplicate", "count": out["duplicate_install_entries"]})
         out["installed"] = [{"name": n, "version": installed[n]} for n in sorted(installed)]
     freeze = raw / "pip-freeze.txt"
     frozen = {}
     if not freeze.exists():
         problems.append({"category": "dependency-freeze-missing"})
     else:
-        text = freeze.read_text(encoding="utf-8", errors="replace")
-        out["freeze_present"], out["freeze_sha256"] = True, _sha(text)
-        for line in (l.strip() for l in text.splitlines()):
-            if not line:
-                continue
-            m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._\-]{0,99})==([^\s]{1,40})$", line)
-            if m and _VERSION.match(m.group(2)):
-                frozen[_norm(m.group(1))] = m.group(2)
-            else:
-                out["freeze_malformed_lines"] += 1
-        out["freeze_entries"] = len(frozen)
-        if out["freeze_malformed_lines"]:
-            problems.append({"category": "dependency-freeze-malformed", "count": out["freeze_malformed_lines"]})
-        if not frozen:
-            problems.append({"category": "dependency-freeze-empty"})
+        try:
+            text = _read_text(freeze, "dependency-freeze-undecodable")
+        except Malformed as m:
+            problems.append({"category": m.args[0]})
+            text = None
+        if text is not None:
+            out["freeze_present"], out["freeze_sha256"] = True, _sha(text)
+            for line in (l.strip() for l in text.splitlines()):
+                if not line:
+                    continue
+                m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._\-]{0,99})==([^\s]{1,40})$", line)
+                if m and _VERSION.match(m.group(2)):
+                    key = _norm(m.group(1))
+                    if key in frozen:
+                        out["duplicate_freeze_entries"] += 1     # never overwritten: the gate fails instead
+                    else:
+                        frozen[key] = m.group(2)
+                else:
+                    out["freeze_malformed_lines"] += 1
+            out["freeze_entries"] = len(frozen)
+            if out["freeze_malformed_lines"]:
+                problems.append({"category": "dependency-freeze-malformed", "count": out["freeze_malformed_lines"]})
+            if out["duplicate_freeze_entries"]:
+                problems.append({"category": "dependency-freeze-duplicate", "count": out["duplicate_freeze_entries"]})
+            if not frozen:
+                problems.append({"category": "dependency-freeze-empty"})
     check = raw / "pip-check.txt"
     if not check.exists():
         problems.append({"category": "dependency-check-missing"})
     else:
-        out["pip_check_passed"] = check.read_text(encoding="utf-8", errors="replace").strip() == \
-            "No broken requirements found."
+        try:
+            out["pip_check_passed"] = _read_text(check, "dependency-check-undecodable").strip() == \
+                "No broken requirements found."
+        except Malformed as m:
+            problems.append({"category": m.args[0]})
         if not out["pip_check_passed"]:
             problems.append({"category": "dependency-check-failed"})
-    for key, file in (("install_exit", "pip-install-exit.txt"), ("check_exit", "pip-check-exit.txt")):
-        f = raw / file
-        try:
-            out[key] = _count(f.read_text()) if f.exists() else None
-        except Malformed:
-            out[key] = None
+    for key, file in (("install_exit", "pip-install-exit.txt"), ("check_exit", "pip-check-exit.txt"),
+                      ("freeze_exit", "pip-freeze-exit.txt")):
+        out[key] = _exit_status(raw / file)
         if out[key] != 0:
             problems.append({"category": f"dependency-{key.replace('_', '-')}-nonzero-or-missing"})
     out["pinned_versions_agree"] = all(frozen.get(n) == v for n, v in PINNED_DISTRIBUTIONS.items())
@@ -455,6 +577,14 @@ def _dependencies(raw: Path, problems: list):
     out["report_freeze_agree"] = bool(installed) and all(frozen.get(n) == v for n, v in installed.items())
     if installed and not out["report_freeze_agree"]:
         problems.append({"category": "dependency-report-freeze-mismatch"})
+    out["pip_versions_agree"] = out["pip_version"] is not None and \
+        out["pip_version"] == frozen.get("pip") == provenance_pip
+    if not out["pip_versions_agree"]:
+        problems.append({"category": "dependency-pip-version-inconsistent"})
+    out["requirement_mismatch_count"] = sum(1 for n, v in roots.items() if frozen.get(n) != v
+                                            or (n in installed and installed[n] != v))
+    if not roots or out["requirement_mismatch_count"]:
+        problems.append({"category": "dependency-requirement-mismatch", "count": out["requirement_mismatch_count"]})
     return out
 
 
@@ -468,16 +598,19 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
         results["provenance"] = {"present": False}
     else:
         try:
-            p = json.loads(prov.read_text())
+            p = json.loads(_read_text(prov, "provenance-malformed"))
             if not isinstance(p, dict):
                 raise ValueError
             results["provenance"] = _validated_provenance(p)
-            if not results["provenance"]["passed"]:
+            # The recorded verdict is necessary but never sufficient: every required field is validated again here.
+            for field in _provenance_field_problems(results["provenance"]):
+                problems.append({"category": "provenance-field-invalid", "field": field})
+            if not results["provenance"]["passed"] or p.get("problems") != []:
                 problems.append({"category": "provenance-failed"})
-        except ValueError:
+        except (ValueError, Malformed):
             problems.append({"category": "provenance-malformed"})
             results["provenance"] = {"present": True, "valid": False}
-    results["dependencies"] = _dependencies(raw, problems)
+    results["dependencies"] = _dependencies(raw, problems, (results["provenance"] or {}).get("pip"))
     results["junit"] = {}
     for report in REPORTS:
         wanted = tests.get(report)
@@ -515,12 +648,19 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
             problems.append({"category": "worlds-missing"})
         else:
             records, malformed = [], 0
-            for line in attempts_file.read_text(errors="replace").splitlines():
+            try:
+                world_lines = _read_text(attempts_file, "worlds-malformed").splitlines()
+            except Malformed:
+                world_lines, malformed = [], 1
+            for line in world_lines:
                 if not line.strip():
                     continue
                 try:
                     r = json.loads(line)
-                    records.append((str(r["test"]), _count(r["attempts"])))
+                    if not (isinstance(r, dict) and isinstance(r.get("test"), str)
+                            and type(r.get("attempts")) is int):
+                        raise Malformed("worlds")
+                    records.append((r["test"], _count(r["attempts"])))
                 except (ValueError, KeyError, TypeError, Malformed):
                     malformed += 1
             if malformed:
@@ -546,9 +686,11 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
             problems.append({"category": "cluster-report-missing", "cluster": name})
             continue
         try:
-            record = json.loads(path.read_text())
+            record = json.loads(_read_text(path, "cluster-report-malformed"))
+            if not isinstance(record, dict):
+                raise Malformed("record")
             port = record["port"]
-            if not isinstance(port, int) or not 0 < port < 65536:
+            if type(port) is not int or not 0 < port < 65536:
                 raise Malformed("port")
             directory = record["dir"]
             if not isinstance(directory, str):
@@ -576,6 +718,12 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
         endpoints.append((port, directory))
     if len({e[0] for e in endpoints}) != len(endpoints) or len({e[1] for e in endpoints}) != len(endpoints):
         problems.append({"category": "clusters-not-distinct"})
+    results["server_logs"] = {name: _server_log_summary(raw / rel) for name, rel in SERVER_LOGS.items()}
+    for name, summary_ in results["server_logs"].items():
+        if not summary_.get("present"):
+            problems.append({"category": "server-log-missing", "cluster": name})
+        elif not summary_.get("decodable"):
+            problems.append({"category": "server-log-undecodable", "cluster": name})
     try:
         b = _boundary_result(candidate)
         b.pop("_raw")
@@ -612,7 +760,14 @@ CATEGORIES = frozenset({
     "dependency-unapproved-package", "dependency-unapproved-source", "dependency-hash-missing",
     "dependency-freeze-missing", "dependency-freeze-malformed", "dependency-freeze-empty", "dependency-check-missing",
     "dependency-check-failed", "dependency-install-exit-nonzero-or-missing", "dependency-check-exit-nonzero-or-missing",
-    "dependency-pinned-version-mismatch", "dependency-report-freeze-mismatch"})
+    "dependency-pinned-version-mismatch", "dependency-report-freeze-mismatch",
+    # S2 admission and evidence correction
+    "provenance-field-invalid", "report-suite-attribute-missing", "server-log-missing", "server-log-undecodable",
+    "dependency-install-report-undecodable", "dependency-install-report-schema-unsupported",
+    "dependency-pip-version-missing", "dependency-report-environment-mismatch", "dependency-install-duplicate",
+    "dependency-direct-install", "dependency-hash-inconsistent", "dependency-freeze-undecodable",
+    "dependency-freeze-duplicate", "dependency-check-undecodable", "dependency-freeze-exit-nonzero-or-missing",
+    "dependency-pip-version-inconsistent", "dependency-requirement-mismatch", "dependency-requirement-conflict"})
 FIELDS = frozenset({
     # provenance
     "python", "pip", "distributions", "psycopg_impl", "pq_module_is_binary", "libpq", "pins_ok", "server_version",
@@ -632,7 +787,12 @@ FIELDS = frozenset({
     "connections_authorized", "statement_keywords", "other_statements",
     # worlds, boundary, check
     "test", "attempts", "runtime_files", "findings", "violations", "violations_by_rule", "allowlist_exact",
-    "available", "problems", "category", "report", "test_id", "count", "cluster"})
+    "available", "problems", "category", "report", "test_id", "count", "cluster",
+    # S2 admission and evidence correction
+    "install_report_version", "pip_version", "report_python_matches", "duplicate_install_entries",
+    "direct_install_count", "hash_inconsistent_count", "duplicate_freeze_entries", "freeze_exit",
+    "pip_versions_agree", "requirement_roots", "requirement_mismatch_count", "requirements_sha256", "checkout",
+    "field", "decodable"})
 STATUSES = frozenset({"passed", "failed", "error", "skipped", "duplicate"})
 IMPLEMENTATIONS = frozenset({"binary", "c", "python"})
 _TYPED = (re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9]{1,20}$"), _VERSION,
@@ -641,6 +801,7 @@ _TYPED = (re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$"), re.compi
 
 def _allowed_string(value, known):
     return (value in known or value in CATEGORIES or value in STATUSES or value in IMPLEMENTATIONS
+            or value in FIELDS
             or value in RULES or value in KEYWORDS or value in LIBPQ_CONNECTION_VARIABLES or _approved_action(value)
             or any(p.match(value) for p in _TYPED))
 
@@ -661,7 +822,7 @@ def _validate(value, known):
     if isinstance(value, dict):
         for k, v in value.items():
             if not (isinstance(k, str) and (k in FIELDS or k in known or k in KEYWORDS or k in RULES
-                                            or k in PINNED_DISTRIBUTIONS)):
+                                            or k in PINNED_DISTRIBUTIONS or k in REQUIREMENT_FILES)):
                 raise Malformed("publication-key")
             _validate(v, known)
         return
@@ -687,7 +848,7 @@ def publish(expected_file: Path, raw: Path, out: Path, candidate: Path, github_o
         "dependencies.json": results["dependencies"],
         "junit-summary.json": results["junit"],
         "clusters.json": results["clusters"],
-        "server-log-summary.json": {name: _server_log_summary(raw / rel) for name, rel in SERVER_LOGS.items()},
+        "server-log-summary.json": results["server_logs"],
         "governed-worlds.json": results["worlds"],
         "boundary.json": results["boundary"],
         "check.json": {"passed": not problems, "problems": problems},

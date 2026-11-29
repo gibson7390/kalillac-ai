@@ -9,7 +9,8 @@
 # * the static driver-access boundary (tools/check_governed_boundary.py) on the real tree;
 # * default-off, runtime pins, the static boundary's negative controls and trigger coverage, and the CI gate's own
 #   negative controls and privacy canaries (no database);
-# * the ported ND-5F suites, the real Space runner, cold start, the shutdown fence and diagnostic privacy;
+# * the ported ND-5F suites, the real Space runner, cold start, the shutdown fence, the final admission decision
+#   (shutdown, deadline, cancellation, ownership, phase under one lock) and diagnostic privacy;
 # * the existing PostgreSQL Space suites, ungoverned and with KALILLAC_TEST_GOVERNED_SPACES=1 (11 distinct worlds).
 #
 # Evidence boundary. Raw material (pytest output, JUnit, PostgreSQL server logs, per-test observations, pip logs and
@@ -20,6 +21,10 @@
 # registration identifier or checker line is copied. The publication is built in a private directory, validated as a
 # whole and moved into place only when complete; the upload runs only when that succeeded (on test failure too).
 # Dependency evidence (install report, approved source host, freeze, pip check, exit codes) is mandatory.
+# The gate validates it completely: supported report schema and pip version, unique normalized identities in the
+# report and the freeze, strict UTF-8, the recorded exit status of install, check and freeze, and agreement of the
+# report, freeze, runtime provenance and reviewed requirement files. It also revalidates every required provenance
+# field itself (never only the recorded verdict) and, on the runner, re-reads the checkout identity.
 #
 # Gating. Tests run only after the dependency installation and the runtime provenance (Python 3.12.15, the pinned
 # distributions, psycopg's binary backend, PINS_OK, PostgreSQL 16, no ambient libpq variables, immutable action
@@ -115,8 +120,9 @@ jobs:
           python -m pip check > "$RAW/pip-check.txt" 2>&1
           check=$?; echo "$check" > "$RAW/pip-check-exit.txt"
           python -m pip freeze --all > "$RAW/pip-freeze.txt" 2>/dev/null
-          echo "pip install exit $rc, pip check exit $check"
-          [ "$rc" -eq 0 ] && [ "$check" -eq 0 ]
+          freeze=$?; echo "$freeze" > "$RAW/pip-freeze-exit.txt"
+          echo "pip install exit $rc, pip check exit $check, pip freeze exit $freeze"
+          [ "$rc" -eq 0 ] && [ "$check" -eq 0 ] && [ "$freeze" -eq 0 ]
 
       - name: Record and assert the runtime provenance (before any test)
         id: provenance
@@ -159,7 +165,8 @@ jobs:
             tests/test_governed_e7_outcomes.py tests/test_governed_compat.py tests/test_governed_r_correction.py \
             tests/test_governed_batch_atomicity.py tests/test_governed_batch_s2.py \
             tests/test_governed_spaces_postgres.py tests/test_governed_cold_start.py \
-            tests/test_governed_shutdown.py tests/test_governed_shutdown_sync.py tests/test_governed_trace_privacy.py \
+            tests/test_governed_shutdown.py tests/test_governed_shutdown_sync.py \
+            tests/test_governed_admission_decision.py tests/test_governed_trace_privacy.py \
             --junitxml="$RAW/governed.xml" > "$RAW/governed-output.txt" 2>&1
           rc=$?
           python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/governed.xml" \

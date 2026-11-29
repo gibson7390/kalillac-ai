@@ -180,9 +180,12 @@ def test_negative_control_an_aliased_registration_inside_the_boundary_is_counted
     target = tmp_path / "kalillac_accounts" / "registration_startup.py"
     target.write_text(target.read_text(encoding="utf-8-sig") + INSIDE_BOUNDARY[name], encoding="utf-8")
     violations, _ = boundary.scan(tmp_path)
-    assert len(violations) == 1, violations
-    assert violations[0].startswith("kalillac_accounts/registration_startup.py:")
-    assert violations[0].endswith("listener checkout (2 found, 1 allowed)")
+    # The alias is resolved and its registration counted against the exact allowance; since the S2 admission
+    # correction the alias itself is also refused by the canonical-form rule inside the permitted files.
+    assert len(violations) == 2, violations
+    assert all(v.startswith("kalillac_accounts/registration_startup.py:") for v in violations)
+    assert sum(v.endswith("listener checkout (2 found, 1 allowed)") for v in violations) == 1
+    assert sum(": event-api-noncanonical: " in v for v in violations) == 1
 
 
 def test_the_permitted_registration_boundary_is_exactly_the_approved_registration_files():
@@ -337,7 +340,14 @@ def test_a_function_local_shadow_inside_the_boundary_is_not_counted(tmp_path):
                       "\n\ndef _planted_f():\n    reg = event.listen\n    reg = None\n"
                       "def _planted_g(e, h):\n    reg = print\n    reg(e, 'checkout', h)\n", encoding="utf-8")
     violations, _ = boundary.scan(tmp_path)
-    assert violations == []                              # _planted_g's reg is print: scopes are not merged
+    # _planted_g's reg is print: scopes are not merged, so no second checkout registration is counted. The alias
+    # in _planted_f is refused by the canonical-form rule (S2 admission correction), and only that.
+    assert len(violations) == 1 and ": event-api-noncanonical: " in violations[0], violations
+    import ast as _ast
+    source = target.read_text(encoding="utf-8")
+    analysis = boundary._Analysis(_ast.parse(source), source)
+    planted_g = next(s for s in analysis.scopes if getattr(s.node, "name", None) == "_planted_g")
+    assert analysis.lookup(planted_g, "reg") == frozenset() and not analysis.scope_errors
 
 
 def test_an_event_api_value_the_analysis_cannot_follow_is_an_explicit_violation(tmp_path):
@@ -348,8 +358,10 @@ def test_an_event_api_value_the_analysis_cannot_follow_is_an_explicit_violation(
     target.write_text(target.read_text(encoding="utf-8-sig") +
                       "\n\ndef _planted_helper(f):\n    return f\n_planted_helper(event.listen)\n", encoding="utf-8")
     violations, _ = boundary.scan(tmp_path)
-    assert len(violations) == 1 and "event-api-escape" in violations[0]
-    assert violations[0].startswith("kalillac_accounts/registration_startup.py:")
+    assert sum("event-api-escape" in v for v in violations) == 1, violations
+    assert all(v.startswith("kalillac_accounts/registration_startup.py:") for v in violations)
+    # The same value outside a canonical registration call is also refused by the canonical-form rule.
+    assert len(violations) == 2 and sum(": event-api-noncanonical: " in v for v in violations) == 1
 
 
 def test_the_reviewers_non_converging_rebinding_terminates_quickly(tmp_path):
@@ -391,3 +403,146 @@ def test_an_exhausted_iteration_bound_is_an_explicit_refusal_not_a_hang(tmp_path
     monkeypatch.setattr(boundary, "ALL_KINDS", ())                      # bound = 0 * bindings + 2 passes
     violations, _ = boundary.scan(tmp_path)
     assert any(v.startswith("kalillac_db/planted_chain.py: analysis-incomplete") for v in violations)
+
+
+# --- S2 admission and evidence correction: complete lexical scope resolution ------------------------------------
+# Ordinary Python: every binding form, including imports, follows global/nonlocal declarations; comprehension
+# targets are local to their comprehension; class bodies are invisible to nested scopes. Each form registers one
+# extra `before_cursor_execute` listener that Python itself would install.
+SCOPE_FORMS = {
+    "global-import": "def install(e, h):\n    global reg\n    from sqlalchemy.event import listen as reg\n"
+                     "    reg(e, 'before_cursor_execute', h)\n",
+    "global-import-used-elsewhere": "def setup():\n    global reg\n    from sqlalchemy.event import listen as reg\n"
+                                    "def install(e, h):\n    reg(e, 'before_cursor_execute', h)\n",
+    "nonlocal-import": "def make(e, h):\n    reg = None\n    def install():\n        nonlocal reg\n"
+                       "        from sqlalchemy.event import listen as reg\n"
+                       "        reg(e, 'before_cursor_execute', h)\n    install()\n",
+    "nonlocal-import-used-by-outer": "def make(e, h):\n    reg = None\n    def setup():\n        nonlocal reg\n"
+                                     "        from sqlalchemy.event import listen as reg\n    setup()\n"
+                                     "    reg(e, 'before_cursor_execute', h)\n",
+    "comprehension-target-does-not-shadow": "from sqlalchemy.event import listen as reg\ndef install(e, h):\n"
+                                            "    safe = [reg for reg in ['x']]\n"
+                                            "    reg(e, 'before_cursor_execute', h)\n",
+    "set-dict-generator-targets": "from sqlalchemy.event import listen as reg\ndef install(e, h):\n"
+                                  "    a = {reg for reg in ()}\n    b = {reg: 1 for reg in ()}\n"
+                                  "    c = list(reg for reg in ())\n    reg(e, 'before_cursor_execute', h)\n",
+    "nested-comprehension": "from sqlalchemy.event import listen as reg\ndef install(e, h):\n"
+                            "    x = [[reg for reg in r] for r in [()]]\n    reg(e, 'before_cursor_execute', h)\n",
+    "walrus-in-comprehension-binds-outside": "from sqlalchemy.event import listen\ndef install(e, h):\n"
+                                             "    [(reg := listen) for _ in (1,)]\n"
+                                             "    reg(e, 'before_cursor_execute', h)\n",
+    "closure-over-alias": "from sqlalchemy import event\ndef make(e, h):\n    reg = event.listen\n"
+                          "    def install():\n        reg(e, 'before_cursor_execute', h)\n    return install\n",
+    "class-scope-is-skipped": "from sqlalchemy.event import listen as reg\nclass C:\n    reg = print\n"
+                              "    def install(self, e, h):\n        reg(e, 'before_cursor_execute', h)\n",
+    "annotated-import-alias": "from typing import Any\nimport sqlalchemy.event as sae\ndef install(e, h):\n"
+                              "    reg: Any = sae.listen\n    reg(e, 'before_cursor_execute', h)\n",
+    "reassignment-after-shadow": "from sqlalchemy import event\ndef install(e, h):\n    reg = print\n"
+                                 "    reg = event.listen\n    reg(e, 'before_cursor_execute', h)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(SCOPE_FORMS))
+def test_s2a_ordinary_scope_forms_are_resolved_outside_the_boundary(tmp_path, name):
+    _copy_runtime(tmp_path)
+    (tmp_path / "kalillac_db" / "planted_scope.py").write_text(SCOPE_FORMS[name], encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    hits = [v for v in violations if v.startswith("kalillac_db/planted_scope.py")]
+    assert any(v.endswith("listener before_cursor_execute (1 found, 0 allowed)") for v in hits), (name, hits)
+    assert not any("scope-unresolved" in v for v in hits), hits
+    assert [v for v in violations if v not in hits] == []
+
+
+@pytest.mark.parametrize("name", sorted(SCOPE_FORMS))
+def test_s2a_ordinary_scope_forms_inside_the_boundary_are_counted_and_refused(tmp_path, name):
+    """Inside a permitted file the extra listener is counted by the scope analysis (an unapproved event) and,
+    independently, refused by the canonical-form rule."""
+    _copy_runtime(tmp_path)
+    target = tmp_path / "kalillac_accounts" / "registration_startup.py"
+    target.write_text(target.read_text(encoding="utf-8-sig") + "\n\n" + SCOPE_FORMS[name], encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert any(v.endswith("listener before_cursor_execute (1 found, 0 allowed)") for v in violations), violations
+    assert any(": event-api-noncanonical: " in v for v in violations), violations
+    assert not any("scope-unresolved" in v for v in violations), violations
+
+
+def test_s2a_scope_resolution_agrees_with_the_standard_library_symtable():
+    """One corpus of ordinary scoping: the resolution and CPython's symtable classify every name of every scope
+    alike (local, free, global), and selected bindings land where Python puts them."""
+    import ast as _ast
+    source = (
+        "import os\nfrom sqlalchemy.event import listen as reg\nx = 1\n"
+        "def f(a, *args, b=x, **kw):\n    global g\n    from sqlalchemy.event import listen as g\n"
+        "    y = [reg for reg in args if reg]\n    z = {k: v for k, v in kw.items()}\n"
+        "    w = (q for q in args)\n    [(n := 1) for _ in args]\n"
+        "    def inner():\n        nonlocal y\n        y = lambda t: t + x + n\n        return y\n"
+        "    class C:\n        c = 1\n        d = [c for _ in ()] if False else None\n"
+        "        def m(self):\n            return c, super().__init__\n"
+        "    try:\n        pass\n    except Exception as err:\n        del err\n"
+        "    match a:\n        case {'k': 1, **rest}:\n            pass\n        case [first, *others]:\n"
+        "            pass\n    for i, (j, k2) in enumerate([]):\n        pass\n    with open(os.devnull) as fh:\n"
+        "        pass\n    return inner, reg, g, i, fh\n")
+    analysis = boundary._Analysis(_ast.parse(source), source)
+    assert analysis.scope_errors == [] and not analysis.incomplete
+    f = next(s for s in analysis.scopes if getattr(s.node, "name", None) == "f")
+    inner = next(s for s in analysis.scopes if getattr(s.node, "name", None) == "inner")
+    assert analysis.binding_scope(f, "g") is analysis.module                       # global + import
+    assert analysis.binding_scope(inner, "y") is f                                 # nonlocal
+    assert analysis.binding_scope(f, "reg") is analysis.module                     # comprehension target local
+    assert analysis.binding_scope(f, "n") is f                                     # walrus binds outside
+    assert boundary.REGISTRATION in analysis.module.kinds["g"]
+    assert boundary.REGISTRATION in analysis.lookup(f, "reg")
+
+
+@pytest.mark.parametrize("name,source", [
+    ("nonlocal-without-binding", "def f():\n    nonlocal x\n    x = 1\n"),
+    ("pep695-type-parameters", "def f[T](x: T) -> T:\n    return x\n"),
+    ("pep695-type-alias", "type Alias = int\n"),
+])
+def test_s2a_unsupported_or_invalid_scoping_is_an_explicit_refusal(tmp_path, name, source):
+    _copy_runtime(tmp_path)
+    (tmp_path / "kalillac_db" / "planted_scope.py").write_text(source, encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert any(v.startswith("kalillac_db/planted_scope.py") and ": scope-unresolved: " in v
+               for v in violations), (name, violations)
+
+
+def test_s2a_a_symtable_disagreement_is_an_explicit_refusal(tmp_path, monkeypatch):
+    """If the resolution and symtable ever disagree, the file is refused, never scanned on a guess."""
+    _copy_runtime(tmp_path)
+    (tmp_path / "kalillac_db" / "planted_scope.py").write_text("def f():\n    y = 1\n    return y\n",
+                                                                encoding="utf-8")
+    monkeypatch.setattr(boundary._Analysis, "_classify", lambda self, scope, name: "free")
+    violations, _ = boundary.scan(tmp_path)
+    assert any(v.startswith("kalillac_db/planted_scope.py") and ": scope-unresolved: " in v for v in violations)
+
+
+CANONICAL_FORMS = {
+    # appended to registration_startup.py: each is an event-API form other than the canonical one
+    "aliased-module-import": "def _p(e, h):\n    from sqlalchemy import event as ev\n    return ev\n",
+    "event-as-a-parameter": "def _p(event):\n    return event\n",
+    "global-declaration-of-event": "def _p():\n    global event\n    return None\n",
+    "rebinding-event": "def _p():\n    event = None\n    return event\n",
+    "other-module-attribute": "def _p(e, h):\n    return event.contains(e, 'checkout', h)\n",
+    "getattr-of-the-module": "def _p(e, h):\n    return getattr(event, 'listen')(e, 'checkout', h)\n",
+    "star-import": "from sqlalchemy import *\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(CANONICAL_FORMS))
+def test_s2a_only_the_canonical_registration_form_is_accepted_inside_the_boundary(tmp_path, name):
+    _copy_runtime(tmp_path)
+    target = tmp_path / "kalillac_accounts" / "registration_startup.py"
+    target.write_text(target.read_text(encoding="utf-8-sig") + "\n\n" + CANONICAL_FORMS[name], encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert any(v.startswith("kalillac_accounts/registration_startup.py:") and ": event-api-noncanonical: " in v
+               for v in violations), (name, violations)
+
+
+def test_s2a_a_canonical_extra_registration_is_counted_not_called_noncanonical(tmp_path):
+    _copy_runtime(tmp_path)
+    target = tmp_path / "kalillac_accounts" / "registration_startup.py"
+    target.write_text(target.read_text(encoding="utf-8-sig") +
+                      "\n\ndef _p(engine, h):\n    event.listen(engine, 'checkout', h)\n", encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert len(violations) == 1 and violations[0].endswith("listener checkout (2 found, 1 allowed)"), violations

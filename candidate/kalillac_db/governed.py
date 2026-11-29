@@ -404,8 +404,8 @@ class Attempt:
             self.release(force_dispose=True)
             raise Refused("connection not clean on return")
         try:
-            self.engine.activate(self)            # the shutdown fence's linearization point (ownership begins)
-        except GovernedError:
+            self.engine.activate(self)            # the final admission decision for the ownership transfer
+        except Exception:                         # Refused (503) and the budget's 499/504 alike
             self.release(force_dispose=True)
             raise
         return conn
@@ -555,7 +555,7 @@ def _g2(self, query, *, force_extended=False, binary=None):
         def submit():
             _orig_execute_send(self, query, force_extended=True, binary=binary)
             conn.pgconn.flush()                   # one non-blocking flush attempt; the rest is psycopg's own wait
-        a.engine.admit_send(a, "statement send", _kw(data), submit)
+        a.engine.admit_send(a, conn, a.phase, "statement send", _kw(data), submit)
         return None
     a.note("admit", "statement", _kw(data))      # an owned transaction (active phase) drains: no shutdown lock
     return _orig_execute_send(self, query, force_extended=True, binary=binary)
@@ -678,7 +678,7 @@ class GovernedConnection(psycopg.Connection):
                 # generator's first step, before any wait) happen under the engine's state lock; the reply is
                 # awaited outside it.
                 gen = super()._exec_command(command, result_format)
-                step = a.engine.admit_command(a, label, gen)
+                step = a.engine.admit_command(a, self, a.phase, label, gen)
                 return (yield from _resume(gen, step))
             a.note("admit", "BEGIN")
             return (yield from super()._exec_command(command, result_format))
@@ -1202,32 +1202,63 @@ class GovernedEngine:
     #
     # The authoritative points all hold `_state_lock`, the one lock that seal() takes, so every pending acquisition's
     # command admission and its transfer to owned state are totally ordered against shutdown:
-    #   admit_send / admit_command   the closed check plus the driver's non-blocking submission of every setup or
-    #                                acquire command (initialization probes, the setup BEGIN, the checkout ping and
-    #                                role checks); the reply is always awaited outside the lock;
-    #   activate                     the transfer to owned state at checkout completion.
+    #   admit_send / admit_command   the final admission decision (_decide, below) plus the driver's non-blocking
+    #                                submission of every setup or acquire command (initialization probes, the setup
+    #                                BEGIN, the checkout ping and role checks); the reply is awaited outside the lock;
+    #   activate                     the same decision for the transfer to owned state at checkout completion.
+    # Every other submission needs no lock: an owned transaction's statements, BEGIN and COMMIT are checked inside
+    # G1/G2 after psycopg's own connection lock is held, so nothing waits between their check and their submission;
+    # ROLLBACK is deliberately unchecked (cleanup must always be possible).
     # If seal() comes first, nothing is submitted and nothing becomes owned. If an admission comes first, that one
     # submission precedes the seal, and every later admission and the activation are refused. fence() is an early
     # exit only (queue entry and wait slices, connect, the physical connection return): correctness never depends
     # on it. ROLLBACK and an owned transaction's commands never take the lock, so cleanup and drain are never
     # blocked. Lock order: process _ENGINE_LOCK, then an engine's _state_lock; nothing is acquired while holding
     # _state_lock, and no database reply is awaited while holding either.
+    #
+    # The final admission decision (S2 admission correction). Every check that a pending acquisition passed before
+    # waiting for `_state_lock` is repeated after acquiring it, immediately before the non-blocking driver call (or
+    # the ownership transfer), in one place (`_decide`):
+    #   1. ownership      the connection is still this attempt's current, owned, unrefused connection;
+    #   2. authorization  the attempt is still in the phase whose contract authorized the command;
+    #   3. cancellation   the request (RequestBudget.cancel) has not been cancelled;
+    #   4. deadline       at least MIN_REMAINING of the absolute deadline remains: the request's own, or the
+    #                     cleanup cap's for a cleanup attempt;
+    #   5. shutdown       the engine is not sealed.
+    # The order matches the pre-lock checks, so the public classification of a refused command is unchanged
+    # (ownership/authorization/shutdown 503, cancellation 499, deadline 504). Cancellation is published by setting
+    # the budget's event and the deadline by the clock; both are read inside the critical section, so a
+    # cancellation or expiry that happened before the read refuses the command, and one after it is ordered after
+    # an admission that has already been made. "Admission" means a NEW submission: the command is queued in libpq
+    # (plus one non-blocking flush) only after the decision. Continued transport of those bytes and the processing
+    # of the reply belong to that already admitted command and happen outside the lock, as before.
+    def _decide(self, a, conn, phase: str, what: str) -> None:
+        if conn is not None and (_owner(conn) is not a or a.current is not conn
+                                 or getattr(conn, "_kalillac_refused", False)):
+            a.refuse("ownership changed before admission: " + what)
+        if a.phase != phase:
+            a.refuse(f"phase changed before admission ({phase} -> {a.phase}): {what}")
+        a.check_time(what)                       # cancellation (499), then the absolute deadline (504)
+        if self.closed:
+            a.refuse("governed engine is closed: " + what)
+
     def fence(self, a, where: str) -> None:
         if self.closed:
             a.refuse("governed engine is closed: " + where)
 
-    def admit_send(self, a, label: str, keyword: str, submit) -> None:
+    def admit_send(self, a, conn, phase: str, label: str, keyword: str, submit) -> None:
         with self._state_lock:
-            if self.closed:
-                a.refuse("governed engine is closed: " + label)
+            self._decide(a, conn, phase, label)
             a.note("admit", "statement", keyword)
             submit()
 
-    def admit_command(self, a, label: str, gen):
+    def admit_command(self, a, conn, phase: str, label: str, gen):
         with self._state_lock:
-            if self.closed:
-                gen.close()
-                a.refuse("governed engine is closed: " + label)
+            try:
+                self._decide(a, conn, phase, label)
+            except BaseException:
+                gen.close()                      # the generator never ran: nothing was submitted
+                raise
             a.note("admit", label)
             try:
                 return ("yield", gen.send(None))
@@ -1236,8 +1267,7 @@ class GovernedEngine:
 
     def activate(self, a) -> None:
         with self._state_lock:
-            if self.closed:
-                a.refuse("governed engine is closed: checkout completion")
+            self._decide(a, a.current, "acquire", "checkout completion")
             a.phase = "active"
         a.note("phase", "active")
 

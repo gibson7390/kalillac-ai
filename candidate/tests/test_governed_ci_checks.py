@@ -42,6 +42,56 @@ EXPECTED = "".join(f"{r} {c.replace('.', '/')}.py::{n}\n" for r, cases in REPORT
     "world positive tests/test_w.py::test_governed\nworld zero tests/test_w.py::test_auth_only\n"
 BOUNDARY_OK = {"runtime_files": 168, "findings": 6, "violations": 0, "allowlist_exact": True,
                "violations_by_rule": {r: 0 for r in ci.RULES}, "_raw": []}
+FIXTURE_SHA = "0123456789abcdef0123456789abcdef01234567"     # a synthetic commit identity
+FIXTURE_PIP = "25.0.1"
+WORKFLOW_ACTIONS = ["actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+                    "actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065",
+                    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"]
+
+
+def _provenance(tok, **edit):
+    """A complete, consistent raw provenance record (the shape `provenance` writes). Fresh values go only into
+    fields that are never published (paths, platform strings, unknown keys)."""
+    record = {
+        "python": "3.12.15", "pip": f"pip {FIXTURE_PIP} from /{tok}/site-packages/pip (python 3.12)",
+        "runner": {"ImageOS": "ubuntu24", "ImageVersion": "20261123.1"},
+        "github": {"GITHUB_SHA": FIXTURE_SHA, "GITHUB_RUN_ID": "1234567890", "GITHUB_RUN_ATTEMPT": "1"},
+        "git_head": FIXTURE_SHA, "ambient_pg_variable_names": [],
+        "setup_python": {"python_version": "3.12.15"}, "actions": list(WORKFLOW_ACTIONS),
+        "distributions": {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "sqlalchemy": "2.0.54"},
+        "psycopg_impl": "binary", "pq_module": "psycopg_binary.pq", "libpq": 180006, "pins_ok": True,
+        "server_version": "postgres (PostgreSQL) 16.2", "requirements_sha256": ci._requirement_digests(),
+        "os_release": tok, "platform": tok, tok: tok, "passed": True, "problems": []}
+    for key, value in edit.items():
+        if value is _DROP:
+            record.pop(key, None)
+        else:
+            record[key] = value
+    return record
+
+
+_DROP = object()
+
+
+def _tainted_provenance(tok):
+    """The earlier fixture: a recorded `passed` verdict with fresh values in every runner field."""
+    return {
+        "passed": True, "python": "3.12.15", "pip": f"pip 25.0.1 from /{tok} (python 3.12)",
+        "distributions": {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "sqlalchemy": "2.0.54"},
+        "psycopg_impl": "binary", "pq_module": "psycopg_binary.pq", "libpq": 180006, "pins_ok": True,
+        "server_version": "postgres (PostgreSQL) 16.2", "os_release": tok, "platform": tok,
+        "actions": ["actions/checkout@11d5960a326750d5838078e36cf38b85af677262", f"{tok}/x@{'a' * 40}"],
+        "ambient_pg_variable_names": [f"PG{tok.upper()}"], "runner": {"ImageOS": tok, "ImageVersion": tok},
+        "github": {"GITHUB_SHA": tok, "GITHUB_RUN_ID": "123"}, "setup_python": {"python_version": tok}}
+
+
+def _complete_freeze(text):
+    """The given freeze lines plus every reviewed requirement pin and pip itself that the text does not name."""
+    named = {ci._norm(line.split("==")[0]) for line in text.splitlines() if "==" in line}
+    extra = [f"{n}=={v}" for n, v in sorted(ci._requirement_roots().items()) if n not in named]
+    if "pip" not in named:
+        extra.append(f"pip=={FIXTURE_PIP}")
+    return text + "".join(line + "\n" for line in extra)
 
 
 def fresh():
@@ -68,7 +118,8 @@ def _junit(path, cases, tok, fail=(), skip=(), suite_override=None):
 def _pip_report(tok, entries=None, host="files.pythonhosted.org"):
     entries = entries or [("psycopg", "3.3.6"), ("psycopg-binary", "3.3.6"), ("SQLAlchemy", "2.0.54"),
                           ("pytest", "8.4.2")]
-    return {"version": "1", "pip_version": "25.0.1", "environment": {"note": tok},
+    return {"version": "1", "pip_version": FIXTURE_PIP,
+            "environment": {"note": tok, "python_full_version": "3.12.15", "platform_release": tok},
             "install": [{"download_info": {"url": f"https://{host}/packages/{tok}/{n}-{v}-py3-none-any.whl",
                                            "archive_info": {"hashes": {"sha256": uuid.uuid4().hex * 2}}},
                          "is_direct": False, "requested": True, "requested_extras": [tok],
@@ -77,7 +128,7 @@ def _pip_report(tok, entries=None, host="files.pythonhosted.org"):
 
 def _tree(tmp_path, tok, *, fail=(), skip=(), suite_override=None, drop_cluster=None, cluster_edit=None,
           worlds=None, provenance="passed", drop_report=None, cases=None, pip=None, freeze=None, pip_check=None,
-          exits=(0, 0), drop=()):
+          exits=(0, 0, 0), drop=(), freeze_exact=False):
     raw = tmp_path / "raw"
     for name in ci.CLUSTERS:
         (raw / name).mkdir(parents=True)
@@ -106,25 +157,23 @@ def _tree(tmp_path, tok, *, fail=(), skip=(), suite_override=None, drop_cluster=
     (raw / "governed" / "observations").mkdir()
     (raw / "governed" / "observations" / "x.json").write_text(json.dumps({"sql": f"SELECT '{tok}'"}))
     if provenance is not None:
-        (raw / "provenance.json").write_text(json.dumps({
-            "passed": provenance == "passed", "python": "3.12.15", "pip": f"pip 25.0.1 from /{tok} (python 3.12)",
-            "distributions": {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "sqlalchemy": "2.0.54"},
-            "psycopg_impl": "binary", "pq_module": "psycopg_binary.pq", "libpq": 180006, "pins_ok": True,
-            "server_version": "postgres (PostgreSQL) 16.2", "os_release": tok, "platform": tok,
-            "actions": ["actions/checkout@11d5960a326750d5838078e36cf38b85af677262", f"{tok}/x@{'a' * 40}"],
-            "ambient_pg_variable_names": [f"PG{tok.upper()}"], "runner": {"ImageOS": tok, "ImageVersion": tok},
-            "github": {"GITHUB_SHA": tok, "GITHUB_RUN_ID": "123"}, "setup_python": {"python_version": tok}}))
+        record = (_provenance(tok) if provenance == "passed" else
+                  _provenance(tok, passed=False, problems=["pins_ok"]) if provenance == "failed" else
+                  _tainted_provenance(tok) if provenance == "tainted" else provenance)
+        (raw / "provenance.json").write_text(record if isinstance(record, str) else json.dumps(record))
     if "pip-install-report.json" not in drop:
         (raw / "pip-install-report.json").write_text(
             pip if isinstance(pip, str) else json.dumps(pip if pip is not None else _pip_report(tok)))
     if "pip-freeze.txt" not in drop:
-        (raw / "pip-freeze.txt").write_text(freeze if freeze is not None else
-                                            "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n"
-                                            "pytest==8.4.2\n")
+        text = freeze if freeze is not None else "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n" \
+                                                 "pytest==8.4.2\n"
+        (raw / "pip-freeze.txt").write_text(text if freeze_exact else _complete_freeze(text))
     if "pip-check.txt" not in drop:
         (raw / "pip-check.txt").write_text(pip_check if pip_check is not None else "No broken requirements found.\n")
-    (raw / "pip-install-exit.txt").write_text(f"{exits[0]}\n")
-    (raw / "pip-check-exit.txt").write_text(f"{exits[1]}\n")
+    for name, status in zip(("pip-install-exit.txt", "pip-check-exit.txt", "pip-freeze-exit.txt"), exits):
+        if name not in drop:
+            # exact bytes, as `echo "$rc" > file` writes them on the runner (no platform newline translation)
+            (raw / name).write_bytes((status if isinstance(status, str) else f"{status}\n").encode())
     expected = tmp_path / "expected.txt"
     expected.write_text(EXPECTED)
     return expected, raw
@@ -217,7 +266,7 @@ def test_fresh_values_in_worlds_clusters_and_provenance_never_cross(tmp_path, ca
         {"test": "tests/test_w.py::test_governed", "attempts": 5}, {"test": "tests/test_w.py::test_auth_only",
                                                                      "attempts": 0},
         {"test": f"tests/test_w.py::test_{tok}", "attempts": 1}, f'{{"test": "{tok}", "attempts": "x{tok}"}}'],
-        cluster_edit={"governed": {"dir": f"/tmp/{tok}", "server_version": tok}})
+        cluster_edit={"governed": {"dir": f"/tmp/{tok}", "server_version": tok}}, provenance="tainted")
     rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
     assert rc == 1 and tok not in _everything(out, cap)
     categories = {p["category"] for p in json.loads((out / "check.json").read_text())["problems"]}
@@ -254,8 +303,8 @@ DEPENDENCY_CONTROLS = {
     "freeze-malformed": ({"freeze": "psycopg==3.3.6\nFRESH garbage line\n"}, "dependency-freeze-malformed"),
     "check-missing": ({"drop": ("pip-check.txt",)}, "dependency-check-missing"),
     "check-failed": ({"pip_check": "FRESH has requirement x, but you have y\n"}, "dependency-check-failed"),
-    "install-exit": ({"exits": (1, 0)}, "dependency-install-exit-nonzero-or-missing"),
-    "check-exit": ({"exits": (0, 1)}, "dependency-check-exit-nonzero-or-missing"),
+    "install-exit": ({"exits": (1, 0, 0)}, "dependency-install-exit-nonzero-or-missing"),
+    "check-exit": ({"exits": (0, 1, 0)}, "dependency-check-exit-nonzero-or-missing"),
     "pinned-mismatch": ({"freeze": "psycopg==3.3.5\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\npytest==8.4.2\n"},
                         "dependency-pinned-version-mismatch"),
     "report-freeze-mismatch": ({"freeze": "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n"
@@ -398,3 +447,220 @@ def test_command_line_errors_print_a_fixed_line_without_a_traceback(tmp_path):
     bad = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "publish", f"--{tok}"], capture_output=True,
                          text=True)
     assert bad.returncode == 2 and tok not in bad.stdout + bad.stderr
+
+
+# --- S2 admission and evidence correction: complete dependency and runtime evidence validation ---------------------
+@pytest.fixture(autouse=True)
+def _not_on_a_runner(monkeypatch):
+    """The synthetic fixtures are not the runner's checkout: the runner-only checkout comparison is exercised
+    explicitly below, with controlled values, and never by the ambient hosted environment of this test job."""
+    for name in ("GITHUB_ACTIONS", "GITHUB_SHA"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _report_with(tok, entries, edit=None):
+    report = _pip_report(tok, entries)
+    (edit or (lambda r: None))(report)
+    return report
+
+
+def _drop_key(key):
+    def edit(report):
+        report.pop(key)
+    return edit
+
+
+def _set(key, value):
+    def edit(report):
+        report[key] = value
+    return edit
+
+
+def _entry(index, **fields):
+    def edit(report):
+        report["install"][index].update(fields)
+    return edit
+
+
+def _env(**fields):
+    def edit(report):
+        report["environment"].update(fields)
+    return edit
+
+
+BASE_ENTRIES = [("psycopg", "3.3.6"), ("psycopg-binary", "3.3.6"), ("SQLAlchemy", "2.0.54"), ("pytest", "8.4.2")]
+EVIDENCE_CONTROLS = {
+    # the six independently reproduced defects
+    "report-contradictory-duplicate": (lambda tok: {"pip": _pip_report(tok, [("pytest", "7.0.0")] + BASE_ENTRIES)},
+                                       "dependency-install-duplicate"),
+    "freeze-contradictory-duplicate": (lambda tok: {"freeze": "PyTest==7.0.0\npsycopg==3.3.6\n"
+                                                              "psycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n"
+                                                              "pytest==8.4.2\n"}, "dependency-freeze-duplicate"),
+    "report-unsupported-schema": (lambda tok: {"pip": _report_with(tok, BASE_ENTRIES, _set("version", "unknown"))},
+                                  "dependency-install-report-schema-unsupported"),
+    "report-without-pip-version": (lambda tok: {"pip": _report_with(tok, BASE_ENTRIES, _drop_key("pip_version"))},
+                                   "dependency-pip-version-missing"),
+    "report-invalid-utf8": (lambda tok: {"pip": json.dumps(_pip_report(tok)).replace(tok, "\udcff", 1)},
+                            "dependency-install-report-undecodable"),
+    "freeze-failed-with-plausible-output": (lambda tok: {"exits": (0, 0, 1)},
+                                            "dependency-freeze-exit-nonzero-or-missing"),
+    # equivalent missing-field and contradictory-value conditions
+    "report-same-name-different-spelling": (lambda tok: {"pip": _pip_report(tok, [("PyTest", "8.4.2")] +
+                                                                            BASE_ENTRIES)},
+                                            "dependency-install-duplicate"),
+    "report-pip-version-malformed": (lambda tok: {"pip": _report_with(tok, BASE_ENTRIES,
+                                                                      _set("pip_version", f"x{tok}"))},
+                                     "dependency-pip-version-missing"),
+    "report-environment-other-python": (lambda tok: {"pip": _report_with(tok, BASE_ENTRIES,
+                                                                         _env(python_full_version="3.12.14"))},
+                                        "dependency-report-environment-mismatch"),
+    "report-environment-missing": (lambda tok: {"pip": _report_with(tok, BASE_ENTRIES, _drop_key("environment"))},
+                                   "dependency-report-environment-mismatch"),
+    "report-direct-url-install": (lambda tok: {"pip": _report_with(tok, BASE_ENTRIES, _entry(0, is_direct=True))},
+                                  "dependency-direct-install"),
+    "report-contradictory-hash-fields": (
+        lambda tok: {"pip": _report_with(tok, BASE_ENTRIES, lambda r: r["install"][0]["download_info"][
+            "archive_info"].update(hash="sha256=" + "0" * 64))}, "dependency-hash-inconsistent"),
+    "freeze-invalid-utf8": (lambda tok: {"freeze": "psycopg==3.3.6\n\udcff\n"}, "dependency-freeze-undecodable"),
+    "check-invalid-utf8": (lambda tok: {"pip_check": "No broken requirements found.\udcff\n"},
+                           "dependency-check-undecodable"),
+    "freeze-exit-missing": (lambda tok: {"drop": ("pip-freeze-exit.txt",)},
+                            "dependency-freeze-exit-nonzero-or-missing"),
+    "exit-status-not-an-integer": (lambda tok: {"exits": ("0 ok\n", 0, 0)},
+                                   "dependency-install-exit-nonzero-or-missing"),
+    "exit-status-two-lines": (lambda tok: {"exits": (0, "0\n1\n", 0)}, "dependency-check-exit-nonzero-or-missing"),
+    "pip-version-differs-from-freeze": (lambda tok: {"freeze": _complete_freeze(
+        "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\npytest==8.4.2\npip==25.0.2\n"),
+        "freeze_exact": True}, "dependency-pip-version-inconsistent"),
+    "freeze-without-pip": (lambda tok: {"freeze": "".join(
+        line + "\n" for line in _complete_freeze("psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n"
+                                                 "pytest==8.4.2\n").splitlines() if not line.startswith("pip==")),
+        "freeze_exact": True}, "dependency-pip-version-inconsistent"),
+    "freeze-differs-from-reviewed-requirements": (lambda tok: {"freeze": _complete_freeze(
+        "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\npytest==8.4.2\n" + "".join(
+            f"{n}==0.0.1\n" for n in sorted(set(ci._requirement_roots()) - {"psycopg", "sqlalchemy", "pytest"})[:1])),
+        "freeze_exact": True}, "dependency-requirement-mismatch"),
+    "provenance-only-a-verdict": (lambda tok: {"provenance": {"passed": True}}, "provenance-field-invalid"),
+    "provenance-invalid-utf8": (lambda tok: {"provenance": json.dumps(_provenance(tok)).replace(tok, "\udcff", 1)},
+                                "provenance-malformed"),
+    "provenance-recorded-problems": (lambda tok: {"provenance": _provenance(tok, problems=["pins_ok"])},
+                                     "provenance-failed"),
+    "junit-suite-attribute-missing": (lambda tok: {"suite_override": {"governed.xml": {"failures": None}}},
+                                      "report-suite-attribute-missing"),
+    "world-attempts-not-an-integer": (lambda tok: {"worlds": [{"test": "tests/test_w.py::test_governed",
+                                                               "attempts": "5"},
+                                                              {"test": "tests/test_w.py::test_auth_only",
+                                                               "attempts": 0}]}, "worlds-malformed"),
+    "cluster-port-not-an-integer": (lambda tok: {"cluster_edit": {"governed": {"port": True}}},
+                                    "cluster-report-malformed"),
+}
+
+
+def _write_text_surrogates(path_text):
+    """Encode a test string to bytes with lone surrogates turned into an invalid UTF-8 byte (0xff)."""
+    return path_text.encode("utf-8", "surrogateescape")
+
+
+@pytest.mark.parametrize("name", sorted(EVIDENCE_CONTROLS))
+def test_s2a_negative_control_inconsistent_or_incomplete_evidence_fails(tmp_path, capsys, no_boundary_scan,
+                                                                        monkeypatch, name):
+    tok = fresh()
+    build, category = EVIDENCE_CONTROLS[name]
+    mods = build(tok)
+    real_write_text = Path.write_text
+
+    def write_text(self, data, *a, **k):                 # lone surrogates become an invalid UTF-8 byte on disk
+        if isinstance(data, str) and "\udcff" in data:
+            return self.write_bytes(data.encode("utf-8", "surrogateescape"))
+        return real_write_text(self, data, *a, **k)
+    monkeypatch.setattr(Path, "write_text", write_text)
+    if name == "junit-suite-attribute-missing":
+        expected, raw = _tree(tmp_path, tok)
+        text = (raw / "governed.xml").read_text().replace(' failures="None"', "")
+        (raw / "governed.xml").write_text(text.replace(' failures="0"', ""))
+    else:
+        expected, raw = _tree(tmp_path, tok, **mods)
+    monkeypatch.setattr(Path, "write_text", real_write_text)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 1 and gh.read_text() == "published=true\n"
+    assert sorted(p.name for p in out.iterdir()) == sorted(ci.PUBLISHABLE)
+    assert tok not in _everything(out, cap) and "�" not in _everything(out, cap)
+    categories = {p["category"] for p in json.loads((out / "check.json").read_text())["problems"]}
+    assert category in categories, (name, sorted(categories))
+
+
+@pytest.mark.parametrize("field", ["python", "pip", "distributions", "psycopg_impl", "pq_module", "libpq", "pins_ok",
+                                   "server_version", "actions", "ambient_pg_variable_names", "github", "git_head",
+                                   "runner", "setup_python", "requirements_sha256"])
+def test_s2a_negative_control_each_required_provenance_field_is_revalidated(tmp_path, capsys, no_boundary_scan,
+                                                                            field):
+    """The recorded verdict says passed; the field is missing. The gate still refuses, naming the field."""
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok, provenance=_provenance(tok, **{field: _DROP}))
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 1 and tok not in _everything(out, cap)
+    invalid = {p.get("field") for p in json.loads((out / "check.json").read_text())["problems"]
+               if p["category"] == "provenance-field-invalid"}
+    assert invalid, field
+
+
+@pytest.mark.parametrize("edit,field", [
+    ({"git_head": "f" * 40}, "git_head"),                                        # checkout != triggering commit
+    ({"setup_python": {"python_version": "3.12.14"}}, "setup_python_version"),
+    ({"actions": WORKFLOW_ACTIONS[:2]}, "actions"),                              # an action record is missing
+    ({"actions": WORKFLOW_ACTIONS + ["actions/checkout@" + "b" * 40]}, "actions"),
+    ({"ambient_pg_variable_names": ["PGHOST"]}, "libpq_connection_variables_set"),
+    ({"requirements_sha256": {f: "0" * 64 for f in ci.REQUIREMENT_FILES}}, "requirements_sha256"),
+    ({"distributions": {"psycopg": "3.3.6", "psycopg-binary": "3.3.5", "sqlalchemy": "2.0.54"}}, "distributions"),
+    ({"pins_ok": False}, "pins_ok"),
+])
+def test_s2a_negative_control_contradictory_provenance_values_fail(tmp_path, capsys, no_boundary_scan, edit, field):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok, provenance=_provenance(tok, **edit))
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    problems = json.loads((out / "check.json").read_text())["problems"]
+    assert rc == 1 and {"category": "provenance-field-invalid", "field": field} in problems, problems
+
+
+@pytest.mark.parametrize("runner_sha,head,ok", [(FIXTURE_SHA, FIXTURE_SHA, True), ("e" * 40, FIXTURE_SHA, False),
+                                                (FIXTURE_SHA, None, False)])
+def test_s2a_on_the_runner_the_gate_rereads_the_checkout_identity(tmp_path, capsys, no_boundary_scan, monkeypatch,
+                                                                  runner_sha, head, ok):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", runner_sha)
+    monkeypatch.setattr(ci, "_checkout_head", lambda: head)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    problems = json.loads((out / "check.json").read_text())["problems"]
+    assert ({"category": "provenance-field-invalid", "field": "checkout"} not in problems) is ok, problems
+    assert (rc == 0) is ok
+
+
+@pytest.mark.parametrize("variant", ["missing", "invalid-utf8"])
+def test_s2a_negative_control_server_logs_are_required_and_strictly_decoded(tmp_path, capsys, no_boundary_scan,
+                                                                            variant):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
+    log = raw / "spaces-governed" / "server.log"
+    if variant == "missing":
+        log.unlink()
+    else:
+        log.write_bytes(log.read_bytes().replace(tok.encode(), b"\xff", 1))
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    category = "server-log-missing" if variant == "missing" else "server-log-undecodable"
+    problems = json.loads((out / "check.json").read_text())["problems"]
+    assert rc == 1 and {"category": category, "cluster": "spaces-governed"} in problems
+    assert tok not in _everything(out, cap)
+
+
+def test_s2a_the_reviewed_requirement_pins_are_read_from_the_repository():
+    roots = ci._requirement_roots()
+    assert roots["psycopg"] == "3.3.6" and roots["sqlalchemy"] == "2.0.54" and len(roots) >= 3
+    assert set(ci._requirement_digests()) == set(ci.REQUIREMENT_FILES) and all(ci._requirement_digests().values())
+
+
+def test_s2a_the_workflow_records_and_enforces_the_freeze_exit_status():
+    workflow = (REPO / ".github" / "workflows" / "encryption-s2-governed-verification.yml").read_text()
+    assert 'freeze=$?; echo "$freeze" > "$RAW/pip-freeze-exit.txt"' in workflow
+    assert '[ "$rc" -eq 0 ] && [ "$check" -eq 0 ] && [ "$freeze" -eq 0 ]' in workflow
