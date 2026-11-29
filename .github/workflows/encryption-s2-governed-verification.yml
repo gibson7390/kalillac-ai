@@ -13,11 +13,13 @@
 # * the existing PostgreSQL Space suites, ungoverned and with KALILLAC_TEST_GOVERNED_SPACES=1 (11 distinct worlds).
 #
 # Evidence boundary. Raw material (pytest output, JUnit, PostgreSQL server logs, per-test observations, pip logs and
-# reports, cluster records) is written only to $RUNNER_TEMP/s2-raw, which is never uploaded and never printed. The
-# step logs show only sanitized summaries. The uploaded artifact is exactly the allowlist that
-# `encryption_s2_ci.py publish` builds field by field from validated values and then scans for forbidden content:
-# no password literal, connection URL, SQL text, parameter value, customer content, exception message, traceback or
-# local is ever published. The publish step and the upload run on success and on failure.
+# reports, cluster records, checker details) is written only to $RUNNER_TEMP/s2-raw, which is never uploaded and never
+# printed. Step logs and the artifact carry only structures that `encryption_s2_ci.py` constructs from validated
+# fields: inventory test identities, fixed categories, approved package identities with validated versions, bounded
+# counts, booleans and SHA-256 hashes. No exception message or type, application label, statement, parameter,
+# registration identifier or checker line is copied. The publication is built in a private directory, validated as a
+# whole and moved into place only when complete; the upload runs only when that succeeded (on test failure too).
+# Dependency evidence (install report, approved source host, freeze, pip check, exit codes) is mandatory.
 #
 # Gating. Tests run only after the dependency installation and the runtime provenance (Python 3.12.15, the pinned
 # distributions, psycopg's binary backend, PINS_OK, PostgreSQL 16, no ambient libpq variables, immutable action
@@ -123,16 +125,10 @@ jobs:
           S2_SETUP_PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
         run: python -I -B .github/scripts/encryption_s2_ci.py provenance --report "$RAW/provenance.json"
 
-      - name: Static driver-access boundary on the real tree
+      - name: Static driver-access boundary on the real tree (structured counts only; details stay in scratch)
         id: boundary
         if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
-        working-directory: candidate
-        run: |
-          set +e
-          python -I -B tools/check_governed_boundary.py > "$RAW/boundary.txt" 2>&1
-          rc=$?
-          cat "$RAW/boundary.txt"          # paths, line numbers and rule names only
-          exit $rc
+        run: python -I -B .github/scripts/encryption_s2_ci.py boundary --candidate candidate --raw "$RAW"
 
       - name: Default-off, pins, boundary controls, triggers and the CI gate's controls (no database)
         if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
@@ -144,7 +140,8 @@ jobs:
             tests/test_governed_ci_checks.py \
             --junitxml="$RAW/static.xml" > "$RAW/static-output.txt" 2>&1
           rc=$?
-          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/static.xml"
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/static.xml" \
+            --expected ../.github/encryption-s2/expected-tests.txt
           exit $rc
 
       - name: The governed module, the Space runner, cold start, shutdown and privacy on PostgreSQL 16
@@ -162,10 +159,11 @@ jobs:
             tests/test_governed_e7_outcomes.py tests/test_governed_compat.py tests/test_governed_r_correction.py \
             tests/test_governed_batch_atomicity.py tests/test_governed_batch_s2.py \
             tests/test_governed_spaces_postgres.py tests/test_governed_cold_start.py \
-            tests/test_governed_shutdown.py tests/test_governed_trace_privacy.py \
+            tests/test_governed_shutdown.py tests/test_governed_shutdown_sync.py tests/test_governed_trace_privacy.py \
             --junitxml="$RAW/governed.xml" > "$RAW/governed-output.txt" 2>&1
           rc=$?
-          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/governed.xml"
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/governed.xml" \
+            --expected ../.github/encryption-s2/expected-tests.txt
           exit $rc
 
       - name: The existing PostgreSQL Space suites, ungoverned
@@ -184,7 +182,8 @@ jobs:
               tests/test_space_file_operation_lock.py \
               --junitxml="$RAW/spaces-ungoverned.xml" > "$RAW/spaces-ungoverned/output.txt" 2>&1
           rc=$?
-          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/spaces-ungoverned.xml"
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/spaces-ungoverned.xml" \
+            --expected ../.github/encryption-s2/expected-tests.txt
           exit $rc
 
       - name: The existing PostgreSQL Space suites, governed
@@ -205,20 +204,25 @@ jobs:
               tests/test_space_file_operation_lock.py \
               --junitxml="$RAW/spaces-governed.xml" > "$RAW/spaces-governed/output.txt" 2>&1
           rc=$?
-          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/spaces-governed.xml"
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/spaces-governed.xml" \
+            --expected ../.github/encryption-s2/expected-tests.txt
           exit $rc
 
-      # Always: build the sanitized allowlist from whatever raw material exists, run the complete gate (every
-      # identity and suite total, the three named cluster records with verified teardown, distinct endpoints, the
-      # governed worlds, provenance) and scan the published files. Missing inputs are failures, never passes.
-      - name: Publish sanitized evidence and require every S2 result
+      # Always: build the structured publication from whatever raw material exists and run the complete gate
+      # (provenance, dependency evidence, every identity and suite total, the three named cluster records with
+      # verified teardown, distinct endpoints, the governed worlds, the boundary). Missing inputs are failures.
+      - name: Publish the validated evidence set and require every S2 result
+        id: publish
         if: ${{ always() }}
         run: |
           python -I -B .github/scripts/encryption_s2_ci.py publish \
-            --expected .github/encryption-s2/expected-tests.txt --raw "$RAW" --out "$PUBLISH"
+            --expected .github/encryption-s2/expected-tests.txt --raw "$RAW" --out "$PUBLISH" \
+            --candidate candidate --github-output "$GITHUB_OUTPUT"
 
-      - name: Keep the sanitized evidence (the allowlist only)
-        if: ${{ always() }}
+      # Only a complete publication that passed validation is uploadable (`published=true` is written after the
+      # validated set has been moved into place); an interrupted or invalid publication uploads nothing.
+      - name: Keep the validated evidence (the allowlist only)
+        if: ${{ always() && steps.publish.outputs.published == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: encryption-s2-governed-evidence

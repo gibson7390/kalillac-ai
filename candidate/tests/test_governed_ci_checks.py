@@ -1,19 +1,26 @@
-"""Phase 4C.3B S2: the CI evidence gate and the publishable-evidence boundary (.github/scripts/encryption_s2_ci.py),
-with no database.
+"""Phase 4C.3B S2 mechanism closure: the CI gate and the structured publication boundary
+(.github/scripts/encryption_s2_ci.py), with no database.
 
-A synthetic raw tree that satisfies a small inventory passes. Its raw files deliberately carry synthetic canaries in
-the forms the real raw material can (password literals and CREATE ROLE … PASSWORD in server logs, SQL and parameter
-values in statements and observations, a connection URL in a pip log, exception text and a traceback with locals in a
-JUnit failure), and the published directory must contain none of them, on success and on failure. Then each control
-breaks one property the gate enforces.
+Every test plants a FRESH synthetic token (random, generated per test, in no pattern or exclusion list anywhere) into
+every raw input field the hosted job can see: JUnit failure messages, failure types, captured output and suite
+attributes; malformed XML; server-log application labels, statements and passwords; observations; cluster-record
+fields; provenance fields; pip report entries, sources and freeze lines; world records; and a boundary registration
+identifier. The token must not appear on stdout, on stderr or in any published file, on success, on failure, on
+malformed input, on an invalid publication and on an interrupted publication. Publication is all-or-nothing, and only
+a complete, validated publication signals `published=true`.
 """
 import importlib.util
 import json
+import shutil
+import subprocess
+import sys
+import uuid
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[2] / ".github" / "scripts" / "encryption_s2_ci.py"
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / ".github" / "scripts" / "encryption_s2_ci.py"
 
 
 def _load():
@@ -25,179 +32,369 @@ def _load():
 
 ci = _load()
 
-CANARY = "zzcicanary"
 REPORT_CASES = {
     "static.xml": [("tests.test_a", "test_one"), ("tests.test_a", "test_two[x]")],
     "governed.xml": [("tests.test_g", "test_g1")],
     "spaces-ungoverned.xml": [("tests.test_s", "test_s1")],
     "spaces-governed.xml": [("tests.test_s", "test_s1")],
 }
-EXPECTED = "# synthetic inventory\n" + "".join(
-    f"{report} {cls.replace('.', '/')}.py::{name}\n" for report, cases in REPORT_CASES.items() for cls, name in cases
-) + "world positive tests/test_w.py::test_governed\nworld zero tests/test_w.py::test_auth_only\n"
-
-RAW_LOG = (f"2026-11-29 10:00:00 [42] app=g1 xid=0 LOG:  statement: CREATE ROLE r LOGIN PASSWORD '{CANARY}-pw'\n"
-           f"2026-11-29 10:00:01 [42] app=g1 xid=0 LOG:  execute <unnamed>: INSERT INTO items (note) VALUES ($1)\n"
-           f"2026-11-29 10:00:01 [42] app=g1 xid=0 DETAIL:  parameters: $1 = '{CANARY}-param'\n"
-           f"2026-11-29 10:00:02 [42] app=g1 xid=0 LOG:  statement: SELECT '{CANARY}-content' AS c\n"
-           "2026-11-29 10:00:03 [42] app=g1 xid=0 LOG:  connection authorized: user=app database=nd5\n"
-           "2026-11-29 10:00:04 [42] app=g1 xid=0 LOG:  statement: COMMIT\n")
-FAILURE_TEXT = (f"AssertionError: assert 'postgresql://app:{CANARY}-pw@127.0.0.1/db' == 'x'\n"
-                f"Traceback (most recent call last):\n  File \"tests/test_g.py\", line 3\n"
-                f"    secret = '{CANARY}-local'\nSELECT note FROM items WHERE note = '{CANARY}-content'")
+EXPECTED = "".join(f"{r} {c.replace('.', '/')}.py::{n}\n" for r, cases in REPORT_CASES.items() for c, n in cases) + \
+    "world positive tests/test_w.py::test_governed\nworld zero tests/test_w.py::test_auth_only\n"
+BOUNDARY_OK = {"runtime_files": 168, "findings": 6, "violations": 0, "allowlist_exact": True,
+               "violations_by_rule": {r: 0 for r in ci.RULES}, "_raw": []}
 
 
-def _junit(path, cases, fail=(), skip=(), suite_override=None):
+def fresh():
+    """A token never seen before: no blacklist, pattern or exclusion list contains it."""
+    return "Fq" + uuid.uuid4().hex[:20] + "Zx"
+
+
+def _junit(path, cases, tok, fail=(), skip=(), suite_override=None):
     body = []
     for cls, name in cases:
         inner = ""
         if (cls, name) in fail:
-            inner = f'<failure message="{FAILURE_TEXT[:60]}">{FAILURE_TEXT}</failure>'
+            inner = (f'<failure type="{tok}Error" message="{tok}Error: SELECT \'{tok}\' FROM t">'
+                     f'Traceback {tok} locals secret=\'{tok}\'</failure>')
         elif (cls, name) in skip:
-            inner = '<skipped message="skip"/>'
-        body.append(f'<testcase classname="{cls}" name="{name}">{inner}'
-                    f'<system-out>{CANARY}-captured-output password=\'x\'</system-out></testcase>')
+            inner = f'<skipped message="{tok}"/>'
+        body.append(f'<testcase classname="{cls}" name="{name}">{inner}<system-out>{tok}</system-out></testcase>')
     attrs = {"tests": len(cases), "failures": len(fail), "errors": 0, "skipped": len(skip)}
     attrs.update(suite_override or {})
     a = " ".join(f'{k}="{v}"' for k, v in attrs.items())
-    path.write_text(f'<testsuites><testsuite name="pytest" {a}>{"".join(body)}</testsuite></testsuites>')
+    path.write_text(f'<testsuites><testsuite name="{tok}" {a}>{"".join(body)}</testsuite></testsuites>')
 
 
-def _tree(tmp_path, *, fail=(), skip=(), suite_override=None, drop_cluster=None, cluster_edit=None, worlds=None,
-          provenance="passed", drop_report=None, cases=None):
+def _pip_report(tok, entries=None, host="files.pythonhosted.org"):
+    entries = entries or [("psycopg", "3.3.6"), ("psycopg-binary", "3.3.6"), ("SQLAlchemy", "2.0.54"),
+                          ("pytest", "8.4.2")]
+    return {"version": "1", "pip_version": "25.0.1", "environment": {"note": tok},
+            "install": [{"download_info": {"url": f"https://{host}/packages/{tok}/{n}-{v}-py3-none-any.whl",
+                                           "archive_info": {"hashes": {"sha256": uuid.uuid4().hex * 2}}},
+                         "is_direct": False, "requested": True, "requested_extras": [tok],
+                         "metadata": {"name": n, "version": v, "summary": tok}} for n, v in entries]}
+
+
+def _tree(tmp_path, tok, *, fail=(), skip=(), suite_override=None, drop_cluster=None, cluster_edit=None,
+          worlds=None, provenance="passed", drop_report=None, cases=None, pip=None, freeze=None, pip_check=None,
+          exits=(0, 0), drop=()):
     raw = tmp_path / "raw"
     for name in ci.CLUSTERS:
         (raw / name).mkdir(parents=True)
     for report, report_cases in (cases or REPORT_CASES).items():
         if report != drop_report:
-            _junit(raw / report, report_cases, fail=fail, skip=skip,
+            _junit(raw / report, report_cases, tok, fail=fail, skip=skip,
                    suite_override=(suite_override or {}).get(report))
     for i, name in enumerate(ci.CLUSTERS):
-        record = {"dir": f"/tmp/kalillac-e0x-s2-{name}", "port": 40001 + i, "listen_addresses": "127.0.0.1",
-                  "socket_dir": f"/tmp/kalillac-e0x-s2-{name}/sock", "pg_hba": ["local all all trust"],
-                  "server_version": "postgres (PostgreSQL) 16.2", "removed": True}
-        if cluster_edit and name in cluster_edit:
-            record.update(cluster_edit[name])
+        record = {"dir": f"/tmp/kalillac-e0x-s2-{name.replace('-', '_')}", "port": 40001 + i,
+                  "listen_addresses": "127.0.0.1", "socket_dir": f"/tmp/{tok}", "pg_hba": [tok],
+                  "server_version": "postgres (PostgreSQL) 16.2", "removed": True, "note": tok}
+        record.update((cluster_edit or {}).get(name, {}))
         if name != drop_cluster:
             (raw / name / "cluster-config.json").write_text(json.dumps(record))
-        (raw / name / "server.log").write_text(RAW_LOG)
+        (raw / name / "server.log").write_text(
+            f"2026-11-29 10:00:00 [42] app={tok} xid=0 LOG:  statement: CREATE ROLE r PASSWORD '{tok}'\n"
+            f"2026-11-29 10:00:01 [42] app={tok} xid=0 LOG:  execute <unnamed>: INSERT INTO t VALUES ($1)\n"
+            f"2026-11-29 10:00:01 [42] app={tok} xid=0 DETAIL:  parameters: $1 = '{tok}'\n"
+            f"2026-11-29 10:00:02 [42] app={tok} xid=0 LOG:  statement: {tok} something\n"
+            "2026-11-29 10:00:03 [42] app=g xid=0 LOG:  connection authorized: user=app database=nd5\n"
+            "2026-11-29 10:00:04 [42] app=g xid=0 LOG:  statement: COMMIT\n")
     lines = worlds if worlds is not None else [{"test": "tests/test_w.py::test_governed", "attempts": 5},
                                                {"test": "tests/test_w.py::test_auth_only", "attempts": 0}]
-    (raw / "spaces-governed" / "governed-world-attempts.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    (raw / "spaces-governed" / "governed-world-attempts.jsonl").write_text(
+        "".join((json.dumps(r) if isinstance(r, dict) else r) + "\n" for r in lines))
     (raw / "governed" / "observations").mkdir()
-    (raw / "governed" / "observations" / "x.json").write_text(json.dumps({"sql": f"SELECT '{CANARY}'"}))
+    (raw / "governed" / "observations" / "x.json").write_text(json.dumps({"sql": f"SELECT '{tok}'"}))
     if provenance is not None:
-        (raw / "provenance.json").write_text(json.dumps({"passed": provenance == "passed", "python": "3.12.15",
-                                                         "os_release": f"postgresql://u:{CANARY}@h/db"}))
-    (raw / "pip-freeze.txt").write_text(f"psycopg==3.3.6\nprivate @ https://u:{CANARY}@example.invalid/x.whl\n")
-    (raw / "pip-check.txt").write_text("No broken requirements found.\n")
-    (raw / "pip-install.log").write_text(f"Looking in indexes: https://u:{CANARY}@example.invalid/simple\n")
-    (raw / "boundary.txt").write_text("governed boundary: 168 runtime files, 6 findings, 0 violations\n")
+        (raw / "provenance.json").write_text(json.dumps({
+            "passed": provenance == "passed", "python": "3.12.15", "pip": f"pip 25.0.1 from /{tok} (python 3.12)",
+            "distributions": {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "sqlalchemy": "2.0.54"},
+            "psycopg_impl": "binary", "pq_module": "psycopg_binary.pq", "libpq": 180006, "pins_ok": True,
+            "server_version": "postgres (PostgreSQL) 16.2", "os_release": tok, "platform": tok,
+            "actions": ["actions/checkout@11d5960a326750d5838078e36cf38b85af677262", f"{tok}/x@{'a' * 40}"],
+            "ambient_pg_variable_names": [f"PG{tok.upper()}"], "runner": {"ImageOS": tok, "ImageVersion": tok},
+            "github": {"GITHUB_SHA": tok, "GITHUB_RUN_ID": "123"}, "setup_python": {"python_version": tok}}))
+    if "pip-install-report.json" not in drop:
+        (raw / "pip-install-report.json").write_text(
+            pip if isinstance(pip, str) else json.dumps(pip if pip is not None else _pip_report(tok)))
+    if "pip-freeze.txt" not in drop:
+        (raw / "pip-freeze.txt").write_text(freeze if freeze is not None else
+                                            "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n"
+                                            "pytest==8.4.2\n")
+    if "pip-check.txt" not in drop:
+        (raw / "pip-check.txt").write_text(pip_check if pip_check is not None else "No broken requirements found.\n")
+    (raw / "pip-install-exit.txt").write_text(f"{exits[0]}\n")
+    (raw / "pip-check-exit.txt").write_text(f"{exits[1]}\n")
     expected = tmp_path / "expected.txt"
     expected.write_text(EXPECTED)
     return expected, raw
 
 
-def _published(out):
-    return {p.name: p.read_text() for p in out.iterdir()}
+@pytest.fixture()
+def no_boundary_scan(monkeypatch):
+    monkeypatch.setattr(ci, "_boundary_result", lambda candidate: json.loads(json.dumps(BOUNDARY_OK)))
 
 
-def _assert_private(out):
-    files = _published(out)
-    assert set(files) <= set(ci.PUBLISHABLE)
-    for name, text in files.items():
-        assert CANARY not in text, name
-        for label, pattern in ci.FORBIDDEN.items():
-            assert not pattern.search(text), (name, label)
-    return files
+def _everything(out, captured):
+    texts = [captured.out, captured.err]
+    if out.exists():
+        texts += [p.read_text() for p in out.iterdir()]
+    return "\n".join(texts)
 
 
-def test_a_complete_run_passes_and_publishes_only_sanitized_allowlisted_files(tmp_path):
-    expected, raw = _tree(tmp_path)
+def _publish(tmp_path, expected, raw, capsys):
+    out, gh = tmp_path / "out", tmp_path / "github-output"
+    rc = ci.main(["publish", "--expected", str(expected), "--raw", str(raw), "--out", str(out),
+                  "--candidate", str(tmp_path / "unused"), "--github-output", str(gh)])
+    return rc, out, gh, capsys.readouterr()
+
+
+def test_success_publishes_only_structured_fields_and_no_fresh_value(tmp_path, capsys, no_boundary_scan):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 0, cap.out
+    assert sorted(p.name for p in out.iterdir()) == sorted(ci.PUBLISHABLE)
+    assert tok not in _everything(out, cap) and tok.lower() not in _everything(out, cap).lower()
+    assert gh.read_text() == "published=true\n"
+    deps = json.loads((out / "dependencies.json").read_text())
+    assert deps["installed"] == [{"name": "psycopg", "version": "3.3.6"}, {"name": "psycopg-binary", "version": "3.3.6"},
+                                 {"name": "pytest", "version": "8.4.2"}, {"name": "sqlalchemy", "version": "2.0.54"}]
+    assert deps["approved_source_count"] == 4 and deps["hash_count"] == 4 and deps["report_freeze_agree"]
+    logs = json.loads((out / "server-log-summary.json").read_text())["governed"]
+    assert logs["statement_keywords"]["CREATE"] == 1 and logs["other_statements"] == 1   # counts, no labels
+    assert json.loads((out / "check.json").read_text()) == {"passed": True, "problems": []}
+
+
+def test_failure_keeps_safe_diagnostics_and_no_fresh_value(tmp_path, capsys, no_boundary_scan):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok, fail=(("tests.test_g", "test_g1"),))
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 1 and gh.read_text() == "published=true\n"           # a failed check still publishes safely
+    assert tok not in _everything(out, cap)
+    problems = json.loads((out / "check.json").read_text())["problems"]
+    assert {"category": "case-failed", "report": "governed.xml", "test_id": "tests/test_g.py::test_g1"} in problems
+    assert json.loads((out / "junit-summary.json").read_text())["governed.xml"]["cases"] == {
+        "tests/test_g.py::test_g1": "failed"}
+
+
+def test_the_step_summary_never_echoes_a_message_or_type(tmp_path, capsys):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok, fail=(("tests.test_g", "test_g1"),))
+    assert ci.main(["summary", "--junit", str(raw / "governed.xml"), "--expected", str(expected)]) == 1
+    cap = capsys.readouterr()
+    assert "failed: tests/test_g.py::test_g1" in cap.out and tok not in cap.out + cap.err
+
+
+@pytest.mark.parametrize("variant", ["suite-attribute", "unparsable-xml", "unknown-identity"])
+def test_malformed_reports_produce_fixed_categories_on_stdout_and_nothing_on_stderr(tmp_path, variant):
+    """Through the real command line, so stderr and the interpreter's own error paths are covered."""
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
+    if variant == "suite-attribute":
+        _junit(raw / "governed.xml", REPORT_CASES["governed.xml"], tok, suite_override={"tests": f"1{tok}"})
+        category = "report-suite-attribute-malformed"
+    elif variant == "unparsable-xml":
+        (raw / "governed.xml").write_text(f"<testsuites><testsuite name='{tok}'><{tok}")
+        category = "report-unparsable"
+    else:
+        _junit(raw / "governed.xml", REPORT_CASES["governed.xml"] + [("tests.test_g", f"test_{tok}")], tok)
+        category = "unexpected identity: sha256"
+    run = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "summary", "--junit", str(raw / "governed.xml"),
+                          "--expected", str(expected)], capture_output=True, text=True)
+    assert run.returncode == 1 and category in run.stdout
+    assert tok not in run.stdout + run.stderr and run.stderr == ""
     out = tmp_path / "out"
-    assert ci.publish(expected, raw, out) == 0
-    files = _assert_private(out)
-    assert set(files) == set(ci.PUBLISHABLE)
-    assert json.loads(files["check.json"]) == {"passed": True, "problems": []}
-    logs = json.loads(files["server-log-summary.json"])
-    assert logs["governed"]["statement_keywords_by_application"]["g1"] == {
-        "CREATE": 1, "INSERT": 1, "SELECT": 1, "COMMIT": 1}                 # counts only, never statements
-    assert json.loads(files["privacy-scan.json"])["passed"] is True
-    assert json.loads(files["provenance.json"])["os_release"] == "<redacted>"   # second layer: a URL is redacted
-    assert json.loads(files["pip-summary.json"])["freeze"] == ["psycopg==3.3.6"]
+    pub = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "check", "--expected", str(expected), "--raw",
+                          str(raw), "--candidate", str(REPO / "candidate")], capture_output=True, text=True)
+    assert pub.returncode == 1 and tok not in pub.stdout + pub.stderr and pub.stderr == ""
+    assert not out.exists()
 
 
-def test_a_failed_run_keeps_safe_diagnostics_and_publishes_nothing_raw(tmp_path, capsys):
-    failing = ("tests.test_g", "test_g1")
-    expected, raw = _tree(tmp_path, fail=(failing,))
-    out = tmp_path / "out"
-    assert ci.publish(expected, raw, out) == 1
-    printed = capsys.readouterr().out
-    files = _assert_private(out)
-    assert CANARY not in printed and not ci.FORBIDDEN["url"].search(printed)
-    problems = json.loads(files["check.json"])["problems"]
-    assert "governed.xml: failed: tests/test_g.py::test_g1 (AssertionError)" in problems   # id and type only
-    summary = json.loads(files["junit-summary.json"])["governed.xml"]
-    assert summary["cases"] == [{"id": "tests/test_g.py::test_g1", "status": "failed", "type": "AssertionError"}]
+def test_fresh_values_in_worlds_clusters_and_provenance_never_cross(tmp_path, capsys, no_boundary_scan):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok, worlds=[
+        {"test": "tests/test_w.py::test_governed", "attempts": 5}, {"test": "tests/test_w.py::test_auth_only",
+                                                                     "attempts": 0},
+        {"test": f"tests/test_w.py::test_{tok}", "attempts": 1}, f'{{"test": "{tok}", "attempts": "x{tok}"}}'],
+        cluster_edit={"governed": {"dir": f"/tmp/{tok}", "server_version": tok}})
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 1 and tok not in _everything(out, cap)
+    categories = {p["category"] for p in json.loads((out / "check.json").read_text())["problems"]}
+    assert {"worlds-unexpected", "worlds-malformed", "cluster-directory-not-disposable",
+            "cluster-not-postgresql-16"} <= categories
+    prov = json.loads((out / "provenance.json").read_text())
+    assert prov["image_os"] is None and prov["github_sha"] is None and prov["setup_python_version"] is None
+    assert prov["actions"] == ["actions/checkout@11d5960a326750d5838078e36cf38b85af677262"]
+    assert prov["actions_all_immutable"] is False and prov["other_pg_variables_count"] == 1
 
 
-def test_the_step_log_summary_is_sanitized(tmp_path, capsys):
-    failing = ("tests.test_g", "test_g1")
-    expected, raw = _tree(tmp_path, fail=(failing,))
-    assert ci.summary(raw / "governed.xml") == 1
-    printed = capsys.readouterr().out
-    assert "failed: tests/test_g.py::test_g1 (AssertionError)" in printed
-    assert CANARY not in printed and "Traceback" not in printed and "://" not in printed
+@pytest.mark.parametrize("entries", [2, 5])
+def test_realistic_multi_entry_dependency_reports_are_read_and_verified(tmp_path, capsys, no_boundary_scan, entries):
+    tok = fresh()
+    pairs = [("psycopg", "3.3.6"), ("psycopg-binary", "3.3.6"), ("SQLAlchemy", "2.0.54"), ("pytest", "8.4.2"),
+             ("PyYAML", "6.0.3")][:entries] if entries == 5 else [("psycopg", "3.3.6"), ("SQLAlchemy", "2.0.54")]
+    freeze = "".join(f"{n}=={v}\n" for n, v in pairs) + ("psycopg-binary==3.3.6\n" if entries == 2 else "")
+    expected, raw = _tree(tmp_path, tok, pip=_pip_report(tok, pairs), freeze=freeze)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    deps = json.loads((out / "dependencies.json").read_text())
+    assert [i["name"] for i in deps["installed"]] == sorted(ci._norm(n) for n, _ in pairs)
+    assert deps["install_report_present"] and deps["report_freeze_agree"] and deps["pinned_versions_agree"]
+    assert rc == 0 and tok not in _everything(out, cap)
 
 
-def test_the_privacy_scan_withholds_any_published_file_that_carries_forbidden_content(tmp_path):
-    out = tmp_path / "out"
-    out.mkdir()
-    (out / "check.json").write_text(json.dumps({"leak": "PASSWORD 'x'"}))
-    (out / "clusters.json").write_text(json.dumps({"ok": True}))
-    hits = ci._scan(out)
-    assert {h["file"] for h in hits} == {"check.json"}
-    assert {"sql-password-clause", "password-literal"} <= {h["pattern"] for h in hits}
-
-
-CONTROLS = {
-    "missing-identity": {"cases": {**REPORT_CASES, "static.xml": REPORT_CASES["static.xml"][:1]}},
-    "unexpected-identity": {"cases": {**REPORT_CASES, "governed.xml": REPORT_CASES["governed.xml"] +
-                                      [("tests.test_g", "test_extra")]}},
-    "duplicated-identity": {"cases": {**REPORT_CASES, "governed.xml": REPORT_CASES["governed.xml"] * 2}},
-    "skipped-case": {"skip": (("tests.test_a", "test_one"),)},
-    "failed-case": {"fail": (("tests.test_a", "test_one"),)},
-    "suite-level-error": {"suite_override": {"governed.xml": {"errors": 1}}},
-    "suite-level-skip": {"suite_override": {"static.xml": {"skipped": 1}}},
-    "suite-level-failure": {"suite_override": {"spaces-governed.xml": {"failures": 1}}},
-    "suite-total-mismatch": {"suite_override": {"spaces-ungoverned.xml": {"tests": 2}}},
-    "missing-report": {"drop_report": "spaces-governed.xml"},
-    "missing-governed-cluster-report": {"drop_cluster": "governed"},
-    "missing-plain-space-cluster-report": {"drop_cluster": "spaces-ungoverned"},
-    "missing-governed-space-cluster-report": {"drop_cluster": "spaces-governed"},
-    "teardown-not-verified": {"cluster_edit": {"spaces-governed": {"removed": False}}},
-    "shared-port": {"cluster_edit": {"spaces-governed": {"port": 40001}}},
-    "shared-data-directory": {"cluster_edit": {"spaces-ungoverned": {"dir": "/tmp/kalillac-e0x-s2-governed"}}},
-    "non-loopback": {"cluster_edit": {"governed": {"listen_addresses": "*"}}},
-    "password-in-record": {"cluster_edit": {"governed": {"admin_password": "synthetic"}}},
-    "provenance-missing": {"provenance": None},
-    "provenance-failed": {"provenance": "failed"},
-    "repeated-world": {"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 5}] * 2 +
-                       [{"test": "tests/test_w.py::test_auth_only", "attempts": 0}]},
-    "missing-world": {"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 5}]},
-    "ungoverned-world": {"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 0},
-                                    {"test": "tests/test_w.py::test_auth_only", "attempts": 0}]},
-    "auth-only-world-with-work": {"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 5},
-                                             {"test": "tests/test_w.py::test_auth_only", "attempts": 1}]},
+DEPENDENCY_CONTROLS = {
+    "report-missing": ({"drop": ("pip-install-report.json",)}, "dependency-install-report-missing"),
+    "report-malformed": ({"pip": "{not json FRESH"}, "dependency-install-report-malformed"),
+    "report-empty": ({"pip": {"version": "1", "install": []}}, "dependency-install-report-malformed"),
+    "unapproved-package": ({"pip_entries": [("psycopg", "3.3.6"), ("FRESH-pkg", "1.0")]},
+                           "dependency-unapproved-package"),
+    "unapproved-source": ({"pip_host": "mirror.invalid"}, "dependency-unapproved-source"),
+    "freeze-missing": ({"drop": ("pip-freeze.txt",)}, "dependency-freeze-missing"),
+    "freeze-malformed": ({"freeze": "psycopg==3.3.6\nFRESH garbage line\n"}, "dependency-freeze-malformed"),
+    "check-missing": ({"drop": ("pip-check.txt",)}, "dependency-check-missing"),
+    "check-failed": ({"pip_check": "FRESH has requirement x, but you have y\n"}, "dependency-check-failed"),
+    "install-exit": ({"exits": (1, 0)}, "dependency-install-exit-nonzero-or-missing"),
+    "check-exit": ({"exits": (0, 1)}, "dependency-check-exit-nonzero-or-missing"),
+    "pinned-mismatch": ({"freeze": "psycopg==3.3.5\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\npytest==8.4.2\n"},
+                        "dependency-pinned-version-mismatch"),
+    "report-freeze-mismatch": ({"freeze": "psycopg==3.3.6\npsycopg-binary==3.3.6\nSQLAlchemy==2.0.54\n"
+                                          "pytest==8.4.1\n"}, "dependency-report-freeze-mismatch"),
 }
 
 
-@pytest.mark.parametrize("name", sorted(CONTROLS))
-def test_negative_control_each_incomplete_run_fails_and_stays_private(tmp_path, name, capsys):
-    expected, raw = _tree(tmp_path, **CONTROLS[name])
+@pytest.mark.parametrize("name", sorted(DEPENDENCY_CONTROLS))
+def test_negative_control_dependency_evidence_is_mandatory(tmp_path, capsys, no_boundary_scan, name):
+    tok = fresh()
+    mods, category = DEPENDENCY_CONTROLS[name]
+    mods = json.loads(json.dumps(mods).replace("FRESH", tok))
+    if "pip_entries" in mods:
+        mods["pip"] = _pip_report(tok, [tuple(e) for e in mods.pop("pip_entries")])
+    if "pip_host" in mods:
+        mods["pip"] = _pip_report(tok, host=mods.pop("pip_host"))
+    if "exits" in mods:
+        mods["exits"] = tuple(mods["exits"])
+    if "drop" in mods:
+        mods["drop"] = tuple(mods["drop"])
+    expected, raw = _tree(tmp_path, tok, **mods)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 1 and tok not in _everything(out, cap)
+    assert category in {p["category"] for p in json.loads((out / "check.json").read_text())["problems"]}
+
+
+GATE_CONTROLS = {
+    "missing-identity": ({"cases": {**REPORT_CASES, "static.xml": REPORT_CASES["static.xml"][:1]}}, "case-missing"),
+    "unexpected-identity": ({"cases": {**REPORT_CASES, "governed.xml": REPORT_CASES["governed.xml"] +
+                                       [("tests.test_g", "test_extra")]}}, "case-unexpected"),
+    "duplicated-identity": ({"cases": {**REPORT_CASES, "governed.xml": REPORT_CASES["governed.xml"] * 2}},
+                            "case-duplicate"),
+    "skipped-case": ({"skip": (("tests.test_a", "test_one"),)}, "case-skipped"),
+    "suite-level-error": ({"suite_override": {"governed.xml": {"errors": 1}}}, "suite-errors-nonzero"),
+    "suite-level-skip": ({"suite_override": {"static.xml": {"skipped": 1}}}, "suite-skipped-nonzero"),
+    "suite-level-failure": ({"suite_override": {"spaces-governed.xml": {"failures": 1}}}, "suite-failures-nonzero"),
+    "suite-total-mismatch": ({"suite_override": {"spaces-ungoverned.xml": {"tests": 2}}}, "suite-total-mismatch"),
+    "missing-report": ({"drop_report": "spaces-governed.xml"}, "report-missing"),
+    "missing-governed-cluster-report": ({"drop_cluster": "governed"}, "cluster-report-missing"),
+    "missing-plain-space-cluster-report": ({"drop_cluster": "spaces-ungoverned"}, "cluster-report-missing"),
+    "missing-governed-space-cluster-report": ({"drop_cluster": "spaces-governed"}, "cluster-report-missing"),
+    "teardown-not-verified": ({"cluster_edit": {"spaces-governed": {"removed": False}}},
+                              "cluster-teardown-unverified"),
+    "shared-port": ({"cluster_edit": {"spaces-governed": {"port": 40001}}}, "clusters-not-distinct"),
+    "shared-data-directory": ({"cluster_edit": {"spaces-ungoverned": {"dir": "/tmp/kalillac-e0x-s2-governed"}}},
+                              "clusters-not-distinct"),
+    "non-loopback": ({"cluster_edit": {"governed": {"listen_addresses": "*"}}}, "cluster-not-loopback"),
+    "password-in-record": ({"cluster_edit": {"governed": {"admin_password": "x"}}}, "cluster-password-field"),
+    "provenance-missing": ({"provenance": None}, "provenance-missing"),
+    "provenance-failed": ({"provenance": "failed"}, "provenance-failed"),
+    "repeated-world": ({"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 5}] * 2 +
+                        [{"test": "tests/test_w.py::test_auth_only", "attempts": 0}]}, "worlds-repeated"),
+    "missing-world": ({"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 5}]},
+                      "worlds-missing-world"),
+    "ungoverned-world": ({"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 0},
+                                     {"test": "tests/test_w.py::test_auth_only", "attempts": 0}]},
+                         "worlds-without-governed-attempts"),
+    "auth-only-world-with-work": ({"worlds": [{"test": "tests/test_w.py::test_governed", "attempts": 5},
+                                              {"test": "tests/test_w.py::test_auth_only", "attempts": 1}]},
+                                  "worlds-auth-only-with-attempts"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GATE_CONTROLS))
+def test_negative_control_each_incomplete_run_fails_with_its_category(tmp_path, capsys, no_boundary_scan, name):
+    tok = fresh()
+    mods, category = GATE_CONTROLS[name]
+    expected, raw = _tree(tmp_path, tok, **mods)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 1 and tok not in _everything(out, cap)
+    assert category in {p["category"] for p in json.loads((out / "check.json").read_text())["problems"]}
+
+
+def test_an_invalid_publication_is_never_made_available(tmp_path, capsys, monkeypatch, no_boundary_scan):
+    """If a constructed value fails validation (here: a server-log summary forced to carry a fresh label), nothing is
+    moved into place, no upload is signalled, and only a fixed line is printed."""
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
+    monkeypatch.setattr(ci, "_server_log_summary", lambda path: {"present": True, tok: 1})
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 3 and not out.exists() and not gh.exists()
+    assert tok not in cap.out + cap.err and "malformed input (publication-key)" in cap.out
+    assert not list(tmp_path.glob(".s2-publish-*"))                  # the staging directory was removed
+
+
+def test_an_interrupted_publication_leaves_nothing_to_upload(tmp_path, capsys, monkeypatch, no_boundary_scan):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
+    calls = {"n": 0}
+    real = Path.write_text
+
+    def interrupted(self, *a, **k):
+        if self.parent.name.startswith(".s2-publish-"):
+            calls["n"] += 1
+            if calls["n"] == 4:
+                raise KeyboardInterrupt()
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "write_text", interrupted)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 3 and not out.exists() and not gh.exists() and calls["n"] == 4
+    assert "internal error" in cap.out and tok not in cap.out + cap.err
+    assert not list(tmp_path.glob(".s2-publish-*"))
+
+
+def test_a_stale_publication_is_replaced_never_merged(tmp_path, capsys, no_boundary_scan):
+    tok = fresh()
+    expected, raw = _tree(tmp_path, tok)
     out = tmp_path / "out"
-    assert ci.publish(expected, raw, out) == 1
-    printed = capsys.readouterr().out
-    assert "CHECK FAILURE" in printed and CANARY not in printed
-    files = _assert_private(out)
-    assert json.loads(files["check.json"])["passed"] is False
+    out.mkdir()
+    (out / "stale.txt").write_text(tok)
+    rc, out, gh, cap = _publish(tmp_path, expected, raw, capsys)
+    assert rc == 0 and sorted(p.name for p in out.iterdir()) == sorted(ci.PUBLISHABLE)
+
+
+def test_the_boundary_step_and_publication_never_copy_a_registration_identifier(tmp_path, capsys):
+    """The real checker on a copy of the real tree with one planted registration whose identifier is fresh."""
+    tok = fresh()
+    candidate = tmp_path / "candidate"
+    shutil.copytree(REPO / "candidate", candidate, ignore=shutil.ignore_patterns(
+        "tests", "__pycache__", "node_modules", "frontend", "*.ttf", "*.otf", "*.png", "*.jpg", "*.woff*"))
+    (candidate / "kalillac_db" / "planted.py").write_text(
+        f"from sqlalchemy import event\ndef f(e, h):\n    event.listen(e, '{tok}', h)\n", encoding="utf-8")
+    raw = tmp_path / "raw-boundary"
+    assert ci.main(["boundary", "--candidate", str(candidate), "--raw", str(raw)]) == 1
+    cap = capsys.readouterr()
+    assert tok not in cap.out + cap.err
+    printed = json.loads(cap.out)
+    assert printed["violations"] >= 2 and printed["violations_by_rule"]["listener"] >= 1
+    assert printed["violations_by_rule"]["event-api"] >= 1
+    assert tok in (raw / "boundary.txt").read_text()                   # the detail stays in raw scratch
+
+
+def test_command_line_errors_print_a_fixed_line_without_a_traceback(tmp_path):
+    tok = fresh()
+    run = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "check", "--expected", str(tmp_path / tok),
+                          "--raw", str(tmp_path / tok), "--candidate", str(tmp_path / tok)],
+                         capture_output=True, text=True)
+    assert run.returncode == 3 and run.stdout.strip() == "encryption_s2_ci check: internal error"
+    assert run.stderr == "" and tok not in run.stdout
+    bad = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "publish", f"--{tok}"], capture_output=True,
+                         text=True)
+    assert bad.returncode == 2 and tok not in bad.stdout + bad.stderr

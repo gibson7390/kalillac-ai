@@ -129,6 +129,28 @@ PLANTED = {
     "event-api-import-only": "from sqlalchemy import event\n",
     "event-api-qualified-reference": "import sqlalchemy\ndef f():\n    return sqlalchemy.event\n",
     "event-api-dunder-import": "def f():\n    return __import__('sqlalchemy.event')\n",
+    # S2 mechanism closure: the terminating, scope-aware, set-valued binding analysis.
+    "listener-module-then-callable-rebinding": "from sqlalchemy import event\nr = event\nr = event.listen\n"
+                                               "def f(e, h):\n    r(e, 'checkout', h)\n",
+    "listener-self-referential-rebinding": "from sqlalchemy import event\nx = event\nx = x.listen\n"
+                                           "def f(e, h):\n    x(e, 'checkout', h)\n",
+    "listener-repeated-assignment": "from sqlalchemy import event\nr = print\nr = event.listen\nr = print\n"
+                                    "def f(e, h):\n    r(e, 'checkout', h)\n",
+    "listener-chained-aliases": "from sqlalchemy import event\na = event\nb = a\nc = b.listen\nd = c\n"
+                                "def f(e, h):\n    d(e, 'checkout', h)\n",
+    "listener-cyclic-assignments": "from sqlalchemy import event\na = None\nb = a\na = b\na = event.listen\n"
+                                   "def f(e, h):\n    b(e, 'checkout', h)\n",
+    "listener-conditional-binding": "from sqlalchemy import event\nimport os\nif os.environ.get('X'):\n"
+                                    "    reg = event.listen\nelse:\n    reg = print\ndef f(e, h):\n"
+                                    "    reg(e, 'checkout', h)\n",
+    "listener-conditional-expression": "from sqlalchemy import event\nimport os\n"
+                                       "reg = event.listen if os.environ.get('X') else print\ndef f(e, h):\n"
+                                       "    reg(e, 'checkout', h)\n",
+    "listener-global-from-function": "from sqlalchemy import event\nreg = print\ndef setup():\n    global reg\n"
+                                     "    reg = event.listen\ndef f(e, h):\n    reg(e, 'checkout', h)\n",
+    "listener-nonlocal-closure": "from sqlalchemy import event\ndef outer(e, h):\n    reg = print\n"
+                                 "    def bind():\n        nonlocal reg\n        reg = event.listen\n    bind()\n"
+                                 "    reg(e, 'checkout', h)\n",
 }
 
 _EXPECTED_RULE = {
@@ -292,3 +314,80 @@ def test_negative_control_the_original_narrow_triggers_leave_scanned_files_uncov
     assert "candidate/kalillac_accounts/v1_security.py" in missing           # scanned, but not a trigger
     assert "candidate/kalillac_files/package.py" in missing
     assert "requirements-production-lock.txt" in missing
+
+
+# --- S2 mechanism closure: termination, scope precision and explicit bounded results ------------------------------
+def test_scope_shadowing_and_unrelated_names_produce_no_finding(tmp_path):
+    """Precision: a parameter or a class attribute named `event`, and calls named listen with one argument, in a
+    file that never imports SQLAlchemy's event API, are not findings."""
+    _copy_runtime(tmp_path)
+    (tmp_path / "kalillac_db" / "planted_ok_scopes.py").write_text(
+        "def handler(event):\n    return event.listen(1)\n"
+        "class C:\n    event = 1\n    def m(self, listen):\n        return listen\n"
+        "def outer():\n    event = object()\n    def inner():\n        return event\n    return inner\n",
+        encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert violations == []
+
+
+def test_a_function_local_shadow_inside_the_boundary_is_not_counted(tmp_path):
+    _copy_runtime(tmp_path)
+    target = tmp_path / "kalillac_accounts" / "registration_startup.py"
+    target.write_text(target.read_text(encoding="utf-8-sig") +
+                      "\n\ndef _planted_f():\n    reg = event.listen\n    reg = None\n"
+                      "def _planted_g(e, h):\n    reg = print\n    reg(e, 'checkout', h)\n", encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert violations == []                              # _planted_g's reg is print: scopes are not merged
+
+
+def test_an_event_api_value_the_analysis_cannot_follow_is_an_explicit_violation(tmp_path):
+    """Inside the permitted files, an event-API value passed out (argument, return, container, attribute) cannot be
+    followed by a static analysis: it is reported explicitly rather than silently passed."""
+    _copy_runtime(tmp_path)
+    target = tmp_path / "kalillac_accounts" / "registration_startup.py"
+    target.write_text(target.read_text(encoding="utf-8-sig") +
+                      "\n\ndef _planted_helper(f):\n    return f\n_planted_helper(event.listen)\n", encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert len(violations) == 1 and "event-api-escape" in violations[0]
+    assert violations[0].startswith("kalillac_accounts/registration_startup.py:")
+
+
+def test_the_reviewers_non_converging_rebinding_terminates_quickly(tmp_path):
+    _copy_runtime(tmp_path)
+    (tmp_path / "kalillac_db" / "planted_rebinding.py").write_text(
+        "from sqlalchemy import event\nx = event\nx = event.listen\nx = event\n"
+        "def f(e, h):\n    x(e, 'checkout', h)\n", encoding="utf-8")
+    t0 = __import__("time").monotonic()
+    result = subprocess.run([sys.executable, str(TOOL), str(tmp_path)], capture_output=True, text=True, timeout=60)
+    elapsed = __import__("time").monotonic() - t0
+    assert result.returncode == 1 and elapsed < 30
+    assert "planted_rebinding.py" in result.stdout and "listener checkout" in result.stdout
+
+
+def test_a_large_alternating_binding_cycle_terminates(tmp_path):
+    """Stress: 300 names, each rebound alternately to the module and to its registration callable, in a cycle."""
+    lines = ["from sqlalchemy import event", "a0 = event"]
+    for i in range(1, 300):
+        lines.append(f"a{i} = a{i - 1}.listen if {i} % 2 else a{i - 1}")
+        lines.append(f"a{i - 1} = a{i}")
+    lines.append("a0 = a299")
+    lines.append("def f(e, h):\n    a299(e, 'checkout', h)")
+    source = "\n".join(lines) + "\n"
+    import ast
+    import time as _time
+    t0 = _time.monotonic()
+    analysis = boundary._Analysis(ast.parse(source))
+    elapsed = _time.monotonic() - t0
+    assert not analysis.incomplete and elapsed < 20
+    assert boundary.REGISTRATION in analysis.module.kinds["a299"]
+    assert {boundary.EVENT_MODULE, boundary.REGISTRATION} <= analysis.module.kinds["a0"]   # both, monotonically
+
+
+def test_an_exhausted_iteration_bound_is_an_explicit_refusal_not_a_hang(tmp_path, monkeypatch):
+    """The bound is unreachable for the monotone lattice; forcing it smaller shows the explicit result."""
+    _copy_runtime(tmp_path)
+    (tmp_path / "kalillac_db" / "planted_chain.py").write_text(
+        "from sqlalchemy import event\nc = b\nb = a\na = event.listen\n", encoding="utf-8")
+    monkeypatch.setattr(boundary, "ALL_KINDS", ())                      # bound = 0 * bindings + 2 passes
+    violations, _ = boundary.scan(tmp_path)
+    assert any(v.startswith("kalillac_db/planted_chain.py: analysis-incomplete") for v in violations)

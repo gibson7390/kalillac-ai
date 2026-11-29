@@ -485,6 +485,29 @@ def _owner(conn):
     return getattr(conn, "_kalillac_owner", None)
 
 
+def _resume(gen, step):
+    """Continue a generator whose first step already ran (`yield from` semantics, values and exceptions forwarded)."""
+    kind, value = step
+    if kind == "return":
+        return value
+    while True:
+        try:
+            sent = yield value
+        except GeneratorExit:
+            gen.close()
+            raise
+        except BaseException as exc:                   # noqa: BLE001 - forwarded to the inner generator
+            try:
+                value = gen.throw(exc)
+            except StopIteration as stop:
+                return stop.value
+        else:
+            try:
+                value = gen.send(sent)
+            except StopIteration as stop:
+                return stop.value
+
+
 def _dispose_refusal(conn, why):
     a = _owner(conn)
     if a is not None:
@@ -502,8 +525,6 @@ def _g2(self, query, *, force_extended=False, binary=None):
     if a is None or a.current is not conn:
         _dispose_refusal(conn, "statement send on an unowned or non-current governed connection")
     a.check_time("statement send")
-    if a.phase in ("setup", "acquire") and a.engine.closed:
-        a.refuse("statement send while acquiring on a closed governed engine")
     if conn._pipeline is not None:
         a.refuse("statement send inside a pipeline")
     autocommit = conn.autocommit
@@ -527,7 +548,16 @@ def _g2(self, query, *, force_extended=False, binary=None):
         a.active_admissions += 1
     else:
         a.refuse(f"statement send in phase {a.phase}")
-    a.note("admit", "statement", _kw(data))
+    if a.phase in ("setup", "acquire"):
+        # A pending acquisition (first-connect initialization, the checkout ping, a role check): admitted only
+        # through the engine's shutdown boundary, which holds its state lock across the closed check and the
+        # driver's non-blocking submission, never while waiting for the reply.
+        def submit():
+            _orig_execute_send(self, query, force_extended=True, binary=binary)
+            conn.pgconn.flush()                   # one non-blocking flush attempt; the rest is psycopg's own wait
+        a.engine.admit_send(a, "statement send", _kw(data), submit)
+        return None
+    a.note("admit", "statement", _kw(data))      # an owned transaction (active phase) drains: no shutdown lock
     return _orig_execute_send(self, query, force_extended=True, binary=binary)
 
 
@@ -627,8 +657,6 @@ class GovernedConnection(psycopg.Connection):
         if a is None or a.current is not self:
             _dispose_refusal(self, "command on an unowned or non-current governed connection")
         a.check_time(label)
-        if a.phase in ("setup", "acquire") and a.engine.closed:
-            a.refuse("command while acquiring on a closed governed engine: " + label)
         if cmd is not None and cmd == self._get_tx_start_command():
             if a.phase in ("setup", "acquire"):
                 if a.phase in a.begun:
@@ -645,6 +673,13 @@ class GovernedConnection(psycopg.Connection):
             else:
                 a.refuse(f"BEGIN in phase {a.phase}")
             a.begun.add(a.phase)
+            if a.phase in ("setup", "acquire"):
+                # A pending acquisition: the closed check and psycopg's synchronous, non-blocking send_query (its
+                # generator's first step, before any wait) happen under the engine's state lock; the reply is
+                # awaited outside it.
+                gen = super()._exec_command(command, result_format)
+                step = a.engine.admit_command(a, label, gen)
+                return (yield from _resume(gen, step))
             a.note("admit", "BEGIN")
             return (yield from super()._exec_command(command, result_format))
         if cmd == b"COMMIT":
@@ -1164,9 +1199,40 @@ class GovernedEngine:
     # invalidated on release. Every acquisition still pending at close() is refused wherever it is: entering or
     # waiting in the queue, connecting, at the physical connection return, during first-connect initialization,
     # the checkout ping and role checks (G1/G2 refuse setup and acquire sends), and at checkout completion.
+    #
+    # The authoritative points all hold `_state_lock`, the one lock that seal() takes, so every pending acquisition's
+    # command admission and its transfer to owned state are totally ordered against shutdown:
+    #   admit_send / admit_command   the closed check plus the driver's non-blocking submission of every setup or
+    #                                acquire command (initialization probes, the setup BEGIN, the checkout ping and
+    #                                role checks); the reply is always awaited outside the lock;
+    #   activate                     the transfer to owned state at checkout completion.
+    # If seal() comes first, nothing is submitted and nothing becomes owned. If an admission comes first, that one
+    # submission precedes the seal, and every later admission and the activation are refused. fence() is an early
+    # exit only (queue entry and wait slices, connect, the physical connection return): correctness never depends
+    # on it. ROLLBACK and an owned transaction's commands never take the lock, so cleanup and drain are never
+    # blocked. Lock order: process _ENGINE_LOCK, then an engine's _state_lock; nothing is acquired while holding
+    # _state_lock, and no database reply is awaited while holding either.
     def fence(self, a, where: str) -> None:
         if self.closed:
             a.refuse("governed engine is closed: " + where)
+
+    def admit_send(self, a, label: str, keyword: str, submit) -> None:
+        with self._state_lock:
+            if self.closed:
+                a.refuse("governed engine is closed: " + label)
+            a.note("admit", "statement", keyword)
+            submit()
+
+    def admit_command(self, a, label: str, gen):
+        with self._state_lock:
+            if self.closed:
+                gen.close()
+                a.refuse("governed engine is closed: " + label)
+            a.note("admit", label)
+            try:
+                return ("yield", gen.send(None))
+            except StopIteration as stop:
+                return ("return", stop.value)
 
     def activate(self, a) -> None:
         with self._state_lock:
@@ -1175,11 +1241,15 @@ class GovernedEngine:
             a.phase = "active"
         a.note("phase", "active")
 
-    def close(self):
-        """Shutdown: admit nothing more (every pending acquisition is refused) and close idle connections;
-        connections of transactions that were already owned are invalidated when their owners release them."""
+    def seal(self) -> None:
+        """The shutdown linearization point: after it, no pending acquisition is admitted or becomes owned."""
         with self._state_lock:
             self.closed = True
+
+    def close(self):
+        """Shutdown: seal (nothing more is admitted; every pending acquisition is refused), then close idle
+        connections outside every lock; already-owned transactions drain and are invalidated on release."""
+        self.seal()
         self.sa.dispose()
 
 
@@ -1441,8 +1511,10 @@ def dispose_governed_engine() -> None:
     with _ENGINE_LOCK:
         engine, _ENGINE = _ENGINE, None
         _SHUT_DOWN = True
+        if engine is not None:
+            engine.seal()                  # no instant exists where the accessor refuses but the engine admits
     if engine is not None:
-        engine.close()
+        engine.close()                     # pool disposal (I/O) outside both locks
 
 
 def begin_governed_lifecycle() -> None:
