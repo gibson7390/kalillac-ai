@@ -1,21 +1,27 @@
 """S3 epoch authority under real threads and real forks (EP-1, EP-4, EP-5).
 
-The fork cases need os.fork and run on the Linux CI job; on platforms without fork they are skipped and reported.
+The fork cases need os.fork (the native-fork cases also need Linux libc) and run on the Linux CI job; on platforms
+without them they are skipped and reported. Every child is bounded by a deadline and reaped.
 Synthetic keys only.
 """
 from __future__ import annotations
 
 import collections
+import ctypes
+import inspect
 import json
 import os
+import select
 import signal
+import sys
 import threading
+import time
 
 import pytest
 
 import kalillac_encryption_foundation as ef
 import kalillac_epoch_authority as ea
-from test_epoch_authority_tickets import ACCT, DEK, DEP, EPOCHS, counter
+from test_epoch_authority_tickets import ACCT, DEK, DEP, EPOCHS, FILE_ID, IDS, KEK, authenticating, counter
 
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is not available on this platform")
 
@@ -114,28 +120,51 @@ def test_concurrent_seals_from_threads_all_authenticate():
 
 # ---------------------------------------------------------------- real forks
 
-def _in_child(fn, timeout=5):
+def _in_child(fn, timeout=5, fork=None):
     """Run fn() in a forked child and return its JSON result. The child reports and exits with os._exit, so no
-    pytest state runs in it; an alarm turns a deadlock into a reported failure."""
+    pytest state runs in it. Bounded twice: an alarm in the child, and a deadline in the parent after which the
+    child is killed and {"ok": False, "error": "deadline"} is returned. The child is reaped in every case."""
     read, write = os.pipe()
-    pid = os.fork()
+    pid = (fork or os.fork)()
     if pid == 0:                                         # child
-        os.close(read)
-        signal.alarm(timeout)
         try:
-            payload = {"ok": True, "value": fn()}
-        except BaseException as error:                   # noqa: BLE001 - reported to the parent
-            payload = {"ok": False, "error": type(error).__name__, "code": getattr(error, "code", None)}
-        os.write(write, json.dumps(payload).encode())
-        os._exit(0)
+            os.close(read)
+            signal.alarm(timeout + 2)
+            try:
+                payload = {"ok": True, "value": fn()}
+            except BaseException as error:               # noqa: BLE001 - reported to the parent
+                payload = {"ok": False, "error": type(error).__name__, "code": getattr(error, "code", None)}
+            os.write(write, json.dumps(payload).encode())
+        finally:
+            os._exit(0)
     os.close(write)
-    data = b""
-    while chunk := os.read(read, 65536):
-        data += chunk
-    os.close(read)
-    _, status = os.waitpid(pid, 0)
+    data, deadline, status = b"", time.monotonic() + timeout, None
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([read], [], [], remaining)[0]:
+                os.kill(pid, signal.SIGKILL)
+                return {"ok": False, "error": "deadline"}
+            chunk = os.read(read, 65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(read)
+        _, status = os.waitpid(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"child status {status}"
     return json.loads(data)
+
+
+needs_native_fork = pytest.mark.skipif(not sys.platform.startswith("linux"),
+                                       reason="a native fork through libc is exercised on Linux only")
+
+
+def _native_fork():
+    """libc fork() called directly, so Python's fork hooks do not run: the unsupported transition (S3-2)."""
+    fork = ctypes.PyDLL(None).fork
+    fork.argtypes, fork.restype = [], ctypes.c_int
+    return fork()
 
 
 @needs_fork
@@ -219,3 +248,233 @@ def test_rng_failure_in_the_child_refuses_until_an_epoch_can_be_drawn():
     authority = ea.EpochAuthority(cap=10, random=random)
     child = _in_child(lambda: authority.record_ticket(DEK, DEP, ACCT, 1).sequence)
     assert child == {"ok": False, "error": "BudgetUnavailable", "code": "epoch_unavailable"}
+
+
+# ---------------------------------------------------------------- frozen inputs and single use under real threads
+
+@pytest.mark.parametrize("kind", ["record", "wrap"])
+def test_concurrent_identifier_changes_never_exceed_the_cap_on_actual_outputs(kind):
+    """S3-1 under contention: eight issuers share one bytearray identifier that a ninth thread keeps switching
+    between A and B. Every output must authenticate under exactly one identity, and per actual key (identity and
+    the epoch in the output) at most cap = 3 outputs exist, each with its own counted sequence."""
+    authority = ea.EpochAuthority(cap=3)
+    shared, stop, errors, issued = bytearray(IDS[0]), threading.Event(), [], []
+    start = threading.Barrier(9)
+
+    def switch():
+        start.wait(timeout=10)
+        i = 0
+        while not stop.is_set():
+            shared[:] = IDS[i % 2]
+            i += 1
+
+    def issue():
+        try:
+            start.wait(timeout=10)
+            for i in range(60):
+                if kind == "record":
+                    t = authority.record_ticket(DEK, DEP, shared, 1)
+                    issued.append((t.sequence, t.seal_record(0x0601, {}, f"N{i}")))
+                else:
+                    t = authority.wrap_ticket(KEK, shared, "kek-v1")
+                    issued.append((t.sequence, t.wrap_dek(ACCT, 1, DEK)))
+        except Exception as error:                      # noqa: BLE001 - recorded and asserted below
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=switch)] + [threading.Thread(target=issue) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads[1:]:
+        t.join(timeout=60)
+    stop.set()
+    threads[0].join(timeout=10)
+    assert not errors and len(issued) == 8 * 60
+    candidates = ({"A": (DEK, DEP, IDS[0]), "B": (DEK, DEP, IDS[1])} if kind == "record"
+                  else {"A": (KEK, IDS[0], ACCT), "B": (KEK, IDS[1], ACCT)})
+    groups = collections.defaultdict(list)
+    for sequence, output in issued:
+        under = authenticating(kind, output, candidates)
+        assert len(under) == 1
+        epoch = ef.parse_kr3(output, 0x0601).epoch if kind == "record" else output.wrap_epoch
+        groups[(under[0], epoch)].append(sequence)
+    assert max(len(v) for v in groups.values()) <= 3
+    assert all(sorted(v) == list(range(1, len(v) + 1)) for v in groups.values())
+
+
+def test_one_ticket_seals_once_even_when_two_threads_race_to_spend_it():
+    """The first spender is paused between the 'already spent?' check and marking the ticket spent; the second
+    tries meanwhile. With the ticket's lock the second cannot pass until the first has marked it, so exactly one
+    authenticated output exists and the other attempt is refused."""
+    ticket = ea.EpochAuthority(cap=1).record_ticket(DEK, DEP, ACCT, 1)
+    spend = ea._Ticket._spend
+    lines, first_line = inspect.getsourcelines(spend)
+    mark = first_line + next(i for i, line in enumerate(lines) if '"_spent", True' in line)
+    paused, release, outcomes = threading.Event(), threading.Event(), {}
+
+    def attempt(name, traced):
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == mark:
+                paused.set()
+                release.wait(5)
+            return local
+        if traced:
+            sys.settrace(lambda frame, event, arg: local if frame.f_code is spend.__code__ else None)
+        try:
+            outcomes[name] = ticket.seal_record(0x0601, {}, name)
+        except ea.TicketRefused as error:
+            outcomes[name] = error.code
+        finally:
+            sys.settrace(None)
+
+    first = threading.Thread(target=attempt, args=("first", True))
+    first.start()
+    assert paused.wait(5)
+    second = threading.Thread(target=attempt, args=("second", False))
+    second.start()
+    second.join(timeout=1.0)
+    second_finished_while_first_paused = not second.is_alive()
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
+    assert not second_finished_while_first_paused
+    sealed = [v for v in outcomes.values() if isinstance(v, bytes)]
+    assert len(sealed) == 1 and sorted(v for v in outcomes.values() if isinstance(v, str)) == ["spent"]
+    assert ef.open_record_with_dek(sealed[0], DEK, DEP, ACCT, 0x0601, {}) == "first"
+
+
+# ---------------------------------------------------------------- unsupported (native) fork: refused before any lock
+
+@needs_native_fork
+@pytest.mark.parametrize("module_lock", ["held", "free"])
+def test_a_native_fork_is_refused_by_the_process_accessor_before_its_lock(module_lock):
+    """S3-2. After a fork that bypassed the hook, the production accessor refuses before acquiring the inherited
+    module lock (held: no deadlock; free: no silently created second authority)."""
+    singleton = ea.process_authority()
+
+    def child():
+        try:
+            ea.process_authority()
+            outcome = "admitted"
+        except ea.BudgetUnavailable as error:
+            outcome = error.code
+        return [outcome, ea._PROCESS is singleton]
+
+    lock = ea._PROCESS_LOCK
+    if module_lock == "held":
+        lock.acquire()
+    try:
+        result = _in_child(child, timeout=3, fork=_native_fork)
+    finally:
+        if module_lock == "held":
+            lock.release()
+    assert result == {"ok": True, "value": ["process_changed", True]}
+    assert ea.process_authority() is singleton                              # the parent is unaffected
+
+
+@needs_native_fork
+@pytest.mark.parametrize("locks", ["held", "free"])
+def test_a_native_fork_refuses_every_admission_path_before_any_inherited_lock(locks):
+    authority = ea.EpochAuthority(cap=10)
+    ticket = authority.record_ticket(DEK, DEP, ACCT, 1)
+
+    def child():
+        outcomes = {}
+        for name, call in (("record", lambda: authority.record_ticket(DEK, DEP, ACCT, 1)),
+                           ("wrap", lambda: authority.wrap_ticket(KEK, DEP, "kek-v1")),
+                           ("file", lambda: authority.file_ticket(DEK, DEP, ACCT, 1)),
+                           ("epoch", authority.current_epoch),
+                           ("new_authority", lambda: ea.EpochAuthority(cap=10)),
+                           ("inherited_ticket", lambda: ticket.seal_record(0x0601, {}, "Name"))):
+            try:
+                call()
+                outcomes[name] = "admitted"
+            except (ea.BudgetUnavailable, ea.TicketRefused) as error:
+                outcomes[name] = error.code
+        return outcomes
+
+    held = [authority._lock, ticket._lock, ea._PROCESS_LOCK] if locks == "held" else []
+    for lock in held:
+        lock.acquire()
+    try:
+        result = _in_child(child, timeout=3, fork=_native_fork)
+    finally:
+        for lock in reversed(held):
+            lock.release()
+    assert result == {"ok": True, "value": {"record": "process_changed", "wrap": "process_changed",
+                                            "file": "process_changed", "epoch": "process_changed",
+                                            "new_authority": "process_changed", "inherited_ticket": "foreign_process"}}
+    assert ef.open_record_with_dek(ticket.seal_record(0x0601, {}, "Name"), DEK, DEP, ACCT, 0x0601, {}) == "Name"
+
+
+# ---------------------------------------------------------------- supported fork: locks held, failed child entropy
+
+@needs_fork
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_a_supported_fork_with_the_module_lock_held_resets_the_process_authority():
+    parent = ea.process_authority()
+    parent_epoch = parent.current_epoch()
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with ea._PROCESS_LOCK:
+            held.set()
+            release.wait(timeout=10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    assert held.wait(timeout=5)
+    try:
+        child = _in_child(lambda: [ea.process_authority() is parent, ea.process_authority().current_epoch().hex(),
+                                   ea.process_authority().record_ticket(DEK, DEP, ACCT, 1).sequence], timeout=3)
+    finally:
+        release.set()
+        holder.join(timeout=5)
+    assert child["ok"], child
+    same, epoch_hex, sequence = child["value"]
+    assert same is True and sequence == 1 and bytes.fromhex(epoch_hex) != parent_epoch
+    assert ea.process_authority() is parent and parent.current_epoch() == parent_epoch
+
+
+@needs_fork
+def test_a_failed_child_epoch_draw_refuses_records_wraps_and_files_until_an_epoch_is_drawn():
+    """S3-3. The child's epoch source fails: every admission path refuses (KF2 file tickets included), the inherited
+    ticket is refused, and once a draw succeeds record, wrap and file sealing are admitted under the child's epoch."""
+    parent, recovered = os.getpid(), [False]
+
+    def random(n):
+        if os.getpid() != parent and not recovered[0]:
+            raise OSError("synthetic child epoch source unavailable")
+        return os.urandom(n)
+
+    authority = ea.EpochAuthority(cap=10, random=random)
+    inherited = authority.record_ticket(DEK, DEP, ACCT, 1)
+
+    def child():
+        seen = {"epoch_missing": authority.current_epoch() is None}
+        for name, call in (("record", lambda: authority.record_ticket(DEK, DEP, ACCT, 1)),
+                           ("wrap", lambda: authority.wrap_ticket(KEK, DEP, "kek-v1")),
+                           ("file", lambda: authority.file_ticket(DEK, DEP, ACCT, 1)),
+                           ("inherited_ticket", lambda: inherited.seal_record(0x0601, {}, "Name"))):
+            try:
+                call()
+                seen[name] = "admitted"
+            except (ea.BudgetUnavailable, ea.TicketRefused) as error:
+                seen[name] = error.code
+        recovered[0] = True
+        record = authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "Child")
+        wrapped = authority.wrap_ticket(KEK, DEP, "kek-v1").wrap_dek(ACCT, 1, DEK)
+        blob = authority.file_ticket(DEK, DEP, ACCT, 1).seal_file(FILE_ID, b"Child file")
+        generation = ef.parse_kf2_header(blob, len(blob)).generation
+        epoch = authority.current_epoch()
+        seen["after_recovery"] = [
+            ef.open_record_with_dek(record, DEK, DEP, ACCT, 0x0601, {}) == "Child",
+            ef.unwrap_dek(wrapped, KEK, DEP, ACCT, 1) == DEK,
+            ef.open_file(blob, ef.derive_file_master(DEK, DEP, ACCT, 1), FILE_ID,
+                         expected_generation=generation) == b"Child file",
+            ef.parse_kr3(record, 0x0601).epoch == epoch == wrapped.wrap_epoch,
+            epoch != inherited.epoch]
+        return seen
+
+    assert _in_child(child) == {"ok": True, "value": {
+        "epoch_missing": True, "record": "epoch_unavailable", "wrap": "epoch_unavailable", "file": "epoch_unavailable",
+        "inherited_ticket": "foreign_process", "after_recovery": [True] * 5}}

@@ -4,10 +4,13 @@ Synthetic keys and identifiers only. Caps are lowered per test; the production c
 """
 from __future__ import annotations
 
+import collections
 import copy
 import gc
 import hashlib
 import pickle
+import sys
+import threading
 import uuid
 
 import pytest
@@ -278,3 +281,156 @@ def test_a_missing_or_wrong_parent_key_cannot_read_history():
 def test_the_process_authority_is_one_per_process_with_the_production_cap():
     first, second = ea.process_authority(), ea.process_authority()
     assert first is second and first.cap == 2 ** 32 and len(first.current_epoch()) == 16
+
+
+# ---------------------------------------------------------------- frozen inputs: what is counted is what is used
+
+IDS = (b"S3-IDENTIFIER-AA", b"S3-IDENTIFIER-BB", b"S3-IDENTIFIER-CC")
+MATERIALS = (DEK, DEK2, _k("third parent"))
+FROZEN_CASES = ["record-deployment", "record-account", "record-dek", "wrap-deployment", "wrap-kek"]
+
+
+def issue_while_the_counter_waits(authority, issue, shared, replacement):
+    """Issue in a worker that is held at the authority's lock after it has entered _consume (so after the counted
+    identity is fixed), change the caller's buffer while it waits, then let it finish."""
+    entered, box = threading.Event(), {}
+
+    def worker():
+        def trace(frame, event, arg):
+            if event == "call" and frame.f_code is ea.EpochAuthority._consume.__code__:
+                entered.set()
+            return None
+        sys.settrace(trace)
+        try:
+            box["ticket"] = issue()
+        finally:
+            sys.settrace(None)
+
+    with authority._lock:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        assert entered.wait(5)
+        shared[:] = replacement
+    thread.join(10)
+    return box["ticket"]
+
+
+def authenticating(kind, output, candidates):
+    """Ground truth from the output itself: the candidate identities under which it actually authenticates."""
+    names = []
+    for name, (parent, dep, acct) in candidates.items():
+        try:
+            if kind == "record":
+                ef.open_record_with_dek(output, parent, dep, acct, 0x0601, {})
+            else:
+                assert ef.unwrap_dek(output, parent, dep, ACCT, 1) == DEK
+            names.append(name)
+        except ef.IntegrityFailure:
+            pass
+    return names
+
+
+def output_epoch(kind, output):
+    return ef.parse_kr3(output, 0x0601).epoch if kind == "record" else output.wrap_epoch
+
+
+@pytest.mark.parametrize("case", FROZEN_CASES)
+def test_an_input_changed_during_reservation_is_used_exactly_as_it_was_counted(case):
+    """S3-1. The caller's identifier (or parent key) is a bytearray that changes while the request waits inside the
+    counter, and again after the ticket is issued. The ticket must seal under the value it was validated and counted
+    for, so each actual key (recovered by opening the outputs) is used at most cap = 1 times per epoch."""
+    kind, field = case.split("-")
+    authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
+    values = MATERIALS if field in ("dek", "kek") else IDS
+    shared = bytearray(values[0])
+    parent = KEK if kind == "wrap" else DEK
+
+    def request(value):
+        if kind == "record":
+            return authority.record_ticket(*{"deployment": (DEK, value, ACCT), "account": (DEK, DEP, value),
+                                             "dek": (value, DEP, ACCT)}[field], 1)
+        return authority.wrap_ticket(*{"deployment": (KEK, value), "kek": (value, DEP)}[field], "kek-v1")
+
+    first = issue_while_the_counter_waits(authority, lambda: request(shared), shared, values[1])
+    second = request(values[1])
+    shared[:] = values[2]                                      # after issue, before the seal: no effect either
+    outputs = [t.seal_record(0x0601, {}, "Name") if kind == "record" else t.wrap_dek(ACCT, 1, DEK)
+               for t in (first, second)]
+
+    def candidate(value):
+        if field in ("dek", "kek"):
+            return (value, DEP, ACCT)
+        return (parent, value, ACCT) if field == "deployment" else (parent, DEP, value)
+
+    candidates = {name: candidate(v) for name, v in zip("ABC", values)}
+    under = [authenticating(kind, o, candidates) for o in outputs]
+    assert under == [["A"], ["B"]]
+    uses = collections.Counter((u[0], output_epoch(kind, o)) for u, o in zip(under, outputs))
+    assert max(uses.values()) == 1 == authority.cap
+
+
+@pytest.mark.parametrize("kind", ["record", "wrap"])
+def test_at_cap_one_every_use_has_its_own_epoch_on_the_actual_outputs(kind):
+    authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
+    tickets = [authority.record_ticket(DEK, DEP, ACCT, 1) if kind == "record"
+               else authority.wrap_ticket(KEK, DEP, "kek-v1") for _ in range(5)]
+    outputs = [t.seal_record(0x0601, {}, f"N{i}") if kind == "record" else t.wrap_dek(ACCT, 1, DEK)
+               for i, t in enumerate(tickets)]
+    assert [output_epoch(kind, o) for o in outputs] == EPOCHS[:5]
+    assert [t.sequence for t in tickets] == [1] * 5
+    if kind == "record":
+        assert [ef.open_record_with_dek(o, DEK, DEP, ACCT, 0x0601, {}) for o in outputs] == [f"N{i}" for i in range(5)]
+    else:
+        assert all(ef.unwrap_dek(o, KEK, DEP, ACCT, 1) == DEK for o in outputs)
+
+
+def test_an_interruption_after_sealing_consumes_the_use_and_the_ticket(monkeypatch):
+    """The AEAD ran and its output exists, then the call was interrupted: the use stays counted, the ticket stays
+    spent (no retry of the same ticket), and the next ticket at cap 1 is in a fresh epoch."""
+    authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
+    ticket = authority.record_ticket(DEK, DEP, ACCT, 1)
+    real, produced = ef.seal_record, []
+
+    def interrupted(*args):
+        produced.append(real(*args))
+        raise RuntimeError("synthetic interruption after sealing")
+
+    monkeypatch.setattr(ef, "seal_record", interrupted)
+    with pytest.raises(RuntimeError):
+        ticket.seal_record(0x0601, {}, "Sealed then interrupted")
+    monkeypatch.undo()
+    with pytest.raises(ea.TicketRefused, match="spent"):
+        ticket.seal_record(0x0601, {}, "Retry")
+    after = authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "Next")
+    assert ef.open_record_with_dek(produced[0], DEK, DEP, ACCT, 0x0601, {}) == "Sealed then interrupted"
+    assert (ef.parse_kr3(produced[0], 0x0601).epoch, ef.parse_kr3(after, 0x0601).epoch) == (EPOCHS[0], EPOCHS[1])
+
+
+def test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn():
+    """S3-3, on every platform: the fork hook's own reset is applied here with a failing epoch source, which leaves
+    the authority exactly as in a child whose draw failed. Record, wrap and KF2 file tickets all refuse; once a draw
+    succeeds, all three are admitted under the new epoch."""
+    source, healthy = iter(EPOCHS), [True]
+
+    def random(n):
+        if not healthy[0]:
+            raise OSError("synthetic epoch source unavailable")
+        return next(source)
+
+    authority = ea.EpochAuthority(cap=10, random=random)
+    healthy[0] = False
+    authority._reset_in_child()
+    assert authority.current_epoch() is None
+    for issue in (lambda: authority.record_ticket(DEK, DEP, ACCT, 1), lambda: authority.wrap_ticket(KEK, DEP, "kek-v1"),
+                  lambda: authority.file_ticket(DEK, DEP, ACCT, 1)):
+        with pytest.raises(ea.BudgetUnavailable, match="epoch_unavailable"):
+            issue()
+    healthy[0] = True
+    record = authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "Recovered")
+    wrapped = authority.wrap_ticket(KEK, DEP, "kek-v1").wrap_dek(ACCT, 1, DEK)
+    blob = authority.file_ticket(DEK, DEP, ACCT, 1).seal_file(FILE_ID, b"Recovered file")
+    assert authority.current_epoch() == EPOCHS[1] == ef.parse_kr3(record, 0x0601).epoch == wrapped.wrap_epoch
+    assert ef.open_record_with_dek(record, DEK, DEP, ACCT, 0x0601, {}) == "Recovered"
+    master = ef.derive_file_master(DEK, DEP, ACCT, 1)
+    generation = ef.parse_kf2_header(blob, len(blob)).generation
+    assert ef.open_file(blob, master, FILE_ID, expected_generation=generation) == b"Recovered file"

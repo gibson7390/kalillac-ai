@@ -21,15 +21,15 @@ import sys
 import xml.etree.ElementTree as ET
 
 EXPECTED_TESTS = pathlib.Path(".github/encryption-s3/expected-tests.txt")
-EXPECTED_TESTS_SHA256 = "6be091ff3683508975069fbf769a5559b994ea4c5a0321c22c7333d1516b1284"
-EXPECTED_TESTS_BLOB = "e7633be6f819ab7412d90ae7aa52c73a194c2a29"
+EXPECTED_TESTS_SHA256 = "c546ea097b17f8dd86f3fbb51e56cadad8b6876a7c454bc5c312052d6d4fb8b0"
+EXPECTED_TESTS_BLOB = "f65705f66f82e7341a0bf0925506c5aaba6d314d"
 EXPECTED_PER_FILE = {
-    "tests.test_epoch_authority_tickets": 33,
-    "tests.test_epoch_authority_concurrency": 9,
+    "tests.test_epoch_authority_tickets": 42,
+    "tests.test_epoch_authority_concurrency": 18,
     "tests.test_epoch_authority_probes": 8,
     "tests.test_epoch_authority_isolation": 6,
 }
-EXPECTED_TOTAL = 56
+EXPECTED_TOTAL = 74
 
 
 def check_junit(args) -> dict:

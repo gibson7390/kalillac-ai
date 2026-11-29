@@ -113,10 +113,25 @@ def test_production_defaults_are_os_urandom_and_the_full_cap():
     assert ea.CAP == 2 ** 32
 
 
+REVIEWED_CONSUMERS = sorted(["CANDIDATE / 'kalillac_epoch_authority' / '__init__.py'"]
+                            + [f"CANDIDATE / 'tests' / '{name}'" for name in S3_TESTS])
+
+
 def test_the_foundation_isolation_allow_list_names_exactly_this_stage():
+    """C-1: the accepted S1 guard admits exactly the five reviewed files, each by its full path, and no directory.
+    (Its behaviour with an unlisted sibling planted is shown by the stage's guard controls.)"""
     tree = ast.parse((CANDIDATE / "tests" / "test_encryption_foundation_isolation.py").read_text(encoding="utf-8"))
-    source = ast.unparse(tree)
-    assert "DORMANT_CONSUMER_DIRS = {CANDIDATE / 'kalillac_epoch_authority'}" in source
-    listed = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
-              and n.value.startswith("test_epoch_authority_")}
-    assert listed == S3_TESTS
+    assigned = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                for target in node.targets if isinstance(target, ast.Name)}
+    assert sorted(name for name in assigned if name.startswith("DORMANT")) == ["DORMANT_CONSUMER_FILES"]
+    allowed = assigned["DORMANT_CONSUMER_FILES"]
+    assert isinstance(allowed, ast.Set) and sorted(ast.unparse(e) for e in allowed.elts) == REVIEWED_CONSUMERS
+    sources = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_sources")
+    exemptions = [ast.unparse(n.test) for n in ast.walk(sources) if isinstance(n, ast.If)
+                  and ("DORMANT" in ast.unparse(n.test) or "epoch_authority" in ast.unparse(n.test))]
+    assert exemptions == ["path in DORMANT_CONSUMER_FILES"]
+    # This stage's names appear only as those five entries, so no other rule can admit its directory.
+    names = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+             and "epoch_authority" in n.value]
+    assert sorted(names) == sorted(["kalillac_epoch_authority", *S3_TESTS])
+    assert all(p.is_file() for p in [PACKAGE / "__init__.py", *(CANDIDATE / "tests" / n for n in S3_TESTS)])

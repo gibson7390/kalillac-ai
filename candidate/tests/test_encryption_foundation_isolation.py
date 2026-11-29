@@ -28,11 +28,15 @@ OWN_TESTS = {"test_encryption_foundation_vectors.py", "test_encryption_foundatio
 SKIP_DIRS = {"node_modules", ".venv", "__pycache__", ".git", "dist"}
 # Reviewed dormant consumers (Phase 4C.3B stage S3): the process key-epoch and usage-budget authority and its own
 # tests, the first module that must derive keys through this package. They are themselves dormant: no application
-# module imports them (asserted by their own isolation test). Every entry is an exact path; nothing else is admitted.
-DORMANT_CONSUMER_DIRS = {CANDIDATE / "kalillac_epoch_authority"}
-DORMANT_CONSUMER_FILES = {CANDIDATE / "tests" / name for name in (
-    "test_epoch_authority_tickets.py", "test_epoch_authority_concurrency.py",
-    "test_epoch_authority_probes.py", "test_epoch_authority_isolation.py")}
+# module imports them (asserted by their own isolation test). Exactly these five files are admitted, each by its full
+# path; no directory is exempt, so any other file (including a new sibling of the authority) is still reported here.
+DORMANT_CONSUMER_FILES = {
+    CANDIDATE / "kalillac_epoch_authority" / "__init__.py",
+    CANDIDATE / "tests" / "test_epoch_authority_tickets.py",
+    CANDIDATE / "tests" / "test_epoch_authority_concurrency.py",
+    CANDIDATE / "tests" / "test_epoch_authority_probes.py",
+    CANDIDATE / "tests" / "test_epoch_authority_isolation.py",
+}
 
 
 def _sources():
@@ -43,7 +47,7 @@ def _sources():
             continue
         if PACKAGE in path.parents or (path.parent == CANDIDATE / "tests" and path.name in OWN_TESTS):
             continue
-        if path in DORMANT_CONSUMER_FILES or (path.suffix == ".py" and path.parent in DORMANT_CONSUMER_DIRS):
+        if path in DORMANT_CONSUMER_FILES:
             continue
         yield path
 
