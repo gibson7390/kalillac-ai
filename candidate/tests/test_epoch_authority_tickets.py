@@ -8,6 +8,7 @@ import collections
 import copy
 import gc
 import hashlib
+import os
 import pickle
 import sys
 import threading
@@ -407,7 +408,7 @@ def test_an_interruption_after_sealing_consumes_the_use_and_the_ticket(monkeypat
 
 
 def test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn():
-    """S3-3, on every platform: the fork hook's own reset is applied here with a failing epoch source, which leaves
+    """S3-3, on every platform: the fork hook's own reset steps are applied here with a failing epoch source, which leave
     the authority exactly as in a child whose draw failed. Record, wrap and KF2 file tickets all refuse; once a draw
     succeeds, all three are admitted under the new epoch."""
     source, healthy = iter(EPOCHS), [True]
@@ -419,7 +420,8 @@ def test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn():
 
     authority = ea.EpochAuthority(cap=10, random=random)
     healthy[0] = False
-    authority._reset_in_child()
+    authority._quiesce_in_child()                                    # the fork hook's two steps, in this process
+    authority._draw_in_child()
     assert authority.current_epoch() is None
     for issue in (lambda: authority.record_ticket(DEK, DEP, ACCT, 1), lambda: authority.wrap_ticket(KEK, DEP, "kek-v1"),
                   lambda: authority.file_ticket(DEK, DEP, ACCT, 1)):
@@ -434,3 +436,132 @@ def test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn():
     master = ef.derive_file_master(DEK, DEP, ACCT, 1)
     generation = ef.parse_kf2_header(blob, len(blob)).generation
     assert ef.open_file(blob, master, FILE_ID, expected_generation=generation) == b"Recovered file"
+
+
+# ---------------------------------------------------------------- the input boundary (B2): exact forms only
+
+class ShortBytesConvertingToAKey(bytes):
+    """The independently found case: one real byte, but bytes() of it gives a valid 32-byte key."""
+
+    def __bytes__(self):
+        return DEK
+
+
+class PlainBytesSubclass(bytes):
+    pass
+
+
+class BytearrayConvertingToOtherBytes(bytearray):
+    def __bytes__(self):
+        return DEK2
+
+
+class IdentifierConvertingToAnother(bytes):
+    def __bytes__(self):
+        return b"S3-CONVERTED-ID!"
+
+
+class UUIDSubclass(uuid.UUID):
+    pass
+
+
+class TextSubclass(str):
+    pass
+
+
+# (path, field, value, refusal code, does the foundation itself refuse this value?)
+UNSUPPORTED = {
+    "record-dek-short_subclass_converting": ("record", "dek", ShortBytesConvertingToAKey(b"x"), "key_length", True),
+    "wrap-kek-short_subclass_converting": ("wrap", "kek", ShortBytesConvertingToAKey(b"x"), "key_length", True),
+    "file-dek-short_subclass_converting": ("file", "dek", ShortBytesConvertingToAKey(b"x"), "key_length", True),
+    "record-dek-plain_bytes_subclass": ("record", "dek", PlainBytesSubclass(DEK), "key_length", False),
+    "wrap-kek-bytearray_subclass_converting": ("wrap", "kek", BytearrayConvertingToOtherBytes(KEK), "key_length", False),
+    "file-dek-memoryview": ("file", "dek", memoryview(DEK), "key_length", True),
+    "record-deployment-bytes_subclass_converting": ("record", "deployment", IdentifierConvertingToAnother(DEP), "uuid", False),
+    "record-account-uuid_subclass": ("record", "account", UUIDSubclass(bytes=ACCT), "uuid", False),
+    "wrap-deployment-uuid_text": ("wrap", "deployment", str(uuid.UUID(bytes=DEP)), "uuid", True),
+    "file-account-bytes_subclass_converting": ("file", "account", IdentifierConvertingToAnother(ACCT), "uuid", False),
+    "wrap-kek_version-text_subclass": ("wrap", "kek_version", TextSubclass("kek-v1"), "kek_version", False),
+}
+
+
+def _request(authority, path, field, value):
+    if path == "record":
+        args = {"dek": (value, DEP, ACCT), "deployment": (DEK, value, ACCT), "account": (DEK, DEP, value)}[field]
+        return authority.record_ticket(*args, 1)
+    if path == "file":
+        args = {"dek": (value, DEP, ACCT), "deployment": (DEK, value, ACCT), "account": (DEK, DEP, value)}[field]
+        return authority.file_ticket(*args, 1)
+    args = {"kek": (value, DEP, "kek-v1"), "deployment": (KEK, value, "kek-v1"), "kek_version": (KEK, DEP, value)}[field]
+    return authority.wrap_ticket(*args)
+
+
+def _foundation(path, field, value):
+    if path == "wrap":
+        args = {"kek": (value, DEP, "kek-v1"), "deployment": (KEK, value, "kek-v1"), "kek_version": (KEK, DEP, value)}[field]
+        return lambda: ef.derive_wrap_key(*args, EPOCHS[0])
+    args = {"dek": (value, DEP, ACCT), "deployment": (DEK, value, ACCT), "account": (DEK, DEP, value)}[field]
+    return (lambda: ef.derive_record_key(*args, 1, EPOCHS[0])) if path == "record" else (
+        lambda: ef.derive_file_master(*args, 1))
+
+
+@pytest.mark.parametrize("case", sorted(UNSUPPORTED))
+def test_unsupported_input_forms_are_refused_before_anything_is_counted(case):
+    """B2. Only exact bytes, bytearray, uuid.UUID and str are frozen; a subclass (which can convert itself into other
+    bytes) or any other form is refused with the foundation's code for that field, never converted. Where the
+    foundation itself refuses the value, the codes are identical; nothing is consumed either way."""
+    path, field, value, code, foundation_refuses = UNSUPPORTED[case]
+    authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
+    with pytest.raises(ef.InvalidInput) as refused:
+        _request(authority, path, field, value)
+    assert refused.value.code == code
+    if foundation_refuses:
+        with pytest.raises(ef.InvalidInput) as direct:
+            _foundation(path, field, value)()
+        assert direct.value.code == code
+    else:
+        _foundation(path, field, value)()          # a subclass the foundation accepts: the authority is stricter
+    if path != "file":                             # nothing was counted: the canonical request is still the first
+        first = _request(authority, path, "deployment", DEP)
+        assert (first.epoch, first.sequence) == (EPOCHS[0], 1)
+
+
+SUPPORTED_FORMS = {
+    "exact_bytes": (DEK, KEK, DEP, ACCT),
+    "exact_bytearray": (bytearray(DEK), bytearray(KEK), bytearray(DEP), bytearray(ACCT)),
+    "exact_uuid": (DEK, KEK, uuid.UUID(bytes=DEP), uuid.UUID(bytes=ACCT)),
+    "mixed": (bytearray(DEK), KEK, uuid.UUID(bytes=DEP), bytearray(ACCT)),
+}
+
+
+@pytest.mark.parametrize("form", sorted(SUPPORTED_FORMS))
+def test_supported_input_forms_are_frozen_and_their_outputs_authenticate(form):
+    """B2 positive: each supported form is admitted on every path, frozen, counted under its canonical identity
+    (shared with the plain bytes form) and its outputs authenticate under the canonical values."""
+    dek, kek, dep, acct = SUPPORTED_FORMS[form]
+    authority = ea.EpochAuthority(cap=10, random=counter(EPOCHS))
+    record = authority.record_ticket(dek, dep, acct, 1)
+    wrap = authority.wrap_ticket(kek, dep, "kek-v1")
+    blob = authority.file_ticket(dek, dep, acct, 1).seal_file(FILE_ID, b"supported")
+    for buffer in (dek, kek, dep, acct):            # changing a caller's bytearray afterwards changes nothing
+        if isinstance(buffer, bytearray):
+            buffer[:] = bytes(len(buffer))
+    assert ef.open_record_with_dek(record.seal_record(0x0601, {}, "N"), DEK, DEP, ACCT, 0x0601, {}) == "N"
+    assert ef.unwrap_dek(wrap.wrap_dek(ACCT, 1, DEK), KEK, DEP, ACCT, 1) == DEK
+    generation = ef.parse_kf2_header(blob, len(blob)).generation
+    master = ef.derive_file_master(DEK, DEP, ACCT, 1)
+    assert ef.open_file(blob, master, FILE_ID, expected_generation=generation) == b"supported"
+    assert authority.record_ticket(DEK, DEP, ACCT, 1).sequence == 2
+    assert authority.wrap_ticket(KEK, DEP, "kek-v1").sequence == 2
+
+
+def test_a_budget_drawn_in_another_process_is_never_used():
+    """B1, on every platform: an epoch counts as this process's only if this process drew it. A budget that names
+    another process is never used by any admission path, whatever else was reset; the diagnostic reports no epoch."""
+    authority = ea.EpochAuthority(cap=10, random=counter(EPOCHS))
+    authority._budget = ea._Budget(EPOCHS[0], os.getpid() + 1)
+    for issue in (lambda: authority.record_ticket(DEK, DEP, ACCT, 1), lambda: authority.wrap_ticket(KEK, DEP, "kek-v1"),
+                  lambda: authority.file_ticket(DEK, DEP, ACCT, 1)):
+        with pytest.raises(ea.BudgetUnavailable, match="process_changed"):
+            issue()
+    assert authority.current_epoch() is None

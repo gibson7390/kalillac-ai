@@ -2,19 +2,26 @@
 
     python -I -B .github/scripts/encryption_s3_controls.py --work DIR --junit S3_JUNIT [--python PY] [--report OUT]
 
-Run from the repository root, after the S3 tests and their gate. Standard library only. Every control works on a
-disposable copy of candidate/ under DIR (outside the checkout), never on the checkout:
+Run from the repository root, only after the bootstrap steps and the exact S3 run and gate have succeeded. Standard
+library only. Every execution works on a disposable copy of candidate/ under DIR (outside the checkout, removed after
+each run and at the end, whatever happens):
 
-* the unmutated copy must pass exactly the pinned S3 identities plus the six S1 isolation identities;
-* each mechanism control weakens one protection of the authority (an exact, counted source replacement), and each
-  guard control adds a file or widens the C-1 exemption; the named intended tests must FAIL (a failure, not an
-  error), the run must exit 1, and every pinned identity must still have run (a collection loss never counts);
-* the S3 JUnit gate must accept the job's real report and reject a missing, unexpected, skipped, failed or
-  duplicated case and a changed inventory.
+* precondition: the S3 JUnit gate must accept the job's real report through a readable result;
+* the unmutated copy must produce exactly one result per pinned identity (the S3 inventory plus the six S1
+  isolation identities): none missing, none unexpected, no duplicate, every one passed (no skip, failure or error);
+* each mechanism control weakens one protection of the authority (an exact, counted source replacement) and each
+  guard control adds a file or widens the C-1 exemption. A control is detected only if its run has exactly the
+  pinned identities, each once, no skip and no error anywhere, exit code 1, and every intended test has a genuine
+  call-phase failure (a JUnit <failure>, not an error or skip);
+* every S3 gate case must give its expected exit code AND a readable report whose failed checks are exactly the
+  intended ones (a missing, unexpected, skipped, errored, failed or duplicated case, and a changed inventory);
+* integrity controls of this runner itself must be rejected: a real baseline with a pinned skip, a real mutant with
+  a pinned setup error, and reports with duplicate, unexpected or missing identities, unreadable or missing reports,
+  and gate results that are unreadable or fail an unrelated check.
 
 A control whose replacement no longer matches the source exactly fails the job: a control can only be changed by a
-reviewed change to this file, never skipped. Prints a JSON report (and writes it with --report); exits 1 unless the
-unmutated copy passes, every control is detected and every gate case behaves as expected.
+reviewed change to this file, never skipped. Prints a JSON summary (and writes the full sanitized report with
+--report: identities, outcomes, check results and short test summary lines only); exits 1 unless everything holds.
 
 The foundation package's name is read from the authority's own import (``import ... as _ef``) instead of being
 spelled here, so the accepted S1 isolation guard keeps applying to this file unchanged.
@@ -23,12 +30,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import collections
 import copy
 import json
 import pathlib
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 AUTHORITY = pathlib.Path("candidate/kalillac_epoch_authority/__init__.py")
@@ -39,16 +48,23 @@ TEST_FILES = ["tests/test_epoch_authority_tickets.py", "tests/test_epoch_authori
               "tests/test_epoch_authority_probes.py", "tests/test_epoch_authority_isolation.py",
               "tests/test_encryption_foundation_isolation.py"]
 SKIP_DIRS = {"node_modules", ".venv", "__pycache__", ".git", "dist", ".pytest_cache"}
+RUN_TIMEOUT = 900
 T, C, P, ISO = ("tests.test_epoch_authority_tickets::", "tests.test_epoch_authority_concurrency::",
-              "tests.test_epoch_authority_probes::", "tests.test_epoch_authority_isolation::")
+                "tests.test_epoch_authority_probes::", "tests.test_epoch_authority_isolation::")
 F = "tests.test_encryption_foundation_isolation::"
 FROZEN = T + "test_an_input_changed_during_reservation_is_used_exactly_as_it_was_counted"
+UNSUPPORTED = T + "test_unsupported_input_forms_are_refused_before_anything_is_counted"
+SUPPORTED = T + "test_supported_input_forms_are_frozen_and_their_outputs_authenticate"
+FOREIGN_BUDGET = T + "test_a_budget_drawn_in_another_process_is_never_used"
 NATIVE_ACCESSOR = C + "test_a_native_fork_is_refused_by_the_process_accessor_before_its_lock"
 NATIVE_PATHS = C + "test_a_native_fork_refuses_every_admission_path_before_any_inherited_lock"
+SWEEP = C + "test_an_interruption_at_any_point_of_the_child_reset_never_makes_inherited_state_usable"
+INTERRUPTED_DRAW = C + "test_an_interrupted_child_epoch_draw_never_reuses_the_parents_epoch"
 SHAPE = ISO + "test_the_authority_imports_only_the_standard_library_and_the_foundation_and_does_no_io"
 ALLOW_LIST = ISO + "test_the_foundation_isolation_allow_list_names_exactly_this_stage"
 S1_GUARD = F + "test_nothing_outside_the_package_and_its_tests_references_it"
 
+# The derivations of the reviewed commit 6ff73ea (caller objects used after counting): S3-1 with the correction removed.
 REVIEWED_RECORD = (
     "        _ef.derive_record_key(dek, deployment_id, account_id, dek_version, _ZERO_EPOCH)   # validate\n"
     "        identity = (\"record\", _uuid16(deployment_id), _uuid16(account_id), dek_version)\n"
@@ -60,14 +76,18 @@ REVIEWED_WRAP = (
     "        epoch, sequence = self._consume(identity)\n"
     "        key = _ef.derive_wrap_key(kek, deployment_id, kek_version, epoch)\n")
 RECORD_FROZEN = (
-    "        dek, dep, acct = _frozen_material(dek), _frozen_uuid(deployment_id), _frozen_uuid(account_id)\n"
+    "        dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)\n"
+    "        _check_dek_version(dek_version)\n"
+    "        dek = _frozen_material(dek)\n"
     "        _ef.derive_record_key(dek, dep, acct, dek_version, _ZERO_EPOCH)       # validate; consumes nothing\n"
     "        identity = (\"record\", dep, acct, dek_version)\n"
     "        epoch, sequence = self._consume(identity)\n"
     "        key = _ef.derive_record_key(dek, dep, acct, dek_version, epoch)       # the same frozen values that were"
     " counted\n")
 WRAP_FROZEN = (
-    "        kek, dep, version = _frozen_material(kek), _frozen_uuid(deployment_id), _frozen_text(kek_version)\n"
+    "        dep = _frozen_uuid(deployment_id)\n"
+    "        kek = _frozen_material(kek)\n"
+    "        version = _frozen_text(kek_version)\n"
     "        _ef.derive_wrap_key(kek, dep, version, _ZERO_EPOCH)                   # validate; consumes nothing\n"
     "        identity = (\"wrap\", dep, version)\n"
     "        epoch, sequence = self._consume(identity)\n"
@@ -78,6 +98,21 @@ ACCESSOR = ("    _require_process(_STATE_PID)\n    with _PROCESS_LOCK:\n        
 REVIEWED_ACCESSOR = ("    with _PROCESS_LOCK:\n        if _PROCESS is None or _PROCESS._pid != os.getpid():\n"
                      "            _PROCESS = EpochAuthority()\n")
 NEW_AUTHORITY_CHECK = "        _require_process(_STATE_PID)              # no new authority in a process forked without the hook\n"
+QUIESCE = ("        self._budget = None\n        self._lock = threading.Lock()\n        self._generation += 1\n"
+           "        self._pid = os.getpid()\n")
+KEEP_EPOCH_RESET_COUNTERS = ("        self._budget = _Budget(self._budget.epoch, os.getpid()) if self._budget is not None"
+                             " else None\n")
+CHILD_DRAW = ("        try:\n            budget = _Budget(_draw_epoch(self._random), os.getpid())\n"
+              "        except BudgetUnavailable:\n            return\n        self._budget = budget\n")
+HOOK_PUBLISH = "    _PROCESS_LOCK = threading.Lock()\n    _STATE_PID = os.getpid()\n"
+FROZEN_MATERIAL = ("    if type(value) is bytes:\n        return value\n    if type(value) is bytearray:\n"
+                   "        return bytes(value)                         # one copy; the foundation checks its length\n"
+                   "    raise _ef.InvalidInput(\"key_length\")\n")
+FROZEN_UUID = ("    if type(value) is uuid.UUID:\n        return value.bytes\n"
+               "    if type(value) is bytes or type(value) is bytearray:\n"
+               "        return _uuid16(value)                       # the foundation's own length rule; a copy of a bytearray\n"
+               "    raise _ef.InvalidInput(\"uuid\")\n")
+FROZEN_TEXT = "    if type(value) is str:\n        return value\n    raise _ef.InvalidInput(\"kek_version\")\n"
 
 # (id, what it weakens, [(old, new, expected count)], intended failing tests)
 MECHANISMS = [
@@ -85,11 +120,11 @@ MECHANISMS = [
      [("    os.register_at_fork(after_in_child=_after_fork_in_child)", "    pass", 1)],
      [C + "test_a_forked_child_gets_a_fresh_epoch_and_empty_counters", P + "test_corrected_fork_with_hook_fresh_epoch"]),
     ("lock_removed", "EP-4: counter without its lock",
-     [("        with self._lock:\n            self._admit_locked()\n            used",
-       "        if True:\n            self._admit_locked()\n            used", 1)],
+     [("        with self._lock:\n            budget = self._admit_locked()\n            used",
+       "        if True:\n            budget = self._admit_locked()\n            used", 1)],
      [C + "test_a_deterministic_race_at_the_cap_cannot_issue_an_extra_ticket"]),
     ("count_not_consumed", "EP-4: the counter is never incremented",
-     [("self._counts[identity] = used + 1", "self._counts[identity] = used", 1)],
+     [("budget.counts[identity] = used + 1", "budget.counts[identity] = used", 1)],
      [T + "test_a_ticket_is_counted_when_issued_even_if_never_used", T + "test_the_cap_rolls_the_process_over_to_a_new_epoch"]),
     ("ticket_refund", "EP-4: a failed seal returns the ticket (refund)",
      [("        return _ef.seal_record(self._spend(), purpose_code, context, value)",
@@ -122,22 +157,35 @@ MECHANISMS = [
      [("        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n", "", 1)],
      [C + "test_a_parent_ticket_is_refused_in_the_child_even_while_its_lock_is_held", NATIVE_PATHS + "[free]"]),
     ("child_keeps_parent_lock", "EP-5: the child reuses the parent's lock",
-     [("        self._lock = threading.Lock()\n        self._pid = os.getpid()\n        self._counts = {}",
-       "        self._pid = os.getpid()\n        self._counts = {}", 1)],
+     [(QUIESCE, QUIESCE.replace("        self._lock = threading.Lock()\n", ""), 1)],
      [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
-    ("child_keeps_counters", "EP-5: the child inherits the parent's counters",
-     [("        self._pid = os.getpid()\n        self._counts = {}\n        self._generation += 1",
-       "        self._pid = os.getpid()\n        self._generation += 1", 1)],
-     [C + "test_a_forked_child_gets_a_fresh_epoch_and_empty_counters"]),
-    ("child_keeps_epoch", "EP-1/EP-5: the child keeps the parent's epoch",
-     [("        try:\n            self._epoch = _draw_epoch(self._random)\n        except BudgetUnavailable:\n"
-       "            self._epoch = None", "        pass", 1)],
+    ("child_keeps_epoch", "EP-1/EP-5: the child keeps the parent's epoch (counters reset, no draw)",
+     [(QUIESCE, QUIESCE.replace("        self._budget = None\n", KEEP_EPOCH_RESET_COUNTERS), 1),
+      (CHILD_DRAW, "        return\n", 1)],
      [C + "test_a_forked_child_gets_a_fresh_epoch_and_empty_counters", C + "test_concurrent_processes_have_disjoint_epochs"]),
+    ("child_epoch_not_drawn_at_fork", "EP-1: no epoch is drawn in the forked child",
+     [(CHILD_DRAW, "        return\n", 1)],
+     [C + "test_the_process_authority_is_reset_in_the_child"]),
+    ("inherited_budget_admitted", "B1: an epoch drawn by another process is used",
+     [("        elif budget.pid != os.getpid():\n            raise BudgetUnavailable(\"process_changed\")\n", "", 1)],
+     [FOREIGN_BUDGET]),
+    ("quiesce_keeps_inherited_budget", "B1: the child does not discard the inherited epoch before the draw",
+     [(QUIESCE, QUIESCE.replace("        self._budget = None\n", ""), 1)],
+     [SWEEP, INTERRUPTED_DRAW]),
+    ("counters_reset_epoch_kept", "B1: the child resets the counters but keeps the parent's epoch (the reviewed reset)",
+     [(QUIESCE, QUIESCE.replace("        self._budget = None\n", KEEP_EPOCH_RESET_COUNTERS), 1)],
+     [SWEEP, INTERRUPTED_DRAW]),
+    ("pid_published_before_quiesce", "B1: the child's identity is published before its lock and budget are reset",
+     [(QUIESCE, "        self._pid = os.getpid()\n" + QUIESCE.replace("        self._pid = os.getpid()\n", ""), 1)],
+     [SWEEP]),
+    ("state_published_before_module_lock", "B1: the module state is published before its lock is replaced",
+     [(HOOK_PUBLISH, "    _STATE_PID = os.getpid()\n    _PROCESS_LOCK = threading.Lock()\n", 1)],
+     [SWEEP]),
     ("module_lock_inherited", "EP-5: the fork hook keeps the parent's module lock",
-     [("    _PROCESS_LOCK = threading.Lock()\n    for authority", "    for authority", 1)],
+     [(HOOK_PUBLISH, "    _STATE_PID = os.getpid()\n", 1)],
      [C + "test_a_supported_fork_with_the_module_lock_held_resets_the_process_authority"]),
     ("hook_leaves_process_unmarked", "EP-5: after a supported fork the child is treated as unsupported",
-     [("        authority._reset_in_child()\n    _STATE_PID = os.getpid()\n", "        authority._reset_in_child()\n", 1)],
+     [(HOOK_PUBLISH, "    _PROCESS_LOCK = threading.Lock()\n", 1)],
      [C + "test_the_process_authority_is_reset_in_the_child",
       C + "test_a_supported_fork_with_the_module_lock_held_resets_the_process_authority"]),
     ("authorities_not_registered", "EP-5: the fork hook resets no authority",
@@ -154,24 +202,39 @@ MECHANISMS = [
     ("wrap_epoch_not_bound", "EP-2: wrap keys derived without the epoch",
      [("key = _ef.derive_wrap_key(kek, dep, version, epoch)", "key = _ef.derive_wrap_key(kek, dep, version, _ZERO_EPOCH)", 1)],
      [T + "test_wrap_ticket_writes_its_epoch_into_wrap_epoch_and_unwraps", P + "test_corrected_no_key_exceeds_cap_across_restores"]),
-    ("record_inputs_from_caller", "S3-1: record keys derived from the caller's objects after counting (the reviewed code)",
+    ("record_inputs_from_caller", "S3-1: record keys derived from the caller's objects after counting (the 6ff73ea code)",
      [(RECORD_FROZEN, REVIEWED_RECORD, 1)],
      [FROZEN + "[record-deployment]", FROZEN + "[record-account]", FROZEN + "[record-dek]"]),
-    ("wrap_inputs_from_caller", "S3-1: wrap keys derived from the caller's objects after counting (the reviewed code)",
+    ("wrap_inputs_from_caller", "S3-1: wrap keys derived from the caller's objects after counting (the 6ff73ea code)",
      [(WRAP_FROZEN, REVIEWED_WRAP, 1)],
      [FROZEN + "[wrap-deployment]", FROZEN + "[wrap-kek]"]),
     ("record_parent_key_from_caller", "S3-1: the record parent key is not frozen",
-     [("        dek, dep, acct = _frozen_material(dek), _frozen_uuid(deployment_id), _frozen_uuid(account_id)\n"
-       "        _ef.derive_record_key(",
-       "        dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)\n        _ef.derive_record_key(", 1)],
+     [("        dek = _frozen_material(dek)\n        _ef.derive_record_key(", "        _ef.derive_record_key(", 1)],
      [FROZEN + "[record-dek]"]),
     ("wrap_parent_key_from_caller", "S3-1: the wrap parent key is not frozen",
-     [("        kek, dep, version = _frozen_material(kek), _frozen_uuid(deployment_id), _frozen_text(kek_version)\n",
-       "        dep, version = _frozen_uuid(deployment_id), _frozen_text(kek_version)\n", 1)],
+     [("        kek = _frozen_material(kek)\n", "", 1)],
      [FROZEN + "[wrap-kek]"]),
+    ("material_converted_before_admission", "B2: parent key material converted with bytes() before admission (the 1407680 code)",
+     [(FROZEN_MATERIAL, "    return bytes(value) if isinstance(value, (bytes, bytearray)) else value\n", 1)],
+     [UNSUPPORTED + "[record-dek-short_subclass_converting]", UNSUPPORTED + "[wrap-kek-short_subclass_converting]",
+      UNSUPPORTED + "[file-dek-short_subclass_converting]"]),
+    ("uuid_converted_before_admission", "B2: identifiers converted with bytes() before admission (the 1407680 code)",
+     [(FROZEN_UUID, "    return bytes(_uuid16(value))\n", 1)],
+     [UNSUPPORTED + "[record-deployment-bytes_subclass_converting]", UNSUPPORTED + "[record-account-uuid_subclass]",
+      UNSUPPORTED + "[file-account-bytes_subclass_converting]"]),
+    ("kek_version_converted_before_admission", "B2: a str subclass converted before admission (the 1407680 code)",
+     [(FROZEN_TEXT, "    return str.__str__(value) if isinstance(value, str) else value\n", 1)],
+     [UNSUPPORTED + "[wrap-kek_version-text_subclass]"]),
+    ("bytearray_refused", "B2 positive: a caller's exact bytearray is no longer frozen (refused)",
+     [("    if type(value) is bytearray:\n        return bytes(value)                         # one copy; the foundation"
+       " checks its length\n", "", 1)],
+     [SUPPORTED + "[exact_bytearray]", SUPPORTED + "[mixed]"]),
+    ("uuid_object_refused", "B2 positive: an exact uuid.UUID is no longer accepted",
+     [("    if type(value) is uuid.UUID:\n        return value.bytes\n", "", 1)],
+     [SUPPORTED + "[exact_uuid]", SUPPORTED + "[mixed]"]),
     ("hookless_fork_accepted", "EP-8: a process forked without the hook keeps issuing",
-     [("        _require_process(self._pid)\n        with self._lock:\n            self._admit_locked()\n            used",
-       "        with self._lock:\n            self._admit_locked()\n            used", 1)],
+     [("        _require_process(self._pid)\n        with self._lock:\n            budget = self._admit_locked()",
+       "        with self._lock:\n            budget = self._admit_locked()", 1)],
      [T + "test_a_process_forked_without_the_hook_is_refused", NATIVE_PATHS + "[held]"]),
     ("accessor_reviewed_behaviour", "S3-2: the accessor takes the inherited lock first and re-creates the authority",
      [(ACCESSOR, REVIEWED_ACCESSOR, 1), (NEW_AUTHORITY_CHECK, "", 1)],
@@ -180,10 +243,10 @@ MECHANISMS = [
      [(NEW_AUTHORITY_CHECK, "", 1)],
      [NATIVE_PATHS + "[held]", NATIVE_PATHS + "[free]"]),
     ("epoch_diagnostic_lock_first", "S3-2: the epoch diagnostic takes an inherited lock first",
-     [("    def current_epoch(self) -> bytes | None:\n        _require_process(self._pid)\n",
-       "    def current_epoch(self) -> bytes | None:\n", 1)],
+     [("        _require_process(self._pid)\n        with self._lock:\n            budget = self._budget\n",
+       "        with self._lock:\n            budget = self._budget\n", 1)],
      [NATIVE_PATHS + "[held]", NATIVE_PATHS + "[free]"]),
-    ("file_admitted_without_epoch", "S3-3: a KF2 file ticket is issued while no epoch exists (the reviewed code)",
+    ("file_admitted_without_epoch", "S3-3: a KF2 file ticket is issued while no epoch exists (the 6ff73ea code)",
      [("        _require_process(self._pid)\n        with self._lock:\n            self._admit_locked()\n"
        "        return FileTicket", "        _require_process(self._pid)\n        return FileTicket", 1)],
      [T + "test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn",
@@ -221,6 +284,19 @@ def guards(foundation: str):
     ]
 
 
+# S3 gate cases: (case, expected exit, exactly the checks that must fail).
+GATE_CASES = [
+    ("real_junit", 0, set()),
+    ("missing_case", 1, {"every_case_passed", "no_missing_tests", "per_file_counts", "suite_tests_total"}),
+    ("unexpected_case", 1, {"every_case_passed", "no_unexpected_tests", "per_file_counts", "suite_tests_total"}),
+    ("skipped_case", 1, {"every_case_passed", "no_skips"}),
+    ("errored_case", 1, {"every_case_passed", "no_errors"}),
+    ("failed_case", 1, {"every_case_passed", "no_failures"}),
+    ("duplicated_case", 1, {"no_duplicates", "no_missing_tests"}),
+    ("changed_inventory", 1, {"expected_list_blob", "expected_list_pinned", "expected_list_size", "no_missing_tests"}),
+]
+
+
 def foundation_name() -> str:
     tree = ast.parse(AUTHORITY.read_text(encoding="utf-8"))
     names = [a.name for n in tree.body if isinstance(n, ast.Import) for a in n.names if a.asname == "_ef"]
@@ -232,14 +308,76 @@ def foundation_name() -> str:
 def expected_identities() -> list[str]:
     s3 = S3_INVENTORY.read_text(encoding="utf-8").splitlines()
     s1 = [i for i in S1_INVENTORY.read_text(encoding="utf-8").splitlines() if i.startswith(F)]
-    if len(s1) != 6:
-        raise SystemExit("the S1 inventory does not hold exactly six isolation identities")
+    if len(s1) != 6 or len(set(s3)) != len(s3) or not s3:
+        raise SystemExit("the pinned inventories are not as expected (six S1 isolation identities, unique S3 identities)")
     return s3 + s1
 
 
+# ---------------------------------------------------------------- reports and their evaluation
+
+def read_report(path: pathlib.Path) -> dict:
+    """Every <testcase> of a JUnit file, in order and with duplicates kept, with its outcome: "passed", or the sorted
+    '+'-joined set of its failure / error / skipped children."""
+    if not path.is_file():
+        return {"readable": False, "problem": "report_missing", "cases": []}
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError:
+        return {"readable": False, "problem": "report_unreadable", "cases": []}
+    cases = []
+    for case in root.iter("testcase"):
+        tags = sorted({child.tag for child in case} & {"failure", "error", "skipped"})
+        cases.append([f"{case.get('classname')}::{case.get('name')}", "+".join(tags) or "passed"])
+    if not cases:
+        return {"readable": False, "problem": "report_without_cases", "cases": []}
+    return {"readable": True, "problem": None, "cases": cases}
+
+
+def _identity_checks(run: dict, expected: set) -> dict:
+    ids = [i for i, _ in run["report"]["cases"]]
+    counts = collections.Counter(ids)
+    return {"report_readable": run["report"]["readable"] and not run.get("timed_out"),
+            "no_missing_identities": expected <= set(ids), "no_unexpected_identities": set(ids) <= expected,
+            "one_result_per_identity": all(n == 1 for n in counts.values())}
+
+
+def evaluate_baseline(run: dict, expected: set) -> dict:
+    outcomes = [o for _, o in run["report"]["cases"]]
+    checks = _identity_checks(run, expected)
+    checks.update(exit_zero=run["exit"] == 0, every_case_passed=bool(outcomes) and all(o == "passed" for o in outcomes))
+    return {"checks": checks, "accepted": all(checks.values())}
+
+
+def evaluate_mutant(run: dict, expected: set, intended: list) -> dict:
+    outcome = dict(run["report"]["cases"])
+    outcomes = [o for _, o in run["report"]["cases"]]       # every result, duplicates included
+    checks = _identity_checks(run, expected)
+    checks.update(exit_one=run["exit"] == 1, intended_are_pinned=set(intended) <= expected,
+                  no_skips=not any("skipped" in o for o in outcomes),
+                  no_errors=not any("error" in o for o in outcomes),
+                  intended_failed=all(outcome.get(t) == "failure" for t in intended))
+    return {"checks": checks, "accepted": all(checks.values()),
+            "intended_outcomes": {t: outcome.get(t, "absent") for t in intended}}
+
+
+def evaluate_gate(exit_code, stdout: str, expected_exit: int, expected_failed: set) -> dict:
+    try:
+        report = json.loads(stdout)
+        checks = report["checks"]
+        readable = isinstance(checks, dict) and bool(checks) and all(isinstance(v, bool) for v in checks.values())
+    except (ValueError, KeyError, TypeError):
+        readable, checks = False, {}
+    failed = sorted(k for k, v in checks.items() if v is False) if readable else []
+    as_expected = readable and exit_code == expected_exit and set(failed) == expected_failed
+    return {"exit": exit_code, "readable": readable, "failed_checks": failed,
+            "expected_failed_checks": sorted(expected_failed), "as_expected": as_expected}
+
+
+# ---------------------------------------------------------------- execution on disposable copies
+
 class Runner:
-    def __init__(self, work: pathlib.Path, python: str, expected: list[str]):
-        self.work, self.python, self.expected = work, python, set(expected)
+    def __init__(self, work: pathlib.Path, python: str):
+        self.work, self.python = work, python
 
     def tree(self, name: str) -> pathlib.Path:
         base = self.work / name
@@ -248,30 +386,30 @@ class Runner:
         (base / "home").mkdir()
         return candidate
 
-    def run(self, name: str, candidate: pathlib.Path) -> dict:
+    def run(self, candidate: pathlib.Path) -> dict:
+        """Run the pinned files in the job's isolated invocation; the copy is removed whatever happens."""
         base = candidate.parents[1]
         junit = base / "junit.xml"
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(base / "home"),
                "TMPDIR": str(base), "TMP": str(base), "TEMP": str(base),
                "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
-        proc = subprocess.run([self.python, "-I", "-B", "-m", "pytest", "-c", "/dev/null", "--rootdir=.",
-                               "--confcutdir=.", "-p", "no:cacheprovider", "-q", f"--basetemp={base / 'pytest'}",
-                               f"--junitxml={junit}", *TEST_FILES], cwd=candidate, env=env, capture_output=True,
-                              text=True, timeout=900)
-        failed, errored, executed = set(), set(), set()
-        if junit.exists():
-            for case in ET.parse(junit).getroot().iter("testcase"):
-                identity = f"{case.get('classname')}::{case.get('name')}"
-                executed.add(identity)
-                tags = {child.tag for child in case}
-                if "failure" in tags:
-                    failed.add(identity)
-                if "error" in tags:
-                    errored.add(identity)
-        lines = proc.stdout.strip().splitlines()
-        shutil.rmtree(base)
-        return {"exit": proc.returncode, "failed": sorted(failed), "errors": sorted(errored),
-                "all_pinned_identities_ran": self.expected <= executed, "last_line": lines[-1] if lines else ""}
+        started = time.monotonic()
+        try:
+            try:
+                proc = subprocess.run([self.python, "-I", "-B", "-m", "pytest", "-c", "/dev/null", "--rootdir=.",
+                                       "--confcutdir=.", "-p", "no:cacheprovider", "-q", "-rfEs",
+                                       f"--basetemp={base / 'pytest'}", f"--junitxml={junit}", *TEST_FILES],
+                                      cwd=candidate, env=env, capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                exit_code, timed_out, stdout = proc.returncode, False, proc.stdout
+            except subprocess.TimeoutExpired:
+                exit_code, timed_out, stdout = None, True, ""
+            report = read_report(junit)
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+        lines = stdout.strip().splitlines()
+        summary = [line[:240] for line in lines if line.startswith(("FAILED ", "ERROR ", "SKIPPED "))][:60]
+        return {"exit": exit_code, "timed_out": timed_out, "report": report, "seconds": round(time.monotonic() - started, 1),
+                "last_line": lines[-1][:240] if lines else "", "summary": summary}
 
 
 def apply_edits(path: pathlib.Path, edits) -> str | None:
@@ -284,72 +422,199 @@ def apply_edits(path: pathlib.Path, edits) -> str | None:
     return None
 
 
-def judge(result: dict, intended: list[str]) -> bool:
-    return (result["exit"] == 1 and result["all_pinned_identities_ran"]
-            and all(t in result["failed"] for t in intended))
+def sanitized(run: dict, keep_summary: bool) -> dict:
+    cases = run["report"]["cases"]
+    return {"exit": run["exit"], "timed_out": run["timed_out"], "seconds": run.get("seconds"),
+            "report_problem": run["report"]["problem"],
+            "results": len(cases), "outcomes": dict(collections.Counter(o for _, o in cases)),
+            "failed": sorted(i for i, o in cases if o != "passed"), "last_line": run["last_line"],
+            **({"summary": run["summary"]} if keep_summary else {})}
 
 
-def gate_controls(work: pathlib.Path, junit: pathlib.Path, python: str) -> list[dict]:
-    gate = work / "gate"
-    (gate / S3_GATE.parent).mkdir(parents=True)
-    (gate / S3_INVENTORY.parent).mkdir(parents=True)
-    shutil.copy2(S3_GATE, gate / S3_GATE)
-    shutil.copy2(S3_INVENTORY, gate / S3_INVENTORY)
-    base = ET.parse(junit)
+# ---------------------------------------------------------------- the S3 gate cases
 
-    def variant(name, edit):
-        tree = copy.deepcopy(base)
+class Gate:
+    def __init__(self, work: pathlib.Path, junit: pathlib.Path, python: str):
+        self.dir, self.junit, self.python = work / "gate", junit, python
+        (self.dir / S3_GATE.parent).mkdir(parents=True)
+        (self.dir / S3_INVENTORY.parent).mkdir(parents=True)
+        shutil.copy2(S3_GATE, self.dir / S3_GATE)
+        shutil.copy2(S3_INVENTORY, self.dir / S3_INVENTORY)
+
+    def call(self, path: pathlib.Path) -> tuple:
+        try:
+            proc = subprocess.run([self.python, "-I", "-B", str(S3_GATE), "junit", str(path.resolve())],
+                                  cwd=self.dir, capture_output=True, text=True, timeout=120)
+            return proc.returncode, proc.stdout
+        except subprocess.TimeoutExpired:
+            return None, ""
+
+    def variant(self, name, edit) -> pathlib.Path:
+        tree = ET.parse(self.junit)
         root = tree.getroot()
-        suite = root if root.tag == "testsuite" else root.find("testsuite")
-        edit(suite)
-        path = gate / f"{name}.xml"
+        edit(root if root.tag == "testsuite" else root.find("testsuite"))
+        path = self.dir / f"{name}.xml"
         tree.write(path)
         return path
 
-    def drop_first(s):
-        s.remove(s.find("testcase"))
-        s.set("tests", str(int(s.get("tests")) - 1))
+    def cases(self) -> list[dict]:
+        """The real report first; the altered reports are only built and checked once it is genuinely accepted."""
+        code, out = self.call(self.junit)
+        real = {"case": "real_junit", **evaluate_gate(code, out, *GATE_CASES[0][1:])}
+        if not real["as_expected"]:
+            return [real]
 
-    def add_case(s):
-        s.append(ET.Element("testcase", classname="tests.test_epoch_authority_tickets", name="test_unexpected"))
-        s.set("tests", str(int(s.get("tests")) + 1))
+        def drop_first(s):
+            s.remove(s.find("testcase"))
+            s.set("tests", str(int(s.get("tests")) - 1))
 
-    def skip_first(s):
-        ET.SubElement(s.find("testcase"), "skipped", message="skip")
-        s.set("skipped", "1")
+        def add_case(s):
+            s.append(ET.Element("testcase", classname="tests.test_epoch_authority_tickets", name="test_unexpected"))
+            s.set("tests", str(int(s.get("tests")) + 1))
 
-    def fail_first(s):
-        ET.SubElement(s.find("testcase"), "failure", message="fail")
-        s.set("failures", "1")
+        def mark_first(tag, counter):
+            def edit(s):
+                ET.SubElement(s.find("testcase"), tag, message=f"control {tag}")
+                s.set(counter, str(int(s.get(counter, "0")) + 1))
+            return edit
 
-    def duplicate_first(s):
-        s.append(copy.deepcopy(s.find("testcase")))
-        s.remove(s.findall("testcase")[1])
+        def duplicate_first(s):
+            s.append(copy.deepcopy(s.find("testcase")))
+            s.remove(s.findall("testcase")[1])
 
-    cases = [("real_junit", junit, 0), ("missing_case", variant("missing", drop_first), 1),
-             ("unexpected_case", variant("added", add_case), 1), ("skipped_case", variant("skipped", skip_first), 1),
-             ("failed_case", variant("failed", fail_first), 1),
-             ("duplicated_case", variant("duplicated", duplicate_first), 1)]
-    results = []
+        files = {"missing_case": self.variant("missing", drop_first),
+                 "unexpected_case": self.variant("added", add_case),
+                 "skipped_case": self.variant("skipped", mark_first("skipped", "skipped")),
+                 "errored_case": self.variant("errored", mark_first("error", "errors")),
+                 "failed_case": self.variant("failed", mark_first("failure", "failures")),
+                 "duplicated_case": self.variant("duplicated", duplicate_first)}
+        results = [real]
+        for case, expected_exit, expected_failed in GATE_CASES[1:]:
+            if case == "changed_inventory":
+                inventory = self.dir / S3_INVENTORY
+                original = inventory.read_bytes()
+                inventory.write_bytes(original + b"tests.test_epoch_authority_tickets::test_added\n")
+                code, out = self.call(self.junit)
+                inventory.write_bytes(original)
+            else:
+                code, out = self.call(files[case])
+            results.append({"case": case, **evaluate_gate(code, out, expected_exit, expected_failed)})
+        return results
 
-    def gate_run(name, path, expected):
-        proc = subprocess.run([python, "-I", "-B", str(S3_GATE), "junit", str(path.resolve())], cwd=gate,
-                              capture_output=True, text=True, timeout=120)
-        try:
-            failed_checks = sorted(k for k, v in json.loads(proc.stdout)["checks"].items() if not v)
-        except (ValueError, KeyError):
-            failed_checks = ["unreadable_gate_output"]
-        results.append({"case": name, "exit": proc.returncode, "expected_exit": expected,
-                        "failed_checks": failed_checks, "as_expected": proc.returncode == expected})
 
-    for name, path, expected in cases:
-        gate_run(name, path, expected)
-    inventory = gate / S3_INVENTORY
-    inventory.write_bytes(inventory.read_bytes() + b"tests.test_epoch_authority_tickets::test_added\n")
-    gate_run("changed_inventory", junit, 1)
-    shutil.rmtree(gate)
-    return results
+# ---------------------------------------------------------------- integrity controls of this runner
 
+def integrity_controls(runner: Runner, expected: set, baseline: dict, problem_reports: dict) -> list[dict]:
+    """Each control states whether this runner's evaluation must accept or reject it; every one must behave so."""
+    out = []
+
+    def control(cid, kind, must, observed_accepted, detail=None):
+        observed = "accepted" if observed_accepted else "rejected"
+        out.append({"id": cid, "kind": kind, "must_be": must, "observed": observed, "as_expected": observed == must,
+                    **({"detail": detail} if detail else {})})
+
+    def replace_once(path, old, new):
+        text = path.read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            raise SystemExit(f"integrity control fixture does not match: {old[:60]!r}")
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+    # Executed for real on disposable copies.
+    case = runner.tree("integrity-baseline-skip")
+    replace_once(case / "tests/test_epoch_authority_tickets.py", "def test_the_production_cap_is_two_to_the_32():\n",
+                 "def test_the_production_cap_is_two_to_the_32():\n    pytest.skip(\"integrity control: pinned skip\")\n")
+    run = runner.run(case)
+    verdict = evaluate_baseline(run, expected)
+    control("baseline_with_pinned_skip", "executed", "rejected", verdict["accepted"], verdict["checks"])
+
+    case = runner.tree("integrity-mutant-setup-error")
+    replace_once(case / "tests/test_epoch_authority_tickets.py", "def test_tickets_never_expose_their_key():\n",
+                 "@pytest.fixture\ndef planted_setup_error():\n    raise RuntimeError(\"integrity control: setup error\")\n\n\n"
+                 "def test_tickets_never_expose_their_key(planted_setup_error):\n")
+    _, _, edits, intended = next(m for m in MECHANISMS if m[0] == "count_not_consumed")
+    if apply_edits(case / "kalillac_epoch_authority/__init__.py", edits) is not None:
+        raise SystemExit("integrity control mutation does not apply")
+    run = runner.run(case)
+    verdict = evaluate_mutant(run, expected, intended)
+    control("mutant_with_pinned_setup_error", "executed", "rejected", verdict["accepted"], verdict["checks"])
+
+    # Synthetic reports derived from the genuine baseline report (the evaluation code is the same).
+    cases = baseline["report"]["cases"]
+
+    def with_cases(new_cases, exit_code):
+        return {"exit": exit_code, "timed_out": False, "report": {"readable": True, "problem": None, "cases": new_cases}}
+
+    control("baseline_genuine", "synthetic", "accepted", evaluate_baseline(with_cases(cases, 0), expected)["accepted"])
+    control("baseline_duplicate_identity", "synthetic", "rejected",
+            evaluate_baseline(with_cases(cases + [cases[0]], 0), expected)["accepted"])
+    control("baseline_unexpected_identity", "synthetic", "rejected",
+            evaluate_baseline(with_cases(cases + [[T + "test_not_pinned", "passed"]], 0), expected)["accepted"])
+    control("baseline_missing_identity", "synthetic", "rejected",
+            evaluate_baseline(with_cases(cases[1:], 0), expected)["accepted"])
+    control("baseline_errored_case", "synthetic", "rejected",
+            evaluate_baseline(with_cases([[cases[0][0], "error"]] + cases[1:], 1), expected)["accepted"])
+    control("baseline_nonzero_exit", "synthetic", "rejected",
+            evaluate_baseline(with_cases(cases, 1), expected)["accepted"])
+    control("baseline_timed_out", "synthetic", "rejected",
+            evaluate_baseline({**with_cases(cases, None), "timed_out": True}, expected)["accepted"])
+    for problem_name, report in (("report_missing", problem_reports["missing"]),
+                                 ("report_unreadable", problem_reports["unreadable"]),
+                                 ("report_without_cases", problem_reports["empty"])):
+        control(f"baseline_{problem_name}", "synthetic", "rejected",
+                evaluate_baseline({"exit": 0, "timed_out": False, "report": report}, expected)["accepted"],
+                {"problem": report["problem"]})
+        control(f"mutant_{problem_name}", "synthetic", "rejected",
+                evaluate_mutant({"exit": 1, "timed_out": False, "report": report}, expected, [cases[0][0]])["accepted"])
+
+    target = cases[0][0]
+    failing = [[i, "failure" if i == target else o] for i, o in cases]
+    control("mutant_genuine", "synthetic", "accepted", evaluate_mutant(with_cases(failing, 1), expected, [target])["accepted"])
+    control("mutant_duplicate_identity", "synthetic", "rejected",
+            evaluate_mutant(with_cases(failing + [failing[1]], 1), expected, [target])["accepted"])
+    control("mutant_unexpected_identity", "synthetic", "rejected",
+            evaluate_mutant(with_cases(failing + [[T + "test_not_pinned", "passed"]], 1), expected, [target])["accepted"])
+    control("mutant_missing_identity", "synthetic", "rejected",
+            evaluate_mutant(with_cases(failing[:-1], 1), expected, [target])["accepted"])
+    control("mutant_skip_elsewhere", "synthetic", "rejected",
+            evaluate_mutant(with_cases(failing[:-1] + [[failing[-1][0], "skipped"]], 1), expected, [target])["accepted"])
+    control("mutant_intended_errored_not_failed", "synthetic", "rejected",
+            evaluate_mutant(with_cases([[i, "error" if i == target else o] for i, o in cases], 1), expected,
+                            [target])["accepted"])
+    control("mutant_intended_passed", "synthetic", "rejected",
+            evaluate_mutant(with_cases(cases, 1), expected, [target])["accepted"])
+    control("mutant_exit_zero", "synthetic", "rejected", evaluate_mutant(with_cases(failing, 0), expected, [target])["accepted"])
+    control("mutant_intended_not_pinned", "synthetic", "rejected",
+            evaluate_mutant(with_cases(failing, 1), expected, [target, T + "test_not_pinned"])["accepted"])
+
+    expected_skip = {"every_case_passed", "no_skips"}
+    good = json.dumps({"checks": {"every_case_passed": False, "no_skips": False, "no_failures": True}})
+    control("gate_genuine", "synthetic", "accepted", evaluate_gate(1, good, 1, expected_skip)["as_expected"])
+    control("gate_unreadable_output", "synthetic", "rejected",
+            evaluate_gate(1, "not the gate's JSON", 1, expected_skip)["as_expected"])
+    control("gate_unrelated_failed_check", "synthetic", "rejected", evaluate_gate(
+        1, json.dumps({"checks": {"every_case_passed": False, "no_failures": False, "no_skips": True}}), 1,
+        expected_skip)["as_expected"])
+    control("gate_intended_plus_unrelated", "synthetic", "rejected", evaluate_gate(
+        1, json.dumps({"checks": {"every_case_passed": False, "no_skips": False, "no_failures": False}}), 1,
+        expected_skip)["as_expected"])
+    control("gate_wrong_exit", "synthetic", "rejected", evaluate_gate(0, good, 1, expected_skip)["as_expected"])
+    control("gate_no_result", "synthetic", "rejected", evaluate_gate(None, "", 1, expected_skip)["as_expected"])
+    return out
+
+
+def unreadable_reports(work: pathlib.Path) -> dict:
+    scratch = work / "integrity-reports"
+    scratch.mkdir()
+    try:
+        (scratch / "garbage.xml").write_text("<testsuites><testsuite", encoding="utf-8")
+        (scratch / "empty.xml").write_text("<testsuites><testsuite tests=\"0\"/></testsuites>", encoding="utf-8")
+        return {"missing": read_report(scratch / "absent.xml"), "unreadable": read_report(scratch / "garbage.xml"),
+                "empty": read_report(scratch / "empty.xml")}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- main
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
@@ -364,23 +629,67 @@ def main(argv=None) -> int:
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         raise SystemExit("the work directory must be empty")
-    foundation = foundation_name()
-    runner = Runner(work, args.python, expected_identities())
     report = {"python": args.python, "controls": []}
+    try:
+        report.update(_matrix(work, args, report))
+    except (Exception, SystemExit) as error:              # the evidence so far is kept and the job fails
+        report["error"] = f"{type(error).__name__}: {error}"[:500]
+        report["passed"] = False
+    finally:
+        for child in list(work.iterdir()):
+            shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink()
+    report["work_emptied"] = not any(work.iterdir())
+    text = json.dumps(report, indent=1, sort_keys=True)
+    if args.report:
+        pathlib.Path(args.report).write_text(text + "\n", encoding="utf-8")
+    print(json.dumps(report.get("summary", {}), sort_keys=True))
+    for c in report["controls"]:
+        print(("DETECTED  " if c["detected"] else "UNDETECTED"), c["id"], "::", c.get("last_line") or c.get("not_applicable"))
+    for g in report.get("gate", []):
+        print("gate", g["case"], g["exit"], "as expected" if g["as_expected"] else "NOT AS EXPECTED", g["failed_checks"])
+    for i in report.get("integrity", []):
+        print("integrity", i["id"], i["observed"], "as expected" if i["as_expected"] else "NOT AS EXPECTED")
+    return 0 if report.get("passed") and report["work_emptied"] else 1
 
-    baseline = runner.run("unmutated", runner.tree("unmutated"))
-    baseline["passed"] = (baseline["exit"] == 0 and baseline["all_pinned_identities_ran"]
-                          and not baseline["failed"] and not baseline["errors"])
-    report["unmutated"] = baseline
+
+def _matrix(work: pathlib.Path, args, report: dict) -> dict:
+    expected = set(expected_identities())
+    foundation = foundation_name()
+    gate = Gate(work, pathlib.Path(args.junit), args.python)
+    result = {}
+    # Precondition: the job's own S3 report must be genuinely accepted by its gate before anything else runs.
+    real = gate.cases()
+    result["gate"] = real
+    if not real[0]["as_expected"]:
+        result["summary"] = {"precondition": "the S3 gate did not accept the job's report; no control was run"}
+        result["passed"] = False
+        return result
+
+    runner = Runner(work, args.python)
+    baseline_run = runner.run(runner.tree("unmutated"))
+    verdict = evaluate_baseline(baseline_run, expected)
+    result["unmutated"] = {**sanitized(baseline_run, not verdict["accepted"]), **verdict}
+    if not verdict["accepted"]:
+        result["summary"] = {"precondition": "the unmutated copy did not pass the exact pinned inventory"}
+        result["passed"] = False
+        return result
+    result["integrity"] = integrity_controls(runner, expected, baseline_run, unreadable_reports(work))
+
+    def judged(cid, kind, weakens, intended, problem, run):
+        verdict = evaluate_mutant(run, expected, intended) if problem is None else {"accepted": False, "checks": {}}
+        detected = problem is None and verdict["accepted"]
+        entry = {"id": cid, "kind": kind, "weakens": weakens, "intended": intended, "not_applicable": problem,
+                 "detected": detected, **({**sanitized(run, not detected), **verdict} if run else {})}
+        report["controls"].append(entry)
 
     for cid, weakens, edits, intended in MECHANISMS:
         candidate = runner.tree(cid)
         problem = apply_edits(candidate / "kalillac_epoch_authority" / "__init__.py", edits)
-        result = runner.run(cid, candidate) if problem is None else (shutil.rmtree(candidate.parents[1]) or {})
-        report["controls"].append({"id": cid, "kind": "mechanism", "weakens": weakens, "intended": intended,
-                                   "not_applicable": problem, **result,
-                                   "detected": problem is None and judge(result, intended)})
-
+        if problem is None:
+            judged(cid, "mechanism", weakens, intended, None, runner.run(candidate))
+        else:
+            shutil.rmtree(candidate.parents[1], ignore_errors=True)
+            judged(cid, "mechanism", weakens, intended, problem, None)
     for cid, weakens, files, edits, intended in guards(foundation):
         candidate = runner.tree(cid)
         problem = None
@@ -389,29 +698,26 @@ def main(argv=None) -> int:
             (candidate / rel).write_text(content, encoding="utf-8")
         for rel, old, new in edits:
             problem = problem or apply_edits(candidate / rel, [(old, new, 1)])
-        result = runner.run(cid, candidate) if problem is None else (shutil.rmtree(candidate.parents[1]) or {})
-        report["controls"].append({"id": cid, "kind": "guard", "weakens": weakens, "intended": intended,
-                                   "not_applicable": problem, **result,
-                                   "detected": problem is None and judge(result, intended)})
+        if problem is None:
+            judged(cid, "guard", weakens, intended, None, runner.run(candidate))
+        else:
+            shutil.rmtree(candidate.parents[1], ignore_errors=True)
+            judged(cid, "guard", weakens, intended, problem, None)
 
-    report["gate"] = gate_controls(work, pathlib.Path(args.junit), args.python)
     undetected = [c["id"] for c in report["controls"] if not c["detected"]]
-    report["summary"] = {
-        "unmutated_passed": baseline["passed"], "controls": len(report["controls"]),
-        "mechanism": len(MECHANISMS), "guard": len(report["controls"]) - len(MECHANISMS),
+    integrity_failures = [i["id"] for i in result["integrity"] if not i["as_expected"]]
+    gate_failures = [g["case"] for g in real if not g["as_expected"]]
+    result["summary"] = {
+        "unmutated_accepted": True, "unmutated_results": len(baseline_run["report"]["cases"]),
+        "controls": len(report["controls"]), "mechanism": len(MECHANISMS),
+        "guard": len(report["controls"]) - len(MECHANISMS),
         "detected": len(report["controls"]) - len(undetected), "undetected": undetected,
-        "gate_cases": len(report["gate"]), "gate_as_expected": sum(g["as_expected"] for g in report["gate"])}
-    report["passed"] = (baseline["passed"] and not undetected
-                        and report["summary"]["gate_as_expected"] == report["summary"]["gate_cases"] == 7)
-    text = json.dumps(report, indent=1, sort_keys=True)
-    if args.report:
-        pathlib.Path(args.report).write_text(text + "\n", encoding="utf-8")
-    print(json.dumps(report["summary"], sort_keys=True))
-    for c in report["controls"]:
-        print(("DETECTED  " if c["detected"] else "UNDETECTED"), c["id"], "::", c.get("last_line", c["not_applicable"]))
-    for g in report["gate"]:
-        print("gate", g["case"], g["exit"], "as expected" if g["as_expected"] else "NOT AS EXPECTED", g["failed_checks"])
-    return 0 if report["passed"] else 1
+        "gate_cases": len(real), "gate_as_expected": len(real) - len(gate_failures), "gate_failures": gate_failures,
+        "integrity_controls": len(result["integrity"]), "integrity_as_expected": len(result["integrity"]) - len(integrity_failures),
+        "integrity_failures": integrity_failures}
+    result["passed"] = (not undetected and not gate_failures and not integrity_failures
+                        and len(real) == len(GATE_CASES) and len(report["controls"]) == len(MECHANISMS) + 8)
+    return result
 
 
 if __name__ == "__main__":

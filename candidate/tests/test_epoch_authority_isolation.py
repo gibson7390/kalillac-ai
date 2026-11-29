@@ -71,7 +71,7 @@ def test_only_this_package_uses_the_foundations_new_encryption_entry_points():
     assert users == {}
 
 
-ALLOWED_IMPORTS = {"__future__", "os", "threading", "weakref", "kalillac_encryption_foundation"}
+ALLOWED_IMPORTS = {"__future__", "os", "threading", "uuid", "weakref", "kalillac_encryption_foundation"}
 FORBIDDEN_CALLS = {"open", "eval", "exec", "compile", "__import__", "input", "print"}
 ALLOWED_OS_ATTRIBUTES = {"urandom", "getpid", "register_at_fork"}
 

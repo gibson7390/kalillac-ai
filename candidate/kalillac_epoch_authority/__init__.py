@@ -14,12 +14,16 @@ nothing. It is the single path through which later stages obtain keys for **new*
   issued, before any seal, and never refunded. It is keyed by the epoch key's identity, never by a key or ticket
   object, so no cache eviction or garbage collection can reset it.
 * EP-5 In a forked child every authority gets a fresh lock, a fresh epoch and empty counters; no parent lock state
-  is reused. Tickets issued in the parent are refused in the child.
+  is reused. Tickets issued in the parent are refused in the child. An epoch, the process that drew it and its
+  counters form one budget, published and discarded together; an epoch is used only by the process that drew it,
+  and the child discards the inherited budget before anything fallible, so an interrupted reset can never make the
+  parent's epoch usable again (readiness is an epoch of this process, never the process identity alone).
 * EP-6 A ticket is an immutable, uncopyable, single-use permission for exactly one seal. Its key is never exposed;
   the ticket itself calls the foundation's ``seal_record`` / ``wrap_dek`` / ``seal_file``. Each request's inputs are
-  frozen once (identifiers canonicalized by the foundation's own ``uuid16``, parent key material copied, the KEK
-  version as an exact ``str``); validation, the counted identity and the derivation all use those same immutable
-  values, so a caller's mutable buffer changing during a request cannot move a use to a key it was not counted for.
+  frozen once, and only from exact built-in forms (``bytes``, ``bytearray``, ``uuid.UUID``, ``str``; any subclass or
+  other form is refused, never converted); validation by the foundation, the counted identity and the derivation all
+  use those same immutable values, so a caller's mutable buffer changing during a request cannot move a use to a key
+  it was not counted for, and no value is admitted that the foundation would refuse.
 * EP-7 Nothing is stored: a restart, restore or crash simply yields a new process with a new epoch. Historical
   ciphertext stays readable, because its header names its epoch (opening needs no ticket).
 * EP-8 ``BudgetUnavailable`` is raised only when an epoch cannot be drawn (the RNG failed, or this process's epoch
@@ -41,10 +45,12 @@ from __future__ import annotations
 
 import os
 import threading
+import uuid
 import weakref
 
 import kalillac_encryption_foundation as _ef
 from kalillac_encryption_foundation.encoding import uuid16 as _uuid16
+from kalillac_encryption_foundation.keys import check_dek_version as _check_dek_version
 
 CAP = 2 ** 32
 EPOCH_BYTES = 16
@@ -93,20 +99,45 @@ def _require_process(pid: int) -> None:
         raise BudgetUnavailable("process_changed")
 
 
+# -- the input boundary (EP-6). Admissibility is decided on the caller's value itself, before anything is copied:
+# only the exact built-in forms below are frozen, and none of them can run user code while being copied. Any other
+# form (a subclass of bytes, bytearray, str or UUID, a memoryview, text where bytes are due, ...) is refused with the
+# foundation's own code for that field, never converted. The frozen values are then validated by the foundation
+# itself, and only those values are counted and derived from.
+
 def _frozen_uuid(value) -> bytes:
-    # The foundation's own validation and canonical form (exactly 16 immutable bytes); InvalidInput("uuid") otherwise.
-    return bytes(_uuid16(value))
+    if type(value) is uuid.UUID:
+        return value.bytes
+    if type(value) is bytes or type(value) is bytearray:
+        return _uuid16(value)                       # the foundation's own length rule; a copy of a bytearray
+    raise _ef.InvalidInput("uuid")
 
 
-def _frozen_material(value):
-    # bytes or bytearray (what the foundation accepts as parent key material) is copied once; anything else is passed
-    # on unchanged, so that the foundation refuses it exactly as before.
-    return bytes(value) if isinstance(value, (bytes, bytearray)) else value
+def _frozen_material(value) -> bytes:
+    if type(value) is bytes:
+        return value
+    if type(value) is bytearray:
+        return bytes(value)                         # one copy; the foundation checks its length
+    raise _ef.InvalidInput("key_length")
 
 
-def _frozen_text(value):
-    # An exact, immutable str with the same value; a non-str is passed on for the foundation to refuse.
-    return str.__str__(value) if isinstance(value, str) else value
+def _frozen_text(value) -> str:
+    if type(value) is str:
+        return value
+    raise _ef.InvalidInput("kek_version")
+
+
+class _Budget:
+    """One epoch's budget: the epoch, the process that drew it, and the usage counters of that epoch. They are
+    created, published and discarded together (a single attribute holds them), so counters can never be reset while
+    an epoch is kept, and an epoch is only ever used by the process that drew it."""
+
+    __slots__ = ("epoch", "pid", "counts")
+
+    def __init__(self, epoch: bytes, pid: int) -> None:
+        self.epoch = epoch
+        self.pid = pid
+        self.counts: dict = {}                     # epoch-key identity -> uses under this epoch
 
 
 class EpochAuthority:
@@ -120,10 +151,9 @@ class EpochAuthority:
         self._cap = cap
         self._random = random
         self._lock = threading.Lock()
-        self._pid = os.getpid()
         self._generation = 1
-        self._epoch = _draw_epoch(random)          # BudgetUnavailable: no authority exists
-        self._counts: dict = {}                    # epoch-key identity -> uses, for the current epoch only
+        self._budget: _Budget | None = _Budget(_draw_epoch(random), os.getpid())   # BudgetUnavailable: none exists
+        self._pid = os.getpid()
         _LIVE.add(self)
 
     # A copy would hold a second counter for the same epoch keys (EP-4: the counter cannot be copied).
@@ -142,47 +172,66 @@ class EpochAuthority:
         return self._cap
 
     def current_epoch(self) -> bytes | None:
+        """This process's current epoch, or None while it has none (never an epoch drawn by another process)."""
         _require_process(self._pid)
         with self._lock:
-            return self._epoch
+            budget = self._budget
+            return budget.epoch if budget is not None and budget.pid == os.getpid() else None
 
-    # -- fork --
-    def _reset_in_child(self) -> None:
-        """After fork, in the child (single-threaded): fresh lock, fresh epoch, empty counters (EP-5)."""
+    # -- fork (EP-1, EP-5). Two steps, so that an interruption at any point leaves a state that cannot encrypt
+    # anything with inherited material: the infallible quiesce for every authority first, the fallible draws last.
+    def _quiesce_in_child(self) -> None:
+        """In a child after a supported fork. Until the last statement this authority still names the parent's
+        process and refuses every request; the inherited epoch and its counters are discarded first, so no later
+        statement (and no interruption between them) can make them usable here."""
+        self._budget = None
         self._lock = threading.Lock()
-        self._pid = os.getpid()
-        self._counts = {}
         self._generation += 1
+        self._pid = os.getpid()
+
+    def _draw_in_child(self) -> None:
+        """The child's own epoch. Published only once drawn and checked; if the draw fails or is interrupted the
+        authority simply has no epoch, and the next request draws one or refuses (EP-1, EP-8)."""
         try:
-            self._epoch = _draw_epoch(self._random)
+            budget = _Budget(_draw_epoch(self._random), os.getpid())
         except BudgetUnavailable:
-            self._epoch = None                     # every later request retries the draw, or refuses
+            return
+        self._budget = budget
 
     # -- counting (EP-3, EP-4) --
-    def _admit_locked(self) -> bytes:
-        # Under self._lock: this process has an epoch, or one is drawn now, or nothing is admitted (EP-1, EP-8).
-        if self._epoch is None:
-            self._epoch = _draw_epoch(self._random)
-        return self._epoch
+    def _admit_locked(self) -> _Budget:
+        # Under self._lock. Readiness for every admission path (record, wrap, file): an epoch drawn by THIS process,
+        # or one drawn now. An epoch drawn by another process is never used, whatever else was reset (EP-5).
+        budget = self._budget
+        if budget is None:
+            budget = _Budget(_draw_epoch(self._random), os.getpid())
+            self._budget = budget
+        elif budget.pid != os.getpid():
+            raise BudgetUnavailable("process_changed")
+        return budget
 
     def _consume(self, identity: tuple) -> tuple[bytes, int]:
         # Forked without the hook having run (for example a native fork): this process's epoch and counters are the
         # parent's copies, so no epoch can be safely established here.
         _require_process(self._pid)
         with self._lock:
-            self._admit_locked()
-            used = self._counts.get(identity, 0)
+            budget = self._admit_locked()
+            used = budget.counts.get(identity, 0)
             if used >= self._cap:
-                epoch = _draw_epoch(self._random)  # raises before anything changes
-                self._epoch, self._counts, self._generation = epoch, {}, self._generation + 1
+                budget = _Budget(_draw_epoch(self._random), os.getpid())   # raises before anything changes
+                self._budget = budget
+                self._generation += 1
                 used = 0
-            self._counts[identity] = used + 1
-            return self._epoch, used + 1
+            budget.counts[identity] = used + 1
+            return budget.epoch, used + 1
 
-    # -- tickets (EP-6) --
+    # -- tickets (EP-6). Fields are frozen in the order the foundation validates them, so the first error reported
+    # for a request is the one the foundation itself would report.
     def record_ticket(self, dek: bytes, deployment_id, account_id, dek_version: int) -> "RecordTicket":
         """A permission for one KR3 seal under the current record epoch key of (deployment, account, version)."""
-        dek, dep, acct = _frozen_material(dek), _frozen_uuid(deployment_id), _frozen_uuid(account_id)
+        dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)
+        _check_dek_version(dek_version)
+        dek = _frozen_material(dek)
         _ef.derive_record_key(dek, dep, acct, dek_version, _ZERO_EPOCH)       # validate; consumes nothing
         identity = ("record", dep, acct, dek_version)
         epoch, sequence = self._consume(identity)
@@ -191,7 +240,9 @@ class EpochAuthority:
 
     def wrap_ticket(self, kek: bytes, deployment_id, kek_version: str) -> "WrapTicket":
         """A permission for one DEK wrap (or rewrap) under the current wrap epoch key of (deployment, KEK version)."""
-        kek, dep, version = _frozen_material(kek), _frozen_uuid(deployment_id), _frozen_text(kek_version)
+        dep = _frozen_uuid(deployment_id)
+        kek = _frozen_material(kek)
+        version = _frozen_text(kek_version)
         _ef.derive_wrap_key(kek, dep, version, _ZERO_EPOCH)                   # validate; consumes nothing
         identity = ("wrap", dep, version)
         epoch, sequence = self._consume(identity)
@@ -202,7 +253,9 @@ class EpochAuthority:
         """A permission for one KF2 seal. KF2 has no epoch; each seal draws a fresh generation, so its one-time
         file key is used once by construction (EP-3). The ticket still allows exactly one seal. It is admitted exactly
         where record and wrap tickets are: in this process, with an epoch (EP-1, EP-8); it consumes no counter."""
-        dek, dep, acct = _frozen_material(dek), _frozen_uuid(deployment_id), _frozen_uuid(account_id)
+        dep, acct = _frozen_uuid(deployment_id), _frozen_uuid(account_id)
+        _check_dek_version(dek_version)
+        dek = _frozen_material(dek)
         master = _ef.derive_file_master(dek, dep, acct, dek_version)          # validates
         _require_process(self._pid)
         with self._lock:
@@ -304,13 +357,20 @@ def process_authority() -> EpochAuthority:
 
 
 def _after_fork_in_child() -> None:
-    # A supported (Python-level) fork: the child is single-threaded here. Fresh module lock, every authority reset
-    # (the process authority is one of them), and only then is this process recorded as the state's owner.
+    # A supported (Python-level) fork: the child is single-threaded here. First every authority is quiesced (its
+    # inherited epoch and counters discarded, a fresh lock, only then this process's identity), then the module lock
+    # is replaced, then this process is recorded as the state's owner, and only after all of that are the fallible
+    # epoch draws made. An interruption anywhere leaves each authority either still naming the parent's process (so
+    # it refuses) or quiesced with no epoch (so the next request draws one or refuses); the process accessor stays
+    # refused until the module lock has been replaced.
     global _PROCESS_LOCK, _STATE_PID
+    authorities = list(_LIVE)
+    for authority in authorities:
+        authority._quiesce_in_child()
     _PROCESS_LOCK = threading.Lock()
-    for authority in list(_LIVE):
-        authority._reset_in_child()
     _STATE_PID = os.getpid()
+    for authority in authorities:
+        authority._draw_in_child()
 
 
 # Where the platform forks (POSIX), a child would otherwise inherit this process's epochs, counters and locks.

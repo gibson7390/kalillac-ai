@@ -82,7 +82,7 @@ def test_a_deterministic_race_at_the_cap_cannot_issue_an_extra_ticket():
                     pass
             return value
 
-    authority._counts = GateDict(authority._counts)
+    authority._budget.counts = GateDict(authority._budget.counts)
     results = []
     threads = [threading.Thread(target=lambda: results.append(authority.record_ticket(DEK, DEP, ACCT, 1)))
                for _ in range(2)]
@@ -478,3 +478,186 @@ def test_a_failed_child_epoch_draw_refuses_records_wraps_and_files_until_an_epoc
     assert _in_child(child) == {"ok": True, "value": {
         "epoch_missing": True, "record": "epoch_unavailable", "wrap": "epoch_unavailable", "file": "epoch_unavailable",
         "inherited_ticket": "foreign_process", "after_recovery": [True] * 5}}
+
+
+# ---------------------------------------------------------------- interrupted child initialization (B1)
+
+def _traced_fork(k, state, locks):
+    """os.fork() while holding `locks` (as the parent's other threads might), with a trace that raises
+    KeyboardInterrupt at the k-th line event executed by the fork hook in the child (k = 0: count only). `state`
+    receives, in the child, the number of line events and where the interruption landed."""
+    hook, parent = ea._after_fork_in_child.__code__, os.getpid()
+    state.update(active=False, n=0, fired=None)
+
+    def local(frame, event, arg):
+        if event == "line" and state["active"] and os.getpid() != parent:
+            state["n"] += 1
+            if state["n"] == k:
+                state["fired"] = f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}:{frame.f_code.co_name}"
+                sys.settrace(None)
+                raise KeyboardInterrupt("synthetic interruption of the child reset")
+        if event == "return" and frame.f_code is hook:
+            state["active"] = False
+        return local
+
+    def global_trace(frame, event, arg):
+        if frame.f_code is hook:
+            state["active"] = True
+            return local
+        return local if state["active"] else None
+
+    def fork():
+        for lock in locks:
+            lock.acquire()
+        sys.settrace(global_trace)
+        try:
+            return os.fork()
+        finally:
+            sys.settrace(None)
+            if os.getpid() == parent:                      # in the child they stay held, as inherited
+                for lock in reversed(locks):
+                    lock.release()
+    return fork
+
+
+def _outcome(call):
+    try:
+        return call()
+    except (ea.BudgetUnavailable, ea.TicketRefused) as error:
+        return error.code
+    except KeyboardInterrupt:
+        return "interrupted"
+
+
+@needs_fork
+def test_an_interruption_at_any_point_of_the_child_reset_never_makes_inherited_state_usable():
+    """B1. The parent uses its record and wrap keys once each at cap 1, then forks while holding the authority's,
+    the process authority's and the module lock. The fork hook is interrupted at every line event it executes in the
+    child, one child per boundary. In every child: each authority either still names the parent's process or is
+    quiesced (fresh lock, no inherited budget); no record, wrap or process-authority output is under the parent's
+    epoch (that would be a second use at cap 1, checked on the actual outputs); a file ticket is only ever admitted
+    with an epoch of the child; the inherited ticket is refused; nothing blocks."""
+    parent = os.getpid()
+
+    def source(n):
+        return EPOCHS[30] if os.getpid() == parent else os.urandom(n)
+
+    authority = ea.EpochAuthority(cap=1, random=source)
+    process = ea.process_authority()
+    authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "parent")
+    authority.wrap_ticket(KEK, DEP, "kek-v1").wrap_dek(ACCT, 1, DEK)
+    process_epoch = ef.parse_kr3(process.record_ticket(DEK, DEP, IDS[2], 1).seal_record(0x0601, {}, "p"), 0x0601).epoch
+    inherited = authority.record_ticket(DEK, DEP, IDS[0], 1)
+    inherited_locks = {"authority": authority._lock, "process": process._lock}
+
+    def observe(state):
+        def child():
+            view = {"at": state["fired"], "events": state["n"]}
+            for name, a in (("authority", authority), ("process", process)):
+                if a._pid != os.getpid():
+                    view[name] = "names_parent"
+                else:
+                    clean = a._lock is not inherited_locks[name] and (a._budget is None or a._budget.pid == os.getpid())
+                    view[name] = "quiesced" if clean else "INHERITED_STATE_USABLE"
+
+            def record():
+                blob = authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "child")
+                assert ef.open_record_with_dek(blob, DEK, DEP, ACCT, 0x0601, {}) == "child"
+                return "PARENT_EPOCH" if ef.parse_kr3(blob, 0x0601).epoch == EPOCHS[30] else "fresh"
+
+            def wrap():
+                wrapped = authority.wrap_ticket(KEK, DEP, "kek-v1").wrap_dek(ACCT, 1, DEK)
+                assert ef.unwrap_dek(wrapped, KEK, DEP, ACCT, 1) == DEK
+                return "PARENT_EPOCH" if wrapped.wrap_epoch == EPOCHS[30] else "fresh"
+
+            def file():
+                authority.file_ticket(DEK, DEP, ACCT, 1).seal_file(FILE_ID, b"child")
+                epoch = authority.current_epoch()
+                return "PARENT_EPOCH" if epoch == EPOCHS[30] or epoch is None else "fresh"
+
+            def accessor():
+                blob = ea.process_authority().record_ticket(DEK, DEP, IDS[2], 1).seal_record(0x0601, {}, "child")
+                return "PARENT_EPOCH" if ef.parse_kr3(blob, 0x0601).epoch == process_epoch else "fresh"
+
+            for name, call in (("record", record), ("wrap", wrap), ("file", file), ("accessor", accessor),
+                               ("inherited", lambda: inherited.seal_record(0x0601, {}, "x") and "SPENT")):
+                view[name] = _outcome(call)
+            return view
+        return child
+
+    def run(k):
+        state = {}
+        fork = _traced_fork(k, state, [authority._lock, process._lock, ea._PROCESS_LOCK])
+        return _in_child(observe(state), timeout=3, fork=fork)
+
+    calibration = run(0)
+    assert calibration["ok"], calibration
+    total = calibration["value"]["events"]
+    assert total >= 10                                       # the trace saw the hook run in the child
+    views, problems = [calibration["value"]], []
+    for k in range(1, total + 1):
+        if len(problems) >= 3:                               # enough to fail: a broken reset need not pay every deadline
+            break
+        result = run(k)
+        if not result["ok"]:
+            problems.append((k, result))
+            continue
+        v = result["value"]
+        views.append(v)
+        bad = [n for n in ("record", "wrap", "file", "accessor") if v[n] == "PARENT_EPOCH"]
+        bad += [n for n in ("authority", "process") if v[n] == "INHERITED_STATE_USABLE"]
+        bad += [] if v["inherited"] == "foreign_process" else ["inherited"]
+        if bad:
+            problems.append((k, v["at"], bad))
+    assert problems == []
+    outcomes = {v["record"] for v in views}
+    assert "fresh" in outcomes and outcomes & {"process_changed", "epoch_unavailable"}   # both sides were exercised
+
+
+@needs_fork
+def test_an_interrupted_child_epoch_draw_never_reuses_the_parents_epoch():
+    """B1, the independently reproduced schedule: the child's epoch draw raises KeyboardInterrupt inside the fork
+    hook (which Python then ignores). The parent's keys are used once each at cap 1 and its locks are held at the
+    fork. While the source keeps being interrupted nothing is admitted; once it recovers, record, wrap and file
+    sealing are admitted under a fresh child epoch, verified on the actual outputs."""
+    parent, healthy = os.getpid(), [False]
+
+    def source(n):
+        if os.getpid() == parent:
+            return EPOCHS[31]
+        if not healthy[0]:
+            raise KeyboardInterrupt("synthetic interruption of the child's epoch draw")
+        return os.urandom(n)
+
+    authority = ea.EpochAuthority(cap=1, random=source)
+    authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "parent")
+    authority.wrap_ticket(KEK, DEP, "kek-v1").wrap_dek(ACCT, 1, DEK)
+    inherited = authority.record_ticket(DEK, DEP, IDS[0], 1)
+
+    def child():
+        seen = {"epoch": authority.current_epoch()}
+        for name, call in (("record", lambda: authority.record_ticket(DEK, DEP, ACCT, 1)),
+                           ("wrap", lambda: authority.wrap_ticket(KEK, DEP, "kek-v1")),
+                           ("file", lambda: authority.file_ticket(DEK, DEP, ACCT, 1)),
+                           ("inherited", lambda: inherited.seal_record(0x0601, {}, "x"))):
+            seen[name] = _outcome(lambda: call() and "admitted")
+        healthy[0] = True
+        record = authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, "Child")
+        wrapped = authority.wrap_ticket(KEK, DEP, "kek-v1").wrap_dek(ACCT, 1, DEK)
+        blob = authority.file_ticket(DEK, DEP, ACCT, 1).seal_file(FILE_ID, b"Child file")
+        generation = ef.parse_kf2_header(blob, len(blob)).generation
+        epoch = authority.current_epoch()
+        seen["after_recovery"] = [
+            ef.open_record_with_dek(record, DEK, DEP, ACCT, 0x0601, {}) == "Child",
+            ef.unwrap_dek(wrapped, KEK, DEP, ACCT, 1) == DEK,
+            ef.open_file(blob, ef.derive_file_master(DEK, DEP, ACCT, 1), FILE_ID,
+                         expected_generation=generation) == b"Child file",
+            ef.parse_kr3(record, 0x0601).epoch == epoch == wrapped.wrap_epoch,
+            epoch not in (None, EPOCHS[31])]
+        return seen
+
+    with authority._lock, ea._PROCESS_LOCK:
+        result = _in_child(child)
+    assert result == {"ok": True, "value": {"epoch": None, "record": "interrupted", "wrap": "interrupted",
+                                            "file": "interrupted", "inherited": "foreign_process",
+                                            "after_recovery": [True] * 5}}
