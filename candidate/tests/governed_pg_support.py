@@ -107,6 +107,21 @@ shared_buffers = 32MB
         return psycopg.connect(host=self.sock, port=self.port, user="postgres", dbname=dbname, autocommit=True,
                                application_name="observer")
 
+    def write_record(self, path) -> dict:
+        """At creation: the sanitized endpoint record, with `removed` false (the cluster exists)."""
+        self._record = dict(self.config_record(), removed=False)
+        with open(path, "w") as f:
+            json.dump(self._record, f, indent=2)
+        return self._record
+
+    def write_teardown_record(self, path) -> dict:
+        """After stop and remove: the same record, with `removed` verified on disk (the directory is gone)."""
+        record = dict(getattr(self, "_record", None) or {"dir": self.dir, "port": self.port},
+                      removed=not os.path.exists(self.dir))
+        with open(path, "w") as f:
+            json.dump(record, f, indent=2)
+        return record
+
     def config_record(self) -> dict:
         """Evidence of the disposable endpoint and its sanitized configuration (never the generated password)."""
         with open(os.path.join(self.data, "pg_hba.conf")) as hba:
@@ -494,8 +509,7 @@ def cluster():
             os.makedirs(evidence, exist_ok=True)
             with open(os.path.join(evidence, "versions.json"), "w") as f:
                 json.dump(versions, f, indent=2)
-            with open(os.path.join(evidence, "cluster-config.json"), "w") as f:
-                json.dump(c.config_record(), f, indent=2)
+            c.write_record(os.path.join(evidence, "cluster-config.json"))
         yield c
     finally:
         if previous is None:
@@ -506,8 +520,10 @@ def cluster():
             c.stop()
         finally:
             if evidence and os.path.exists(c.log):
-                shutil.copy(c.log, os.path.join(evidence, "server.log"))
+                shutil.copy(c.log, os.path.join(evidence, "server.log"))   # raw scratch: never published
             c.remove()
+            if evidence:
+                c.write_teardown_record(os.path.join(evidence, "cluster-config.json"))
 
 
 @pytest.fixture(scope="session")

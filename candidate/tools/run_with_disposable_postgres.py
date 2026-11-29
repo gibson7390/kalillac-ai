@@ -7,11 +7,11 @@ KALILLAC_REGISTRATION_TEST_POSTGRES_URL (the admin URL the application's Postgre
 KALILLAC_GOVERNED_SERVER_LOG. No existing database is touched. Exit status is the command's.
 
 Usage: python tools/run_with_disposable_postgres.py [--keep-log PATH] [--record PATH] -- <command> [args...]
---record writes the endpoint and its sanitized configuration (never the generated password) as JSON.
+--record writes the endpoint and its sanitized configuration (never the generated password) as JSON, and
+rewrites it after teardown with `removed` verified on disk.
 """
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import subprocess
@@ -39,8 +39,7 @@ def main(argv: list[str]) -> int:
         return 2
     cluster = Cluster(pgbin)
     if record:
-        with open(record, "w") as f:
-            json.dump(cluster.config_record(), f, indent=2)
+        cluster.write_record(record)
     try:
         env = dict(os.environ, KALILLAC_REGISTRATION_TEST_POSTGRES_URL=cluster.admin_url,
                    KALILLAC_GOVERNED_SERVER_LOG=cluster.log)
@@ -53,6 +52,8 @@ def main(argv: list[str]) -> int:
             if keep_log and os.path.exists(cluster.log):
                 shutil.copy(cluster.log, keep_log)
             cluster.remove()
+            if record:
+                cluster.write_teardown_record(record)           # `removed` verified after teardown
             print(f"disposable cluster removed: {not os.path.exists(cluster.dir)}", flush=True)
 
 

@@ -5,31 +5,36 @@
 # refuses every non-loopback connection; permissions are read-only; the checkout keeps no credential.
 #
 # What runs (every test identity is listed in .github/encryption-s2/expected-tests.txt; none may be skipped, fail,
-# error, be missing or be unexpected):
+# error, be missing or be unexpected, and suite-level totals must agree):
 # * the static driver-access boundary (tools/check_governed_boundary.py) on the real tree;
-# * default-off, read-only controls, runtime pins (distributions, the active binary backend, a real substituted
-#   backend) and the boundary's negative controls, including every ordinary listener-registration form and the
-#   trigger coverage of this workflow (no database);
-# * the ported ND-5F suites (E1-E7, C, R, B with their negative controls) against the real module; the real Space
-#   runner (NC-12 end to end, both lost-acknowledgement truths, budget errors, pool capacity, P1/P3 preservation,
-#   runtime role and target); the cold start bound to its request (expiry, cancellation, contention, cleanup,
-#   shutdown); and diagnostic privacy (synthetic canaries on expiry, cancellation, refusal and exception paths);
-# * the existing PostgreSQL Space suites, once ungoverned and once with KALILLAC_TEST_GOVERNED_SPACES=1, with the
-#   exact set of distinct governed worlds and governed work in each world that reaches a Space transaction.
+# * default-off, runtime pins, the static boundary's negative controls and trigger coverage, and the CI gate's own
+#   negative controls and privacy canaries (no database);
+# * the ported ND-5F suites, the real Space runner, cold start, the shutdown fence and diagnostic privacy;
+# * the existing PostgreSQL Space suites, ungoverned and with KALILLAC_TEST_GOVERNED_SPACES=1 (11 distinct worlds).
 #
-# Provenance (runtime, distributions, backend, libpq, server binary and version, commit and run identity) is recorded
-# before any test, and every step's output is kept, so a missing report is never mistaken for a pass.
+# Evidence boundary. Raw material (pytest output, JUnit, PostgreSQL server logs, per-test observations, pip logs and
+# reports, cluster records) is written only to $RUNNER_TEMP/s2-raw, which is never uploaded and never printed. The
+# step logs show only sanitized summaries. The uploaded artifact is exactly the allowlist that
+# `encryption_s2_ci.py publish` builds field by field from validated values and then scans for forbidden content:
+# no password literal, connection URL, SQL text, parameter value, customer content, exception message, traceback or
+# local is ever published. The publish step and the upload run on success and on failure.
+#
+# Gating. Tests run only after the dependency installation and the runtime provenance (Python 3.12.15, the pinned
+# distributions, psycopg's binary backend, PINS_OK, PostgreSQL 16, no ambient libpq variables, immutable action
+# references) have succeeded. Every test step after that runs even if an earlier one failed, so the final gate sees
+# every report; the gate then requires all of them, the three named cluster records with verified teardown, distinct
+# endpoints and data directories, and the exact governed worlds.
 #
 # Deviations from the S1 pattern (encryption-foundation-verification), stated rather than hidden:
 # * Host job, not the digest-pinned python:3.12.15-bookworm container: the harness needs PostgreSQL 16 server
 #   binaries (initdb, pg_ctl) and Debian bookworm ships PostgreSQL 15. The runner image's preinstalled PostgreSQL 16
 #   is used; its exact version is recorded and the major version is asserted. Local verification used 16.2.
 # * Version-pinned, not hash-pinned, application dependencies: the repository has no hash lock for the application
-#   closure. The pip installation report, `pip check` and `pip freeze` are kept; the governed module itself refuses
-#   to install its wrappers unless the pinned distributions, the binary backend and every wrapped signature match.
-# * actions/setup-python is referenced by tag, as in the repository's other application workflows; the resolved
-#   revision appears in the run log and must be retained with the hosted evidence. Checkout and upload-artifact use
-#   the same commit SHAs as S1.
+#   closure. The pip installation report, `pip check` and `pip freeze` are reduced to names and versions; the governed
+#   module refuses to install its wrappers unless the pinned distributions, the binary backend and every wrapped
+#   signature match.
+# * actions/setup-python is pinned to the commit reviewed for S1 (v5.6.0, a26af69b…), with the exact interpreter
+#   3.12.15. The S1 workflow itself is unchanged.
 #
 # Triggers: any change in candidate/ (the whole scanned runtime tree and every verification input), the pinned
 # requirement files, this workflow, its expected-test inventory or its CI script. A test enforces this coverage.
@@ -78,7 +83,9 @@ jobs:
       PIP_NO_INPUT: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
-      EVIDENCE: ${{ github.workspace }}/s2-evidence
+      RAW: ${{ runner.temp }}/s2-raw
+      PUBLISH: ${{ github.workspace }}/s2-evidence
+      PYTEST_ARGS: -p no:cacheprovider -q -rfE -o junit_logging=no -o junit_log_passing_tests=false
     defaults:
       run:
         shell: bash
@@ -90,115 +97,127 @@ jobs:
 
       - name: Set up Python
         id: setup-python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.12.15"
 
-      - name: Record the setup identity
+      - name: Install the repository's pinned dependencies (raw log kept in scratch)
+        id: install
         run: |
-          mkdir -p "$EVIDENCE"
-          {
-            echo "setup-python python-version: ${{ steps.setup-python.outputs.python-version }}"
-            echo "setup-python python-path: ${{ steps.setup-python.outputs.python-path }}"
-            echo "commit: $GITHUB_SHA  ref: $GITHUB_REF  run: $GITHUB_RUN_ID attempt: $GITHUB_RUN_ATTEMPT"
-            echo "workflow: $GITHUB_WORKFLOW_REF"
-            echo "image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
-          } | tee "$EVIDENCE/setup-identity.txt"
-
-      - name: Install the repository's pinned dependencies
-        run: |
-          set -o pipefail
-          python -m pip install --report "$EVIDENCE/pip-install-report.json" \
+          mkdir -p "$RAW" "$PUBLISH"
+          set +e
+          python -m pip install --report "$RAW/pip-install-report.json" \
             -r requirements-production-lock.txt -r requirements-dev.txt -r requirements-database.txt \
-            2>&1 | tee "$EVIDENCE/pip-install.log"
-          python -m pip check 2>&1 | tee "$EVIDENCE/pip-check.txt"
-          python -m pip freeze --all > "$EVIDENCE/pip-freeze.txt"
+            > "$RAW/pip-install.log" 2>&1
+          rc=$?; echo "$rc" > "$RAW/pip-install-exit.txt"
+          python -m pip check > "$RAW/pip-check.txt" 2>&1
+          check=$?; echo "$check" > "$RAW/pip-check-exit.txt"
+          python -m pip freeze --all > "$RAW/pip-freeze.txt" 2>/dev/null
+          echo "pip install exit $rc, pip check exit $check"
+          [ "$rc" -eq 0 ] && [ "$check" -eq 0 ]
 
-      - name: Record and assert the runtime, the pins and the PostgreSQL 16 binaries (before any test)
-        run: |
-          set -o pipefail
-          python -I -B .github/scripts/encryption_s2_ci.py provenance --report "$EVIDENCE/provenance.json" \
-            2>&1 | tee "$EVIDENCE/provenance.log"
+      - name: Record and assert the runtime provenance (before any test)
+        id: provenance
+        env:
+          S2_SETUP_PYTHON_VERSION: ${{ steps.setup-python.outputs.python-version }}
+          S2_SETUP_PYTHON_PATH: ${{ steps.setup-python.outputs.python-path }}
+        run: python -I -B .github/scripts/encryption_s2_ci.py provenance --report "$RAW/provenance.json"
 
       - name: Static driver-access boundary on the real tree
+        id: boundary
+        if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
         working-directory: candidate
         run: |
-          set -o pipefail
-          python -I -B tools/check_governed_boundary.py 2>&1 | tee "$EVIDENCE/boundary.txt"
+          set +e
+          python -I -B tools/check_governed_boundary.py > "$RAW/boundary.txt" 2>&1
+          rc=$?
+          cat "$RAW/boundary.txt"          # paths, line numbers and rule names only
+          exit $rc
 
-      - name: Default-off, controls, pins, triggers and boundary negative controls (no database)
-        if: ${{ !cancelled() }}
+      - name: Default-off, pins, boundary controls, triggers and the CI gate's controls (no database)
+        if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
         working-directory: candidate
         run: |
-          set -o pipefail
-          python -I -B -m pytest -p no:cacheprovider -q -rfE \
+          set +e
+          python -I -B -m pytest $PYTEST_ARGS \
             tests/test_governed_default_off.py tests/test_governed_static_boundary.py \
             tests/test_governed_ci_checks.py \
-            --junitxml="$EVIDENCE/static.xml" 2>&1 | tee "$EVIDENCE/static-output.txt"
+            --junitxml="$RAW/static.xml" > "$RAW/static-output.txt" 2>&1
+          rc=$?
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/static.xml"
+          exit $rc
 
-      - name: The governed module, the real Space runner, cold start and diagnostic privacy on PostgreSQL 16
-        if: ${{ !cancelled() }}
+      - name: The governed module, the Space runner, cold start, shutdown and privacy on PostgreSQL 16
+        if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_GOVERNED_TEST_CONTROLS: "1"
           KALILLAC_GOVERNED_TRACE: "1"
         run: |
-          set -o pipefail
-          KALILLAC_GOVERNED_EVIDENCE_DIR="$EVIDENCE/governed" \
-          python -I -B -m pytest -p no:cacheprovider -q -rfE \
+          set +e
+          KALILLAC_GOVERNED_EVIDENCE_DIR="$RAW/governed" \
+          python -I -B -m pytest $PYTEST_ARGS \
             tests/test_governed_e1_approval.py tests/test_governed_e2_protocol.py tests/test_governed_e3_endpoint.py \
             tests/test_governed_e4_commit.py tests/test_governed_e5_ownership.py tests/test_governed_e6_deadline.py \
             tests/test_governed_e7_outcomes.py tests/test_governed_compat.py tests/test_governed_r_correction.py \
             tests/test_governed_batch_atomicity.py tests/test_governed_batch_s2.py \
             tests/test_governed_spaces_postgres.py tests/test_governed_cold_start.py \
-            tests/test_governed_trace_privacy.py \
-            --junitxml="$EVIDENCE/governed.xml" 2>&1 | tee "$EVIDENCE/governed-output.txt"
+            tests/test_governed_shutdown.py tests/test_governed_trace_privacy.py \
+            --junitxml="$RAW/governed.xml" > "$RAW/governed-output.txt" 2>&1
+          rc=$?
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/governed.xml"
+          exit $rc
 
       - name: The existing PostgreSQL Space suites, ungoverned
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
         run: |
-          set -o pipefail
-          mkdir -p "$EVIDENCE/spaces-ungoverned"
+          set +e
+          mkdir -p "$RAW/spaces-ungoverned"
           python -I -B tools/run_with_disposable_postgres.py \
-            --keep-log "$EVIDENCE/spaces-ungoverned/server.log" \
-            --record "$EVIDENCE/spaces-ungoverned/cluster-config.json" -- \
-            python -I -B -m pytest -p no:cacheprovider -q -rfE \
+            --keep-log "$RAW/spaces-ungoverned/server.log" \
+            --record "$RAW/spaces-ungoverned/cluster-config.json" -- \
+            python -I -B -m pytest $PYTEST_ARGS \
               tests/test_spaces_v1_postgres.py tests/test_v1_premium_spaces_postgres.py \
               tests/test_space_file_operation_lock.py \
-              --junitxml="$EVIDENCE/spaces-ungoverned.xml" 2>&1 | tee "$EVIDENCE/spaces-ungoverned/output.txt"
+              --junitxml="$RAW/spaces-ungoverned.xml" > "$RAW/spaces-ungoverned/output.txt" 2>&1
+          rc=$?
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/spaces-ungoverned.xml"
+          exit $rc
 
       - name: The existing PostgreSQL Space suites, governed
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.provenance.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
           KALILLAC_TEST_GOVERNED_SPACES: "1"
         run: |
-          set -o pipefail
-          mkdir -p "$EVIDENCE/spaces-governed"
-          KALILLAC_GOVERNED_EVIDENCE_DIR="$EVIDENCE/spaces-governed" \
+          set +e
+          mkdir -p "$RAW/spaces-governed"
+          KALILLAC_GOVERNED_EVIDENCE_DIR="$RAW/spaces-governed" \
           python -I -B tools/run_with_disposable_postgres.py \
-            --keep-log "$EVIDENCE/spaces-governed/server.log" \
-            --record "$EVIDENCE/spaces-governed/cluster-config.json" -- \
-            python -I -B -m pytest -p no:cacheprovider -q -rfE \
+            --keep-log "$RAW/spaces-governed/server.log" \
+            --record "$RAW/spaces-governed/cluster-config.json" -- \
+            python -I -B -m pytest $PYTEST_ARGS \
               tests/test_spaces_v1_postgres.py tests/test_v1_premium_spaces_postgres.py \
               tests/test_space_file_operation_lock.py \
-              --junitxml="$EVIDENCE/spaces-governed.xml" 2>&1 | tee "$EVIDENCE/spaces-governed/output.txt"
+              --junitxml="$RAW/spaces-governed.xml" > "$RAW/spaces-governed/output.txt" 2>&1
+          rc=$?
+          python -I -B ../.github/scripts/encryption_s2_ci.py summary --junit "$RAW/spaces-governed.xml"
+          exit $rc
 
-      # Every expected test identity ran and passed, nothing else ran, the governed worlds are exactly the expected
-      # distinct worlds with governed work where expected, and the disposable clusters were distinct endpoints.
-      - name: Require every S2 test identity, every governed world and distinct disposable endpoints
-        if: ${{ !cancelled() }}
+      # Always: build the sanitized allowlist from whatever raw material exists, run the complete gate (every
+      # identity and suite total, the three named cluster records with verified teardown, distinct endpoints, the
+      # governed worlds, provenance) and scan the published files. Missing inputs are failures, never passes.
+      - name: Publish sanitized evidence and require every S2 result
+        if: ${{ always() }}
         run: |
-          set -o pipefail
-          python -I -B .github/scripts/encryption_s2_ci.py check \
-            --expected .github/encryption-s2/expected-tests.txt --evidence "$EVIDENCE" \
-            2>&1 | tee "$EVIDENCE/check.txt"
+          python -I -B .github/scripts/encryption_s2_ci.py publish \
+            --expected .github/encryption-s2/expected-tests.txt --raw "$RAW" --out "$PUBLISH"
 
-      - name: Keep the execution evidence
+      - name: Keep the sanitized evidence (the allowlist only)
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

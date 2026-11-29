@@ -17295,9 +17295,13 @@ if os.getenv("KALILLAC_SPACES_ENABLED", "").strip().lower() in {
     # (never its value); its pool is closed at shutdown. Off, nothing is imported and nothing changes.
     from kalillac_db.config import governed_spaces_enabled as _governed_spaces_enabled
     if _governed_spaces_enabled():
+        from kalillac_db.governed import begin_governed_lifecycle as _begin_governed_lifecycle
         from kalillac_db.governed import dispose_governed_engine as _dispose_governed_engine
         from kalillac_db.governed import load_governed_params as _load_governed_params
         _load_governed_params()
+        # The application lifecycle bounds the governed engine: startup explicitly begins it (nothing connects
+        # until the first Space transaction), shutdown fences and closes it, and nothing recreates it in between.
+        api.add_event_handler("startup", _begin_governed_lifecycle)
         api.add_event_handler("shutdown", _dispose_governed_engine)
     api.include_router(
         build_spaces_router(

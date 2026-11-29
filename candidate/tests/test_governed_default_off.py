@@ -194,8 +194,11 @@ def test_the_application_validates_the_governed_target_at_startup_inside_the_spa
     spaces = source.index('if os.getenv("KALILLAC_SPACES_ENABLED"')
     validate = source.index("_load_governed_params()")
     router = source.index("build_spaces_router(\n", validate)
+    startup = source.index('api.add_event_handler("startup", _begin_governed_lifecycle)')
     shutdown = source.index('api.add_event_handler("shutdown", _dispose_governed_engine)')
-    assert spaces < validate < shutdown < router     # validated before the Space router exists; pool closed at shutdown
+    # Validated before the Space router exists; the lifecycle begins at startup and the engine is fenced and
+    # closed at shutdown (nothing recreates it in between).
+    assert spaces < validate < startup < shutdown < router
 
 
 def test_outside_a_test_controls_process_controls_and_hooks_are_read_only_and_trace_is_off():

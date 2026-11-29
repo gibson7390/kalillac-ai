@@ -2,18 +2,26 @@
 
 Runtime code outside kalillac_db/governed.py must not reach the driver connection, import psycopg internals or
 unsupported driver entry points, register SQLAlchemy event listeners, intercept execution, or touch the governed
-module's internals. The check is an AST scan (imports and their aliases, names, attributes, calls in every argument
-form, decorators, assignments and string getattr/setattr/hasattr), not a text search.
+module's internals. The check is an AST scan, not a text search.
 
-Every SQLAlchemy event registration counts, whatever the event and however it is written: `event.listen(...)`,
-`@event.listens_for(...)`, a qualified `sqlalchemy.event.listen(...)`, an imported alias (`from sqlalchemy.event
-import listen as register`), a re-bound name (`register = event.listen`), keyword arguments (`identifier=...`),
-`**{...}` or `*args` unpacking, and access through `.dispatch.<event>`. A registration whose event cannot be read
-statically is a finding (`<dynamic>`), so it fails closed. Execution interception (assigning or overriding the
-driver and dialect execution hooks) is a finding too.
+SQLAlchemy events are enforced in two layers:
+
+1. **A narrow permitted registration boundary.** The SQLAlchemy event API may be referenced only in the runtime
+   files that hold an approved registration (PERMITTED_EVENT_API_FILES: the P2 and P3 role checks). Anywhere else,
+   any reference to it is a violation: importing it, aliasing it, reaching it as `sqlalchemy.event`, or resolving it
+   through getattr, importlib.import_module or __import__. Code that cannot name the API cannot register through it.
+2. **Exact counting inside the boundary.** Every registration counts, however it is written, against the exact
+   allow-list. Names are resolved by one flow-insensitive symbol table, computed to a fixed point over every binding
+   form: import and from-import (with `as`), assignment, annotated assignment, the walrus operator, tuple unpacking,
+   getattr with a literal name, importlib.import_module and __import__ with a literal module, and
+   functools.partial. A registration is a call or decorator whose callee resolves to listen or listens_for, any
+   `.listens_for(...)`, or a `.listen(...)` shaped like a registration. A registration whose event cannot be read
+   statically is a finding (`<dynamic>`), so it fails closed. `.dispatch.<event>` and `_listen` count too.
+
+Execution interception (assigning, setattr on, or overriding the driver and dialect execution hooks) is a finding.
 
 This enforces the trusted interface for ordinary, non-hostile code. It does not claim protection against hostile
-code running inside the same process (reflection such as vars(), __dict__, importlib or string-built names).
+code running inside the same process (reflection such as vars(), __dict__, exec, eval or string-built names).
 
 Usage: python tools/check_governed_boundary.py [ROOT]   (ROOT defaults to the candidate directory)
 Exit 0 when the tree complies, 1 with one line per violation otherwise.
@@ -32,7 +40,7 @@ EXCLUDED_PARTS = {"tests", "tools", "migrations", "__pycache__"}
 DRIVER_ATTRIBUTES = {"pgconn", "dbapi_connection", "driver_connection"}
 DRIVER_NAMES = {"ClientCursor", "RawCursor", "ServerCursor", "AsyncClientCursor", "AsyncRawCursor",
                 "AsyncServerCursor", "Pipeline", "AsyncPipeline", "BasePipeline"}
-EVENT_MODULES = {"sqlalchemy.event", "sqlalchemy.event.api", "sqlalchemy.event.base", "sqlalchemy.event.registry"}
+EVENT_SUBMODULES = {"api", "base", "registry", "attr", "legacy"}
 REGISTRATION_FUNCTIONS = {"listen", "listens_for"}
 # The driver and dialect execution hooks: assigning one (monkeypatching), setattr on one, or overriding one in a
 # class is interception of execution.
@@ -43,7 +51,7 @@ INTERCEPTION_HOOKS = {"do_execute", "do_execute_no_params", "do_executemany", "d
 ASSIGNMENT_HOOKS = INTERCEPTION_HOOKS | {"execute", "executemany", "commit", "rollback", "cursor", "connect",
                                          "pipeline", "creator", "_creator", "_invoke_creator"}
 GOVERNED_PUBLIC = {"GovernedSessionFactory", "run_space_transaction", "get_governed_engine",
-                   "dispose_governed_engine", "load_governed_params"}
+                   "dispose_governed_engine", "load_governed_params", "begin_governed_lifecycle"}
 
 # Pre-existing runtime uses, each justified. The count is exact: a new use of the same kind in the same file fails.
 ALLOWED = {
@@ -58,6 +66,12 @@ ALLOWED = {
     # The app imports psycopg only to prove the driver is installed before enabling V1 (no driver use).
     ("app_fastapi_candidate.py", "psycopg-import", "psycopg"): 1,
 }
+# The permitted registration boundary: exactly the files that hold an approved registration.
+PERMITTED_EVENT_API_FILES = frozenset(rel for (rel, rule, _), _n in ALLOWED.items() if rule == "listener")
+
+# Symbol kinds
+EVENT_MODULE, SQLALCHEMY, REGISTRATION, IMPORTLIB, FUNCTOOLS, PARTIAL = (
+    "event-module", "sqlalchemy", "registration", "importlib", "functools", "partial")
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -75,30 +89,134 @@ def runtime_files(root: Path):
             yield path, rel
 
 
-def _dotted(node) -> str | None:
-    """`a.b.c` for a Name/Attribute chain, else None."""
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-        return ".".join(reversed(parts))
+def _module_kind(name: str):
+    if name == "sqlalchemy":
+        return SQLALCHEMY
+    if name == "sqlalchemy.event" or name.startswith("sqlalchemy.event."):
+        return EVENT_MODULE
+    if name == "importlib":
+        return IMPORTLIB
+    if name == "functools":
+        return FUNCTOOLS
     return None
 
 
+class _Symbols:
+    """Flow-insensitive symbol table: every name bound anywhere in the file to the SQLAlchemy event API (or to the
+    helpers that can reach it), computed to a fixed point so a binding may appear before or after its source."""
+
+    def __init__(self, tree):
+        self.kinds = {}
+        self.bindings = []                       # (target names, value expression) pairs to resolve repeatedly
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    kind = _module_kind(alias.name)
+                    if alias.asname:
+                        if kind:
+                            self.kinds[alias.asname] = kind
+                    else:
+                        top = alias.name.split(".")[0]
+                        top_kind = _module_kind(top)
+                        if top_kind:
+                            self.kinds[top] = top_kind
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                module = node.module or ""
+                for alias in node.names:
+                    bound = alias.asname or alias.name
+                    full = f"{module}.{alias.name}"
+                    if _module_kind(module) == EVENT_MODULE:
+                        if alias.name in REGISTRATION_FUNCTIONS:
+                            self.kinds[bound] = REGISTRATION
+                        elif alias.name in EVENT_SUBMODULES:
+                            self.kinds[bound] = EVENT_MODULE
+                    elif module == "sqlalchemy" and alias.name == "event":
+                        self.kinds[bound] = EVENT_MODULE
+                    elif module == "functools" and alias.name == "partial":
+                        self.kinds[bound] = PARTIAL
+                    elif module == "importlib" and alias.name == "import_module":
+                        self.kinds[bound] = "import_module"
+                    elif _module_kind(full) == EVENT_MODULE:
+                        self.kinds[bound] = EVENT_MODULE
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    self._bind(target, node.value)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                self._bind(node.target, node.value)
+            elif isinstance(node, ast.NamedExpr):
+                self._bind(node.target, node.value)
+        changed = True
+        while changed:
+            changed = False
+            for names, value in self.bindings:
+                kind = self.resolve(value)
+                for name in names:
+                    if kind and self.kinds.get(name) != kind:
+                        self.kinds[name] = kind
+                        changed = True
+
+    def _bind(self, target, value):
+        if isinstance(target, ast.Name):
+            self.bindings.append(([target.id], value))
+        elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) \
+                and len(target.elts) == len(value.elts):
+            for t, v in zip(target.elts, value.elts):
+                self._bind(t, v)
+
+    def resolve(self, node):
+        if isinstance(node, ast.Name):
+            return self.kinds.get(node.id)
+        if isinstance(node, ast.NamedExpr):                           # (r := event.listen)(...)
+            return self.resolve(node.value)
+        if isinstance(node, ast.Attribute):
+            base = self.resolve(node.value)
+            if base == SQLALCHEMY and node.attr == "event":
+                return EVENT_MODULE
+            if base == EVENT_MODULE and node.attr in EVENT_SUBMODULES:
+                return EVENT_MODULE
+            if base == EVENT_MODULE and node.attr in REGISTRATION_FUNCTIONS:
+                return REGISTRATION
+            if base == IMPORTLIB and node.attr == "import_module":
+                return "import_module"
+            if base == FUNCTOOLS and node.attr == "partial":
+                return PARTIAL
+            return None
+        if isinstance(node, ast.Call):
+            func = self.resolve(node.func)
+            literal = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
+                base = self.resolve(node.args[0])
+                name = node.args[1].value if isinstance(node.args[1], ast.Constant) else None
+                if base == EVENT_MODULE and name in REGISTRATION_FUNCTIONS:
+                    return REGISTRATION
+                if base == SQLALCHEMY and name == "event":
+                    return EVENT_MODULE
+                if base == EVENT_MODULE and name in EVENT_SUBMODULES:
+                    return EVENT_MODULE
+            if (func == "import_module" or (isinstance(node.func, ast.Name) and node.func.id == "__import__")) \
+                    and isinstance(literal, str):
+                return _module_kind(literal) or (SQLALCHEMY if literal.split(".")[0] == "sqlalchemy" else None)
+            if func == PARTIAL and node.args and self.resolve(node.args[0]) == REGISTRATION:
+                return REGISTRATION
+        return None
+
+
 class _Visitor(ast.NodeVisitor):
-    def __init__(self, rel):
+    def __init__(self, rel, symbols):
         self.rel = rel
-        self.found = []                  # (rule, symbol, line)
+        self.symbols = symbols
+        self.found = []                  # (rule, symbol, line): counted against the allow-list
+        self.boundary = []               # (line, what): event-API references outside the permitted files
         self.psycopg_aliases = set()
         self.governed_aliases = set()
-        self.event_modules = set()       # names bound to the sqlalchemy.event module
-        self.sqlalchemy_names = set()    # names bound to the sqlalchemy package
-        self.registration_names = set()  # names bound to sqlalchemy.event.listen / listens_for
+        self.permitted = rel in PERMITTED_EVENT_API_FILES
 
     def add(self, rule, symbol, node):
         self.found.append((rule, symbol, getattr(node, "lineno", 0)))
+
+    def event_api(self, node, what):
+        if not self.permitted:
+            self.boundary.append((getattr(node, "lineno", 0), what))
 
     # --- imports -----------------------------------------------------------------------------------------------
     def visit_Import(self, node):
@@ -108,13 +226,8 @@ class _Visitor(ast.NodeVisitor):
                 self.psycopg_aliases.add(alias.asname or alias.name.split(".")[0])
             if alias.name == "kalillac_db.governed":
                 self.governed_aliases.add(alias.asname or "kalillac_db")
-            if alias.name in EVENT_MODULES:
-                if alias.asname:
-                    self.event_modules.add(alias.asname)
-                else:
-                    self.sqlalchemy_names.add("sqlalchemy")
-            if alias.name == "sqlalchemy":
-                self.sqlalchemy_names.add(alias.asname or "sqlalchemy")
+            if _module_kind(alias.name) == EVENT_MODULE:
+                self.event_api(node, "import of the SQLAlchemy event API")
         self.generic_visit(node)
 
     def visit_ImportFrom(self, node):
@@ -128,44 +241,19 @@ class _Visitor(ast.NodeVisitor):
         if (module == "kalillac_db" or (node.level and module == "")) and \
                 any(a.name == "governed" for a in node.names):
             self.governed_aliases.add(next(a.asname or a.name for a in node.names if a.name == "governed"))
-        if module == "sqlalchemy":
-            for alias in node.names:
-                if alias.name == "event":
-                    self.event_modules.add(alias.asname or "event")
-        if module in EVENT_MODULES:
-            for alias in node.names:
-                if alias.name == "*":
-                    self.add("listener", "<dynamic>", node)            # star import of the registration API
-                elif alias.name in REGISTRATION_FUNCTIONS:
-                    self.registration_names.add(alias.asname or alias.name)
+        if not node.level and _module_kind(module) == EVENT_MODULE:
+            self.event_api(node, "import from the SQLAlchemy event API")
+            if any(a.name == "*" for a in node.names):
+                self.add("listener", "<dynamic>", node)            # star import of the registration API
+        if not node.level and module == "sqlalchemy" and any(a.name in ("event", "*") for a in node.names):
+            self.event_api(node, "import of the SQLAlchemy event API")
         for alias in node.names:
             if alias.name in DRIVER_NAMES:
                 self.add("driver-entry", alias.name, node)
         self.generic_visit(node)
 
-    # --- re-binding: register = event.listen ---------------------------------------------------------------------
-    def _is_registration_ref(self, node) -> bool:
-        if isinstance(node, ast.Name):
-            return node.id in self.registration_names
-        if isinstance(node, ast.Attribute) and node.attr in REGISTRATION_FUNCTIONS:
-            return self._is_event_module(node.value)
-        return False
-
-    def _is_event_module(self, node) -> bool:
-        if isinstance(node, ast.Name):
-            return node.id in self.event_modules
-        dotted = _dotted(node)
-        return dotted is not None and any(dotted == f"{n}.event" for n in self.sqlalchemy_names)
-
+    # --- assignments: interception ---------------------------------------------------------------------------------
     def visit_Assign(self, node):
-        if self._is_registration_ref(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.registration_names.add(target.id)
-        if self._is_event_module(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.event_modules.add(target.id)
         for target in node.targets:
             self._check_assignment_target(target, node)
         self.generic_visit(node)
@@ -204,6 +292,8 @@ class _Visitor(ast.NodeVisitor):
             self.add("listener", "<dynamic>", node)                     # <target>.dispatch.<event>
         if node.attr in ("_listen", "_clslevel"):
             self.add("listener", "<dynamic>", node)
+        if self.symbols.resolve(node.value) == SQLALCHEMY and node.attr == "event":
+            self.event_api(node, "sqlalchemy.event")
         base = node.value
         if isinstance(base, ast.Name) and base.id in self.governed_aliases and node.attr not in GOVERNED_PUBLIC \
                 and node.attr != "governed":
@@ -215,21 +305,21 @@ class _Visitor(ast.NodeVisitor):
     def visit_Name(self, node):
         if node.id in DRIVER_NAMES:
             self.add("driver-entry", node.id, node)
+        if isinstance(node.ctx, ast.Load) and self.symbols.kinds.get(node.id) in (EVENT_MODULE, REGISTRATION):
+            self.event_api(node, "a name bound to the SQLAlchemy event API")
         self.generic_visit(node)
 
     # --- calls ---------------------------------------------------------------------------------------------------
     def _is_registration_call(self, node) -> bool:
+        if self.symbols.resolve(node.func) == REGISTRATION:
+            return True
         func = node.func
-        if isinstance(func, ast.Name):
-            return func.id in self.registration_names
         if isinstance(func, ast.Attribute):
             if func.attr == "listens_for":
                 return True                                            # SQLAlchemy's decorator form, any base
             if func.attr == "listen":
-                if self._is_event_module(func.value):
-                    return True
-                # Any other `.listen(...)` that looks like a registration (a target and an event, by position,
-                # keyword or unpacking) also counts, so a module alias the scan cannot resolve still fails closed.
+                # Any `.listen(...)` shaped like a registration (a target and an event, by position, keyword or
+                # unpacking) counts, so a module alias the table cannot resolve still fails closed.
                 return (len(node.args) >= 2 or any(isinstance(a, ast.Starred) for a in node.args)
                         or any(k.arg in ("target", "identifier", "fn") or k.arg is None for k in node.keywords))
         return False
@@ -263,6 +353,9 @@ class _Visitor(ast.NodeVisitor):
     def visit_Call(self, node):
         if self._is_registration_call(node):
             self.add("listener", self._registration_event(node), node)
+        kind = self.symbols.resolve(node)
+        if kind in (EVENT_MODULE, REGISTRATION):
+            self.event_api(node, "the SQLAlchemy event API reached through a call")
         func = node.func
         name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
         if name in ("getattr", "setattr", "hasattr") and len(node.args) >= 2:
@@ -287,11 +380,15 @@ def scan(root: Path):
         except SyntaxError as err:
             violations.append(f"{rel}:{err.lineno}: unparsable ({err.msg})")
             continue
-        v = _Visitor(rel)
+        v = _Visitor(rel, _Symbols(tree))
         v.visit(tree)
         for rule, symbol, line in v.found:
             counts[(rel, rule, symbol)] += 1
             lines.setdefault((rel, rule, symbol), []).append(line)
+        if v.boundary:
+            where = ",".join(str(line) for line, _ in sorted(set(v.boundary)))
+            violations.append(f"{rel}:{where}: event-api reference outside the permitted registration boundary "
+                              f"({len(v.boundary)} found, 0 allowed)")
     for key, n in sorted(counts.items()):
         allowed = ALLOWED.get(key, 0)
         if n > allowed:
@@ -302,7 +399,7 @@ def scan(root: Path):
         if counts.get(key, 0) < allowed:
             violations.append(f"{key[0]}: allow-list entry {key[1]} {key[2]} no longer matches "
                               f"({counts.get(key, 0)} found, {allowed} allowed): tighten the allow-list")
-    return violations, counts
+    return sorted(violations), counts
 
 
 def main(argv):

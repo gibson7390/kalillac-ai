@@ -396,3 +396,25 @@ def test_s2_p1_and_p3_callers_unchanged_while_the_governed_module_is_active(migr
     assert installed == (True, True)
     assert results["p1_pipeline"] == 42 and results["p1_client_cursor"] == 7 and results["p1_server_cursor"] == 8
     assert results["p3_role"] == w.names["registration"]
+
+
+# --- S2 final correction: shutdown through the real HTTP API ---------------------------------------------------------
+def test_s2f_space_send_on_a_shut_down_engine_is_503(space_world, record):
+    """A Space send after the governed engine is shut down answers 503 database_unavailable; the provider is never
+    called and nothing is saved."""
+    w = space_world
+    calls = []
+
+    async def generate(request, *, user_id, lock_key, message, history, workspace, budget, finalize):
+        calls.append(message)
+        return await finalize("synthetic response")
+
+    with client(build_app(w, generate=generate, new_budget=w.budget)) as api:
+        sid, cid = _new_space(api)
+        w.governed_engine.close()
+        r = _send(api, sid, cid, "s2f shut down", new_request_id())
+    with w.plain_factory() as s:
+        saved = s.scalar(select(func.count()).select_from(Message).where(Message.content == "s2f shut down"))
+    record(status=r.status_code, body=r.json(), generate_calls=len(calls), saved=saved)
+    assert r.status_code == 503 and r.json() == {"error": "database_unavailable"}
+    assert calls == [] and saved == 0

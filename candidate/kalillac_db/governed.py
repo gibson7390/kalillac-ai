@@ -389,6 +389,7 @@ class Attempt:
     # acquisition
     def checkout(self):
         self.check_time("before checkout")
+        self.engine.fence(self, "before checkout")
         conn = self.engine.sa.connect()
         self.sa_conn = conn
         dbapi = conn.connection.dbapi_connection
@@ -402,8 +403,11 @@ class Attempt:
             self.refusals.append("connection not clean on return")
             self.release(force_dispose=True)
             raise Refused("connection not clean on return")
-        self.phase = "active"
-        self.note("phase", "active")
+        try:
+            self.engine.activate(self)            # the shutdown fence's linearization point (ownership begins)
+        except GovernedError:
+            self.release(force_dispose=True)
+            raise
         return conn
 
     # the baseline bound_phase, recorded
@@ -498,6 +502,8 @@ def _g2(self, query, *, force_extended=False, binary=None):
     if a is None or a.current is not conn:
         _dispose_refusal(conn, "statement send on an unowned or non-current governed connection")
     a.check_time("statement send")
+    if a.phase in ("setup", "acquire") and a.engine.closed:
+        a.refuse("statement send while acquiring on a closed governed engine")
     if conn._pipeline is not None:
         a.refuse("statement send inside a pipeline")
     autocommit = conn.autocommit
@@ -621,6 +627,8 @@ class GovernedConnection(psycopg.Connection):
         if a is None or a.current is not self:
             _dispose_refusal(self, "command on an unowned or non-current governed connection")
         a.check_time(label)
+        if a.phase in ("setup", "acquire") and a.engine.closed:
+            a.refuse("command while acquiring on a closed governed engine: " + label)
         if cmd is not None and cmd == self._get_tx_start_command():
             if a.phase in ("setup", "acquire"):
                 if a.phase in a.begun:
@@ -959,6 +967,8 @@ class GovernedQueuePool(QueuePool):
         started = time.monotonic()
         while True:
             a.check_time("checkout wait")
+            if eng.closed:
+                a.refuse("checkout wait on a closed governed engine")
             ceiling_left = self._timeout - (time.monotonic() - started)
             if ceiling_left <= 0:
                 raise sa_exc.TimeoutError(
@@ -1072,6 +1082,7 @@ class GovernedEngine:
         self.role_checks = frozenset(role_checks)
         self.warmed = False
         self.closed = False                        # set by close() at shutdown; a closed engine admits nothing
+        self._state_lock = threading.Lock()        # orders close() against checkout completion (the fence)
         self._warm_lock = threading.Lock()         # one first-use gate per engine, shared by every factory wrapper
         self.attempts = 0                          # request and cleanup attempts started (evidence, not control)
         self.connect_log = []
@@ -1087,6 +1098,7 @@ class GovernedEngine:
         if a is None:
             raise Refused("connect outside a governed attempt")
         a.check_time("before connect")
+        self.fence(a, "before connect")
         checked = validate_endpoint(self.params, self.environ) if CONTROLS["endpoint_validation"] else self.params
         timeout = min(self.connect_timeout, max(2, math.ceil(a.remaining())))
         conninfo = make_conninfo("", **checked, connect_timeout=str(timeout))
@@ -1098,6 +1110,7 @@ class GovernedEngine:
                                           autocommit=False)
         try:
             a.check_time("late connect result")      # the attempt's own errors: 504/499 for a Space request
+            self.fence(a, "connect result")          # a connection returned after shutdown is never used
         except BaseException:
             conn.close()                             # closed before any listener or setup SQL
             raise
@@ -1145,9 +1158,28 @@ class GovernedEngine:
         self.warmed = True
         return a
 
+    # --- the shutdown fence -------------------------------------------------------------------------------------
+    # An attempt that completed checkout (activate) before close() owns its transaction and drains under the
+    # accepted policy: its statements, its ROLLBACK and its admitted COMMIT's result proceed, and its connection is
+    # invalidated on release. Every acquisition still pending at close() is refused wherever it is: entering or
+    # waiting in the queue, connecting, at the physical connection return, during first-connect initialization,
+    # the checkout ping and role checks (G1/G2 refuse setup and acquire sends), and at checkout completion.
+    def fence(self, a, where: str) -> None:
+        if self.closed:
+            a.refuse("governed engine is closed: " + where)
+
+    def activate(self, a) -> None:
+        with self._state_lock:
+            if self.closed:
+                a.refuse("governed engine is closed: checkout completion")
+            a.phase = "active"
+        a.note("phase", "active")
+
     def close(self):
-        """Shutdown: admit nothing more and close idle connections; checked-out ones are invalidated on release."""
-        self.closed = True
+        """Shutdown: admit nothing more (every pending acquisition is refused) and close idle connections;
+        connections of transactions that were already owned are invalidated when their owners release them."""
+        with self._state_lock:
+            self.closed = True
         self.sa.dispose()
 
 
@@ -1383,6 +1415,7 @@ GOVERNED_POOL = {"pool_size": 2, "max_overflow": 0, "pool_timeout": 2.0, "pool_r
                  "pool_pre_ping": True, "connect_timeout": 3}
 _ENGINE: GovernedEngine | None = None
 _ENGINE_LOCK = threading.Lock()
+_SHUT_DOWN = False         # set by dispose_governed_engine(); cleared only by begin_governed_lifecycle()
 
 
 def get_governed_engine() -> GovernedEngine:
@@ -1392,6 +1425,10 @@ def get_governed_engine() -> GovernedEngine:
     warm-up."""
     global _ENGINE
     with _ENGINE_LOCK:
+        if _SHUT_DOWN:
+            # After process shutdown nothing recreates the engine; only an explicit application lifecycle start
+            # (begin_governed_lifecycle, the application's startup event) does. The router maps this to 503.
+            raise Refused("governed Spaces are shut down in this process")
         if _ENGINE is None:
             _ENGINE = GovernedEngine(load_governed_params(), **GOVERNED_POOL)
         return _ENGINE
@@ -1400,8 +1437,17 @@ def get_governed_engine() -> GovernedEngine:
 def dispose_governed_engine() -> None:
     """Shutdown: the engine admits nothing more (new and waiting Space transactions are refused, 503), its idle
     connections are closed, and connections still checked out are invalidated when their owners release them."""
-    global _ENGINE
+    global _ENGINE, _SHUT_DOWN
     with _ENGINE_LOCK:
         engine, _ENGINE = _ENGINE, None
+        _SHUT_DOWN = True
     if engine is not None:
         engine.close()
+
+
+def begin_governed_lifecycle() -> None:
+    """The application's startup event: the explicit, authorized start of a lifecycle in which a governed engine
+    may be created (lazily, by the first Space transaction). Clears a previous shutdown; creates nothing."""
+    global _SHUT_DOWN
+    with _ENGINE_LOCK:
+        _SHUT_DOWN = False

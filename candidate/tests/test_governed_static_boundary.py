@@ -107,7 +107,65 @@ PLANTED = {
     "interception-override": "class D:\n    def do_execute(self, cursor, statement, parameters, context=None):\n"
                              "        return None\n",
     "interception-cursor-execute": "def f(c, h):\n    c.execute = h\n",
+    # S2 final correction: the reviewer's annotated and API-alias forms, and the other ordinary binding forms the
+    # one symbol table resolves.
+    "listener-annotated-callable-alias": "from typing import Callable\nfrom sqlalchemy import event\n"
+                                         "register: Callable = event.listen\ndef f(e, h):\n"
+                                         "    register(e, 'checkout', h)\n",
+    "listener-annotated-module-alias": "from typing import Any\nfrom sqlalchemy import event\nev: Any = event\n"
+                                       "register = ev.listen\ndef f(e, h):\n    register(e, 'checkout', h)\n",
+    "listener-event-api-import-alias-rebound": "from sqlalchemy.event import api as event_api\n"
+                                               "register = event_api.listen\ndef f(e, h):\n"
+                                               "    register(e, 'do_execute', h)\n",
+    "listener-walrus": "from sqlalchemy import event\ndef f(e, h):\n    (r := event.listen)(e, 'commit', h)\n",
+    "listener-tuple-unpacking": "from sqlalchemy import event\nr, n = event.listen, 1\ndef f(e, h):\n"
+                                "    r(e, 'commit', h)\n",
+    "listener-importlib": "import importlib\nev = importlib.import_module('sqlalchemy.event')\ndef f(e, h):\n"
+                          "    reg = ev.listen\n    reg(e, 'commit', h)\n",
+    "listener-partial": "import functools\nfrom sqlalchemy import event\nreg = functools.partial(event.listen)\n"
+                        "def f(e, h):\n    reg(e, 'commit', h)\n",
+    "listener-binding-after-use": "from sqlalchemy import event\ndef f(e, h):\n    later(e, 'commit', h)\n"
+                                  "later = event.listen\n",
+    "event-api-import-only": "from sqlalchemy import event\n",
+    "event-api-qualified-reference": "import sqlalchemy\ndef f():\n    return sqlalchemy.event\n",
+    "event-api-dunder-import": "def f():\n    return __import__('sqlalchemy.event')\n",
 }
+
+_EXPECTED_RULE = {
+    "psycopg-": "psycopg-import", "pgconn-": "driver-attribute", "driver-connection": "driver-attribute",
+    "dbapi-connection": "driver-attribute", "connection-chain": "connection-chain",
+    "client-cursor-import": "driver-entry", "pipeline-attribute": "driver-entry", "raw-cursor-name": "driver-entry",
+    "listener-": "listener", "governed-": "governed-internal", "interception-": "interception",
+    "event-api-": "event-api",
+}
+
+
+INSIDE_BOUNDARY = {
+    # Appended to the permitted registration_startup.py (which already imports `event`): the alias is tracked and
+    # the extra registration is counted against the exact allowance there too.
+    "annotated-callable-alias": "\n\nfrom typing import Callable as _C\n_register: _C = event.listen\n"
+                                "def _planted(e, h):\n    _register(e, 'checkout', h)\n",
+    "annotated-module-alias": "\n\nfrom typing import Any as _A\n_ev: _A = event\n_reg = _ev.listen\n"
+                              "def _planted(e, h):\n    _reg(e, 'checkout', h)\n",
+    "event-api-import-alias-rebound": "\n\nfrom sqlalchemy.event import api as _event_api\n"
+                                      "_reg = _event_api.listen\ndef _planted(e, h):\n    _reg(e, 'checkout', h)\n",
+}
+
+
+@pytest.mark.parametrize("name", sorted(INSIDE_BOUNDARY))
+def test_negative_control_an_aliased_registration_inside_the_boundary_is_counted(tmp_path, name):
+    _copy_runtime(tmp_path)
+    target = tmp_path / "kalillac_accounts" / "registration_startup.py"
+    target.write_text(target.read_text(encoding="utf-8-sig") + INSIDE_BOUNDARY[name], encoding="utf-8")
+    violations, _ = boundary.scan(tmp_path)
+    assert len(violations) == 1, violations
+    assert violations[0].startswith("kalillac_accounts/registration_startup.py:")
+    assert violations[0].endswith("listener checkout (2 found, 1 allowed)")
+
+
+def test_the_permitted_registration_boundary_is_exactly_the_approved_registration_files():
+    assert boundary.PERMITTED_EVENT_API_FILES == {"kalillac_accounts/registration_startup.py",
+                                                  "kalillac_accounts/v1_authority.py"}
 
 
 @pytest.mark.parametrize("name", sorted(PLANTED))
@@ -117,7 +175,12 @@ def test_negative_control_each_planted_violation_fails(tmp_path, name):
     planted.write_text(PLANTED[name], encoding="utf-8")
     violations, _ = boundary.scan(tmp_path)
     hits = [v for v in violations if v.startswith("kalillac_db/planted_violation.py")]
-    assert len(hits) == 1, (name, violations)
+    assert hits, (name, violations)
+    rule = next(r for prefix, r in _EXPECTED_RULE.items() if name.startswith(prefix))
+    assert any(f": {rule} " in h for h in hits), (name, hits)
+    if name.startswith(("listener-", "event-api-")) and "sqlalchemy" in PLANTED[name]:
+        # Outside the permitted files, merely naming the SQLAlchemy event API is a violation of its own.
+        assert any(": event-api reference outside the permitted registration boundary" in h for h in hits), hits
     assert [v for v in violations if v not in hits] == []          # the rest of the copied tree still complies
     result = subprocess.run([sys.executable, str(TOOL), str(tmp_path)], capture_output=True, text=True)
     assert result.returncode == 1 and "planted_violation.py" in result.stdout
