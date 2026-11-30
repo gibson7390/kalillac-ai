@@ -1,23 +1,117 @@
 """S3 epoch and usage-budget authority: tickets, caps, roll-over, refusal and historical reads (EP-1 to EP-8).
 
 Synthetic keys and identifiers only. Caps are lowered per test; the production cap is asserted separately.
+
+Every S3 test that activates an authority runs in its own process (see isolate_tests below): activation installs
+the process lifecycle boundary (S3-L), which cannot be removed, so the test runner itself never activates and every
+test starts from a dormant process, exactly like a freshly started service.
 """
 from __future__ import annotations
 
 import collections
 import copy
+import functools
 import gc
 import hashlib
+import importlib
+import inspect
+import json
 import os
 import pickle
+import select
+import signal
 import sys
 import threading
+import time
+import traceback
 import uuid
 
 import pytest
 
 import kalillac_encryption_foundation as ef
 import kalillac_epoch_authority as ea
+
+TEST_PROCESS_DEADLINE = 180                                         # seconds; the longest sweep takes a few
+
+
+def _in_fresh_process(function):
+    """Runs one test in a child forked from the (never activated) test runner, so that the test's activation, and
+    the boundary it installs, end with that child. The child reports passed / skipped / failed (with the traceback)
+    through a pipe and always ends with os._exit, so no runner state is used after the test. Bounded by a deadline
+    after which the child is killed; reaped in every case. Where os.fork does not exist (Windows) every process is
+    a fresh interpreter and activation installs nothing, so the test runs in the runner itself."""
+    @functools.wraps(function)
+    def run(*args, **kwargs):
+        if not hasattr(os, "fork"):
+            return function(*args, **kwargs)
+        assert not ea.lifecycle_established(), "the test runner itself must never activate"
+        read, write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(read)
+                try:
+                    function(*args, **kwargs)
+                    outcome = ["passed", ""]
+                except pytest.skip.Exception as error:
+                    outcome = ["skipped", str(error)]
+                except BaseException:                                # noqa: BLE001 - reported to the runner
+                    outcome = ["failed", traceback.format_exc()]
+                data = json.dumps(outcome).encode()
+                while data:
+                    data = data[os.write(write, data):]
+            finally:
+                os._exit(0)
+        os.close(write)
+        chunks, deadline = [], time.monotonic() + TEST_PROCESS_DEADLINE
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([read], [], [], remaining)[0]:
+                    os.kill(pid, signal.SIGKILL)
+                    chunks = [json.dumps(["failed", "the test process exceeded its deadline"]).encode()]
+                    break
+                chunk = os.read(read, 1 << 16)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            os.close(read)
+            _, status = os.waitpid(pid, 0)
+        if not chunks:
+            pytest.fail(f"the test process ended without a result (wait status {status})", pytrace=False)
+        result, detail = json.loads(b"".join(chunks))
+        if result == "skipped":
+            pytest.skip(detail)
+        if result == "failed":
+            pytest.fail(detail, pytrace=False)
+    return run
+
+
+def isolate_tests(namespace):
+    """Wraps every test function of a module (identities, parameters and fixtures unchanged)."""
+    for name, value in list(namespace.items()):
+        if name.startswith("test_") and inspect.isfunction(value):
+            namespace[name] = _in_fresh_process(value)
+
+
+# Actual completed AEAD computations, counted at the foundation's primitive (independently of what the public API
+# returns), with the process and a fingerprint of the key used.
+AEAD_MODULES = ("kr3", "wrap", "kf2")
+
+
+def count_completed_aead(monkeypatch):
+    log = []
+    for name in AEAD_MODULES:
+        module = importlib.import_module(ef.__name__ + "." + name)
+        real = module.aead_seal_with_nonce
+
+        def completed(key, nonce, plaintext, aad, _real=real, _name=name):
+            output = _real(key, nonce, plaintext, aad)
+            log.append((os.getpid(), _name, hashlib.sha256(bytes(key)).hexdigest()))
+            return output
+        monkeypatch.setattr(module, "aead_seal_with_nonce", completed)
+    return log
 
 
 def _k(label: str) -> bytes:
@@ -408,9 +502,9 @@ def test_an_interruption_after_sealing_consumes_the_use_and_the_ticket(monkeypat
 
 
 def test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn():
-    """S3-3, on every platform: the fork hook's own reset steps are applied here with a failing epoch source, which leave
-    the authority exactly as in a child whose draw failed. Record, wrap and KF2 file tickets all refuse; once a draw
-    succeeds, all three are admitted under the new epoch."""
+    """S3-3, on every platform: an authority holding no epoch (its budget discarded, as the readiness rule must
+    handle wherever that state could arise) with a failing epoch source. Record, wrap and KF2 file tickets all refuse;
+    once a draw succeeds, all three are admitted under the new epoch."""
     source, healthy = iter(EPOCHS), [True]
 
     def random(n):
@@ -420,8 +514,7 @@ def test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn():
 
     authority = ea.EpochAuthority(cap=10, random=random)
     healthy[0] = False
-    authority._quiesce_in_child()                                    # the fork hook's two steps, in this process
-    authority._draw_in_child()
+    authority._budget = None                                         # no epoch: the next request must draw one
     assert authority.current_epoch() is None
     for issue in (lambda: authority.record_ticket(DEK, DEP, ACCT, 1), lambda: authority.wrap_ticket(KEK, DEP, "kek-v1"),
                   lambda: authority.file_ticket(DEK, DEP, ACCT, 1)):
@@ -595,10 +688,10 @@ def _seal_kind(kind, ticket):
 
 @pytest.mark.parametrize("kind", ["record", "wrap", "file"])
 def test_an_operation_keeps_its_originating_process_across_a_transition(kind, monkeypatch):
-    """Lifecycle, simulated on every platform: right after the reservation (record, wrap) or the readiness decision
-    (file), the process changes - os.getpid reports another process and the fork hook's quiesce runs, exactly as in
-    a child. The ticket the operation then constructs must name the reserving process, not the authority's new one:
-    refused where the process reports another identity, usable back in the reserving process (actual output)."""
+    """Lifecycle (defence in depth), simulated on every platform: right after the reservation (record, wrap) or the
+    readiness decision (file), the process changes - os.getpid reports another process, as it would in a child that
+    S3-L makes impossible. The ticket the operation then constructs must name the reserving process: refused where
+    the process reports another identity, usable back in the reserving process (actual output)."""
     authority = ea.EpochAuthority(cap=1, random=counter(EPOCHS))
     other = os.getpid() + 1
     name = "_admit_locked" if kind == "file" else "_consume"
@@ -607,7 +700,6 @@ def test_an_operation_keeps_its_originating_process_across_a_transition(kind, mo
     def then_transition(self, *args):
         result = original(self, *args)
         monkeypatch.setattr(os, "getpid", lambda: other)
-        self._quiesce_in_child()
         return result
 
     monkeypatch.setattr(ea.EpochAuthority, name, then_transition)
@@ -641,3 +733,56 @@ def test_a_result_is_published_only_in_the_process_that_reserved_it(kind, monkey
     assert ticket.spent
     with pytest.raises(ea.TicketRefused, match="spent"):
         _seal_kind(kind, ticket)
+
+
+# ---------------------------------------------------------------- actual AEAD computations at cap one (finding A)
+
+@pytest.mark.parametrize("kind", ["record", "wrap", "file"])
+def test_cap_one_counts_exactly_one_completed_aead_per_exercised_reservation(kind, monkeypatch):
+    """At cap 1, sequential and concurrent reservations (roll-overs included): every completed AEAD computation is
+    counted at the foundation's primitive, separately from what the API returns. Exactly one completed computation
+    exists per successfully exercised reservation, each one returned exactly once, all in this process; a
+    reservation whose seal fails or is never exercised has none; no record or wrap key computes twice."""
+    log = count_completed_aead(monkeypatch)
+    authority = ea.EpochAuthority(cap=1)
+    returned, errors = [], []
+
+    def exercise():
+        returned.append(_seal_kind(kind, _issue_kind(authority, kind)))    # the output's epoch (None for KF2)
+
+    for _ in range(6):
+        exercise()
+    unexercised = [_issue_kind(authority, kind) for _ in range(3)]          # reserved, never sealed
+    failing = _issue_kind(authority, kind)
+    with pytest.raises((ef.InvalidInput, TypeError)):
+        if kind == "record":
+            failing.seal_record(0x0601, {}, "")                               # rejected before any AEAD
+        elif kind == "wrap":
+            failing.wrap_dek(ACCT, 1, b"short")
+        else:
+            failing.seal_file("not a file id", b"x")
+    threads, start = [], threading.Barrier(8)
+
+    def concurrent():
+        try:
+            start.wait(timeout=10)
+            for _ in range(5):
+                exercise()
+        except Exception as error:                                          # noqa: BLE001 - asserted below
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=concurrent) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not errors and len(returned) == 6 + 8 * 5
+    assert len(log) == len(returned)                                       # exactly one computation per exercised use
+    assert {pid for pid, _, _ in log} == {os.getpid()}
+    assert all(not t.spent for t in unexercised) and failing.spent
+    if kind != "file":                                                      # cap 1: no record or wrap key computes twice
+        keys = collections.Counter(fingerprint for _, _, fingerprint in log)
+        assert max(keys.values()) == 1 and len(set(returned)) == len(returned)   # and every output has its own epoch
+
+
+isolate_tests(globals())

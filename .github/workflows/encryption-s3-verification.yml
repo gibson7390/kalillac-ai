@@ -3,9 +3,10 @@
 # accepted S1 job (whose checker runs those steps unchanged). The authority is dormant: no application module
 # imports it (its isolation test proves that). The S1 job keeps verifying the foundation's 618 tests.
 #
-# * Exact: the run must execute exactly the 106 test identities listed in .github/encryption-s3/expected-tests.txt
-#   (64 + 28 + 8 + 6), every one passing, with no failure, error or skip (the fork and native-fork cases run on this
-#   Linux job), nothing missing and nothing unexpected.
+# * Exact: the run must execute exactly the 140 test identities listed in .github/encryption-s3/expected-tests.txt
+#   (67 + 59 + 8 + 6), every one passing, with no failure, error or skip (the fork, native-fork and lifecycle-boundary
+#   cases run on this Linux job), nothing missing and nothing unexpected. Each S3 test runs in its own process forked
+#   from the never-activated test runner, because activation installs the irreversible process lifecycle boundary.
 # * Negative controls (readiness CI plan section 2.3), only after the bootstrap and the exact S3 gate have succeeded:
 #   on disposable copies outside the checkout, the unmutated copy must give exactly one passing result per pinned
 #   identity; every named mechanism mutation and guard control must give exactly the pinned identities with no skip or
@@ -127,7 +128,7 @@ jobs:
               tests/test_epoch_authority_isolation.py \
             2>&1 | tee "$EVIDENCE/s3-pytest.log"
 
-      - name: Assert exactly the 106 S3 tests ran and passed
+      - name: Assert exactly the 140 S3 tests ran and passed
         if: ${{ !cancelled() }}
         run: >-
           "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_s3_ci.py junit "$EVIDENCE/s3-junit.xml"

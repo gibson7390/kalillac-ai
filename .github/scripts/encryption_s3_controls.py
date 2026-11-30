@@ -67,10 +67,7 @@ FOREIGN_BUDGET = T + "test_a_budget_drawn_in_another_process_is_never_used"
 NATIVE_ACCESSOR = C + "test_a_native_fork_is_refused_by_the_process_accessor_before_its_lock"
 NATIVE_PATHS = C + "test_a_native_fork_refuses_every_admission_path_before_any_inherited_lock"
 SWEEP = C + "test_an_interruption_at_any_point_of_the_child_reset_never_makes_inherited_state_usable"
-INTERRUPTED_DRAW = C + "test_an_interrupted_child_epoch_draw_never_reuses_the_parents_epoch"
-LIFECYCLE_SIMULATED = T + "test_an_operation_keeps_its_originating_process_across_a_transition"
 PUBLICATION_SIMULATED = T + "test_a_result_is_published_only_in_the_process_that_reserved_it"
-FORK_ISSUANCE = C + "test_a_fork_during_issuance_never_transfers_the_reservation_or_readiness_decision"
 FORK_SEALING = C + "test_a_fork_during_sealing_never_publishes_a_second_encryption"
 FORK_SOURCE = C + "test_a_fork_inside_the_epoch_source_never_publishes_a_usable_budget"
 SHAPE = ISO + "test_the_authority_imports_only_the_standard_library_and_the_foundation_and_does_no_io"
@@ -111,13 +108,15 @@ ACCESSOR = ("    _require_process(_STATE_PID)\n    with _PROCESS_LOCK:\n        
 REVIEWED_ACCESSOR = ("    with _PROCESS_LOCK:\n        if _PROCESS is None or _PROCESS._pid != os.getpid():\n"
                      "            _PROCESS = EpochAuthority()\n")
 NEW_AUTHORITY_CHECK = "        _require_process(_STATE_PID)              # no new authority in a process forked without the hook\n"
-QUIESCE = ("        self._budget = None\n        self._lock = threading.Lock()\n        self._generation += 1\n"
-           "        self._pid = os.getpid()\n")
-KEEP_EPOCH_RESET_COUNTERS = ("        self._budget = _Budget(self._budget.epoch, os.getpid()) if self._budget is not None"
-                             " else None\n")
-CHILD_DRAW = ("        try:\n            budget = _Budget(_draw_epoch(self._random), os.getpid())\n"
-              "        except BudgetUnavailable:\n            return\n        self._budget = budget\n")
 HOOK_PUBLISH = "    _PROCESS_LOCK = threading.Lock()\n    _STATE_PID = os.getpid()\n"
+# S3-L, the process lifecycle boundary (each string occurs exactly once in the authority).
+ACTIVATE_IN_INIT = "        _activate(origin)                         # the lifecycle boundary, before any epoch is drawn (S3-L)\n"
+VFORK_RULE = "    emit(jeq, _CLONE_VM | _CLONE_VFORK | _SIGCHLD, \"allow\", \"deny\")"
+THREAD_RULE = "    emit(jset, _CLONE_THREAD, \"allow\", None)                # a thread of this process"
+LIFECYCLE = C + "test_after_activation_every_process_duplication_is_refused_in_the_caller"
+FRESH_STARTS = C + "test_after_activation_threads_and_fresh_program_images_still_start"
+SCHEDULES = C + "test_the_three_reproduced_schedules_are_refused_before_any_child_exists"
+FAILS_CLOSED = C + "test_activation_fails_closed_before_any_draw_where_the_boundary_cannot_be_established"
 FROZEN_MATERIAL = ("    if type(value) is bytes:\n        return value\n    if type(value) is bytearray:\n"
                    "        return bytes(value)                         # one copy; the foundation checks its length\n"
                    "    raise _ef.InvalidInput(\"key_length\")\n")
@@ -167,32 +166,13 @@ MECHANISMS = [
      [("raise TypeError(\"authority_not_copyable\")", "return NotImplemented", 3)],
      [T + "test_the_authority_cannot_be_copied"]),
     ("ticket_pid_check_removed", "EP-5: a parent ticket's lock is touched in the child (no check before the lock)",
-     [("        # released there, and must be refused without touching it.\n"
+     [("        # never released there, and must be refused without touching it.\n"
        "        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n",
-       "        # released there, and must be refused without touching it.\n", 1)],
+       "        # never released there, and must be refused without touching it.\n", 1)],
      [C + "test_a_parent_ticket_is_refused_in_the_child_even_while_its_lock_is_held", NATIVE_PATHS + "[held]"]),
-    ("child_keeps_parent_lock", "EP-5: the child reuses the parent's lock",
-     [(QUIESCE, QUIESCE.replace("        self._lock = threading.Lock()\n", ""), 1)],
-     [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
-    ("child_keeps_epoch", "EP-1/EP-5: the child keeps the parent's epoch (counters reset, no draw)",
-     [(QUIESCE, QUIESCE.replace("        self._budget = None\n", KEEP_EPOCH_RESET_COUNTERS), 1),
-      (CHILD_DRAW, "        return\n", 1)],
-     [C + "test_a_forked_child_gets_a_fresh_epoch_and_empty_counters", C + "test_concurrent_processes_have_disjoint_epochs"]),
-    ("child_epoch_not_drawn_at_fork", "EP-1: no epoch is drawn in the forked child",
-     [(CHILD_DRAW, "        return\n", 1)],
-     [C + "test_the_process_authority_is_reset_in_the_child"]),
     ("inherited_budget_admitted", "B1: an epoch drawn by another process is used",
      [("        elif budget.pid != origin:\n            raise BudgetUnavailable(\"process_changed\")\n", "", 1)],
      [FOREIGN_BUDGET]),
-    ("quiesce_keeps_inherited_budget", "B1: the child does not discard the inherited epoch before the draw",
-     [(QUIESCE, QUIESCE.replace("        self._budget = None\n", ""), 1)],
-     [SWEEP, INTERRUPTED_DRAW]),
-    ("counters_reset_epoch_kept", "B1: the child resets the counters but keeps the parent's epoch (the reviewed reset)",
-     [(QUIESCE, QUIESCE.replace("        self._budget = None\n", KEEP_EPOCH_RESET_COUNTERS), 1)],
-     [SWEEP, INTERRUPTED_DRAW]),
-    ("pid_published_before_quiesce", "B1: the child's identity is published before its lock and budget are reset",
-     [(QUIESCE, "        self._pid = os.getpid()\n" + QUIESCE.replace("        self._pid = os.getpid()\n", ""), 1)],
-     [SWEEP]),
     ("state_published_before_module_lock", "B1: the module state is published before its lock is replaced",
      [(HOOK_PUBLISH, "    _STATE_PID = os.getpid()\n    _PROCESS_LOCK = threading.Lock()\n", 1)],
      [SWEEP]),
@@ -203,9 +183,6 @@ MECHANISMS = [
      [(HOOK_PUBLISH, "    _PROCESS_LOCK = threading.Lock()\n", 1)],
      [C + "test_the_process_authority_is_reset_in_the_child",
       C + "test_a_supported_fork_with_the_module_lock_held_resets_the_process_authority"]),
-    ("authorities_not_registered", "EP-5: the fork hook resets no authority",
-     [("        _LIVE.add(self)\n", "", 1)],
-     [C + "test_a_forked_child_gets_a_fresh_epoch_and_empty_counters", C + "test_the_process_authority_is_reset_in_the_child"]),
     ("validation_after_consumption", "EP-4: invalid requests consume budget",
      [("        _ef.derive_record_key(dek, dep, acct, dek_version, _ZERO_EPOCH)       # validate; consumes nothing\n", "", 1)],
      [T + "test_invalid_requests_consume_nothing"]),
@@ -256,7 +233,9 @@ MECHANISMS = [
      [NATIVE_ACCESSOR + "[held]", NATIVE_ACCESSOR + "[free]"]),
     ("new_authority_in_unhooked_child", "S3-2: an authority can be created after a hookless fork",
      [(NEW_AUTHORITY_CHECK, "", 1)],
-     [NATIVE_PATHS + "[held]", NATIVE_PATHS + "[free]"]),
+     # [free] still refuses through activation's own process check (a second layer); with the locks held, or with
+     # the fork hook interrupted, the construction waits on an inherited lock.
+     [NATIVE_PATHS + "[held]", SWEEP]),
     ("epoch_diagnostic_lock_first", "S3-2: the epoch diagnostic takes an inherited lock first",
      [("        _require_process(self._pid)\n        with self._lock:\n            budget = self._budget\n",
        "        with self._lock:\n            budget = self._budget\n", 1)],
@@ -266,13 +245,6 @@ MECHANISMS = [
        "        return FileTicket", "        self._require_origin(origin)\n        return FileTicket", 1)],
      [T + "test_no_ticket_of_any_kind_is_issued_while_no_epoch_can_be_drawn",
       C + "test_a_failed_child_epoch_draw_refuses_records_wraps_and_files_until_an_epoch_is_drawn"]),
-    ("ticket_tagged_with_instance_pid", "Lifecycle: record and wrap tickets name the authority's current process (the faefbd2 code)",
-     [("        return RecordTicket(key, epoch, sequence, origin)", "        return RecordTicket(key, epoch, sequence, self._pid)", 1),
-      ("        return WrapTicket(key, epoch, sequence, origin)", "        return WrapTicket(key, epoch, sequence, self._pid)", 1)],
-     [FORK_ISSUANCE + "[record]", FORK_ISSUANCE + "[wrap]", LIFECYCLE_SIMULATED + "[record]", LIFECYCLE_SIMULATED + "[wrap]"]),
-    ("file_ticket_tagged_with_instance_pid", "Lifecycle: a file ticket names the authority's current process (the faefbd2 code)",
-     [("        return FileTicket(master, origin)", "        return FileTicket(master, self._pid)", 1)],
-     [FORK_ISSUANCE + "[file]", LIFECYCLE_SIMULATED + "[file]"]),
     ("publication_check_removed", "Lifecycle: a sealed result is returned in any process",
      [("        if os.getpid() != self._pid:\n            raise TicketRefused(\"foreign_process\")\n        return output\n",
        "        return output\n", 1)],
@@ -292,6 +264,51 @@ MECHANISMS = [
        "            raise BudgetUnavailable(\"process_changed\")\n        return budget\n",
        "        return _Budget(_draw_epoch(self._random), origin)\n", 1)],
      [FORK_SOURCE + "[record]", FORK_SOURCE + "[wrap]"]),
+    # S3-L: the process lifecycle boundary.
+    ("lifecycle_boundary_not_established", "S3-L: activation establishes no boundary (a child can continue an operation)",
+     [("            _establish_boundary()\n", "            pass\n", 1)],
+     [LIFECYCLE + "[os_fork]", SCHEDULES + "[before_primitive-record]", SCHEDULES + "[before_return-record]",
+      SCHEDULES + "[after_draw_check-record]"]),
+    ("epoch_drawn_before_activation", "S3-L: the first epoch is drawn before the boundary is established",
+     [(ACTIVATE_IN_INIT, "", 1), ("        self._pid = origin\n", "        self._pid = origin\n        _activate(origin)\n", 1)],
+     [C + "test_activation_establishes_the_boundary_before_the_first_epoch_is_drawn"]),
+    ("unsupported_platform_accepted", "S3-L: a platform without the boundary activates (no fail-closed refusal)",
+     [("    if abi is None:\n        raise BudgetUnavailable(\"lifecycle_unenforced\")\n", "    if abi is None:\n        return\n", 1)],
+     [FAILS_CLOSED + "[other_system]", FAILS_CLOSED + "[other_machine]"]),
+    ("boundary_not_verified", "S3-L: an installed boundary is not verified to be in effect",
+     [("\n                       and _duplication_refused(libc, abi))", ")", 1)],
+     [FAILS_CLOSED + "[not_in_effect]"]),
+    ("fork_call_allowed", "S3-L: the fork system call is not refused",
+     [("        emit(jeq, fork, \"deny\", None)", "        emit(jeq, fork, \"allow\", None)", 1)],
+     [LIFECYCLE + "[raw_fork]"]),
+    ("x32_numbers_allowed", "S3-L: process creation through the x32 ABI's numbering is not refused",
+     [("        emit(jge, 0x40000000, \"deny\", None)", "        emit(jge, 0x40000000, \"allow\", None)", 1)],
+     [LIFECYCLE + "[x32_fork]"]),
+    ("process_clone_allowed", "S3-L: a process-creating clone (the fork form) is allowed",
+     [(THREAD_RULE, THREAD_RULE.replace("_CLONE_THREAD,", "_CLONE_THREAD | _SIGCHLD,"), 1)],
+     [LIFECYCLE + "[os_fork]", LIFECYCLE + "[libc_fork]", LIFECYCLE + "[raw_clone]"]),
+    ("clone3_allowed", "S3-L: clone3 (whose flags cannot be inspected) is allowed",
+     [("    emit(jeq, clone3, \"enosys\", None)", "    emit(jeq, clone3, \"allow\", None)", 1)],
+     [LIFECYCLE + "[raw_clone3]"]),
+    ("threads_refused", "S3-L positive: threads can no longer be started after activation",
+     [(THREAD_RULE, THREAD_RULE.replace("\"allow\", None", "\"deny\", None"), 1)],
+     [FRESH_STARTS + "[thread]"]),
+    ("fresh_image_form_refused", "S3-L positive: the vfork form that starts fresh program images is refused",
+     [(VFORK_RULE, VFORK_RULE.replace("\"allow\", \"deny\"", "\"deny\", \"deny\""), 1)],
+     [FRESH_STARTS + "[posix_spawn]"]),
+    ("other_threads_unrestricted", "S3-L: threads that already exist are not placed under the boundary (no TSYNC)",
+     [("ctypes.c_ulong(_SECCOMP_FILTER_FLAG_TSYNC)", "ctypes.c_ulong(0)", 1)],
+     [C + "test_a_thread_started_before_activation_cannot_duplicate_the_process_after_it"]),
+    ("no_new_privileges_not_set", "S3-L: the process's no-new-privileges flag is not set",
+     [("libc.prctl(ctypes.c_int(_PR_SET_NO_NEW_PRIVS), ctypes.c_ulong(1),",
+       "libc.prctl(ctypes.c_int(_PR_SET_NO_NEW_PRIVS), ctypes.c_ulong(0),", 1)],
+     [C + "test_activation_establishes_the_boundary_before_the_first_epoch_is_drawn"]),
+    ("inherited_child_continues", "S3-L defence in depth: a child of an activated process is not ended by the hook",
+     [("    if _ACTIVE_PID is not None:\n        os._exit(_INHERITED_EXIT)\n", "", 1)],
+     [C + "test_a_child_of_an_activated_process_never_continues"]),
+    ("activation_lock_inherited", "S3-L: the fork hook keeps the parent's activation lock",
+     [("    _ACTIVATION_LOCK = threading.Lock()\n    _PROCESS_LOCK = threading.Lock()\n", "    _PROCESS_LOCK = threading.Lock()\n", 1)],
+     [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"

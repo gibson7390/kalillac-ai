@@ -71,13 +71,21 @@ def test_only_this_package_uses_the_foundations_new_encryption_entry_points():
     assert users == {}
 
 
-ALLOWED_IMPORTS = {"__future__", "os", "threading", "uuid", "weakref", "kalillac_encryption_foundation"}
+ALLOWED_IMPORTS = {"__future__", "ctypes", "os", "threading", "uuid", "kalillac_encryption_foundation"}
 FORBIDDEN_CALLS = {"open", "eval", "exec", "compile", "__import__", "input", "print"}
-ALLOWED_OS_ATTRIBUTES = {"urandom", "getpid", "register_at_fork"}
+# getpid / register_at_fork / _exit: process identity and the fork hook; name / uname: the platform the lifecycle
+# boundary (S3-L) is established on.
+ALLOWED_OS_ATTRIBUTES = {"urandom", "getpid", "register_at_fork", "_exit", "name", "uname"}
+# S3-L uses ctypes for exactly two calls into the C library the interpreter already loaded (prctl and syscall:
+# no-new-privileges, the seccomp filter and its verification) - no other library, file or device.
+ALLOWED_CTYPES_ATTRIBUTES = {"CDLL", "Structure", "POINTER", "byref", "set_errno", "get_errno", "c_int", "c_long",
+                             "c_ulong", "c_ushort", "c_uint8", "c_uint16", "c_uint32"}
+ALLOWED_LIBC_ATTRIBUTES = {"prctl", "syscall"}
 
 
 def test_the_authority_imports_only_the_standard_library_and_the_foundation_and_does_no_io():
     tree = ast.parse((PACKAGE / "__init__.py").read_text(encoding="utf-8"))
+    libraries = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             assert {a.name.split(".")[0] for a in node.names} <= ALLOWED_IMPORTS
@@ -87,6 +95,13 @@ def test_the_authority_imports_only_the_standard_library_and_the_foundation_and_
             assert node.func.id not in FORBIDDEN_CALLS, node.func.id
         elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
             assert node.attr in ALLOWED_OS_ATTRIBUTES, node.attr
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "ctypes":
+            assert node.attr in ALLOWED_CTYPES_ATTRIBUTES, node.attr
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "libc":
+            assert node.attr in ALLOWED_LIBC_ATTRIBUTES, node.attr
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "ctypes.CDLL":
+            libraries.append(ast.unparse(node))
+    assert libraries == ["ctypes.CDLL(None, use_errno=True)"]          # the already loaded program, never a path
     assert sorted(p.name for p in PACKAGE.iterdir() if p.is_file()) == ["__init__.py"]
 
 
