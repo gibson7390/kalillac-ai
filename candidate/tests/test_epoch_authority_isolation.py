@@ -53,6 +53,31 @@ def test_no_application_module_imports_the_authority():
         assert not any(name.startswith(NAME) for name in names)
 
 
+BROKER = CANDIDATE / "kalillac_process_broker"
+BROKER_NAME = "kalillac_process_broker"
+BROKER_IMPORTS = {"__future__", "ctypes", "json", "os", "pathlib", "socket", "subprocess", "sys", "threading"}
+
+
+def test_the_process_broker_is_dormant_and_independent_of_the_authority_and_the_foundation():
+    """S3-L's helper broker: no application module imports it (S3 activates nothing), and it imports only the
+    standard library - never the authority, the foundation or any application module - so a broker process holds
+    no key material and no encryption code. Its interpreter boot imports nothing but the broker itself."""
+    users = sorted(str(p.relative_to(CANDIDATE)) for p in _python_sources()
+                   if not _excluded(p) and BROKER not in p.parents
+                   and BROKER_NAME in p.read_text(encoding="utf-8", errors="replace"))
+    assert users == []
+    sources = sorted(BROKER.rglob("*.py"))
+    assert [p.name for p in sources] == ["__init__.py"]
+    text = sources[0].read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    imported = {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module} | {
+        a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert imported == BROKER_IMPORTS
+    assert NAME not in text and "kalillac_encryption_foundation" not in text
+    import kalillac_process_broker as pb
+    assert pb._BOOT.count("import ") == 2 and "import sys" in pb._BOOT and f"import {BROKER_NAME} as" in pb._BOOT
+
+
 def test_only_this_package_uses_the_foundations_new_encryption_entry_points():
     users = {}
     for path in _python_sources():

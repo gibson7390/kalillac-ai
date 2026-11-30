@@ -36,40 +36,56 @@ TEST_PROCESS_DEADLINE = 180                                         # seconds; t
 
 def _in_fresh_process(function):
     """Runs one test in a child forked from the (never activated) test runner, so that the test's activation, and
-    the boundary it installs, end with that child. The child reports passed / skipped / failed (with the traceback)
-    through a pipe and always ends with os._exit, so no runner state is used after the test. Bounded by a deadline
-    after which the child is killed; reaped in every case. Where os.fork does not exist (Windows) every process is
-    a fresh interpreter and activation installs nothing, so the test runs in the runner itself."""
+    the boundary it installs, end with that child. Where os.fork does not exist (Windows) every process is a fresh
+    interpreter and activation installs nothing, so the test runs in the runner itself.
+
+    The result protocol, all of which must hold for a pass:
+    * the child writes exactly one result frame, carrying a token drawn for this run, with an outcome of passed,
+      skipped or failed; anything else (no frame, a partial or malformed frame, another token, extra data) fails;
+    * the child then ends cleanly: exit status 0 and no signal. A frame followed by any other termination fails;
+    * no thread of the test raised an uncaught exception (and no exception was raised unraisably): the child records
+      them itself, because pytest's own capture of them lives in the runner, which never sees the child's threads;
+    * it finishes within the deadline (TEST_PROCESS_DEADLINE), after which the child is killed and the test fails.
+    A reported failure is never downgraded; a skip counts only when the child ended cleanly. The child is reaped in
+    every case."""
     @functools.wraps(function)
     def run(*args, **kwargs):
         if not hasattr(os, "fork"):
             return function(*args, **kwargs)
         assert not ea.lifecycle_established(), "the test runner itself must never activate"
+        token = os.urandom(16).hex()
         read, write = os.pipe()
         pid = os.fork()
         if pid == 0:
             try:
                 os.close(read)
+                uncaught = []
+                threading.excepthook = lambda hook: uncaught.append("".join(traceback.format_exception(
+                    hook.exc_type, hook.exc_value, hook.exc_traceback)))
+                sys.unraisablehook = lambda hook: uncaught.append(f"unraisable in {hook.object!r}: " + "".join(
+                    traceback.format_exception(hook.exc_type, hook.exc_value, hook.exc_traceback)))
                 try:
                     function(*args, **kwargs)
-                    outcome = ["passed", ""]
+                    outcome, detail = "passed", ""
                 except pytest.skip.Exception as error:
-                    outcome = ["skipped", str(error)]
+                    outcome, detail = "skipped", str(error)
                 except BaseException:                                # noqa: BLE001 - reported to the runner
-                    outcome = ["failed", traceback.format_exc()]
-                data = json.dumps(outcome).encode()
+                    outcome, detail = "failed", traceback.format_exc()
+                if uncaught and outcome != "failed":
+                    outcome, detail = "failed", "uncaught exception in the test's process:\n" + "\n".join(uncaught)
+                data = json.dumps({"token": token, "outcome": outcome, "detail": detail}).encode()
                 while data:
                     data = data[os.write(write, data):]
             finally:
                 os._exit(0)
         os.close(write)
-        chunks, deadline = [], time.monotonic() + TEST_PROCESS_DEADLINE
+        chunks, deadline, expired = [], time.monotonic() + TEST_PROCESS_DEADLINE, False
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([read], [], [], remaining)[0]:
                     os.kill(pid, signal.SIGKILL)
-                    chunks = [json.dumps(["failed", "the test process exceeded its deadline"]).encode()]
+                    expired = True
                     break
                 chunk = os.read(read, 1 << 16)
                 if not chunk:
@@ -78,13 +94,24 @@ def _in_fresh_process(function):
         finally:
             os.close(read)
             _, status = os.waitpid(pid, 0)
-        if not chunks:
-            pytest.fail(f"the test process ended without a result (wait status {status})", pytrace=False)
-        result, detail = json.loads(b"".join(chunks))
-        if result == "skipped":
-            pytest.skip(detail)
-        if result == "failed":
-            pytest.fail(detail, pytrace=False)
+        clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        try:
+            frame = json.loads(b"".join(chunks))
+            valid = (type(frame) is dict and set(frame) == {"token", "outcome", "detail"} and frame["token"] == token
+                     and frame["outcome"] in ("passed", "skipped", "failed") and type(frame["detail"]) is str)
+        except ValueError:
+            frame, valid = None, False
+        if expired:
+            pytest.fail(f"the test process exceeded its deadline of {TEST_PROCESS_DEADLINE} s", pytrace=False)
+        if valid and frame["outcome"] == "failed":
+            pytest.fail(frame["detail"], pytrace=False)
+        if not valid:
+            pytest.fail(f"the test process gave no valid result (wait status {status})", pytrace=False)
+        if not clean:
+            pytest.fail(f"the test process reported {frame['outcome']} but did not end cleanly (wait status {status})",
+                        pytrace=False)
+        if frame["outcome"] == "skipped":
+            pytest.skip(frame["detail"])
     return run
 
 
@@ -783,6 +810,63 @@ def test_cap_one_counts_exactly_one_completed_aead_per_exercised_reservation(kin
     if kind != "file":                                                      # cap 1: no record or wrap key computes twice
         keys = collections.Counter(fingerprint for _, _, fingerprint in log)
         assert max(keys.values()) == 1 and len(set(returned)) == len(returned)   # and every output has its own epoch
+
+
+# ---------------------------------------------------------------- the isolated test runner's own result integrity
+
+def _synthetic(case):
+    """A synthetic test body for each outcome the isolated runner must report faithfully."""
+    def body():
+        if case == "failed":
+            raise AssertionError("synthetic failure")
+        if case == "skipped":
+            pytest.skip("synthetic skip")
+        if case == "thread_exception":                       # an uncaught exception in a helper thread
+            helper = threading.Thread(target=lambda: 1 / 0)
+            helper.start()
+            helper.join()
+        if case == "unraisable":                             # an exception Python can only report, never raise
+            class Finalizer:
+                def __del__(self):
+                    raise RuntimeError("synthetic unraisable")
+            Finalizer()
+            gc.collect()
+        if case in ("abnormal_exit", "skipped_abnormal_exit"):   # a valid frame, then exit status 73
+            real_exit = os._exit
+            os._exit = lambda status: real_exit(73)
+            if case == "skipped_abnormal_exit":
+                pytest.skip("synthetic skip")
+        if case == "killed":                                 # ends before any result is written
+            os.kill(os.getpid(), signal.SIGKILL)
+        if case == "deadline":
+            time.sleep(60)
+    return body
+
+
+RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failure"), ("skipped", "skipped", "synthetic skip"),
+                ("thread_exception", "failed", "uncaught exception"), ("unraisable", "failed", "unraisable"),
+                ("abnormal_exit", "failed", "did not end cleanly"),
+                ("skipped_abnormal_exit", "failed", "did not end cleanly"), ("killed", "failed", "no valid result"),
+                ("deadline", "failed", "exceeded its deadline")]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")
+@pytest.mark.parametrize("case, expected, reason", RUNNER_CASES, ids=[c[0] for c in RUNNER_CASES])
+def test_the_isolated_test_runner_reports_every_outcome_faithfully(case, expected, reason, monkeypatch):
+    """Result integrity of the runner every S3 test uses: a pass needs a valid result AND a clean end of the test's
+    process AND no uncaught exception in any of its threads. The two independently demonstrated false passes (an
+    uncaught helper-thread exception; a pass frame followed by exit status 73) must fail, as must an unraisable
+    exception, a skip followed by an abnormal end, a process killed before reporting and one that exceeds the
+    deadline; a real pass, a real failure and a real skip keep their outcome."""
+    monkeypatch.setattr(sys.modules[__name__], "TEST_PROCESS_DEADLINE", 3)
+    try:
+        _in_fresh_process(_synthetic(case))()
+        seen, message = "passed", ""
+    except pytest.fail.Exception as error:
+        seen, message = "failed", str(error)
+    except pytest.skip.Exception as error:
+        seen, message = "skipped", str(error)
+    assert (seen, reason in message) == (expected, True), (seen, message[:500])
 
 
 isolate_tests(globals())

@@ -9,8 +9,9 @@ each run and at the end, whatever happens):
 * precondition: the S3 JUnit gate must accept the job's real report through a readable result;
 * the unmutated copy must produce exactly one result per pinned identity (the S3 inventory plus the six S1
   isolation identities): none missing, none unexpected, no duplicate, every one passed (no skip, failure or error);
-* each mechanism control weakens one protection of the authority (an exact, counted source replacement) and each
-  guard control adds a file or widens the C-1 exemption. A control is detected only if its run has exactly the
+* each mechanism control weakens one protection (an exact, counted source replacement) of the authority, of the
+  helper-process broker or of the isolated test runner every S3 test uses, and each guard control adds a file or
+  widens the C-1 exemption. A control is detected only if its run has exactly the
   pinned identities, each once, no skip and no error anywhere, exit code 1, and every intended test has a genuine
   call-phase failure (a JUnit <failure>, not an error or skip);
 * every S3 gate case must give its expected exit code AND a readable report whose failed checks are exactly the
@@ -111,8 +112,13 @@ NEW_AUTHORITY_CHECK = "        _require_process(_STATE_PID)              # no ne
 HOOK_PUBLISH = "    _PROCESS_LOCK = threading.Lock()\n    _STATE_PID = os.getpid()\n"
 # S3-L, the process lifecycle boundary (each string occurs exactly once in the authority).
 ACTIVATE_IN_INIT = "        _activate(origin)                         # the lifecycle boundary, before any epoch is drawn (S3-L)\n"
-VFORK_RULE = "    emit(jeq, _CLONE_VM | _CLONE_VFORK | _SIGCHLD, \"allow\", \"deny\")"
-THREAD_RULE = "    emit(jset, _CLONE_THREAD, \"allow\", None)                # a thread of this process"
+THREAD_RULE = ("    emit(jset, _CLONE_THREAD, \"allow\", \"deny\")              # a thread of this process; any other "
+               "clone: refused")
+BROKER = "kalillac_process_broker/__init__.py"
+RUNNER_FILE = "tests/test_epoch_authority_tickets.py"
+RUNNER_CASES = T + "test_the_isolated_test_runner_reports_every_outcome_faithfully"
+PROGRAM = C + "test_the_boundary_program_allows_threads_and_refuses_every_other_process_creation"
+WORKER = C + "test_the_actual_file_worker_generates_through_the_broker_after_activation"
 LIFECYCLE = C + "test_after_activation_every_process_duplication_is_refused_in_the_caller"
 FRESH_STARTS = C + "test_after_activation_threads_and_fresh_program_images_still_start"
 SCHEDULES = C + "test_the_three_reproduced_schedules_are_refused_before_any_child_exists"
@@ -280,22 +286,28 @@ MECHANISMS = [
      [FAILS_CLOSED + "[not_in_effect]"]),
     ("fork_call_allowed", "S3-L: the fork system call is not refused",
      [("        emit(jeq, fork, \"deny\", None)", "        emit(jeq, fork, \"allow\", None)", 1)],
-     [LIFECYCLE + "[raw_fork]"]),
+     [LIFECYCLE + "[raw_fork]", PROGRAM + "[x86_64]"]),
     ("x32_numbers_allowed", "S3-L: process creation through the x32 ABI's numbering is not refused",
      [("        emit(jge, 0x40000000, \"deny\", None)", "        emit(jge, 0x40000000, \"allow\", None)", 1)],
-     [LIFECYCLE + "[x32_fork]"]),
+     [LIFECYCLE + "[x32_fork]", PROGRAM + "[x86_64]"]),
     ("process_clone_allowed", "S3-L: a process-creating clone (the fork form) is allowed",
-     [(THREAD_RULE, THREAD_RULE.replace("_CLONE_THREAD,", "_CLONE_THREAD | _SIGCHLD,"), 1)],
-     [LIFECYCLE + "[os_fork]", LIFECYCLE + "[libc_fork]", LIFECYCLE + "[raw_clone]"]),
+     [(THREAD_RULE, THREAD_RULE.replace("_CLONE_THREAD,", "_CLONE_THREAD | 17,"), 1)],     # 17: SIGCHLD
+     [LIFECYCLE + "[os_fork]", LIFECYCLE + "[libc_fork]", LIFECYCLE + "[raw_clone]", PROGRAM + "[x86_64]",
+      PROGRAM + "[aarch64]"]),
     ("clone3_allowed", "S3-L: clone3 (whose flags cannot be inspected) is allowed",
      [("    emit(jeq, clone3, \"enosys\", None)", "    emit(jeq, clone3, \"allow\", None)", 1)],
-     [LIFECYCLE + "[raw_clone3]"]),
+     [LIFECYCLE + "[raw_clone3]", PROGRAM + "[x86_64]", PROGRAM + "[aarch64]"]),
     ("threads_refused", "S3-L positive: threads can no longer be started after activation",
-     [(THREAD_RULE, THREAD_RULE.replace("\"allow\", None", "\"deny\", None"), 1)],
-     [FRESH_STARTS + "[thread]"]),
-    ("fresh_image_form_refused", "S3-L positive: the vfork form that starts fresh program images is refused",
-     [(VFORK_RULE, VFORK_RULE.replace("\"allow\", \"deny\"", "\"deny\", \"deny\""), 1)],
-     [FRESH_STARTS + "[posix_spawn]"]),
+     [(THREAD_RULE, THREAD_RULE.replace("\"allow\", \"deny\"", "\"deny\", \"deny\""), 1)],
+     [FRESH_STARTS + "[thread]", PROGRAM + "[x86_64]", PROGRAM + "[aarch64]"]),
+    ("vfork_call_allowed", "S3-L: the vfork system call is allowed (CPython's subprocess path creates a child)",
+     [("        emit(jeq, vfork, \"deny\", None)", "        emit(jeq, vfork, \"allow\", None)", 1)],
+     [LIFECYCLE + "[subprocess]", LIFECYCLE + "[multiprocessing_spawn]", PROGRAM + "[x86_64]",
+      WORKER + "[md]", WORKER + "[txt]"]),
+    ("vfork_form_allowed", "S3-L: the vfork form of clone is allowed again (the 0965194 gap: posix_spawn)",
+     [(THREAD_RULE, "    emit(jeq, 0x4111, \"allow\", None)                       # control: the vfork form\n"
+       + THREAD_RULE, 1)],
+     [LIFECYCLE + "[posix_spawn]", LIFECYCLE + "[raw_vfork_form]", PROGRAM + "[x86_64]", PROGRAM + "[aarch64]"]),
     ("other_threads_unrestricted", "S3-L: threads that already exist are not placed under the boundary (no TSYNC)",
      [("ctypes.c_ulong(_SECCOMP_FILTER_FLAG_TSYNC)", "ctypes.c_ulong(0)", 1)],
      [C + "test_a_thread_started_before_activation_cannot_duplicate_the_process_after_it"]),
@@ -309,6 +321,44 @@ MECHANISMS = [
     ("activation_lock_inherited", "S3-L: the fork hook keeps the parent's activation lock",
      [("    _ACTIVATION_LOCK = threading.Lock()\n    _PROCESS_LOCK = threading.Lock()\n", "    _PROCESS_LOCK = threading.Lock()\n", 1)],
      [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
+    # S3-L: the helper-process broker (target: the broker module).
+    ("broker_privileges_not_required", "Broker: no-new-privileges is neither set nor required (ready anyway)",
+     [("    privileged = not _no_new_privileges()\n", "    privileged = False\n", 1)],
+     [C + "test_the_broker_and_its_helpers_hold_no_privileges_and_nothing_of_this_process"], BROKER),
+    ("broker_readiness_not_verified", "Broker: a broker that never confirms readiness is used",
+     [("        if not box[0].wait(timeout) or not isinstance(box[1], dict) or box[1].get(\"ready\") is not True \\\n"
+       "                or box[1].get(\"no_new_privileges\") is not True:\n",
+       "        if not box[0].wait(timeout):\n", 1)],
+     [C + "test_a_broker_that_cannot_start_or_confirm_readiness_fails_closed"], BROKER),
+    ("lost_broker_not_fail_closed", "Broker: a lost broker leaves its helpers' status pending (no failure status)",
+     [("        for child in children:\n            child._finish(_LOST)\n", "", 1)],
+     [C + "test_a_lost_broker_fails_closed", C + "test_closing_the_broker_ends_every_helper_it_started"], BROKER),
+    ("broker_helpers_outlive_it", "Broker: helpers are not ended when the encrypting process goes away",
+     [("    for process in list(children.values()):              # the encrypting process went away: end every helper\n"
+       "        try:\n            process.kill()\n        except OSError:\n            pass\n", "", 1)],
+     [C + "test_closing_the_broker_ends_every_helper_it_started"], BROKER),
+    ("helper_inherits_broker_descriptors", "Broker: helpers inherit the broker's descriptors (its socket)",
+     [("env=request[\"env\"], cwd=request[\"cwd\"], close_fds=True)\n",
+       "env=request[\"env\"], cwd=request[\"cwd\"], close_fds=False)\n", 1)],
+     [C + "test_the_broker_and_its_helpers_hold_no_privileges_and_nothing_of_this_process"], BROKER),
+    ("broker_accepts_unsupported_requests", "Broker: requests outside the documented subset are approximated",
+     [("stdin not in streams or stdout not in streams or stderr != subprocess.DEVNULL \\\n"
+       "                or close_fds is not True or ", "stdin not in streams or stdout not in streams or ", 1)],
+     [C + "test_the_broker_refuses_every_request_outside_the_documented_subset"], BROKER),
+    # Verification integrity: the isolated runner every S3 test uses (target: its module).
+    ("runner_ignores_exit_status", "Runner: a pass frame followed by an abnormal end still passes (finding 2)",
+     [("        clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n", "        clean = True\n", 1)],
+     [RUNNER_CASES + "[abnormal_exit]"], RUNNER_FILE),
+    ("runner_drops_thread_exceptions", "Runner: uncaught helper-thread and unraisable exceptions are dropped (finding 2)",
+     [("                if uncaught and outcome != \"failed\":\n", "                if False:\n", 1)],
+     [RUNNER_CASES + "[thread_exception]", RUNNER_CASES + "[unraisable]"], RUNNER_FILE),
+    ("runner_without_deadline", "Runner: a test process is waited for without a deadline",
+     [("                if remaining <= 0 or not select.select([read], [], [], remaining)[0]:\n",
+       "                if False:\n", 1)],
+     [RUNNER_CASES + "[deadline]"], RUNNER_FILE),
+    ("runner_skip_before_clean_end", "Runner: a skip is honoured although the test process did not end cleanly",
+     [("        if not clean:\n", "        if not clean and frame[\"outcome\"] != \"skipped\":\n", 1)],
+     [RUNNER_CASES + "[skipped_abnormal_exit]"], RUNNER_FILE),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"
@@ -860,9 +910,9 @@ def _matrix(work: pathlib.Path, args, report: dict) -> dict:
                  "detected": detected, **({**sanitized(run, not detected), **verdict} if run else {})}
         report["controls"].append(entry)
 
-    for cid, weakens, edits, intended in MECHANISMS:
+    for cid, weakens, edits, intended, *target in MECHANISMS:
         candidate = runner.tree(cid)
-        problem = apply_edits(candidate / "kalillac_epoch_authority" / "__init__.py", edits)
+        problem = apply_edits(candidate / (target[0] if target else "kalillac_epoch_authority/__init__.py"), edits)
         if problem is None:
             judged(cid, "mechanism", weakens, intended, None, runner.run(candidate))
         else:

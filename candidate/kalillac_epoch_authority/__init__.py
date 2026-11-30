@@ -33,14 +33,16 @@ a continuing child execution; an unsupported topology fails closed before activa
 process, inside the construction of its first authority, **before** that process's first epoch is drawn. It
 establishes and then verifies a kernel boundary (a seccomp filter on Linux x86_64 and aarch64, applied to every
 thread of the process and inherited by every image it later executes) under which the process can still create
-threads and start new program images (the vfork / posix_spawn form followed by exec: a fresh interpreter, such as
-the file-generation worker), but can no longer duplicate itself: ``fork``, ``clone`` without ``CLONE_THREAD`` other
-than the exact vfork form, and ``clone3`` fail in the calling process (EPERM / ENOSYS) - whether requested by
-``os.fork``, ``multiprocessing``, ``subprocess`` with ``preexec_fn``, ``ctypes``, a C extension or a raw system
-call, and whether from a thread, a signal handler, a callback or the epoch source. No child of an activated process
-therefore exists, so no child can resume an operation that was in progress (a reservation, an encryption, a result
-being returned, a roll-over): there is nothing to detect or discard afterwards. Activation also sets the process's
-no-new-privileges flag (required for an unprivileged filter): later executed images never gain privileges.
+threads, but no process of any kind: ``fork``, ``vfork``, every ``clone`` without ``CLONE_THREAD`` (the vfork form
+included) and ``clone3`` fail in the calling process (EPERM / ENOSYS) - whether requested by ``os.fork``,
+``subprocess``, ``os.posix_spawn``, ``multiprocessing``, ``ctypes``, a C extension or a raw system call, and whether
+from a thread, a signal handler, a callback or the epoch source. No child of an activated process therefore exists,
+not even one that runs before an exec: no code ever executes as a child in this process's address space, so nothing
+can resume an operation that was in progress (a reservation, an encryption, a result being returned, a roll-over),
+and there is nothing to detect or discard afterwards. Activation also sets the process's no-new-privileges flag
+(required for an unprivileged filter). Helper processes (the file-generation worker is one) are started by a
+separate, non-encrypting broker that is itself a fresh interpreter started before activation
+(``kalillac_process_broker``); without it a helper launch fails closed.
 
 Refused before activation (nothing is drawn, counted or created): a platform where the boundary cannot be
 established and verified (``lifecycle_unenforced``: any operating system other than Linux on x86_64 / aarch64; a
@@ -54,8 +56,8 @@ the spend and the returned result to it; a ticket refuses use in any other proce
 run in a child of an activated process (which the boundary makes impossible), it ends that child at once.
 
 Not claimed (outside the enforceable boundary): protection against hostile code running inside this process (it
-could read keys from memory, change this module's state, or issue a vfork-form clone and, against its defined
-behaviour, continue without exec); process creation by a different, unrestricted process on this process's behalf;
+could read keys from memory or change this module's state); what a different, unrestricted process (the broker
+included) does on this process's behalf - always a separate program image, never a continuation of this one;
 uniqueness of random epochs beyond their 128-bit collision bound; any bound across processes other than that each
 process has its own epochs.
 """
@@ -117,12 +119,12 @@ def _require_process(pid: int) -> None:
 
 
 # -- the process lifecycle boundary (S3-L). The kernel ABI of each supported machine: (audit architecture, the
-# seccomp, clone and clone3 system call numbers, fork's or None where the machine has no fork call, whether a second
-# (x32) system call ABI shares the architecture).
-_KERNEL_ABI = {"x86_64": (0xC000003E, 317, 56, 435, 57, True),
-               "aarch64": (0xC00000B7, 277, 220, 435, None, False)}
+# seccomp, clone and clone3 system call numbers, fork's and vfork's or None where the machine has no such call,
+# whether a second (x32) system call ABI shares the architecture).
+_KERNEL_ABI = {"x86_64": (0xC000003E, 317, 56, 435, 57, 58, True),
+               "aarch64": (0xC00000B7, 277, 220, 435, None, None, False)}
 _PR_SET_NO_NEW_PRIVS, _SECCOMP_SET_MODE_FILTER, _SECCOMP_FILTER_FLAG_TSYNC = 38, 1, 1
-_CLONE_VM, _CLONE_SIGHAND, _CLONE_VFORK, _CLONE_THREAD, _SIGCHLD = 0x100, 0x800, 0x4000, 0x10000, 17
+_CLONE_SIGHAND, _CLONE_THREAD = 0x800, 0x10000
 _EPERM, _EINVAL, _ENOSYS = 1, 22, 38
 _INHERITED_EXIT = 70            # how a child of an activated process would end, should one ever run Python code
 _ACTIVE_PID: int | None = None  # the process whose boundary is established (set once in it, never cleared)
@@ -140,7 +142,7 @@ class _SockFprog(ctypes.Structure):
 def _boundary_program(abi) -> list:
     """The seccomp program (classic BPF over struct seccomp_data: nr at 0, arch at 4, args[0] at 16 and 20). Every
     other system call of the process is allowed; it never changes how existing images, threads or I/O behave."""
-    audit, _seccomp, clone, clone3, fork, x32 = abi
+    audit, _seccomp, clone, clone3, fork, vfork, x32 = abi
     load, jeq, jge, jset, ret = 0x20, 0x15, 0x35, 0x45, 0x06
     program, jumps, labels = [], [], {}
 
@@ -155,13 +157,14 @@ def _boundary_program(abi) -> list:
         emit(jge, 0x40000000, "deny", None)                 # the x32 ABI's numbers: refused
     if fork is not None:
         emit(jeq, fork, "deny", None)                       # fork: refused
+    if vfork is not None:
+        emit(jeq, vfork, "deny", None)                      # vfork: refused (its child runs in this address space)
     emit(jeq, clone3, "enosys", None)                       # clone3: "not implemented" (its flags are not inspectable)
     emit(jeq, clone, None, "allow")
     emit(load, 20)                                          # clone's flags, high word: must be zero
     emit(jeq, 0, None, "deny")
     emit(load, 16)                                          # clone's flags, low word
-    emit(jset, _CLONE_THREAD, "allow", None)                # a thread of this process
-    emit(jeq, _CLONE_VM | _CLONE_VFORK | _SIGCHLD, "allow", "deny")   # exactly the vfork form (exec follows); else refused
+    emit(jset, _CLONE_THREAD, "allow", "deny")              # a thread of this process; any other clone: refused
     labels["allow"] = len(program)
     program.append([ret, 0, 0, 0x7FFF0000])                 # SECCOMP_RET_ALLOW
     labels["deny"] = len(program)

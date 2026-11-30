@@ -1,8 +1,10 @@
 """S3 epoch authority under real threads and real processes (EP-1, EP-4, EP-5) and the process lifecycle boundary
 (S3-L).
 
-Forks happen only where the approved contract supports them - before activation - and every process duplication
-attempted after activation must be refused in the calling process (no child ever exists). The defence-in-depth
+Forks happen only where the approved contract supports them - before activation - and every process creation
+attempted after activation (fork, vfork and every non-thread clone alike) must be refused in the calling process (no
+child ever exists). Helpers - the real file worker among them - start through the process broker, a fresh image
+started before activation, and are exercised here end to end. The defence-in-depth
 process bindings are also exercised by simulated process changes (os.getpid reporting another process). The fork
 cases need os.fork (native-fork and boundary cases also need Linux on x86_64 or aarch64) and run on the Linux CI job;
 elsewhere they are skipped and reported. Every child is bounded by a deadline and reaped. Synthetic keys only.
@@ -31,6 +33,7 @@ import pytest
 
 import kalillac_encryption_foundation as ef
 import kalillac_epoch_authority as ea
+import kalillac_process_broker as pb
 from test_epoch_authority_tickets import (ACCT, DEK, DEP, EPOCHS, FILE_ID, IDS, KEK, authenticating,
                                           count_completed_aead, counter, isolate_tests)
 
@@ -184,8 +187,11 @@ def _native_fork():
     return fork()
 
 
-_ABI = {"x86_64": {"fork": 57, "clone": 56, "clone3": 435}, "aarch64": {"fork": None, "clone": 220, "clone3": 435}}
+_ABI = {"x86_64": {"fork": 57, "vfork": 58, "clone": 56, "clone3": 435},
+        "aarch64": {"fork": None, "vfork": None, "clone": 220, "clone3": 435}}
 _SIGCHLD = 17
+_CLONE_VM, _CLONE_VFORK = 0x100, 0x4000
+_PR_SET_DUMPABLE = 4
 
 
 class _CloneArgs(ctypes.Structure):
@@ -239,6 +245,33 @@ def _duplication(method):
         if method == "subprocess_preexec_fn":
             subprocess.run([sys.executable, "-c", "pass"], preexec_fn=lambda: None, timeout=30, check=False)
             return ("created", None)
+        if method == "subprocess":                          # CPython: vfork() (fork() if refused), then exec
+            subprocess.run([sys.executable, "-I", "-c", "pass"], timeout=30, check=False)
+            return ("created", None)
+        if method == "posix_spawn":                         # glibc: clone3, then clone(CLONE_VM | CLONE_VFORK)
+            pid = os.posix_spawn(sys.executable, [sys.executable, "-I", "-c", "pass"], {})
+            os.waitpid(pid, 0)
+            return ("created", None)
+        if method == "multiprocessing_spawn":
+            process = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(0,))
+            process.start()
+            process.join(60)
+            return ("created", None)
+        if method == "raw_vfork_form":
+            # Exactly the vfork form glibc uses (CLONE_VM | CLONE_VFORK | SIGCHLD), safely: the child gets its own
+            # zeroed stack, so should the form ever be allowed it faults at its first instruction (no core dump: the
+            # process is made non-dumpable first) and never runs code of this process. x86_64 return semantics.
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(ctypes.c_int(_PR_SET_DUMPABLE), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0),
+                       ctypes.c_ulong(0))
+            stack = ctypes.create_string_buffer(1 << 16)
+            top = (ctypes.addressof(stack) + (1 << 16) - 256) & ~0xF
+            result, code = _raw(_ABI[platform.machine()]["clone"], ctypes.c_ulong(_CLONE_VM | _CLONE_VFORK | _SIGCHLD),
+                                ctypes.c_ulong(top), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0))
+            if result > 0:
+                os.waitpid(result, 0)
+                return ("created", None)
+            return ("refused", code)
     except OSError as error:
         return ("refused", error.errno)
     raise AssertionError(method)
@@ -967,7 +1000,57 @@ def test_a_fork_inside_the_epoch_source_never_publishes_a_usable_budget(kind):
 # ---------------------------------------------------------------- S3-L: the lifecycle boundary itself
 
 DUPLICATIONS = ["os_fork", "libc_fork", "raw_fork", "x32_fork", "raw_clone", "raw_clone3", "multiprocessing_fork",
-                "subprocess_preexec_fn"]
+                "subprocess_preexec_fn",
+                # the vfork routes: every child of this process, even one that would only exec, is refused
+                "subprocess", "posix_spawn", "multiprocessing_spawn", "raw_vfork_form"]
+
+# SECCOMP_RET_ALLOW, and SECCOMP_RET_ERRNO with Linux's EPERM (1) and ENOSYS (38): the kernel's values, whatever
+# platform evaluates the program (the host's errno module differs on Windows)
+_ALLOW, _DENY, _NOT_IMPLEMENTED = 0x7FFF0000, 0x00050000 | 1, 0x00050000 | 38
+_THREAD_FLAGS = 0x3D0F00          # glibc's pthread_create: VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|SETTLS|PARENT/CHILD_TID
+_VFORK_FORM = _CLONE_VM | _CLONE_VFORK | _SIGCHLD
+# (architecture, system call, clone flags) -> the program's verdict, per supported machine
+_VERDICTS = {
+    "x86_64": [((0xC000003E, 57, 0), _DENY), ((0xC000003E, 58, 0), _DENY), ((0xC000003E, 56, _SIGCHLD), _DENY),
+               ((0xC000003E, 56, _VFORK_FORM), _DENY), ((0xC000003E, 56, _CLONE_VM | _CLONE_VFORK), _DENY),
+               ((0xC000003E, 56, _CLONE_VM | _SIGCHLD), _DENY), ((0xC000003E, 56, 0x800), _DENY),
+               ((0xC000003E, 56, _THREAD_FLAGS), _ALLOW), ((0xC000003E, 56, _THREAD_FLAGS | 1 << 32), _DENY),
+               ((0xC000003E, 435, 0), _NOT_IMPLEMENTED), ((0xC000003E, 0, 0), _ALLOW), ((0xC000003E, 59, 0), _ALLOW),
+               ((0xC000003E, 317, 0), _ALLOW), ((0xC000003E, 57 | 0x40000000, 0), _DENY),
+               ((0xC000003E, 0x40000000, 0), _DENY), ((0x40000003, 2, 0), _DENY), ((0x40000003, 3, 0), _DENY)],
+    "aarch64": [((0xC00000B7, 220, _SIGCHLD), _DENY), ((0xC00000B7, 220, _VFORK_FORM), _DENY),
+                ((0xC00000B7, 220, 0x800), _DENY), ((0xC00000B7, 220, _THREAD_FLAGS), _ALLOW),
+                ((0xC00000B7, 220, _THREAD_FLAGS | 1 << 32), _DENY), ((0xC00000B7, 435, 0), _NOT_IMPLEMENTED),
+                ((0xC00000B7, 63, 0), _ALLOW), ((0xC00000B7, 221, 0), _ALLOW), ((0xC00000B7, 57, 0), _ALLOW),
+                ((0x40000028, 2, 0), _DENY), ((0x40000028, 120, _THREAD_FLAGS), _DENY)],
+}
+
+
+def _verdict(program, arch, nr, flags):
+    """Runs the classic-BPF program over a struct seccomp_data, as the kernel does (the four opcodes it uses)."""
+    words = {0: nr, 4: arch, 16: flags & 0xFFFFFFFF, 20: flags >> 32}
+    pc = accumulator = 0
+    for _ in range(len(program)):
+        code, true, false, k = program[pc]
+        if code == 0x06:
+            return k
+        if code == 0x20:
+            accumulator, pc = words[k], pc + 1
+            continue
+        taken = {0x15: accumulator == k, 0x35: accumulator >= k, 0x45: bool(accumulator & k)}[code]
+        pc += 1 + (true if taken else false)
+    raise AssertionError("the program did not return")
+
+
+@pytest.mark.parametrize("machine", sorted(_VERDICTS))
+def test_the_boundary_program_allows_threads_and_refuses_every_other_process_creation(machine):
+    """The installed program itself, evaluated instruction by instruction for each supported machine (so aarch64 is
+    checked here too): threads and every unrelated call are allowed; fork, vfork, the vfork form of clone, every
+    other non-thread clone, clone flags beyond 32 bits, the x32 numbering and every other ABI are refused (EPERM);
+    clone3 answers ENOSYS."""
+    program = ea._boundary_program(ea._KERNEL_ABI[machine])
+    assert all(0 <= at + 1 + max(t, f) < len(program) for at, (code, t, f, _) in enumerate(program) if code != 0x06)
+    assert [(case, _verdict(program, *case)) for case, _ in _VERDICTS[machine]] == _VERDICTS[machine]
 
 
 @needs_boundary
@@ -1107,10 +1190,13 @@ def test_concurrent_first_constructions_activate_once_and_never_draw_before_the_
 @needs_boundary
 @pytest.mark.parametrize("method", DUPLICATIONS)
 def test_after_activation_every_process_duplication_is_refused_in_the_caller(method):
-    """Native and Python process creation alike: after activation, no request can duplicate the process. The
+    """Native and Python process creation alike: after activation, no request can create a process, including the
+    vfork routes CPython (subprocess, multiprocessing's spawn) and glibc (posix_spawn) use for fresh images. The
     refusal happens in the caller (EPERM; clone3 ENOSYS); no child ever exists."""
     if method in ("raw_fork", "x32_fork") and _ABI[platform.machine()]["fork"] is None:
         pytest.skip("this machine has no fork system call (and no x32 ABI)")
+    if method == "raw_vfork_form" and platform.machine() != "x86_64":
+        pytest.skip("the safe raw vfork-form request relies on x86_64 return semantics")
     ea.EpochAuthority(cap=10)
     assert ea.lifecycle_established()
     assert _duplication(method) == ("refused", errno.ENOSYS if method == "raw_clone3" else errno.EPERM)
@@ -1136,27 +1222,38 @@ def test_a_thread_started_before_activation_cannot_duplicate_the_process_after_i
 @needs_boundary
 @pytest.mark.parametrize("start", ["thread", "subprocess", "posix_spawn", "multiprocessing_spawn"])
 def test_after_activation_threads_and_fresh_program_images_still_start(start):
-    """Supported after activation: threads, and fresh program images (the helper path: subprocess without
-    preexec_fn, posix_spawn, multiprocessing's spawn start method), each a new interpreter."""
-    ea.EpochAuthority(cap=10)
-    if start == "thread":
-        ran = []
-        thread = threading.Thread(target=lambda: ran.append(threading.get_native_id()))
-        thread.start()
-        thread.join(timeout=10)
-        assert len(ran) == 1
-    elif start == "subprocess":
-        done = subprocess.run([sys.executable, "-I", "-c", "print('fresh image')"], capture_output=True, text=True,
-                              timeout=60)
-        assert (done.returncode, done.stdout.strip()) == (0, "fresh image")
-    elif start == "posix_spawn":
-        pid = os.posix_spawn(sys.executable, [sys.executable, "-I", "-c", "pass"], {})
-        assert os.waitpid(pid, 0)[1] == 0
-    else:
-        process = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(0,))
-        process.start()
-        process.join(60)
-        assert process.exitcode == 0
+    """Supported after activation: threads in the process, and fresh program images through the process broker
+    started before activation (S3-L helper path). The same image requested directly (subprocess, posix_spawn,
+    multiprocessing's spawn start method) is refused in the caller: the process itself creates no child."""
+    broker = None if start == "thread" else pb.start()
+    try:
+        ea.EpochAuthority(cap=10)
+        if start == "thread":
+            ran = []
+            thread = threading.Thread(target=lambda: ran.append(threading.get_native_id()))
+            thread.start()
+            thread.join(timeout=10)
+            assert len(ran) == 1
+            return
+        assert _duplication(start) == ("refused", errno.EPERM)
+        code, out = _brokered(broker, [sys.executable, "-I", "-c", "print('fresh image')"])
+        assert (code, out.strip()) == (0, b"fresh image")
+    finally:
+        if broker is not None:
+            broker.close()
+
+
+def _brokered(broker, args, data=b"", env=None, timeout=60):
+    """One helper through the broker: (exit status, standard output)."""
+    process = broker.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=env, cwd=None)
+    try:
+        process.stdin.write(data)
+        process.stdin.close()
+        out = process.stdout.read()
+        return process.wait(timeout), out
+    finally:
+        process.stdout.close()
 
 
 _FRESH = """
@@ -1166,18 +1263,36 @@ import kalillac_encryption_foundation as ef
 import kalillac_epoch_authority as ea
 dek, kek, dep, acct = (bytes.fromhex(v) for v in sys.argv[2:6])
 mode = sys.argv[6]
-out = {"established_before": ea.lifecycle_established()}
+with open("/proc/self/status", encoding="ascii") as status:
+    fields = dict(line.split(":", 1) for line in status)
+out = {"established_before": ea.lifecycle_established(), "no_new_privs": int(fields["NoNewPrivs"]),
+       "filters_at_start": int(fields.get("Seccomp_filters", "0"))}
 if mode == "read":
     history = json.loads(sys.argv[7])
     out["read"] = [ef.open_record_with_dek(bytes.fromhex(history["record"]), dek, dep, acct, 0x0601, {}),
                    ef.unwrap_dek(ef.WrappedDek("kek-v1", bytes.fromhex(history["wrap_epoch"]),
                                                bytes.fromhex(history["wrap_nonce"]), bytes.fromhex(history["wrapped"])),
                                  kek, dep, acct, 1).hex()]
+if mode == "service":                       # a service start: its broker first, then activation, then real work
+    import kalillac_process_broker as pb
+    from kalillac_files import worker
+    spec = json.loads(sys.argv[7])
+    broker = pb.start()
 authority = ea.EpochAuthority(cap=10)
 record = authority.record_ticket(dek, dep, acct, 1).seal_record(0x0601, {}, "fresh")
 wrapped = authority.wrap_ticket(kek, dep, "kek-v1").wrap_dek(acct, 1, dek)
 out.update(established=ea.lifecycle_established(), epoch=authority.current_epoch().hex(), record=record.hex(),
            wrap_epoch=wrapped.wrap_epoch.hex(), wrap_nonce=wrapped.wrap_nonce.hex(), wrapped=wrapped.wrapped_dek.hex())
+if mode == "service":
+    try:
+        worker.run_generate(spec, "md")
+        out["direct_worker"] = "generated"
+    except worker.WorkerError as error:
+        out["direct_worker"] = error.code
+    worker.subprocess = broker.subprocess_interface()
+    generated = worker.run_generate(spec, "md")
+    out["brokered_worker"] = [generated.filename, generated.data.decode("utf-8")]
+    out["broker_exit"] = broker.close()
 try:
     pid = os.fork()
     if pid == 0:
@@ -1190,21 +1305,39 @@ print(json.dumps(out))
 """
 
 
-def _fresh(mode, *extra, timeout=60):
-    args = [sys.executable, "-I", "-B", "-c", _FRESH, str(CANDIDATE), DEK.hex(), KEK.hex(), DEP.hex(), ACCT.hex(), mode,
+def _fresh_args(mode, *extra):
+    return [sys.executable, "-I", "-B", "-c", _FRESH, str(CANDIDATE), DEK.hex(), KEK.hex(), DEP.hex(), ACCT.hex(), mode,
             *extra]
-    done = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+
+
+def _fresh(mode, *extra, timeout=60):
+    done = subprocess.run(_fresh_args(mode, *extra), capture_output=True, text=True, timeout=timeout)
     assert done.returncode == 0, done.stderr[-2000:]
     return json.loads(done.stdout)
 
 
+def _seccomp_filters(pid="self"):
+    with open(f"/proc/{pid}/status", encoding="ascii") as status:
+        fields = dict(line.split(":", 1) for line in status)
+    return int(fields.get("Seccomp_filters", "0")), int(fields["NoNewPrivs"])
+
+
 @needs_boundary
 def test_a_fresh_interpreter_started_by_an_activated_process_activates_its_own_authority():
-    """A fresh interpreter started after activation (the helper path) inherits the boundary, activates its own
-    authority with its own epoch, seals, and cannot duplicate itself either; its output opens here."""
-    authority = ea.EpochAuthority(cap=10)
-    child = _fresh("seal")
-    assert child["established_before"] is False and child["established"] is True and child["fork"] == errno.EPERM
+    """A fresh interpreter started after activation (the helper path, through the broker) inherits no boundary and
+    no authority: it starts dormant with no-new-privileges, activates its own authority with its own epoch, seals,
+    and then cannot duplicate itself either; its output opens here."""
+    broker = pb.start()
+    try:
+        filters_before, _ = _seccomp_filters()          # a container may already apply its own filter
+        authority = ea.EpochAuthority(cap=10)
+        code, out = _brokered(broker, _fresh_args("seal"))
+        assert code == 0, out[-2000:]
+        child = json.loads(out)
+    finally:
+        broker.close()
+    assert child["established_before"] is False and child["filters_at_start"] == filters_before
+    assert child["no_new_privs"] == 1 and child["established"] is True and child["fork"] == errno.EPERM
     assert bytes.fromhex(child["epoch"]) != authority.current_epoch()
     assert ef.open_record_with_dek(bytes.fromhex(child["record"]), DEK, DEP, ACCT, 0x0601, {}) == "fresh"
 
@@ -1220,6 +1353,276 @@ def test_a_service_restart_is_a_fresh_process_that_reads_history_without_tickets
     assert second["read"] == ["fresh", DEK.hex()] and second["established"] and second["epoch"] != first["epoch"]
     assert ef.open_record_with_dek(bytes.fromhex(first["record"]), DEK, DEP, ACCT, 0x0601, {}) == "fresh"
     assert not ea.lifecycle_established()
+
+
+# ---------------------------------------------------------------- S3-L: the helper-process broker
+
+DOCUMENT = {"title": "Quarterly Review", "blocks": [
+    {"type": "heading", "level": 1, "text": "Summary"}, {"type": "paragraph", "text": "Revenue grew 12%."},
+    {"type": "list", "ordered": False, "items": ["One", "Two"]},
+    {"type": "table", "header": ["Item", "Q1"], "rows": [["Coffee", "1,200"]]}]}
+WORKER_FORMATS = ["md", "txt"]                  # the formats whose generation needs no optional document library
+_ECHO = "import sys; data = sys.stdin.buffer.read(); sys.stdout.buffer.write(data[::-1]); sys.exit(len(data) % 7)"
+_WAIT_FOR_EOF = "import sys; sys.stdout.write('started'); sys.stdout.flush(); sys.stdin.read()"
+
+
+def _gone(pid, timeout=10.0):
+    """True once the process no longer runs (it does not exist, or only its exit status remains)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with open(f"/proc/{pid}/stat", encoding="ascii") as stat:
+                if stat.read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
+                    return True
+        except FileNotFoundError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@needs_boundary
+def test_the_broker_starts_only_before_activation_and_fails_closed_afterwards():
+    """The broker is a fresh image started before activation; after activation this process cannot create it (the
+    kernel refuses) and start() fails closed with BrokerUnavailable, an OSError, creating nothing."""
+    broker = pb.start()
+    assert broker.close() == 0
+    ea.EpochAuthority(cap=10)
+    with pytest.raises(pb.BrokerUnavailable, match="not_started") as refused:
+        pb.start()
+    assert isinstance(refused.value, OSError) and refused.value.code == "not_started"
+
+
+@needs_boundary
+def test_a_broker_that_cannot_start_or_confirm_readiness_fails_closed():
+    """No usable broker, no helper: an interpreter that cannot be started, or a program that never confirms
+    readiness and no-new-privileges, is refused at start."""
+    with pytest.raises(pb.BrokerUnavailable, match="not_started"):
+        pb.start(python="/nonexistent/kalillac-python")
+    with pytest.raises(pb.BrokerUnavailable, match="not_ready"):
+        pb.start(python="/bin/true", timeout=20)
+
+
+@needs_boundary
+def test_brokered_helpers_exchange_data_and_report_exit_status_kill_and_timeout():
+    """The documented subprocess subset, after activation: pipes in both directions, the real exit status, wait with
+    a deadline (TimeoutExpired), and kill (the helper ends by SIGKILL)."""
+    broker = pb.start()
+    try:
+        ea.EpochAuthority(cap=10)
+        code, out = _brokered(broker, [sys.executable, "-I", "-c", _ECHO], b"abcdefghij")
+        assert (code, out) == (10 % 7, b"jihgfedcba")
+        process = broker.popen([sys.executable, "-I", "-c", _WAIT_FOR_EOF], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None, cwd=None)
+        assert process.stdout.read(7) == b"started" and process.poll() is None
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=0.2)
+        process.kill()
+        assert process.wait(timeout=30) == -signal.SIGKILL and _gone(process.pid)
+        process.stdin.close()
+        process.stdout.close()
+        quiet = broker.popen([sys.executable, "-I", "-c", "pass"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None, cwd=None)
+        assert quiet.stdin is None and quiet.stdout is None and quiet.wait(timeout=30) == 0
+    finally:
+        broker.close()
+
+
+@needs_boundary
+def test_the_broker_refuses_every_request_outside_the_documented_subset():
+    """Anything outside the documented subset is refused, never approximated: an inheritable descriptor set, captured
+    standard error, a pre-exec function or any other option, or a malformed command."""
+    broker = pb.start()
+    try:
+        ea.EpochAuthority(cap=10)
+        interface, plain = broker.subprocess_interface(), {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
+        for args, options, error in (
+                ([sys.executable, "-c", "pass"], {**plain, "stderr": subprocess.PIPE}, ValueError),
+                ([sys.executable, "-c", "pass"], {**plain, "stderr": subprocess.DEVNULL, "close_fds": False},
+                 ValueError),
+                ([sys.executable, "-c", "pass"], {**plain, "stderr": subprocess.DEVNULL, "preexec_fn": print},
+                 TypeError),
+                ([sys.executable, "-c", "pass"], {**plain, "stderr": subprocess.DEVNULL, "shell": True}, TypeError),
+                (f"{sys.executable} -c pass", {**plain, "stderr": subprocess.DEVNULL}, ValueError),
+                ([sys.executable, "-c", "pass"], {**plain, "stderr": subprocess.DEVNULL, "env": {"A": 1}}, ValueError)):
+            with pytest.raises(error):
+                interface.Popen(args, **options)
+        assert _brokered(broker, [sys.executable, "-I", "-c", "pass"]) == (0, b"")     # still serving
+    finally:
+        broker.close()
+
+
+@needs_boundary
+def test_brokered_helpers_run_concurrently():
+    """Sixteen threads of an activated process start helpers through one broker at once; every helper gets its own
+    input back and its own exit status."""
+    broker = pb.start()
+    results, errors, start = {}, [], threading.Barrier(16)
+    try:
+        ea.EpochAuthority(cap=10)
+
+        def work(index):
+            try:
+                start.wait(timeout=10)
+                for round_ in range(3):
+                    data = f"helper-{index}-{round_}-".encode() * (index + 1)
+                    results[(index, round_)] = (_brokered(broker, [sys.executable, "-I", "-c", _ECHO], data),
+                                                (len(data) % 7, data[::-1]))
+            except Exception as error:                                  # noqa: BLE001 - asserted below
+                errors.append(repr(error))
+
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(16)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=120)
+    finally:
+        broker.close()
+    assert errors == [] and len(results) == 48 and all(got == expected for got, expected in results.values())
+
+
+@needs_boundary
+def test_the_broker_and_its_helpers_hold_no_privileges_and_nothing_of_this_process():
+    """Least privilege: the broker and every helper run with no-new-privileges; a helper starts from a fresh image
+    with exactly the environment it was given, only its three standard descriptors, and no filter of this process
+    (the broker was started before activation)."""
+    filters_before, _ = _seccomp_filters()
+    broker = pb.start()
+    try:
+        ea.EpochAuthority(cap=10)
+        assert _seccomp_filters()[0] == filters_before + 1 and _seccomp_filters(broker.pid) == (filters_before, 1)
+        probe = ("import json, os; status = dict(l.split(':', 1) for l in open('/proc/self/status'));"
+                 "print(json.dumps([int(status['NoNewPrivs']), int(status.get('Seccomp_filters', '0')),"
+                 " sorted(int(fd) for fd in os.listdir('/proc/self/fd')), dict(os.environ)]))")
+        code, out = _brokered(broker, [sys.executable, "-I", "-c", probe], env={"KALILLAC_HELPER": "1"})
+        no_new_privs, filters, fds, environment = json.loads(out)
+        assert code == 0 and no_new_privs == 1 and filters == filters_before
+        assert fds[:3] == [0, 1, 2] and len(fds) == 4                    # the fourth: the listing's own descriptor
+        assert {k: v for k, v in environment.items() if k != "LC_CTYPE"} == {"KALILLAC_HELPER": "1"}
+    finally:
+        broker.close()
+
+
+@needs_boundary
+def test_a_lost_broker_fails_closed():
+    """A broker that goes away (killed here) is never replaced silently: the helper whose status can no longer be
+    learned reports a failure status, every further launch is refused with BrokerUnavailable, and the file worker
+    reports worker_failed. The orphaned helper ends when its pipes close."""
+    from kalillac_files import worker
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    process = broker.popen([sys.executable, "-I", "-c", _WAIT_FOR_EOF], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, env=None, cwd=None)
+    assert process.stdout.read(7) == b"started"
+    os.kill(broker.pid, signal.SIGKILL)
+    assert process.wait(timeout=30) == pb._LOST and broker.lost
+    with pytest.raises(pb.BrokerUnavailable, match="lost"):
+        broker.popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, env=None, cwd=None)
+    worker.subprocess = broker.subprocess_interface()
+    with pytest.raises(worker.WorkerError, match="worker_failed"):
+        worker.run_generate(DOCUMENT, "md")
+    process.stdin.close()
+    process.stdout.close()
+    assert _gone(process.pid)
+    broker.close()
+
+
+@needs_boundary
+def test_closing_the_broker_ends_every_helper_it_started():
+    """When the encrypting process closes the broker (or exits), the broker kills and reaps every helper it started
+    and exits; nothing it started outlives it."""
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    helpers = [broker.popen([sys.executable, "-I", "-c", _WAIT_FOR_EOF], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=None, cwd=None) for _ in range(3)]
+    assert [h.stdout.read(7) for h in helpers] == [b"started"] * 3
+    assert broker.close() == 0 and _gone(broker.pid)
+    assert all(h.wait(timeout=30) is not None and _gone(h.pid) for h in helpers)
+    with pytest.raises(pb.BrokerUnavailable):
+        broker.popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.DEVNULL, env=None, cwd=None)
+
+
+# ---------------------------------------------------------------- S3-L: the actual file worker
+
+@needs_boundary
+@pytest.mark.parametrize("fmt", WORKER_FORMATS)
+def test_the_actual_file_worker_generates_through_the_broker_after_activation(fmt):
+    """The real document worker (kalillac_files.worker, unchanged) after activation: started directly it fails
+    closed (worker_failed: the kernel refuses its child); bound to the broker it generates exactly what it
+    generated before activation."""
+    from kalillac_files import worker
+    reference = worker.run_generate(DOCUMENT, fmt)                  # before activation: the worker's own path
+    broker = pb.start()
+    try:
+        ea.EpochAuthority(cap=10)
+        with pytest.raises(worker.WorkerError, match="worker_failed"):
+            worker.run_generate(DOCUMENT, fmt)
+        worker.subprocess = broker.subprocess_interface()
+        generated = worker.run_generate(DOCUMENT, fmt)
+    finally:
+        broker.close()
+    assert (generated.filename, generated.media_type, generated.data) == (reference.filename, reference.media_type,
+                                                                           reference.data)
+    assert b"Quarterly Review" in generated.data and b"Revenue grew 12%." in generated.data
+
+
+@needs_boundary
+def test_the_actual_file_worker_runs_concurrently_with_sealing_and_recovers_from_timeouts():
+    """Normal concurrency in an activated process: the worker's two concurrent slots generate repeatedly through
+    the broker while other threads seal under the cap; a generation that exceeds its deadline is killed and
+    reported as a timeout, and the worker keeps generating afterwards."""
+    from kalillac_files import worker
+    reference = worker.run_generate(DOCUMENT, "md")
+    broker = pb.start()
+    generated, sealed, errors, start = [], [], [], threading.Barrier(4)
+    try:
+        authority = ea.EpochAuthority(cap=1000)
+        worker.subprocess = broker.subprocess_interface()
+
+        def generate():
+            try:
+                start.wait(timeout=10)
+                for _ in range(3):
+                    generated.append(worker.run_generate(DOCUMENT, "md").data)
+            except Exception as error:                                  # noqa: BLE001 - asserted below
+                errors.append(repr(error))
+
+        def seal():
+            try:
+                start.wait(timeout=10)
+                for i in range(100):
+                    sealed.append(authority.record_ticket(DEK, DEP, ACCT, 1).seal_record(0x0601, {}, f"r{i}"))
+            except Exception as error:                                  # noqa: BLE001 - asserted below
+                errors.append(repr(error))
+
+        threads = [threading.Thread(target=t) for t in (generate, generate, seal, seal)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=300)
+        with pytest.raises(worker.WorkerError, match="timeout"):
+            worker.run_generate(DOCUMENT, "md", timeout_seconds=0.001)
+        after = worker.run_generate(DOCUMENT, "md").data
+    finally:
+        broker.close()
+    assert errors == [] and generated == [reference.data] * 6 and after == reference.data
+    assert len(sealed) == 200 and len(set(sealed)) == 200
+    assert all(ef.open_record_with_dek(record, DEK, DEP, ACCT, 0x0601, {}).startswith("r") for record in sealed)
+
+
+@needs_boundary
+def test_a_restarted_service_starts_its_broker_activates_and_generates_documents():
+    """Fresh start and restart with the real worker: each service process starts its broker before activation,
+    activates its own authority, finds the direct worker path refused (worker_failed), generates through the broker,
+    and closes it cleanly; the second start reads nothing from the first."""
+    spec = json.dumps(DOCUMENT)
+    first, second = _fresh("service", spec), _fresh("service", spec)
+    for run in (first, second):
+        assert run["established_before"] is False and run["established"] is True and run["fork"] == errno.EPERM
+        assert run["direct_worker"] == "worker_failed" and run["broker_exit"] == 0
+        assert run["brokered_worker"][0].endswith(".md") and "Quarterly Review" in run["brokered_worker"][1]
+    assert first["brokered_worker"] == second["brokered_worker"] and first["epoch"] != second["epoch"]
 
 
 @needs_boundary
