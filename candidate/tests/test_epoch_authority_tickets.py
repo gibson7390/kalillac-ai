@@ -78,18 +78,32 @@ class _ThreadLedger:
         Why nothing can escape: a thread can only be started by a running thread, which records it before it can
         finish itself, and which is itself known - recorded, or listed by threading.enumerate() from the moment it
         started. When such a pass completes, every known thread is finished and none was recorded meanwhile, so the
-        only threads still running are the wrapper's own and explicitly abandoned ones."""
+        only threads still running are the wrapper's own and explicitly abandoned ones.
+
+        A thread still in startup - listed by threading.enumerate() (CPython's _limbo) but not yet joinable, whether
+        or not its identity is published yet, for example because its starter's Thread.start() wait was interrupted
+        - is unresolved work: it is waited for until it becomes joinable (its _started event, CPython 3.12) and then
+        until it finishes, both within `until`; one still starting at `until` is reported, never ignored and never
+        joined early. A refused start is neither recorded nor enumerated."""
         current = threading.current_thread()
+
+        def finished(thread):
+            if not thread._started.wait(max(0.0, until - time.monotonic())):
+                return False                                     # still starting at the bound: unresolved
+            thread.join(max(0.0, until - time.monotonic()))
+            return not thread.is_alive()
+
+        def known():
+            return {t for t in self.started[:len(self.started)] + threading.enumerate()
+                    if t not in before and t is not current and t not in _ABANDONED}
+
         while True:
             seen = len(self.started)
-            pending = {t for t in self.started[:seen] + threading.enumerate()
-                       if t not in before and t is not current and t not in _ABANDONED and t.ident is not None}
-            for thread in pending:
-                thread.join(max(0.0, until - time.monotonic()))
-            alive = sorted(thread.name for thread in pending if thread.is_alive())
-            if alive:
-                return alive
-            if len(self.started) == seen:
+            pending = known()
+            unfinished = sorted(thread.name for thread in pending if not finished(thread))
+            if unfinished:
+                return unfinished
+            if len(self.started) == seen and not known() - pending:
                 return []
             if time.monotonic() >= until:
                 return ["(threads still being started)"]
@@ -1002,7 +1016,44 @@ def _synthetic(case):
             _handled_start_failure()
         if case == "fork_while_threads_start":               # a dormant fork while another thread keeps starting threads
             _fork_while_threads_start()
+        if case in ("start_before_identity", "start_before_identity_skipped"):
+            _interrupted_start("_set_ident", 5.0)            # still starting, identity unpublished, at the deadline
+            if case.endswith("_skipped"):
+                pytest.skip("synthetic skip")
+        if case == "identity_before_joinable":               # identity published, joinable shortly after: completes
+            _interrupted_start("_set_tstate_lock", 0.4)
     return body
+
+
+class _StartInterrupted(Exception):
+    pass
+
+
+def _interrupted_start(pause_in, hold_seconds):
+    """Pauses the next thread's bootstrap inside one of CPython 3.12's own startup steps (`pause_in`) for
+    `hold_seconds`, interrupts the starter's Thread.start() wait with a timer signal, and handles the interruption -
+    leaving a genuinely started thread that is still in startup when the test returns."""
+    real = getattr(threading.Thread, pause_in)
+
+    def paused(thread):
+        if thread.name == "synthetic-starting":
+            time.sleep(hold_seconds)
+        return real(thread)
+
+    def interrupt(signum, frame):
+        raise _StartInterrupted
+
+    setattr(threading.Thread, pause_in, paused)
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.15)
+        try:
+            threading.Thread(target=lambda: None, name="synthetic-starting").start()
+        except _StartInterrupted:
+            pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def _handled_start_failure():
@@ -1120,7 +1171,10 @@ RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failur
                 ("unauthorized_abandonment", "failed", "reserved for the reviewed lock probes"),
                 ("descendant_at_final_check", "failed", "failed during final reporting"),
                 ("descendant_at_final_check_skipped", "failed", "failed during final reporting"),
-                ("handled_start_failure", "passed", ""), ("fork_while_threads_start", "passed", "")]
+                ("handled_start_failure", "passed", ""), ("fork_while_threads_start", "passed", ""),
+                ("start_before_identity", "failed", "unfinished helper activity in the test's process"),
+                ("start_before_identity_skipped", "failed", "unfinished helper activity in the test's process"),
+                ("identity_before_joinable", "passed", "")]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")

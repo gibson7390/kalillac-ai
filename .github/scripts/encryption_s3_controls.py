@@ -457,7 +457,8 @@ MECHANISMS = [
      [("                unfinished = ledger.settle(before, 0.0)\n"
        "                if not unfinished and len(uncaught) == seen:\n",
        "                if len(uncaught) == seen and not ledger.settle(before, 0.0):\n", 1),
-      ("            if len(self.started) == seen:\n                return []\n", "            return []\n", 1)],
+      ("            if len(self.started) == seen and not known() - pending:\n                return []\n",
+       "            return []\n", 1)],
      [RUNNER_CASES + "[helper_failure_at_final_check]"], RUNNER_FILE),
     ("abandonment_unrestricted", "Runner completion: thread abandonment accepted from any caller",
      [("    if site not in ABANDONMENT_SITES:\n", "    if False:\n", 1)],
@@ -467,16 +468,26 @@ MECHANISMS = [
        "                unfinished = []\n", 1)],
      [RUNNER_CASES + "[unfinished_helper]"], RUNNER_FILE),
     ("final_check_single_snapshot", "Runner finalization: one pass is trusted though threads were started during it",
-     [("            if len(self.started) == seen:\n                return []\n", "            return []\n", 1)],
+     [("            if len(self.started) == seen and not known() - pending:\n                return []\n",
+       "            return []\n", 1)],
      [RUNNER_CASES + "[descendant_at_final_check]", RUNNER_CASES + "[descendant_at_final_check_skipped]"],
      RUNNER_FILE),
-    ("ledger_admits_failed_starts", "Runner registration: a thread is recorded before its start, and unstarted "
-     "threads are waited for (both layers that keep a handled start failure harmless removed)",
+    ("ledger_admits_failed_starts", "Runner registration: a thread is recorded before its start (a refused start then "
+     "stays in the ledger as unresolved work)",
      [("            real_start(thread, *args, **kwargs)                  # a failed start raises here: nothing recorded\n"
        "            started.append(thread)                               # recorded before its starter can finish\n",
-       "            started.append(thread)\n            real_start(thread, *args, **kwargs)\n", 1),
-      (" and t not in _ABANDONED and t.ident is not None}\n", " and t not in _ABANDONED}\n", 1)],
+       "            started.append(thread)\n            real_start(thread, *args, **kwargs)\n", 1)],
      [RUNNER_CASES + "[handled_start_failure]"], RUNNER_FILE),
+    ("settle_ignores_starting_threads", "Runner completion: a thread still in startup without an identity is ignored",
+     [("                    if t not in before and t is not current and t not in _ABANDONED}\n",
+       "                    if t not in before and t is not current and t not in _ABANDONED and t.ident is not None}\n",
+       1)],
+     [RUNNER_CASES + "[start_before_identity]", RUNNER_CASES + "[start_before_identity_skipped]"], RUNNER_FILE),
+    ("settle_joins_before_joinable", "Runner completion: a thread is joined before it is joinable (no startup wait)",
+     [("            if not thread._started.wait(max(0.0, until - time.monotonic())):\n"
+       "                return False                                     # still starting at the bound: unresolved\n",
+       "", 1)],
+     [RUNNER_CASES + "[identity_before_joinable]"], RUNNER_FILE),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"
