@@ -36,10 +36,21 @@ REPORTING_FAILED = 75             # the child's exit status when anything fails 
 _ABANDONED = set()                # threads the running test explicitly leaves behind (child-local, see abandon_thread)
 
 
+# The only reviewed places that may abandon a thread: the bounded lock probe of the concurrency tests, and the
+# runner's own synthetic self-check. Any other caller is refused (and test_epoch_authority_isolation pins the call
+# sites statically, so the exemption cannot spread unnoticed).
+ABANDONMENT_SITES = frozenset({("test_epoch_authority_concurrency", "_bounded"),
+                               ("test_epoch_authority_tickets", "_synthetic.<locals>.body")})
+
+
 def abandon_thread(thread):
-    """Declares that the running test deliberately leaves `thread` behind - a bounded probe that proves a lock is
-    held, for example. Only such threads may still be running when a test passes; every other thread the test started
-    must have finished first (see _in_fresh_process)."""
+    """Declares that the running test deliberately leaves `thread` behind - the bounded probe that proves a lock is
+    held. Only such threads may still be running when a test passes; every other thread the test started must have
+    finished first (see _in_fresh_process). Refused (AssertionError) outside ABANDONMENT_SITES."""
+    caller = sys._getframe(1)
+    site = (caller.f_globals.get("__name__", "").rpartition(".")[2], caller.f_code.co_qualname)
+    if site not in ABANDONMENT_SITES:
+        raise AssertionError(f"thread abandonment is reserved for the reviewed lock probes, not {site}")
     _ABANDONED.add(thread)
 
 
@@ -54,15 +65,18 @@ def _unfinished_threads(before, until):
 
 
 def _wait_for_exit(pid, deadline):
-    """The child's wait status if it ends by the monotonic `deadline`, else None (it is then still running)."""
+    """(wait status, observed in time). The child's end counts only if it is observed at or before the monotonic
+    `deadline`: an end observed later - even of a child that had in fact ended earlier - is (status, False), since
+    success is never established after expiry. (None, False): still running at the deadline."""
     pause = 0.001
     while True:
         done, status = os.waitpid(pid, os.WNOHANG)
+        observed = time.monotonic()
         if done:
-            return status
-        remaining = deadline - time.monotonic()
+            return status, observed <= deadline
+        remaining = deadline - observed
         if remaining <= 0:
-            return None
+            return None, False
         time.sleep(min(pause, remaining))
         pause = min(pause * 2, 0.02)
 
@@ -83,9 +97,11 @@ def _in_fresh_process(function):
     * the child writes exactly one result frame, carrying a token drawn for this run, with an outcome of passed,
       skipped or failed; anything else (no frame, a partial or malformed frame, another token, extra data) fails;
     * final reporting succeeds: should writing the frame fail, or any uncaught exception or new unfinished thread
-      appear during or after it, the child ends with REPORTING_FAILED instead of 0;
-    * the child's termination is verified within the same deadline: exit status 0 and no signal. A result received
-      in time does not count if the child is still running at the deadline (it is then killed).
+      appear during or after it, the child ends with REPORTING_FAILED instead of 0 - its final reconciliation checks
+      the threads first and the exceptions after them, so a helper ending during the check is counted;
+    * the child's termination is observed within the same deadline: exit status 0 and no signal. A result received
+      in time does not count if the child is still running at the deadline (it is then killed), and no observation
+      made after the deadline counts, even of a child that had already ended.
     A reported failure is never downgraded; the reported outcome and the exit status must agree. The child is killed
     if needed and reaped in every case."""
     @functools.wraps(function)
@@ -126,7 +142,10 @@ def _in_fresh_process(function):
                 while data:
                     data = data[os.write(write, data):]
                 os.close(write)
-                if len(uncaught) == seen and not _unfinished_threads(before, 0.0):
+                # Final reconciliation, threads first: a helper that finishes during this check has reported its
+                # exception by the time the check returns, so the comparison below sees it.
+                unfinished = _unfinished_threads(before, 0.0)
+                if not unfinished and len(uncaught) == seen:
                     status = 0
             finally:
                 os._exit(status)
@@ -144,11 +163,11 @@ def _in_fresh_process(function):
                 chunks.append(chunk)
         finally:
             os.close(read)
-            status = None if expired else _wait_for_exit(pid, deadline)
+            status, in_time = (None, False) if expired else _wait_for_exit(pid, deadline)
             if status is None:                                       # still running at the deadline
-                expired = True
                 os.kill(pid, signal.SIGKILL)
                 _, status = os.waitpid(pid, 0)
+            expired = not in_time                                    # no observation after the deadline counts
         clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
         try:
             frame = json.loads(b"".join(chunks))
@@ -924,7 +943,42 @@ def _synthetic(case):
             helper = threading.Thread(target=time.sleep, args=(10,), daemon=True)
             helper.start()
             abandon_thread(helper)
+        if case == "helper_failure_at_final_check":          # a helper fails during the final thread check
+            real_enumerate, real_write, state = threading.enumerate, os.write, {"written": False, "fired": False}
+
+            def write(fd, data):
+                state["written"] = True
+                return real_write(fd, data)
+
+            def enumerate_():
+                if state["written"] and not state["fired"]:
+                    state["fired"] = True
+                    helper = threading.Thread(target=lambda: 1 / 0)
+                    helper.start()
+                    helper.join()
+                return real_enumerate()
+            os.write, threading.enumerate = write, enumerate_
+        if case == "unauthorized_abandonment":               # abandonment requested outside the reviewed sites
+            _unreviewed_abandonment()
     return body
+
+
+def _unreviewed_abandonment():
+    helper = threading.Thread(target=time.sleep, args=(10,), daemon=True)
+    helper.start()
+    abandon_thread(helper)
+
+
+def _late_observation(monkeypatch):
+    """The runner's first poll of the ended child is scheduled after the deadline (as a loaded scheduler might)."""
+    real_waitpid, state = os.waitpid, {"delayed": False}
+
+    def waitpid(pid, options):
+        if options & os.WNOHANG and not state["delayed"]:
+            state["delayed"] = True
+            time.sleep(TEST_PROCESS_DEADLINE + 0.3)
+        return real_waitpid(pid, options)
+    monkeypatch.setattr(os, "waitpid", waitpid)
 
 
 RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failure"), ("skipped", "skipped", "synthetic skip"),
@@ -936,7 +990,10 @@ RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failur
                 ("helper_failure_during_reporting", "failed", "failed during final reporting"),
                 ("reporting_raises", "failed", "no valid result"),
                 ("unfinished_helper", "failed", "unfinished helper activity in the test's process"),
-                ("abandoned_helper", "passed", "")]
+                ("abandoned_helper", "passed", ""),
+                ("late_observation", "failed", "did not end within its deadline of 1.0 s (after reporting passed)"),
+                ("helper_failure_at_final_check", "failed", "failed during final reporting"),
+                ("unauthorized_abandonment", "failed", "reserved for the reviewed lock probes")]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")
@@ -948,9 +1005,12 @@ def test_the_isolated_test_runner_reports_every_outcome_faithfully(case, expecte
     helper-thread exception; a pass frame followed by exit status 73; a helper failure during final reporting; a
     clean exit after the result pipe closed but after the deadline) must fail, as must an unraisable exception, a
     skip followed by an abnormal end, a failure to write the result, a helper left running, a process killed before
-    reporting and one that exceeds the deadline; a real pass, a real failure, a real skip and an explicitly
-    abandoned helper keep their outcome. The deadline is 1 s here."""
+    reporting and one that exceeds the deadline; so must a child whose end is only observed after the deadline, a
+    helper failing during the final thread check, and abandonment requested outside the reviewed sites. A real pass,
+    a real failure, a real skip and an explicitly abandoned helper keep their outcome. The deadline is 1 s here."""
     monkeypatch.setattr(sys.modules[__name__], "TEST_PROCESS_DEADLINE", 1.0)
+    if case == "late_observation":
+        _late_observation(monkeypatch)
     try:
         _in_fresh_process(_synthetic(case))()
         seen, message = "passed", ""

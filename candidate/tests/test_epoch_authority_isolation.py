@@ -57,6 +57,46 @@ BROKER = CANDIDATE / "kalillac_process_broker"
 BROKER_NAME = "kalillac_process_broker"
 BROKER_IMPORTS = {"__future__", "collections", "ctypes", "json", "os", "pathlib", "select", "socket", "subprocess",
                   "sys", "threading", "time"}
+REVIEWED_ABANDONMENT_SITES = {("test_epoch_authority_concurrency", "_bounded"),
+                              ("test_epoch_authority_tickets", "_synthetic.<locals>.body")}
+ABANDONMENT_CALL_SITES = REVIEWED_ABANDONMENT_SITES | {("test_epoch_authority_tickets", "_unreviewed_abandonment")}
+
+
+def _call_sites(tree, name):
+    """(qualified name of the enclosing function, ...) of every call of `name` in a module."""
+    sites = []
+
+    def visit(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                inner = scope + [child.name] + (["<locals>"] if not isinstance(child, ast.ClassDef) else [])
+                visit(child, inner)
+                continue
+            if isinstance(child, ast.Call) and (getattr(child.func, "id", None) == name
+                                                or getattr(child.func, "attr", None) == name):
+                sites.append(".".join(s for s in scope[:-1] if s) if scope and scope[-1] == "<locals>"
+                             else ".".join(scope))
+            visit(child, scope)
+    visit(tree, [])
+    return sites
+
+
+def test_thread_abandonment_is_limited_to_the_reviewed_lock_probes():
+    """The runner's exemption for deliberately abandoned threads cannot spread: abandon_thread accepts exactly the
+    two reviewed sites (the bounded lock probe and the runner's synthetic self-check), its only callers anywhere in
+    candidate/ are those two and the synthetic negative case that proves a third caller is refused, and no file
+    outside the S3 tests names it."""
+    import test_epoch_authority_tickets as tickets
+    assert set(tickets.ABANDONMENT_SITES) == REVIEWED_ABANDONMENT_SITES
+    sites = set()
+    for name in sorted(S3_TESTS):
+        tree = ast.parse((CANDIDATE / "tests" / name).read_text(encoding="utf-8"))
+        sites |= {(name[:-3], site) for site in _call_sites(tree, "abandon_thread")}
+    assert sites == ABANDONMENT_CALL_SITES
+    others = sorted(str(p.relative_to(CANDIDATE)) for p in _python_sources()
+                    if not (p.parent == CANDIDATE / "tests" and p.name in S3_TESTS)
+                    and "abandon_thread" in p.read_text(encoding="utf-8", errors="replace"))
+    assert others == []
 
 
 def test_the_process_broker_is_dormant_and_independent_of_the_authority_and_the_foundation():

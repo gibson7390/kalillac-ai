@@ -119,6 +119,7 @@ RUNNER_FILE = "tests/test_epoch_authority_tickets.py"
 RUNNER_CASES = T + "test_the_isolated_test_runner_reports_every_outcome_faithfully"
 PROGRAM = C + "test_the_boundary_program_allows_threads_and_refuses_every_other_process_creation"
 WORKER = C + "test_the_actual_file_worker_generates_through_the_broker_after_activation"
+TRANSITION = C + "test_every_request_transition_ends_with_one_outcome_and_nothing_owned"
 LIFECYCLE = C + "test_after_activation_every_process_duplication_is_refused_in_the_caller"
 FRESH_STARTS = C + "test_after_activation_threads_and_fresh_program_images_still_start"
 SCHEDULES = C + "test_the_three_reproduced_schedules_are_refused_before_any_child_exists"
@@ -323,7 +324,7 @@ MECHANISMS = [
      [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
     # S3-L: the helper-process broker (target: the broker module).
     ("broker_privileges_not_required", "Broker: no-new-privileges is neither set nor required (ready anyway)",
-     [("        privileged = not _no_new_privileges()\n", "        privileged = False\n", 1)],
+     [("            privileged = not _no_new_privileges()\n", "            privileged = False\n", 1)],
      [C + "test_the_broker_and_its_helpers_hold_no_privileges_and_nothing_of_this_process"], BROKER),
     ("broker_readiness_not_verified", "Broker: a broker that never confirms readiness is used",
      [("        if not isinstance(reply, dict) or reply.get(\"ready\") is not True or reply.get(\"no_new_privileges\") "
@@ -347,8 +348,8 @@ MECHANISMS = [
      [C + "test_the_broker_refuses_every_request_outside_the_documented_subset"], BROKER),
     # Broker request and helper ownership (this correction).
     ("replies_not_retired", "Broker ownership: answered request records are never retired (they accumulate)",
-     [("                self._requests.pop(ident, None)\n                reply, fds = request.reply, request.fds\n",
-       "                reply, fds = request.reply, request.fds\n", 1)],
+     [("                    self._requests.pop(ident, None)\n                    reply, fds = request.reply, request.fds\n",
+       "                    reply, fds = request.reply, request.fds\n", 1)],
      [C + "test_repeated_brokered_requests_retire_every_record_and_descriptor"], BROKER),
     ("late_reply_descriptors_kept", "Broker ownership: a late reply's descriptors are counted but never closed",
      [("        self.stats[\"late_descriptors_closed\"] += _close_all(fds)\n",
@@ -362,12 +363,32 @@ MECHANISMS = [
      [C + "test_closing_with_a_launch_pending_cancels_it_and_ends_every_helper",
       C + "test_concurrent_and_repeated_close_are_safe"], BROKER),
     ("helper_registered_after_reply", "Broker ownership: a helper is registered only after its reply was sent",
-     [("            with lock:\n                children[ident] = process                 # owned before any reply names "
-       "it\n", "", 1),
-      ("            reaper = threading.Thread(target=reap, args=(ident, process), daemon=True)\n",
-       "            with lock:\n                children[ident] = process\n"
-       "            reaper = threading.Thread(target=reap, args=(ident, process), daemon=True)\n", 1)],
+     [("                with self.lock:\n                    self.children[ident] = process         # owned before any "
+       "reply names it\n", "", 1),
+      ("                self._start_reaper(ident, process)\n",
+       "                with self.lock:\n                    self.children[ident] = process\n"
+       "                self._start_reaper(ident, process)\n", 1)],
      [C + "test_the_broker_ends_and_reaps_a_helper_whose_reply_cannot_be_sent"], BROKER),
+    # Broker state transitions (this correction).
+    ("late_reply_accepted", "Broker transitions: a reply observed after its deadline is still accepted and handed off",
+     [("            elif request.state == _PENDING and time.monotonic() <= request.deadline and not self._closing:\n",
+       "            elif request.state == _PENDING and not self._closing:\n", 1)],
+     [TRANSITION + "[observed_after_deadline]"], BROKER),
+    ("partial_handoff_leaks", "Broker transitions: a failed handoff keeps its unwrapped descriptors and its helper",
+     [("            _close_all([fd for _name, fd in remaining])\n            child.kill()\n", "", 1)],
+     [TRANSITION + "[handoff_failure]"], BROKER),
+    ("accepted_reply_survives_close", "Broker transitions: close() leaves an accepted, untaken reply to be handed off",
+     [("                    elif request.state == _ANSWERED:\n"
+       "                        released += self._retire(request, \"closed\")         # its helper ends at the shutdown\n",
+       "", 1)],
+     [TRANSITION + "[cancelled_after_acceptance]"], BROKER),
+    ("reapers_retained", "Broker transitions: completed reapers stay in the service until it ends",
+     [("            self.reapers.pop(ident, None)                  # ... and so is this reaper\n", "", 1)],
+     [C + "test_completed_reapers_and_helpers_are_retired_during_service"], BROKER),
+    ("close_wait_unset", "Broker transitions: a close() whose wait expires returns the unset status",
+     [("            if not self._closed.wait(timeout):\n                raise TimeoutError(\"the broker is still closing\")\n",
+       "            self._closed.wait(timeout)\n", 1)],
+     [C + "test_a_close_caller_whose_wait_ends_first_gets_a_timeout_and_completion_is_shared"], BROKER),
     # Verification integrity: the isolated runner every S3 test uses (target: its module).
     ("runner_ignores_exit_status", "Runner: a pass frame followed by an abnormal end still passes (finding 2)",
      [("        clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n", "        clean = True\n", 1)],
@@ -378,20 +399,31 @@ MECHANISMS = [
     ("runner_without_deadline", "Runner: a test process is waited for without a deadline",
      [("                if remaining <= 0 or not select.select([read], [], [], remaining)[0]:\n",
        "                if False:\n", 1),
-      ("            status = None if expired else _wait_for_exit(pid, deadline)\n",
-       "            status = None if expired else os.waitpid(pid, 0)[1]\n", 1)],
+      ("            status, in_time = (None, False) if expired else _wait_for_exit(pid, deadline)\n",
+       "            status, in_time = (None, False) if expired else (os.waitpid(pid, 0)[1], True)\n", 1)],
      [RUNNER_CASES + "[deadline]"], RUNNER_FILE),
     ("runner_skip_before_clean_end", "Runner: a skip is honoured although the test process did not end cleanly",
      [("        if not clean:\n", "        if not clean and frame[\"outcome\"] != \"skipped\":\n", 1)],
      [RUNNER_CASES + "[skipped_abnormal_exit]"], RUNNER_FILE),
     ("runner_accepts_late_exit", "Runner completion: the child's termination is awaited without the deadline",
-     [("            status = None if expired else _wait_for_exit(pid, deadline)\n",
-       "            status = None if expired else os.waitpid(pid, 0)[1]\n", 1)],
+     [("            status, in_time = (None, False) if expired else _wait_for_exit(pid, deadline)\n",
+       "            status, in_time = (None, False) if expired else (os.waitpid(pid, 0)[1], True)\n", 1)],
      [RUNNER_CASES + "[late_exit]"], RUNNER_FILE),
     ("runner_ignores_final_reporting_failure", "Runner completion: a failure during final reporting still exits 0",
-     [("                if len(uncaught) == seen and not _unfinished_threads(before, 0.0):\n                    status = 0\n",
+     [("                if not unfinished and len(uncaught) == seen:\n                    status = 0\n",
        "                status = 0\n", 1)],
      [RUNNER_CASES + "[helper_failure_during_reporting]"], RUNNER_FILE),
+    ("runner_late_observation_accepted", "Runner completion: an end observed after the deadline still counts",
+     [("            return status, observed <= deadline\n", "            return status, True\n", 1)],
+     [RUNNER_CASES + "[late_observation]"], RUNNER_FILE),
+    ("runner_final_check_order", "Runner completion: final reconciliation compares exceptions before checking threads",
+     [("                unfinished = _unfinished_threads(before, 0.0)\n"
+       "                if not unfinished and len(uncaught) == seen:\n",
+       "                if len(uncaught) == seen and not _unfinished_threads(before, 0.0):\n", 1)],
+     [RUNNER_CASES + "[helper_failure_at_final_check]"], RUNNER_FILE),
+    ("abandonment_unrestricted", "Runner completion: thread abandonment accepted from any caller",
+     [("    if site not in ABANDONMENT_SITES:\n", "    if False:\n", 1)],
+     [RUNNER_CASES + "[unauthorized_abandonment]"], RUNNER_FILE),
     ("runner_ignores_unfinished_helpers", "Runner completion: test-owned threads are not awaited before the result",
      [("                unfinished = _unfinished_threads(before, deadline - margin) if outcome != \"failed\" else []\n",
        "                unfinished = []\n", 1)],

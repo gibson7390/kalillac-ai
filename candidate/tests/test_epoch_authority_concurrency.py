@@ -1371,17 +1371,19 @@ _WAIT_FOR_EOF = "import sys; sys.stdout.write('started'); sys.stdout.flush(); sy
 
 
 def _gone(pid, timeout=10.0):
-    """True once the process no longer runs (it does not exist, or only its exit status remains)."""
+    """True once the process no longer runs (it does not exist, or only its exit status remains). Checked at least
+    once, even with a zero timeout."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         try:
             with open(f"/proc/{pid}/stat", encoding="ascii") as stat:
                 if stat.read().rsplit(")", 1)[1].split()[0] in ("Z", "X"):
                     return True
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):      # gone (between open and read: ESRCH)
             return True
+        if time.monotonic() >= deadline:
+            return False
         time.sleep(0.05)
-    return False
 
 
 @needs_boundary
@@ -1605,12 +1607,65 @@ def test_repeated_brokered_requests_retire_every_record_and_descriptor():
     assert _descriptors() == baseline and broker.stats["completed"] == 12
 
 
+def _hold_replies(broker, release):
+    """Holds every launch reply in the broker's reader until `release` is set; returns an event set once a held reply
+    has been decided. The reply itself is real and unchanged."""
+    real, decided = broker._deliver, threading.Event()
+
+    def deliver(ident, message, fds):
+        if "pid" in message:
+            release.wait(10)
+            try:
+                return real(ident, message, fds)
+            finally:
+                decided.set()
+        return real(ident, message, fds)
+    broker._deliver = deliver
+    return decided
+
+
+class _Gate:
+    """Wraps a request's event: after the caller's wait returns (as it would), `after` runs before the caller takes
+    its decision - a deterministic stand-in for a scheduler delay at that exact point."""
+
+    def __init__(self, real, after):
+        self.real, self.after = real, after
+
+    def wait(self, timeout=None):
+        result = self.real.wait(timeout)
+        self.after()
+        return result
+
+    def set(self):
+        self.real.set()
+
+    def is_set(self):
+        return self.real.is_set()
+
+
+@contextlib.contextmanager
+def _gated_requests(after):
+    real = pb._Request
+
+    class Request(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.event = _Gate(self.event, after)
+
+    pb._Request = Request
+    try:
+        yield
+    finally:
+        pb._Request = real
+
+
 @needs_boundary
 def test_a_late_reply_is_accounted_for_and_never_leaves_a_helper_or_a_descriptor(tmp_path):
     """Deadline and late reply, after activation. (1) The broker is paused past a launch's deadline: the caller gets
     BrokerUnavailable("timeout") at its deadline, and the resumed broker refuses the expired request, so the helper
-    never runs. (2) The caller gives up while the broker answers (its wait is cut short): the late reply is accounted
-    for - its two descriptors are closed at once and its helper, still owned, is killed and its exit collected."""
+    never runs. (2) The broker answers, but its reply is held back until after the caller's deadline: the caller
+    gets "timeout", and the late reply is accounted for - its two descriptors are closed at once and its helper,
+    still owned, is killed and its exit collected."""
     baseline = _descriptors()
     broker = pb.start()
     ea.EpochAuthority(cap=10)
@@ -1627,20 +1682,13 @@ def test_a_late_reply_is_accounted_for_and_never_leaves_a_helper_or_a_descriptor
     time.sleep(0.2)
     assert _marker(expired) is None                             # refused by the broker: it never ran
 
-    class Impatient(pb._Request):                               # its caller's wait ends before any reply arrives
-        def __init__(self, ident):
-            super().__init__(ident)
-            self.event = types.SimpleNamespace(wait=lambda timeout=None: False, set=lambda: None)
-
-    late = tmp_path / "late"
-    real = pb._Request
-    pb._Request = Impatient
-    try:
-        with _paused(broker), pytest.raises(pb.BrokerUnavailable, match="timeout"):   # no reply before it gives up
-            broker.popen([sys.executable, "-I", "-c", _MARK, str(late), "20"], stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=10)
-    finally:
-        pb._Request = real
+    late, release = tmp_path / "late", threading.Event()
+    held = _hold_replies(broker, release)                       # the reply waits until the caller has given up
+    with pytest.raises(pb.BrokerUnavailable, match="timeout"):
+        broker.popen([sys.executable, "-I", "-c", _MARK, str(late), "20"], stdin=subprocess.PIPE,
+                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=0.3)
+    release.set()
+    assert held.wait(5)
     resources = _settled(broker)
     assert (resources["requests"], resources["children"], resources["held_descriptors"]) == (0, 0, 0)
     assert (broker.stats["late_replies"], broker.stats["late_descriptors_closed"],
@@ -1796,6 +1844,138 @@ def test_the_broker_ends_and_reaps_a_helper_whose_reply_cannot_be_sent(monkeypat
     service.join(30)
     assert outcome == {"status": 1} and len(created) == 1
     assert created[0].returncode == -signal.SIGKILL and _gone(created[0].pid)
+
+
+TRANSITIONS = ["observed_after_deadline", "cancelled_after_acceptance", "handoff_failure", "lost_after_acceptance"]
+
+
+@needs_boundary
+@pytest.mark.parametrize("transition", TRANSITIONS)
+def test_every_request_transition_ends_with_one_outcome_and_nothing_owned(transition, tmp_path, monkeypatch):
+    """The request state machine at the transitions the independent review exercised, each made deterministic:
+    observed_after_deadline - the reply is observed only after the caller's deadline (the caller's decision is held
+      until then): it is never handed off; the caller gets "timeout" and the reply gets the late cleanup;
+    cancelled_after_acceptance - the reply was accepted but close() begins before the caller takes it: the caller gets
+      "closed", close releases the descriptors and the broker's shutdown ends the helper;
+    handoff_failure - the second stream cannot be constructed: every descriptor and stream is released, the caller
+      gets "handoff_failed", and the still-owned helper is killed and its record retired by its exit report;
+    lost_after_acceptance - the broker dies between acceptance and handoff: the caller gets "lost" and the loss
+      transition releases the descriptors (the orphaned helper is the documented abrupt-death limitation; ended here).
+    In every case: exactly one outcome, no record or descriptor left, and the helper does not keep running."""
+    baseline = _descriptors()
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    marker = tmp_path / "helper"
+    args = [sys.executable, "-I", "-c", _MARK, str(marker), "20"]
+    if transition == "observed_after_deadline":
+        release = threading.Event()
+        decided = _hold_replies(broker, release)
+        hooks = _gated_requests(lambda: (release.set(), decided.wait(5)))
+        timeout, expected = 0.3, "timeout"
+    elif transition == "cancelled_after_acceptance":
+        closer = threading.Thread(target=broker.close)
+
+        def begin_close():
+            closer.start()
+            while not broker.resources()["closing"]:
+                time.sleep(0.005)
+        hooks, timeout, expected = _gated_requests(begin_close), 10, "closed"
+    elif transition == "handoff_failure":
+        real_fdopen, calls = os.fdopen, []
+
+        def fdopen(fd, *a, **k):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError(errno.EMFILE, "synthetic: no stream")
+            return real_fdopen(fd, *a, **k)
+        monkeypatch.setattr(os, "fdopen", fdopen)
+        hooks, timeout, expected = contextlib.nullcontext(), 10, "handoff_failed"
+    else:
+        def lose():
+            os.kill(broker.pid, signal.SIGKILL)
+            while not broker.lost:
+                time.sleep(0.005)
+        hooks, timeout, expected = _gated_requests(lose), 10, "lost"
+    pids, deliver = [], broker._deliver
+
+    def recording(ident, message, fds):                         # the helper's pid, from the real reply
+        if "pid" in message:
+            pids.append(message["pid"])
+        return deliver(ident, message, fds)
+    broker._deliver = recording
+    with hooks, pytest.raises(pb.BrokerUnavailable) as refused:
+        broker.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None,
+                     cwd=None, timeout=timeout)
+    monkeypatch.undo()
+    assert refused.value.code == expected and len(pids) == 1
+    if transition == "lost_after_acceptance":
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pids[0], signal.SIGKILL)                    # L-B1: abrupt broker death orphans its helper
+    if transition == "cancelled_after_acceptance":
+        closer.join(30)
+    resources = _settled(broker)
+    assert (resources["requests"], resources["children"], resources["held_descriptors"]) == (0, 0, 0), resources
+    assert _gone(pids[0])
+    status = broker.close()
+    assert status == (-signal.SIGKILL if transition == "lost_after_acceptance" else 0)
+    assert _descriptors() == baseline
+
+
+@needs_boundary
+def test_completed_reapers_and_helpers_are_retired_during_service():
+    """The broker's own state stays bounded during service: after sixteen helpers have run and been reported, the
+    service (run in place) holds no helper record and no reaper - only live helpers are retained - and it still ends
+    cleanly with status 0."""
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    outcome = {}
+
+    def serve():
+        try:
+            pb._serve(theirs.detach())
+        except SystemExit as stop:
+            outcome["status"] = stop.code
+
+    service = threading.Thread(target=serve)
+    service.start()
+    assert json.loads(ours.recv(1 << 16))["ready"] is True
+    for ident in range(1, 17):
+        ours.send(json.dumps({"op": "spawn", "id": ident, "args": [sys.executable, "-I", "-c", "pass"], "env": None,
+                              "cwd": None, "stdin": "devnull", "stdout": "devnull",
+                              "deadline": time.monotonic() + 30}).encode())
+        while json.loads(ours.recv(1 << 16)) != {"event": "exit", "id": ident, "returncode": 0}:
+            pass
+    deadline = time.monotonic() + 5
+    while (pb._SERVICE.children or pb._SERVICE.reapers) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    retained = (len(pb._SERVICE.children), len(pb._SERVICE.reapers))
+    ours.send(b'{"op": "shutdown", "id": 0}')
+    service.join(30)
+    ours.close()
+    assert retained == (0, 0) and outcome == {"status": 0}
+
+
+@needs_boundary
+def test_a_close_caller_whose_wait_ends_first_gets_a_timeout_and_completion_is_shared():
+    """Concurrent close with different deadlines: while the first close is still in progress (the broker paused), a
+    second caller's 0.1 s wait ends with TimeoutError - never an unset result; once complete, the first caller, a
+    later caller and a concurrent group all get the same integer status."""
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    results = {}
+    with _paused(broker):
+        first = threading.Thread(target=lambda: results.__setitem__("first", broker.close(timeout=10)))
+        first.start()
+        time.sleep(0.2)
+        with pytest.raises(TimeoutError):
+            broker.close(timeout=0.1)
+    first.join(30)
+    later = []
+    group = [threading.Thread(target=lambda: later.append(broker.close(timeout=5))) for _ in range(3)]
+    for thread in group:
+        thread.start()
+    for thread in group:
+        thread.join(30)
+    assert results == {"first": 0} and later == [0, 0, 0] and broker.close() == 0
 
 
 # ---------------------------------------------------------------- S3-L: the actual file worker
