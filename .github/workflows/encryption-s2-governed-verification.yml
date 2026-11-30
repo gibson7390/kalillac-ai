@@ -114,8 +114,11 @@ jobs:
           [ -d "$raw" ] && [ ! -L "$raw" ] && [ "$(realpath -e -- "$raw")" = "$raw" ] || refuse "not a physical directory"
           case "$raw/" in "$workspace"/*) refuse "inside the workspace";; esac
           [ "$(stat -c '%u %a' -- "$raw")" = "$(id -u) 700" ] || refuse "unexpected owner or mode"
+          # Every command's own exit status is checked; nothing is exported until both values are known.
+          identity="$(stat -c '%d:%i' -- "$raw")" || refuse "identity unavailable"
+          [ -n "$identity" ] || refuse "identity unavailable"
           echo "RAW=$raw" >> "$GITHUB_ENV"
-          echo "RAW_IDENTITY=$(stat -c '%d:%i' -- "$raw")" >> "$GITHUB_ENV"
+          echo "RAW_IDENTITY=$identity" >> "$GITHUB_ENV"
 
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -254,7 +257,12 @@ jobs:
           [ "$(realpath -e -- "$RAW")" = "$RAW" ] || refuse
           case "$RAW/" in "$workspace"/*) refuse;; esac
           [ "$(stat -c '%d:%i %u %a' -- "$RAW")" = "$RAW_IDENTITY $(id -u) 700" ] || refuse
-          [ -z "$(find "$RAW" -mindepth 1 ! -type f ! -type d -print -quit)" ] || refuse
+          # The traversal must complete (a directory it cannot list is a refusal, never an empty result), and only
+          # then is its output evaluated: any entry that is not a regular file or a directory is refused.
+          if ! disallowed="$(find "$RAW" -mindepth 1 ! -type d ! -type f -print -quit 2>/dev/null)"; then
+            echo "raw scratch directory unavailable: traversal failed"; exit 1
+          fi
+          [ -z "$disallowed" ] || { echo "raw scratch directory unavailable: unsupported entries"; exit 1; }
           python -I -B .github/scripts/encryption_s2_ci.py publish \
             --expected .github/encryption-s2/expected-tests.txt --raw "$RAW" --out "$PUBLISH" \
             --candidate candidate --github-output "$GITHUB_OUTPUT"
