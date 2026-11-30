@@ -444,15 +444,57 @@ def boundary(candidate: Path, raw: Path) -> int:
 
 
 # --- JUnit ------------------------------------------------------------------------------------------------------------
-# The supported report is the one pytest's junitxml writes: UTF-8 (declared or not), root `testsuites` holding only
-# `testsuite` elements (or a single root `testsuite`), each suite holding only `testcase` (and `properties`), each
-# testcase holding only its outcome and capture elements. Suite attributes count the suite's own testcase ELEMENTS
-# (a test that fails and then errors in teardown is two elements with one identity, both counted).
+# --- JUnit: the pytest 8.4.2 report contract ---------------------------------------------------------------------
+# One authoritative boundary: the bytes are decoded once as strict UTF-8; the text must consist of XML 1.0
+# characters only (no NUL, no other C0 control except TAB/LF/CR, no U+FFFE/U+FFFF); the XML declaration, if any,
+# must name UTF-8; and the parser consumes that validated TEXT (expat is then told UTF-8), never the original bytes,
+# so no encoding is detected or declared anywhere else.
+#
+# The supported grammar is exactly what pytest 8.4.2's junitxml writes (junit_family xunit2), every element checked
+# for its tag, its parent, its attributes, its children and its text:
+#   testsuites   root; attributes name [+ optional aggregate tests/failures/errors/skipped/time]; children testsuite
+#   testsuite    root, or child of testsuites; attributes name tests failures errors skipped [time timestamp
+#                hostname]; children: at most one properties, then testcase*
+#   testcase     child of testsuite; attributes classname name [time]; children: at most one properties, then one
+#                of the outcome sequences (), (failure), (error), (skipped), (skipped, error), and at most one
+#                system-out and one system-err per reported phase (setup, call, teardown: at most three each)
+#   failure, error, skipped   child of testcase; attributes [message type]; text only, no child element
+#   system-out, system-err    child of testcase; no attribute; text only (captured output is text, never markup)
+#   properties   child of testsuite or testcase; no attribute, no text; children property*
+#   property     child of properties; attributes exactly name value; empty
+# Anything else is refused with a fixed category: an element in an unsupported position (an outcome inside captured
+# output, a testcase inside a testcase), an unknown element or attribute, stray text.
+#
+# Counts follow pytest's own accounting. `failures`, `errors` and `skipped` count the testcase elements carrying
+# that outcome. `tests` is pytest's per-report stats sum minus its double records: a passing call that then errors
+# in teardown counts 2 (passed, error) in one element; a skip that then errors in teardown counts 2 (skipped, error)
+# in one element; a failing call that then errors in teardown is two consecutive elements of one identity (failure,
+# then error "failed on teardown with ...") counted once. That one pattern is one test with status `error`; any other
+# repeated identity is `duplicate`. No unsuccessful element can ever produce a `passed` identity.
 _XML_DECLARATION = re.compile(r'<\?xml version="1\.0"(?: encoding="([A-Za-z0-9._-]{1,40})")?'
                               r'(?: standalone="(?:yes|no)")?\s*\?>')
-_SUITE_CHILDREN = frozenset({"testcase", "properties"})
-_CASE_CHILDREN = frozenset({"failure", "error", "skipped", "system-out", "system-err", "properties"})
+_NOT_XML_CHAR = re.compile("[^\t\n\r\x20-퟿-�\U00010000-\U0010ffff]")
 _COUNTS = ("tests", "failures", "errors", "skipped")
+_OUTCOMES = ("failure", "error", "skipped")
+_CAPTURES = ("system-out", "system-err")
+_OUTCOME_SEQUENCES = {(), ("failure",), ("error",), ("skipped",), ("skipped", "error")}
+_ALLOWED_ATTRIBUTES = {
+    "testsuites": frozenset({"name", "tests", "failures", "errors", "skipped", "time"}),
+    "testsuite": frozenset({"name", "tests", "failures", "errors", "skipped", "time", "timestamp", "hostname"}),
+    "testcase": frozenset({"classname", "name", "time"}),
+    "failure": frozenset({"message", "type"}), "error": frozenset({"message", "type"}),
+    "skipped": frozenset({"message", "type"}),
+    "system-out": frozenset(), "system-err": frozenset(), "properties": frozenset(),
+    "property": frozenset({"name", "value"}),
+}
+_ALLOWED_PARENTS = {
+    "testsuites": {None}, "testsuite": {None, "testsuites"}, "testcase": {"testsuite"},
+    "failure": {"testcase"}, "error": {"testcase"}, "skipped": {"testcase"},
+    "system-out": {"testcase"}, "system-err": {"testcase"}, "properties": {"testsuite", "testcase"},
+    "property": {"properties"},
+}
+_TEXT_ELEMENTS = frozenset(_OUTCOMES + _CAPTURES)
+_TEARDOWN_ERROR = "failed on teardown with "
 
 
 def _blank(text) -> bool:
@@ -470,16 +512,15 @@ def _case_identity(classname: str, name: str, known: set) -> str:
     return matches[0] if matches else candidates[0]
 
 
-def _junit(path: Path, known: set):
-    """Structured report: per-suite totals validated against the suite's own testcases, and per known identity its
-    status. Unknown identities are counted and hashed. Never any message, type, body or captured output. Anything
-    outside the supported structure is a fixed category (Malformed), never an exception that escapes."""
-    data = path.read_bytes()                                    # FileNotFoundError: the caller reports `missing`
+def _junit_text(data: bytes) -> str:
+    """The encoding boundary: validated UTF-8 text of XML characters with, at most, a UTF-8 declaration."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise Malformed("report-undecodable") from None
-    if text.startswith("\ufeff"):
+    if _NOT_XML_CHAR.search(text):                    # NUL (e.g. BOM-less UTF-16 read as UTF-8), C0, U+FFFE/F
+        raise Malformed("report-invalid-characters")
+    if text.startswith("﻿"):
         raise Malformed("report-structure-unsupported")
     declaration = _XML_DECLARATION.match(text)
     if text.startswith("<?xml") and not declaration:
@@ -487,26 +528,66 @@ def _junit(path: Path, known: set):
     if declaration and declaration.group(1) is not None and declaration.group(1).lower() != "utf-8":
         raise Malformed("report-encoding-unsupported")
     body = text[declaration.end():] if declaration else text
-    if "<?" in body or re.search(r"<!(?!--)", body):           # no DTD, entity or further processing instruction
+    if "<?" in body or re.search(r"<!(?!--)", body):  # no DTD, entity or further processing instruction
         raise Malformed("report-structure-unsupported")
+    return text
+
+
+def _junit_grammar(root):
+    """Every element against the contract: tag, parent, attributes, children, text."""
+    parents = {child: parent for parent in root.iter() for child in parent}
+    for element in root.iter():
+        tag = element.tag
+        if tag not in _ALLOWED_PARENTS:
+            raise Malformed("report-structure-unsupported")
+        parent = parents.get(element)
+        if (parent.tag if parent is not None else None) not in _ALLOWED_PARENTS[tag]:
+            raise Malformed("report-testcase-misplaced" if tag == "testcase" else
+                            "report-outcome-misplaced" if tag in _OUTCOMES else "report-structure-unsupported")
+        if not set(element.attrib) <= _ALLOWED_ATTRIBUTES[tag]:
+            raise Malformed("report-attribute-unsupported")
+        if parent is not None and not _blank(element.tail):   # no stray text between any two elements
+            raise Malformed("report-structure-unsupported")
+        if tag in _TEXT_ELEMENTS:
+            continue                                  # text content (already escaped by pytest); children refused
+        if not _blank(element.text):
+            raise Malformed("report-structure-unsupported")
+        if tag == "property" and (set(element.attrib) != {"name", "value"} or len(element)):
+            raise Malformed("report-structure-unsupported")
+    for container in [root] + list(root.iter("testsuite")) + list(root.iter("testcase")):
+        if sum(1 for c in container if c.tag == "properties") > 1:
+            raise Malformed("report-structure-unsupported")
+
+
+def _case_outcomes(case) -> tuple:
+    tags = [c.tag for c in case if c.tag != "properties"]
+    outcomes = tuple(t for t in tags if t in _OUTCOMES)
+    if outcomes not in _OUTCOME_SEQUENCES:
+        raise Malformed("report-outcome-misplaced")
+    if any(tags.count(t) > 3 for t in _CAPTURES):    # at most one per reported phase (setup, call, teardown)
+        raise Malformed("report-structure-unsupported")
+    return outcomes
+
+
+def _junit(path: Path, known: set):
+    """Structured report under the pytest 8.4.2 contract: per-suite totals validated against pytest's accounting of
+    the suite's own testcase elements, and per known identity its status. Unknown identities are counted and hashed.
+    Never any message, type, body or captured output. Anything outside the contract is a fixed category
+    (Malformed), never an exception that escapes."""
+    text = _junit_text(path.read_bytes())             # FileNotFoundError: the caller reports `missing`
     try:
-        root = ET.fromstring(data)                              # UTF-8, as just established
-    except Exception:                                           # noqa: BLE001 - any parser failure is one category
+        root = ET.fromstring(text)                    # the validated text, never the original bytes
+    except Exception:                                 # noqa: BLE001 - any parser failure is one category
         raise Malformed("report-unparsable") from None
+    _junit_grammar(root)
     if root.tag == "testsuites":
         suites = list(root)
-        if any(c.tag == "testcase" for c in suites):
-            raise Malformed("report-testcase-misplaced")
-        if any(c.tag != "testsuite" for c in suites) or not _blank(root.text):
-            raise Malformed("report-structure-unsupported")
-    elif root.tag == "testsuite":
-        suites = [root]
+        if not suites:
+            raise Malformed("report-without-suite")
     else:
-        raise Malformed("report-structure-unsupported")
-    if not suites:
-        raise Malformed("report-without-suite")
+        suites = [root]
     totals, consistent = {k: 0 for k in _COUNTS}, True
-    cases, unknown, elements = {}, [], 0
+    cases, unknown, all_outcomes = {}, [], []
     for suite in suites:
         if any(suite.get(k) is None for k in _COUNTS):
             raise Malformed("report-suite-attribute-missing")
@@ -514,41 +595,42 @@ def _junit(path: Path, known: set):
             declared = {k: _count(suite.get(k)) for k in _COUNTS}
         except Malformed:
             raise Malformed("report-suite-attribute-malformed") from None
-        children = list(suite)
-        if any(c.tag == "testsuite" for c in children):
-            raise Malformed("report-structure-unsupported")
-        if any(c.tag not in _SUITE_CHILDREN for c in children) or not _blank(suite.text) or not _blank(suite.tail):
-            raise Malformed("report-structure-unsupported")
         observed = {k: 0 for k in _COUNTS}
-        for case in (c for c in children if c.tag == "testcase"):
-            outcomes = [c.tag for c in case]
-            if any(t not in _CASE_CHILDREN for t in outcomes) or any(c is not case for c in case.iter("testcase")):
-                raise Malformed("report-testcase-misplaced" if "testcase" in [c.tag for c in case.iter()][1:]
-                                else "report-structure-unsupported")
+        previous = None                               # (identity, outcomes) of the previous testcase element
+        for case in (c for c in suite if c.tag == "testcase"):
             classname, name = case.get("classname"), case.get("name")
             if not (type(classname) is str and type(name) is str and classname and name
                     and not _blank(classname) and classname == classname.strip()):
                 raise Malformed("report-testcase-malformed")
-            if not _blank(case.tail) or not _blank(case.text):
-                raise Malformed("report-structure-unsupported")
-            observed["tests"] += 1
-            observed["failures"] += "failure" in outcomes
-            observed["errors"] += "error" in outcomes
-            observed["skipped"] += "skipped" in outcomes
-            status = ("error" if "error" in outcomes else "failed" if "failure" in outcomes
-                      else "skipped" if "skipped" in outcomes else "passed")
+            outcomes = _case_outcomes(case)
+            all_outcomes.extend(outcomes)
             ident = _case_identity(classname, name, known)
-            if ident in known:
-                cases[ident] = "duplicate" if ident in cases else status
+            teardown_error = outcomes == ("error",) and any(
+                c.tag == "error" and (c.get("message") or "").startswith(_TEARDOWN_ERROR) for c in case)
+            double = (previous == (ident, ("failure",)) and teardown_error)
+            for k, tag in (("failures", "failure"), ("errors", "error"), ("skipped", "skipped")):
+                observed[k] += tag in outcomes
+            if double:
+                observed["tests"] += 0                # pytest: (failure 1 + error 1) - 1 double record
+            elif outcomes == ("skipped", "error") or (teardown_error and outcomes == ("error",)):
+                observed["tests"] += 2                # pytest counts the call outcome and the teardown error
             else:
-                unknown.append(_sha(ident))
-        elements += observed["tests"]
+                observed["tests"] += 1
+            status = ("passed" if not outcomes else "failed" if outcomes == ("failure",)
+                      else "skipped" if outcomes == ("skipped",) else "error")
+            if ident in known:
+                if double:
+                    cases[ident] = "error"            # one test: failed in its call, errored in teardown
+                else:
+                    cases[ident] = "duplicate" if ident in cases else status
+            else:
+                if not double:
+                    unknown.append(_sha(ident))
+            previous = (ident, outcomes)
         consistent = consistent and observed == declared
         for k in _COUNTS:
             totals[k] += declared[k]
-    if sum(1 for _ in root.iter("testcase")) != elements:     # every testcase belongs to a counted suite
-        raise Malformed("report-testcase-misplaced")
-    if root.tag == "testsuites":                              # optional aggregate attributes must agree
+    if root.tag == "testsuites":                      # optional aggregate attributes must agree
         for k in _COUNTS:
             if root.get(k) is not None:
                 try:
@@ -559,7 +641,7 @@ def _junit(path: Path, known: set):
                "errors": sum(v == "error" for v in cases.values()),
                "skipped": sum(v == "skipped" for v in cases.values())}
     return {"suite": totals, "cases_counted": counted, "cases": cases, "unknown_identity_sha256": sorted(unknown),
-            "consistent": consistent}
+            "consistent": consistent, "unsuccessful_elements": len(all_outcomes) > 0}
 
 
 def summary(junit: Path, expected: Path) -> int:
@@ -817,7 +899,10 @@ def evaluate(expected_file: Path, raw: Path, candidate: Path):
             problems.append({"category": "case-unexpected", "report": report,
                              "count": len(j["unknown_identity_sha256"])})
         suite = j["suite"]
-        if suite["tests"] != len(wanted) or suite["tests"] != j["cases_counted"]["tests"]:
+        # The distinct identities must equal the inventory; a fully passing report must also declare exactly that
+        # count. An unsuccessful report's declared total follows pytest's accounting (checked as `consistent`).
+        if j["cases_counted"]["tests"] != len(wanted) or (
+                not j["unsuccessful_elements"] and suite["tests"] != len(wanted)):
             problems.append({"category": "suite-total-mismatch", "report": report})
         if not j["consistent"]:
             problems.append({"category": "report-suite-count-mismatch", "report": report})
@@ -962,7 +1047,9 @@ CATEGORIES = frozenset({
     # S2 evidence consistency closure
     "report-undecodable", "report-encoding-unsupported", "report-structure-unsupported", "report-testcase-misplaced",
     "report-testcase-malformed", "report-suite-count-mismatch", "worlds-not-in-report",
-    "cluster-postgresql-version-mismatch"})
+    "cluster-postgresql-version-mismatch",
+    # S2 JUnit validation closure
+    "report-invalid-characters", "report-outcome-misplaced", "report-attribute-unsupported"})
 FIELDS = frozenset({
     # provenance
     "python", "pip", "distributions", "psycopg_impl", "pq_module_is_binary", "libpq", "pins_ok", "server_version",
@@ -991,7 +1078,9 @@ FIELDS = frozenset({
     # S2 evidence validation closure: raw provenance field names (problem fields only, never raw values)
     "pq_module", "ambient_pg_variable_names", "runner", "github", "setup_python",
     # S2 evidence consistency closure
-    "consistent"})
+    "consistent",
+    # S2 JUnit validation closure
+    "unsuccessful_elements"})
 STATUSES = frozenset({"passed", "failed", "error", "skipped", "duplicate"})
 IMPLEMENTATIONS = frozenset({"binary", "c", "python"})
 _TYPED = (re.compile(r"^[0-9a-f]{40}$"), re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9]{1,20}$"), _VERSION,

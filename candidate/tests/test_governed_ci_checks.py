@@ -1233,6 +1233,16 @@ def test_s2c_evidence_consistency_campaign(tmp_path, monkeypatch, no_boundary_sc
     assert not unmet, unmet
 
 
+def _properties_and_capture(root):
+    case = list(root.iter("testcase"))[0]
+    for child in list(case):
+        case.remove(child)
+    properties = ET.SubElement(case, "properties")
+    ET.SubElement(properties, "property", {"name": "key", "value": "value"})
+    ET.SubElement(case, "system-out").text = "captured stdout"
+    ET.SubElement(case, "system-err").text = "captured stderr"
+
+
 ACCEPTED_VARIANTS = {
     "utf8-declaration-lowercase": _rewrite_report("static.xml", lambda t: '<?xml version="1.0" encoding="utf-8"?>' + t),
     "utf8-declaration-uppercase": _rewrite_report("static.xml", lambda t: '<?xml version="1.0" encoding="UTF-8"?>' + t),
@@ -1243,8 +1253,8 @@ ACCEPTED_VARIANTS = {
     "aggregate-attributes-consistent": _xml_tree_case("static.xml", lambda root: [root.set(k, v) for k, v in (
         ("tests", "2"), ("failures", "0"), ("errors", "0"), ("skipped", "0"))]),
     "testsuite-properties": _xml_tree_case("static.xml", _add_child("testsuite", "properties")),
-    "testcase-properties-and-capture": _xml_tree_case("static.xml", lambda root: [
-        ET.SubElement(list(root.iter("testcase"))[0], t) for t in ("properties", "system-out", "system-err")]),
+    # pytest's own shape (S2 JUnit closure): properties first, then one captured-output pair for the reported phase
+    "testcase-properties-and-capture": _xml_tree_case("static.xml", _properties_and_capture),
     "upstream-cluster-with-ubuntu-runtime": lambda raw, mp: (
         _json_file_case("provenance.json", ("server_version",),
                         "postgres (PostgreSQL) 16.2 (Ubuntu 16.2-1.pgdg24.04+1)")(raw, mp)),
@@ -1301,3 +1311,334 @@ def test_s2c_a_malformed_report_keeps_the_complete_diagnostic_publication(tmp_pa
     assert {"category": category, "report": "governed.xml"} in check["problems"]
     junit = json.loads((out / "junit-summary.json").read_text())
     assert set(junit) == set(ci.REPORTS) - {"governed.xml"}            # the other reports' evidence is kept
+
+
+# --- S2 JUnit validation closure: the pytest 8.4.2 report contract -----------------------------------------------
+def _bytes_report(rel, make):
+    def apply(raw, monkeypatch):
+        path = raw / rel
+        path.write_bytes(make(path.read_bytes().decode("utf-8")))
+    return apply
+
+
+def _wrap_in(parent_tag, child_tag, position="first-case"):
+    """Put a `child_tag` element inside a new or existing `parent_tag` element of the first testcase."""
+    def edit(root):
+        case = list(root.iter("testcase"))[0]
+        holder = case.find(parent_tag)
+        if holder is None:
+            holder = ET.SubElement(case, parent_tag)
+        ET.SubElement(holder, child_tag, {"message": "x"} if child_tag in ("failure", "error", "skipped") else {})
+    return edit
+
+
+def _case_children(*tags):
+    def edit(root):
+        case = list(root.iter("testcase"))[0]
+        for child in list(case):
+            case.remove(child)
+        for tag in tags:
+            ET.SubElement(case, tag, {"message": "x"} if tag in ("failure", "error", "skipped") else {})
+    return edit
+
+
+def _junit_contract_cases():
+    r = "static.xml"
+
+    def cat(c):
+        return {"category": c, "report": r}
+    utf16 = '<?xml version="1.0" encoding="UTF-16"?>'
+    # the encoding boundary
+    yield ("junit-contract:utf16-le-without-bom", _bytes_report(r, lambda t: (utf16 + t).encode("utf-16-le")),
+           cat("report-invalid-characters"))
+    yield ("junit-contract:utf16-be-without-bom", _bytes_report(r, lambda t: (utf16 + t).encode("utf-16-be")),
+           cat("report-invalid-characters"))
+    yield ("junit-contract:utf16-with-bom", _bytes_report(r, lambda t: (utf16 + t).encode("utf-16")),
+           cat("report-undecodable"))
+    yield ("junit-contract:nul-character", _bytes_report(r, lambda t: t.replace("test_one", "test_\x00one").encode()),
+           cat("report-invalid-characters"))
+    yield ("junit-contract:c0-control-in-capture",
+           _bytes_report(r, lambda t: t.replace("<system-out>", "<system-out>\x01", 1).encode()),
+           cat("report-invalid-characters"))
+    yield ("junit-contract:noncharacter-in-capture",
+           _bytes_report(r, lambda t: t.replace("<system-out>", "<system-out>￾", 1).encode()),
+           cat("report-invalid-characters"))
+    for ref in ("&#0;", "&#1;", "&#xFFFE;"):
+        yield (f"junit-contract:character-reference-{ref}",
+               _bytes_report(r, lambda t, ref=ref: t.replace("<system-out>", "<system-out>" + ref, 1).encode()),
+               cat("report-unparsable"))
+    # outcome elements only in their supported positions
+    for parent, child in (("system-out", "failure"), ("system-err", "error"), ("failure", "skipped"),
+                          ("properties", "failure")):
+        yield f"junit-contract:{child}-inside-{parent}", _xml_tree_case(r, _wrap_in(parent, child)), \
+            cat("report-outcome-misplaced")
+    yield ("junit-contract:outcome-directly-in-suite", _xml_tree_case(r, _add_child("testsuite", "failure")),
+           cat("report-outcome-misplaced"))
+    yield ("junit-contract:testcase-inside-capture", _xml_tree_case(r, _wrap_in("system-out", "testcase")),
+           cat("report-testcase-misplaced"))
+    yield ("junit-contract:markup-inside-capture", _xml_tree_case(r, _wrap_in("system-out", "b")),
+           cat("report-structure-unsupported"))
+    # outcome sequences, captures and properties
+    for tags in (("failure", "failure"), ("failure", "error"), ("error", "skipped"), ("skipped", "skipped"),
+                 ("error", "failure")):
+        yield (f"junit-contract:outcomes-{'-'.join(tags)}", _xml_tree_case(r, _case_children(*tags)),
+               cat("report-outcome-misplaced"))
+    yield ("junit-contract:four-captures-for-three-phases",
+           _xml_tree_case(r, _case_children(*["system-out"] * 4)), cat("report-structure-unsupported"))
+    yield ("junit-contract:two-properties-in-case",
+           _xml_tree_case(r, _case_children("properties", "properties")), cat("report-structure-unsupported"))
+
+    def property_edit(attrs, child=None, text=None, parent="properties"):
+        def edit(root):
+            case = list(root.iter("testcase"))[0]
+            holder = ET.SubElement(case, parent) if parent else case
+            prop = ET.SubElement(holder, "property", attrs)
+            if child:
+                ET.SubElement(prop, child)
+            if text:
+                prop.text = text
+        return edit
+    yield ("junit-contract:property-without-value", _xml_tree_case(r, property_edit({"name": "k"})),
+           cat("report-structure-unsupported"))
+    yield ("junit-contract:property-with-child", _xml_tree_case(r, property_edit({"name": "k", "value": "v"}, "x")),
+           cat("report-structure-unsupported"))
+    yield ("junit-contract:property-with-text", _xml_tree_case(r, property_edit({"name": "k", "value": "v"},
+                                                                                text="t")),
+           cat("report-structure-unsupported"))
+    yield ("junit-contract:property-outside-properties",
+           _xml_tree_case(r, property_edit({"name": "k", "value": "v"}, parent=None)),
+           cat("report-structure-unsupported"))
+    yield ("junit-contract:properties-on-the-root", _xml_tree_case(r, lambda root: ET.SubElement(root, "properties")),
+           cat("report-structure-unsupported"))
+    # attributes
+    for tag in ("testcase", "testsuite", "failure", "system-out", "properties"):
+        def edit(root, tag=tag):
+            if tag == "failure":
+                _case_children("failure")(root)
+            elif tag in ("system-out", "properties"):
+                _case_children(tag)(root)
+            list(root.iter(tag))[0].set("extra", "x")
+        yield f"junit-contract:unknown-attribute-on-{tag}", _xml_tree_case(r, edit), cat("report-attribute-unsupported")
+    # stray text
+    yield ("junit-contract:text-after-outcome",
+           _bytes_report(r, lambda t: t.replace("</system-out>", "</system-out>stray", 1).encode()),
+           cat("report-structure-unsupported"))
+    yield ("junit-contract:text-after-suite",
+           _bytes_report(r, lambda t: t.replace("</testsuite>", "</testsuite>stray", 1).encode()),
+           cat("report-structure-unsupported"))
+
+
+@pytest.mark.parametrize("target", ["junit-contract"])
+def test_s2j_junit_contract_campaign(tmp_path, monkeypatch, no_boundary_scan, target):
+    """The pytest 8.4.2 report contract, case by case through the real gate."""
+    cases = list(_junit_contract_cases())
+    assert cases
+    unmet, known = [], _known()
+    for index, (label, apply, expected) in enumerate(cases):
+        met, categories = _campaign_case(tmp_path, monkeypatch, index, apply, expected, known)
+        if not met:
+            unmet.append((label, expected, categories))
+    assert not unmet, unmet
+
+
+CAMPAIGN["junit-contract"] = _junit_contract_cases     # in the evidence report table as well
+
+
+# Real pytest 8.4.2 reports: every outcome this workflow can produce.
+PYTEST_PROBE = '''
+import sys
+import pytest
+
+
+@pytest.fixture
+def setup_error():
+    raise RuntimeError("setup")
+
+
+@pytest.fixture
+def teardown_error():
+    yield
+    raise RuntimeError("teardown")
+
+
+@pytest.fixture
+def skip_in_setup():
+    pytest.skip("setup skip")
+
+
+def test_pass():
+    pass
+
+
+def test_fail():
+    assert 0
+
+
+def test_skip():
+    pytest.skip("s")
+
+
+def test_setup_error(setup_error):
+    pass
+
+
+def test_pass_then_teardown_error(teardown_error):
+    pass
+
+
+def test_fail_then_teardown_error(teardown_error):
+    assert 0
+
+
+def test_skip_then_teardown_error(teardown_error):
+    pytest.skip("s")
+
+
+def test_skip_in_setup(skip_in_setup):
+    pass
+
+
+@pytest.mark.xfail(reason="x")
+def test_xfail():
+    assert 0
+
+
+@pytest.mark.xfail(reason="x", strict=True)
+def test_xpass_strict():
+    pass
+
+
+@pytest.mark.xfail(reason="x")
+def test_xpass_nonstrict():
+    pass
+
+
+def test_output_and_property(record_property):
+    record_property("key", "value")
+    print("captured stdout")
+    print("captured stderr", file=sys.stderr)
+
+
+def test_suite_property(record_testsuite_property):
+    record_testsuite_property("suite_key", "suite_value")
+
+
+@pytest.mark.parametrize("v", ["a::b", "c.d", "e f"])
+def test_param(v):
+    pass
+
+
+class TestK:
+    @pytest.mark.parametrize("v", ["a::b"])
+    def test_m(self, v):
+        pass
+'''
+PYTEST_EXPECTED = {
+    "test_pass": "passed", "test_fail": "failed", "test_skip": "skipped", "test_setup_error": "error",
+    "test_pass_then_teardown_error": "error", "test_fail_then_teardown_error": "error",
+    "test_skip_then_teardown_error": "error", "test_skip_in_setup": "skipped", "test_xfail": "skipped",
+    "test_xpass_strict": "failed", "test_xpass_nonstrict": "passed", "test_output_and_property": "passed",
+    "test_suite_property": "passed", "test_param[a::b]": "passed", "test_param[c.d]": "passed",
+    "test_param[e f]": "passed", "TestK::test_m[a::b]": "passed",
+}
+
+
+def _actual_pytest_report(tmp_path, source, logging, passing_logs="false"):
+    """Run pinned pytest on `source` and return (node ids, report bytes, pytest exit status)."""
+    run_dir = tmp_path / f"pytest-run-{logging}-{passing_logs}"
+    (run_dir / "tests").mkdir(parents=True)
+    (run_dir / "tests" / "test_probe.py").write_text(source, encoding="utf-8")
+    report = run_dir / "report.xml"
+    collected = subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider",
+                                "--collect-only", "-q", "tests/test_probe.py"], cwd=run_dir, capture_output=True,
+                               text=True, timeout=60)
+    ids = [line for line in collected.stdout.splitlines() if "::" in line]
+    run = subprocess.run([sys.executable, "-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q",
+                          "-o", f"junit_logging={logging}", "-o", f"junit_log_passing_tests={passing_logs}",
+                          f"--junitxml={report}", "tests/test_probe.py"], cwd=run_dir, capture_output=True,
+                         text=True, timeout=120)
+    return ids, report.read_bytes(), run.returncode
+
+
+def _with_static_report(tmp_path, ids, data):
+    expected_file, raw = _tree(tmp_path, fresh())
+    (raw / "static.xml").write_bytes(data)
+    expected_file.write_text("".join(f"static.xml {i}\n" for i in ids) + "".join(
+        line + "\n" for line in expected_file.read_text().splitlines() if not line.startswith("static.xml ")))
+    return expected_file, raw
+
+
+@pytest.mark.parametrize("logging,passing_logs", [("no", "false"), ("all", "true")])
+def test_s2j_actual_pytest_reports_are_exact_and_never_pass_an_unsuccessful_test(
+        tmp_path, no_boundary_scan, logging, passing_logs):
+    ids, data, pytest_exit = _actual_pytest_report(tmp_path, PYTEST_PROBE, logging, passing_logs)
+    assert pytest_exit == 1 and len(ids) == len(PYTEST_EXPECTED)
+    expected_file, raw = _with_static_report(tmp_path, ids, data)
+    problems, results = ci.evaluate(expected_file, raw, REPO / "candidate")
+    j = results["junit"]["static.xml"]
+    categories = {p["category"] for p in problems if p.get("report") == "static.xml"}
+    # the real report is inside the contract and its counts agree with pytest's own accounting
+    assert j["consistent"] and not any(c.startswith("report-") for c in categories), categories
+    assert {i.split("::", 1)[1]: s for i, s in j["cases"].items()} == PYTEST_EXPECTED
+    # only the passing tests are `passed`; every other outcome fails the gate with its own case category
+    assert {"case-failed", "case-skipped", "case-error", "suite-failures-nonzero", "suite-errors-nonzero",
+            "suite-skipped-nonzero"} <= categories and "case-duplicate" not in categories
+    assert "suite-total-mismatch" not in categories and "case-missing" not in categories
+
+
+def test_s2j_an_actual_passing_pytest_report_with_properties_and_capture_passes(tmp_path, no_boundary_scan):
+    source = PYTEST_PROBE.split("def test_pass():")[0] + '''
+def test_output_and_property(record_property):
+    record_property("key", "value")
+    print("captured stdout")
+
+
+def test_suite_property(record_testsuite_property):
+    record_testsuite_property("suite_key", "suite_value")
+
+
+@pytest.mark.parametrize("v", ["a::b", "c.d"])
+def test_param(v):
+    pass
+
+
+class TestK:
+    @pytest.mark.parametrize("v", ["a::b"])
+    def test_m(self, v):
+        pass
+'''
+    ids, data, pytest_exit = _actual_pytest_report(tmp_path, source, "all", "true")
+    assert pytest_exit == 0
+    expected_file, raw = _with_static_report(tmp_path, ids, data)
+    problems, results = ci.evaluate(expected_file, raw, REPO / "candidate")
+    assert problems == [], problems
+    assert set(results["junit"]["static.xml"]["cases"].values()) == {"passed"}
+
+
+def test_s2j_a_real_failure_with_a_teardown_error_is_one_errored_test_without_a_count_mismatch(
+        tmp_path, no_boundary_scan):
+    """pytest writes one test as two testcase elements (failure, then the teardown error) and declares tests=1."""
+    source = '''
+import pytest
+
+
+@pytest.fixture
+def with_teardown():
+    yield
+    raise RuntimeError("synthetic")
+
+
+class TestEvidence:
+    def test_value(self, with_teardown):
+        assert False, "synthetic"
+'''
+    ids, data, pytest_exit = _actual_pytest_report(tmp_path, source, "no")
+    suite = ET.fromstring(data).find("testsuite")
+    assert pytest_exit == 1 and len(suite.findall("testcase")) == 2 and suite.get("tests") == "1"
+    expected_file, raw = _with_static_report(tmp_path, ids, data)
+    problems, results = ci.evaluate(expected_file, raw, REPO / "candidate")
+    j = results["junit"]["static.xml"]
+    assert j["consistent"] and j["cases"] == {"tests/test_probe.py::TestEvidence::test_value": "error"}
+    categories = {p["category"] for p in problems if p.get("report") == "static.xml"}
+    assert {"case-error", "suite-failures-nonzero", "suite-errors-nonzero"} <= categories
+    assert not categories & {"report-suite-count-mismatch", "case-duplicate", "suite-total-mismatch"}
