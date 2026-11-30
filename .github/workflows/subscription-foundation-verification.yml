@@ -57,13 +57,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      # May contact the Python package index.
+      # May contact the Python package index. The document libraries (requirements-files.txt) are needed too:
+      # test_account_storage.py's files-on storage-route case imports typst, docx, pptx and openpyxl and would
+      # otherwise be skipped, which the completeness check below refuses. The same files as billing-postgres.
       - name: Install the repository's pinned dependencies
         run: >-
           python -m pip install
           -r requirements-production-lock.txt
           -r requirements-database.txt
           -r requirements-billing.txt
+          -r requirements-files.txt
           -r requirements-dev.txt
 
       # conftest.py blocks every non-loopback connection for the whole run.
