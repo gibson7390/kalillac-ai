@@ -37,7 +37,9 @@
 #   binaries (initdb, pg_ctl) and Debian bookworm ships PostgreSQL 15. The runner image's preinstalled PostgreSQL 16
 #   is used; its exact version is recorded and the major version is asserted. Local verification used 16.2.
 # * Version-pinned, not hash-pinned, application dependencies: the repository has no hash lock for the application
-#   closure. The pip installation report, `pip check` and `pip freeze` are reduced to names and versions; the governed
+#   closure. requirements-files.txt (the document libraries) is installed with the other three: the Space
+#   file-operation suites import python-docx and typst and otherwise skip their whole module, which the gate refuses.
+#   The pip installation report, `pip check` and `pip freeze` are reduced to names and versions; the governed
 #   module refuses to install its wrappers unless the pinned distributions, the binary backend and every wrapped
 #   signature match.
 # * actions/setup-python is pinned to the commit reviewed for S1 (v5.6.0, a26af69b…), with the exact interpreter
@@ -57,6 +59,7 @@ on:
       - "requirements-production-lock.txt"
       - "requirements-dev.txt"
       - "requirements-database.txt"
+      - "requirements-files.txt"
       - ".github/workflows/encryption-s2-governed-verification.yml"
       - ".github/encryption-s2/**"
       - ".github/scripts/encryption_s2_ci.py"
@@ -69,6 +72,7 @@ on:
       - "requirements-production-lock.txt"
       - "requirements-dev.txt"
       - "requirements-database.txt"
+      - "requirements-files.txt"
       - ".github/workflows/encryption-s2-governed-verification.yml"
       - ".github/encryption-s2/**"
       - ".github/scripts/encryption_s2_ci.py"
@@ -138,7 +142,7 @@ jobs:
           set +e
           python -m pip install --report "$RAW/pip-install-report.json" \
             -r requirements-production-lock.txt -r requirements-dev.txt -r requirements-database.txt \
-            > "$RAW/pip-install.log" 2>&1
+            -r requirements-files.txt > "$RAW/pip-install.log" 2>&1
           rc=$?; echo "$rc" > "$RAW/pip-install-exit.txt"
           python -m pip check > "$RAW/pip-check.txt" 2>&1
           check=$?; echo "$check" > "$RAW/pip-check-exit.txt"

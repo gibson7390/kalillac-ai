@@ -258,6 +258,7 @@ def test_an_unparsable_runtime_file_fails_closed(tmp_path):
 REPO = CANDIDATE.parent
 WORKFLOW = REPO / ".github" / "workflows" / "encryption-s2-governed-verification.yml"
 VERIFICATION_INPUTS = ("requirements-production-lock.txt", "requirements-dev.txt", "requirements-database.txt",
+                       "requirements-files.txt",
                        ".github/workflows/encryption-s2-governed-verification.yml",
                        ".github/encryption-s2/expected-tests.txt", ".github/scripts/encryption_s2_ci.py")
 

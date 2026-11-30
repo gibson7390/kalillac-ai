@@ -919,7 +919,7 @@ def _junit_cases():
 
 
 def _requirement_cases():
-    """The three reviewed requirement inputs: each must exist and decode; the recorded digests must match."""
+    """The four reviewed requirement inputs: each must exist and decode; the recorded digests must match."""
     for f in ci.REQUIREMENT_FILES:
         for variant in ("missing", "undecodable"):
             def apply(raw, monkeypatch, f=f, variant=variant):

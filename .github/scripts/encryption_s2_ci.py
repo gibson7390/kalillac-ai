@@ -53,7 +53,8 @@ SERVER_LOGS = {name: f"{name}/server.log" for name in CLUSTERS}
 PINNED_DISTRIBUTIONS = {"psycopg": "3.3.6", "psycopg-binary": "3.3.6", "sqlalchemy": "2.0.54"}
 PINNED_PYTHON = "3.12.15"
 APPROVED_SOURCE_HOSTS = frozenset({"files.pythonhosted.org"})
-REQUIREMENT_FILES = ("requirements-production-lock.txt", "requirements-dev.txt", "requirements-database.txt")
+REQUIREMENT_FILES = ("requirements-production-lock.txt", "requirements-dev.txt", "requirements-database.txt",
+                     "requirements-files.txt")
 PUBLISHABLE = ("provenance.json", "dependencies.json", "junit-summary.json", "clusters.json",
                "server-log-summary.json", "governed-worlds.json", "boundary.json", "check.json")
 LIBPQ_CONNECTION_VARIABLES = frozenset({
