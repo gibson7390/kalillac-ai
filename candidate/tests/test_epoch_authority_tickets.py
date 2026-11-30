@@ -54,14 +54,47 @@ def abandon_thread(thread):
     _ABANDONED.add(thread)
 
 
-def _unfinished_threads(before, until):
-    """Waits, until the monotonic time `until`, for every thread started since `before` that was not abandoned, and
-    returns the names of those still running."""
-    current = threading.current_thread()
-    pending = [t for t in threading.enumerate() if t not in before and t is not current and t not in _ABANDONED]
-    for thread in pending:
-        thread.join(max(0.0, until - time.monotonic()))
-    return [thread.name for thread in pending if thread.is_alive()]
+class _ThreadLedger:
+    """Every thread started in the test's process after the test began (child-local): ``threading.Thread.start`` is
+    wrapped so each start is recorded, and counted, before the thread runs. A helper started by another helper is
+    therefore known even if it starts after any snapshot was taken."""
+
+    def __init__(self):
+        self.lock, self.started, self.count = threading.Lock(), [], 0
+        real_start, ledger = threading.Thread.start, self
+
+        def start(thread, *args, **kwargs):
+            with ledger.lock:
+                ledger.started.append(thread)
+                ledger.count += 1
+            return real_start(thread, *args, **kwargs)
+        threading.Thread.start = start
+
+    def settle(self, before, until):
+        """The stable completion boundary. Repeats until one complete pass finds every known, non-abandoned thread
+        finished (waiting for each until the monotonic time `until`) AND no thread started since the pass began;
+        returns [] then, or the names of threads still running (or still being started) at `until`.
+
+        Why nothing can escape: a thread can only be started by a running thread. When such a pass completes, every
+        thread the test started is finished and none was started meanwhile, so the only threads still running are
+        the wrapper's own and explicitly abandoned ones - and every thread a finished helper started was recorded,
+        and counted, before that helper finished."""
+        current = threading.current_thread()
+        while True:
+            with self.lock:
+                seen, known = self.count, list(self.started)
+            pending = {t for t in known + threading.enumerate()
+                       if t not in before and t is not current and t not in _ABANDONED}
+            for thread in pending:
+                thread.join(max(0.0, until - time.monotonic()))
+            alive = sorted(thread.name for thread in pending if thread.is_alive())
+            if alive:
+                return alive
+            with self.lock:
+                if self.count == seen:
+                    return []
+            if time.monotonic() >= until:
+                return ["(threads still being started)"]
 
 
 def _wait_for_exit(pid, deadline):
@@ -88,9 +121,10 @@ def _in_fresh_process(function):
 
     One absolute deadline (TEST_PROCESS_DEADLINE from the start) covers the whole result lifecycle. All of the
     following must hold for a pass (or a skip):
-    * test-owned activity is complete: every thread the test started has finished, unless the test explicitly
-      abandoned it (abandon_thread); before reporting a pass or a skip the child waits for them until shortly
-      before the deadline, and any still running make the test fail ("unfinished helper activity");
+    * test-owned activity is complete: every thread the test started - including threads started by its helpers,
+      recorded by the child's _ThreadLedger - has finished, unless the test explicitly abandoned it (abandon_thread);
+      before reporting a pass or a skip the child settles them at a stable boundary (_ThreadLedger.settle) until
+      shortly before the deadline, and any still running make the test fail ("unfinished helper activity");
     * no thread of the test raised an uncaught exception and no exception was raised unraisably - checked after that
       wait, so a failure in a helper that was still finishing is seen; the child records them itself, because
       pytest's capture lives in the runner, which never sees the child's threads;
@@ -123,6 +157,7 @@ def _in_fresh_process(function):
                 sys.unraisablehook = lambda hook: uncaught.append(f"unraisable in {hook.object!r}: " + "".join(
                     traceback.format_exception(hook.exc_type, hook.exc_value, hook.exc_traceback)))
                 before = set(threading.enumerate())
+                ledger = _ThreadLedger()                             # records every thread the test starts
                 try:
                     function(*args, **kwargs)
                     outcome, detail = "passed", ""
@@ -132,7 +167,7 @@ def _in_fresh_process(function):
                     outcome, detail = "failed", traceback.format_exc()
                 margin = min(5.0, TEST_PROCESS_DEADLINE * 0.2)
                 # Only a pass or a skip waits for the test's own activity; a failure is already reported as one.
-                unfinished = _unfinished_threads(before, deadline - margin) if outcome != "failed" else []
+                unfinished = ledger.settle(before, deadline - margin) if outcome != "failed" else []
                 if unfinished:
                     outcome, detail = "failed", f"unfinished helper activity in the test's process: {unfinished}"
                 if uncaught and outcome != "failed":
@@ -142,9 +177,10 @@ def _in_fresh_process(function):
                 while data:
                     data = data[os.write(write, data):]
                 os.close(write)
-                # Final reconciliation, threads first: a helper that finishes during this check has reported its
-                # exception by the time the check returns, so the comparison below sees it.
-                unfinished = _unfinished_threads(before, 0.0)
+                # Final reconciliation at the stable boundary, threads first: a helper that finishes - or starts
+                # another - during this check is seen by the ledger, and any exception it raised is recorded before
+                # it finished, so the comparison below sees it.
+                unfinished = ledger.settle(before, 0.0)
                 if not unfinished and len(uncaught) == seen:
                     status = 0
             finally:
@@ -960,7 +996,39 @@ def _synthetic(case):
             os.write, threading.enumerate = write, enumerate_
         if case == "unauthorized_abandonment":               # abandonment requested outside the reviewed sites
             _unreviewed_abandonment()
+        if case in ("descendant_at_final_check", "descendant_at_final_check_skipped"):
+            _descendant_at_final_check()
+            if case.endswith("_skipped"):
+                pytest.skip("synthetic skip")
     return body
+
+
+def _descendant_at_final_check():
+    """At the final check, a helper that is in the check's thread snapshot starts another helper (still running) and
+    then finishes - the descendant appears in no snapshot."""
+    real_enumerate, real_write, state = threading.enumerate, os.write, {"written": False, "fired": False}
+
+    def write(fd, data):
+        state["written"] = True
+        return real_write(fd, data)
+
+    def enumerate_():
+        if state["written"] and not state["fired"]:
+            state["fired"] = True
+            go = threading.Event()
+
+            def parent():
+                go.wait(5)
+                threading.Thread(target=time.sleep, args=(3,), daemon=True).start()
+
+            first = threading.Thread(target=parent, daemon=True)
+            first.start()
+            snapshot = real_enumerate()                      # contains `first`, not its descendant
+            go.set()
+            first.join(5)
+            return snapshot
+        return real_enumerate()
+    os.write, threading.enumerate = write, enumerate_
 
 
 def _unreviewed_abandonment():
@@ -993,7 +1061,9 @@ RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failur
                 ("abandoned_helper", "passed", ""),
                 ("late_observation", "failed", "did not end within its deadline of 1.0 s (after reporting passed)"),
                 ("helper_failure_at_final_check", "failed", "failed during final reporting"),
-                ("unauthorized_abandonment", "failed", "reserved for the reviewed lock probes")]
+                ("unauthorized_abandonment", "failed", "reserved for the reviewed lock probes"),
+                ("descendant_at_final_check", "failed", "failed during final reporting"),
+                ("descendant_at_final_check_skipped", "failed", "failed during final reporting")]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")

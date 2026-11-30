@@ -55,8 +55,8 @@ def test_no_application_module_imports_the_authority():
 
 BROKER = CANDIDATE / "kalillac_process_broker"
 BROKER_NAME = "kalillac_process_broker"
-BROKER_IMPORTS = {"__future__", "collections", "ctypes", "json", "os", "pathlib", "select", "socket", "subprocess",
-                  "sys", "threading", "time"}
+BROKER_IMPORTS = {"__future__", "collections", "ctypes", "io", "json", "math", "os", "pathlib", "select", "socket",
+                  "subprocess", "sys", "threading", "time"}
 REVIEWED_ABANDONMENT_SITES = {("test_epoch_authority_concurrency", "_bounded"),
                               ("test_epoch_authority_tickets", "_synthetic.<locals>.body")}
 ABANDONMENT_CALL_SITES = REVIEWED_ABANDONMENT_SITES | {("test_epoch_authority_tickets", "_unreviewed_abandonment")}

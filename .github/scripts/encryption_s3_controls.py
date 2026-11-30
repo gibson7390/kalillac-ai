@@ -120,6 +120,7 @@ RUNNER_CASES = T + "test_the_isolated_test_runner_reports_every_outcome_faithful
 PROGRAM = C + "test_the_boundary_program_allows_threads_and_refuses_every_other_process_creation"
 WORKER = C + "test_the_actual_file_worker_generates_through_the_broker_after_activation"
 TRANSITION = C + "test_every_request_transition_ends_with_one_outcome_and_nothing_owned"
+FAILURE = C + "test_a_failure_during_submission_or_waiting_leaves_nothing_owned"
 LIFECYCLE = C + "test_after_activation_every_process_duplication_is_refused_in_the_caller"
 FRESH_STARTS = C + "test_after_activation_threads_and_fresh_program_images_still_start"
 SCHEDULES = C + "test_the_three_reproduced_schedules_are_refused_before_any_child_exists"
@@ -348,7 +349,7 @@ MECHANISMS = [
      [C + "test_the_broker_refuses_every_request_outside_the_documented_subset"], BROKER),
     # Broker request and helper ownership (this correction).
     ("replies_not_retired", "Broker ownership: answered request records are never retired (they accumulate)",
-     [("                    self._requests.pop(ident, None)\n                    reply, fds = request.reply, request.fds\n",
+     [("                    self._requests.pop(request.ident, None)\n                    reply, fds = request.reply, request.fds\n",
        "                    reply, fds = request.reply, request.fds\n", 1)],
      [C + "test_repeated_brokered_requests_retire_every_record_and_descriptor"], BROKER),
     ("late_reply_descriptors_kept", "Broker ownership: a late reply's descriptors are counted but never closed",
@@ -383,12 +384,33 @@ MECHANISMS = [
        "", 1)],
      [TRANSITION + "[cancelled_after_acceptance]"], BROKER),
     ("reapers_retained", "Broker transitions: completed reapers stay in the service until it ends",
-     [("            self.reapers.pop(ident, None)                  # ... and so is this reaper\n", "", 1)],
+     [("                self.reapers.pop(ident, None)              # ... and so is this reaper\n", "", 1)],
      [C + "test_completed_reapers_and_helpers_are_retired_during_service"], BROKER),
     ("close_wait_unset", "Broker transitions: a close() whose wait expires returns the unset status",
      [("            if not self._closed.wait(timeout):\n                raise TimeoutError(\"the broker is still closing\")\n",
        "            self._closed.wait(timeout)\n", 1)],
      [C + "test_a_close_caller_whose_wait_ends_first_gets_a_timeout_and_completion_is_shared"], BROKER),
+    # Admission, shutdown completion and handoff ownership (this correction).
+    ("unusable_timeout_admitted", "Broker admission: a non-finite or out-of-range timeout reaches admission",
+     [("                or not math.isfinite(timeout) or not 0 < timeout <= _MAX_TIMEOUT:\n",
+       "                or timeout <= 0:\n", 1)],
+     [C + "test_unusable_timeouts_are_refused_before_anything_is_registered"], BROKER),
+    ("submission_failure_keeps_records", "Broker admission: an unexpected failure while submitting keeps its records",
+     [("        except BaseException:                               # an unexpected failure while submitting: not sent\n"
+       "            self._unsent(request, ident, \"interrupted\")\n            raise\n", "", 1)],
+     [FAILURE + "[submission_failure]"], BROKER),
+    ("interrupted_wait_keeps_records", "Broker admission: an interrupted wait leaves its request pending or accepted",
+     [("            self._interrupted(request, ident)\n            raise\n", "            raise\n", 1)],
+     [FAILURE + "[interrupted_while_pending]", FAILURE + "[interrupted_after_acceptance]"], BROKER),
+    ("exit_report_dropped_at_shutdown", "Broker shutdown: a reaped helper is retired before its exit report is sent",
+     [("        returncode = process.wait()\n        try:\n",
+       "        returncode = process.wait()\n        with self.lock:\n            self.children.pop(ident, None)\n"
+       "            self.reapers.pop(ident, None)\n        try:\n", 1)],
+     [C + "test_shutdown_delivers_the_exit_report_of_a_helper_reaped_just_before_it"], BROKER),
+    ("raw_released_by_number", "Broker handoff: a raw file that owns its descriptor is released by number (twice)",
+     [("                    raw.close()                             # closes its descriptor, once\n",
+       "                    os.close(raw.fileno())\n", 1)],
+     [TRANSITION + "[handoff_wrapper_failure]"], BROKER),
     # Verification integrity: the isolated runner every S3 test uses (target: its module).
     ("runner_ignores_exit_status", "Runner: a pass frame followed by an abnormal end still passes (finding 2)",
      [("        clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n", "        clean = True\n", 1)],
@@ -416,18 +438,26 @@ MECHANISMS = [
     ("runner_late_observation_accepted", "Runner completion: an end observed after the deadline still counts",
      [("            return status, observed <= deadline\n", "            return status, True\n", 1)],
      [RUNNER_CASES + "[late_observation]"], RUNNER_FILE),
-    ("runner_final_check_order", "Runner completion: final reconciliation compares exceptions before checking threads",
-     [("                unfinished = _unfinished_threads(before, 0.0)\n"
+    ("runner_final_check_order", "Runner completion: exceptions compared before threads, and one settle pass trusted "
+     "(both layers that catch a helper failing during the final check removed)",
+     [("                unfinished = ledger.settle(before, 0.0)\n"
        "                if not unfinished and len(uncaught) == seen:\n",
-       "                if len(uncaught) == seen and not _unfinished_threads(before, 0.0):\n", 1)],
+       "                if len(uncaught) == seen and not ledger.settle(before, 0.0):\n", 1),
+      ("            with self.lock:\n                if self.count == seen:\n                    return []\n",
+       "            with self.lock:\n                return []\n", 1)],
      [RUNNER_CASES + "[helper_failure_at_final_check]"], RUNNER_FILE),
     ("abandonment_unrestricted", "Runner completion: thread abandonment accepted from any caller",
      [("    if site not in ABANDONMENT_SITES:\n", "    if False:\n", 1)],
      [RUNNER_CASES + "[unauthorized_abandonment]"], RUNNER_FILE),
     ("runner_ignores_unfinished_helpers", "Runner completion: test-owned threads are not awaited before the result",
-     [("                unfinished = _unfinished_threads(before, deadline - margin) if outcome != \"failed\" else []\n",
+     [("                unfinished = ledger.settle(before, deadline - margin) if outcome != \"failed\" else []\n",
        "                unfinished = []\n", 1)],
      [RUNNER_CASES + "[unfinished_helper]"], RUNNER_FILE),
+    ("final_check_single_snapshot", "Runner finalization: one pass is trusted though threads were started during it",
+     [("            with self.lock:\n                if self.count == seen:\n                    return []\n",
+       "            with self.lock:\n                return []\n", 1)],
+     [RUNNER_CASES + "[descendant_at_final_check]", RUNNER_CASES + "[descendant_at_final_check_skipped]"],
+     RUNNER_FILE),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"

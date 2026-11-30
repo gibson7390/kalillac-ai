@@ -16,6 +16,7 @@ import contextlib
 import ctypes
 import errno
 import inspect
+import io
 import json
 import multiprocessing
 import os
@@ -1846,7 +1847,8 @@ def test_the_broker_ends_and_reaps_a_helper_whose_reply_cannot_be_sent(monkeypat
     assert created[0].returncode == -signal.SIGKILL and _gone(created[0].pid)
 
 
-TRANSITIONS = ["observed_after_deadline", "cancelled_after_acceptance", "handoff_failure", "lost_after_acceptance"]
+TRANSITIONS = ["observed_after_deadline", "cancelled_after_acceptance", "handoff_failure", "lost_after_acceptance",
+               "handoff_wrapper_failure"]
 
 
 @needs_boundary
@@ -1857,8 +1859,11 @@ def test_every_request_transition_ends_with_one_outcome_and_nothing_owned(transi
       until then): it is never handed off; the caller gets "timeout" and the reply gets the late cleanup;
     cancelled_after_acceptance - the reply was accepted but close() begins before the caller takes it: the caller gets
       "closed", close releases the descriptors and the broker's shutdown ends the helper;
-    handoff_failure - the second stream cannot be constructed: every descriptor and stream is released, the caller
-      gets "handoff_failed", and the still-owned helper is killed and its record retired by its exit report;
+    handoff_failure - the second raw file cannot be constructed (its descriptor not yet owned by it): every
+      descriptor and stream is released, the caller gets "handoff_failed", and the still-owned helper is killed and
+      its record retired by its exit report;
+    handoff_wrapper_failure - the raw file already owns the descriptor and its buffered wrapper fails: the raw file is
+      closed and the descriptor is never closed again by number (released exactly once), same outcome otherwise;
     lost_after_acceptance - the broker dies between acceptance and handoff: the caller gets "lost" and the loss
       transition releases the descriptors (the orphaned helper is the documented abrupt-death limitation; ended here).
     In every case: exactly one outcome, no record or descriptor left, and the helper does not keep running."""
@@ -1880,15 +1885,28 @@ def test_every_request_transition_ends_with_one_outcome_and_nothing_owned(transi
             while not broker.resources()["closing"]:
                 time.sleep(0.005)
         hooks, timeout, expected = _gated_requests(begin_close), 10, "closed"
-    elif transition == "handoff_failure":
-        real_fdopen, calls = os.fdopen, []
+    elif transition == "handoff_failure":                       # the second raw file is refused: fd not yet owned
+        real_fileio, calls = io.FileIO, []
 
-        def fdopen(fd, *a, **k):
+        def fileio(fd, *a, **k):
             calls.append(fd)
             if len(calls) == 2:
                 raise OSError(errno.EMFILE, "synthetic: no stream")
-            return real_fdopen(fd, *a, **k)
-        monkeypatch.setattr(os, "fdopen", fdopen)
+            return real_fileio(fd, *a, **k)
+        monkeypatch.setattr(io, "FileIO", fileio)
+        hooks, timeout, expected = contextlib.nullcontext(), 10, "handoff_failed"
+    elif transition == "handoff_wrapper_failure":               # the raw file owns the fd; its wrapper fails
+        owned, closes, real_close = {}, [], os.close
+
+        def reader(raw, *a, **k):
+            owned["fd"] = raw.fileno()
+            raise OSError(errno.ENOMEM, "synthetic: no buffer")
+
+        def close(fd):
+            closes.append(fd)
+            return real_close(fd)
+        monkeypatch.setattr(io, "BufferedReader", reader)
+        monkeypatch.setattr(os, "close", close)
         hooks, timeout, expected = contextlib.nullcontext(), 10, "handoff_failed"
     else:
         def lose():
@@ -1913,12 +1931,168 @@ def test_every_request_transition_ends_with_one_outcome_and_nothing_owned(transi
             os.kill(pids[0], signal.SIGKILL)                    # L-B1: abrupt broker death orphans its helper
     if transition == "cancelled_after_acceptance":
         closer.join(30)
+    if transition == "handoff_wrapper_failure":                 # released exactly once - by its raw file
+        with pytest.raises(OSError):
+            os.fstat(owned["fd"])                               # closed ...
+        assert owned["fd"] not in closes                        # ... and never closed a second time by number
     resources = _settled(broker)
     assert (resources["requests"], resources["children"], resources["held_descriptors"]) == (0, 0, 0), resources
     assert _gone(pids[0])
     status = broker.close()
     assert status == (-signal.SIGKILL if transition == "lost_after_acceptance" else 0)
     assert _descriptors() == baseline
+
+
+_UNUSABLE_TIMEOUTS = [float("inf"), float("-inf"), float("nan"), 0, -1, 3600.5, True, "1", None]
+
+
+@needs_boundary
+def test_unusable_timeouts_are_refused_before_anything_is_registered():
+    """Admission: a launch timeout must be a finite int or float in (0, 3600] s. Every other value - infinite,
+    not-a-number, zero, negative, too large, bool, text, None - is refused with ValueError before any record, helper
+    record or descriptor exists; close() and start() refuse them likewise; and the same broker then serves a normal
+    launch and closes cleanly."""
+    baseline = _descriptors()
+    with pytest.raises(ValueError):
+        pb.start(timeout=float("inf"))
+    assert _descriptors() == baseline                           # nothing started, nothing opened
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    for value in _UNUSABLE_TIMEOUTS:
+        with pytest.raises(ValueError):
+            broker.popen([sys.executable, "-I", "-c", "pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=value)
+        assert _owned(broker) == (0, 0, 0), value
+    with pytest.raises(ValueError):
+        broker.close(timeout=float("nan"))
+    assert broker.resources()["closing"] is False
+    assert _brokered(broker, [sys.executable, "-I", "-c", "pass"]) == (0, b"")
+    assert _owned(_settled_broker(broker)) == (0, 0, 0) and broker.stats["admitted"] == 1
+    assert broker.close() == 0 and _descriptors() == baseline
+
+
+def _owned(broker):
+    resources = broker.resources()
+    return resources["requests"], resources["children"], resources["held_descriptors"]
+
+
+def _settled_broker(broker):
+    _settled(broker)
+    return broker
+
+
+FAILURES = ["submission_failure", "interrupted_while_pending", "interrupted_after_acceptance"]
+
+
+@contextlib.contextmanager
+def _interrupting_requests(interrupt):
+    """A request's wait is interrupted at once, before any reply could arrive."""
+    real = pb._Request
+
+    class Request(real):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.event = types.SimpleNamespace(wait=lambda timeout=None: interrupt(), set=self.event.set,
+                                               is_set=self.event.is_set)
+
+    pb._Request = Request
+    try:
+        yield
+    finally:
+        pb._Request = real
+
+
+@needs_boundary
+@pytest.mark.parametrize("failure", FAILURES)
+def test_a_failure_during_submission_or_waiting_leaves_nothing_owned(failure, monkeypatch):
+    """Failures inside a launch after admission: an unexpected exception while submitting (nothing was sent: the
+    records are retired), and an interruption while waiting - before any reply (the request is given up and its
+    reply gets the late cleanup) or after the reply was accepted (its descriptors are closed and the still-owned
+    helper is killed). The exception reaches the caller unchanged, nothing stays owned, no descriptor is left, and
+    the same broker then serves a normal launch."""
+    baseline = _descriptors()
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    args = [sys.executable, "-I", "-c", "import time; time.sleep(20)"]
+    pids, deliver = [], broker._deliver
+
+    def recording(ident, message, fds):
+        if "pid" in message:
+            pids.append(message["pid"])
+        return deliver(ident, message, fds)
+    broker._deliver = recording
+    if failure == "submission_failure":
+        def send(data, deadline):
+            raise RuntimeError("synthetic submission failure")
+        monkeypatch.setattr(broker, "_send", send)
+        hooks, raised = contextlib.nullcontext(), RuntimeError
+    elif failure == "interrupted_while_pending":
+        def interrupt_at_once():
+            os.kill(broker.pid, signal.SIGSTOP)                     # no reply before the interruption ...
+            raise KeyboardInterrupt
+        hooks, raised = _interrupting_requests(interrupt_at_once), KeyboardInterrupt
+    else:
+        def interrupt():
+            raise KeyboardInterrupt
+        hooks, raised = _gated_requests(interrupt), KeyboardInterrupt
+    with hooks, pytest.raises(raised):
+        broker.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None,
+                     cwd=None, timeout=10)
+    monkeypatch.undo()
+    if failure == "interrupted_while_pending":
+        os.kill(broker.pid, signal.SIGCONT)                     # ... which then arrives late
+    assert _owned(_settled_broker(broker)) == (0, 0, 0)
+    assert all(_gone(pid) for pid in pids)
+    assert _brokered(broker, [sys.executable, "-I", "-c", "pass"]) == (0, b"")
+    assert broker.close() == 0 and _descriptors() == baseline
+
+
+@needs_boundary
+def test_shutdown_delivers_the_exit_report_of_a_helper_reaped_just_before_it(monkeypatch):
+    """Shutdown completion, in place: a helper exits with status 23 and is reaped, but its exit report is held back
+    until after an ordinary shutdown has been received on a healthy channel. The helper and its reaper stay owned
+    until the report is resolved, so the service sends it - the peer receives exit 23 before end of file - and only
+    then closes the channel and ends with status 0."""
+    entered, release, real_send = threading.Event(), threading.Event(), pb._Service.send
+
+    def send(self, message, fds=()):
+        if message.get("event") == "exit":
+            entered.set()
+            release.wait(5)
+        return real_send(self, message, fds)
+
+    monkeypatch.setattr(pb._Service, "send", send)
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    outcome = {}
+
+    def serve():
+        try:
+            pb._serve(theirs.detach())
+        except SystemExit as stop:
+            outcome["status"] = stop.code
+
+    service = threading.Thread(target=serve)
+    service.start()
+    assert json.loads(ours.recv(1 << 16))["ready"] is True
+    ours.send(json.dumps({"op": "spawn", "id": 1, "args": [sys.executable, "-I", "-c", "raise SystemExit(23)"],
+                          "env": None, "cwd": None, "stdin": "devnull", "stdout": "devnull",
+                          "deadline": time.monotonic() + 30}).encode())
+    assert entered.wait(10)                                     # reaped; its report is in flight
+    assert set(pb._SERVICE.children) == {1} and set(pb._SERVICE.reapers) == {1}   # still accounted for
+    ours.send(b'{"op": "shutdown", "id": 0}')
+    time.sleep(0.3)
+    release.set()
+    received = []
+    ours.settimeout(15)
+    while True:
+        data = ours.recv(1 << 16)
+        if not data:
+            break
+        received.append(json.loads(data))
+    service.join(15)
+    ours.close()
+    assert [m for m in received if m.get("event") == "exit"] == [{"event": "exit", "id": 1, "returncode": 23}]
+    assert outcome == {"status": 0} and pb._SERVICE.children == {} and pb._SERVICE.reapers == {}
 
 
 @needs_boundary

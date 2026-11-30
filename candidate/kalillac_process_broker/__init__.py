@@ -28,8 +28,15 @@ request happens under ``Broker._lock``:
   releases every descriptor and stream it holds and kills the still-owned helper.
 * A late reply is accounted for: its descriptors are closed at once and a helper it reports, still owned, is killed;
   every record is retired exactly once, each received descriptor closed exactly once.
-* In the broker (``_Service``), a helper is registered before any reply names it, and its record and its reaper are
-  retired as soon as it is reaped; whatever ends the service, it kills, reaps and reports every helper it still owns.
+* Admission: the timeout must be a finite int or float in (0, 3600] seconds (likewise for ``start`` and ``close``);
+  anything else is refused with ValueError before any record exists. An unexpected failure while submitting retires
+  the request and its helper record; an interruption while waiting gives the request up (pending) or retires it,
+  closing its descriptors and killing its helper (accepted).
+* In the broker (``_Service``), a helper is registered before any reply names it. It then goes running -> reaped ->
+  reported -> retired: its record and its reaper stay until its exit report has been sent (or the channel has
+  failed), so steady state holds only live and unreported helpers, and teardown - whatever ends the service - kills
+  and reaps every helper it still owns and waits, within one bound, for every report still in flight before it
+  closes the channel.
 * ``close()``: the first call stops admissions, cancels pending and untaken requests, shuts the broker down
   cooperatively and reaps it within its timeout (killing it if needed: see the limitation below), and always ends
   with an integer status; every caller that observes completion gets that same status, and a caller whose own wait
@@ -51,7 +58,9 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import io
 import json
+import math
 import os
 import select
 import socket
@@ -73,6 +82,7 @@ _LOST = -255                         # the status of a helper whose real exit st
 _BROKER_ENVIRONMENT = ("PATH", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "HOME")
 _KILL_SEND_SECONDS = 1.0             # how long a kill request may wait for the channel
 _REAP_SECONDS = 10.0                 # how long the broker waits for a killed helper (SIGKILL: normally at once)
+_MAX_TIMEOUT = 3600.0                # a launch timeout must be finite and in (0, _MAX_TIMEOUT] seconds
 _PENDING, _ANSWERED, _TAKEN, _GIVEN_UP, _RETIRED = "pending", "answered", "taken", "given_up", "retired"
 
 
@@ -85,9 +95,16 @@ class BrokerUnavailable(OSError):
         self.code = code
 
 
+def _usable_timeout(timeout) -> None:
+    """A timeout must be a finite int or float in (0, _MAX_TIMEOUT] seconds - refused before anything is done."""
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= _MAX_TIMEOUT:
+        raise ValueError("unusable timeout")
+
+
 def start(*, python: str | None = None, timeout: float = 30.0) -> "Broker":
     """Start the broker. Must happen before the calling process activates its cryptographic authority (afterwards
     the kernel refuses to create it, and this raises BrokerUnavailable("not_started"))."""
+    _usable_timeout(timeout)
     if not sys.platform.startswith("linux"):
         raise BrokerUnavailable("unsupported_platform")
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -246,8 +263,9 @@ class Broker:
                 or stdin not in streams or stdout not in streams or stderr != subprocess.DEVNULL \
                 or close_fds is not True or not (env is None or (type(env) is dict and all(
                     type(k) is str and type(v) is str for k, v in env.items()))) \
-                or not (cwd is None or type(cwd) is str) or type(timeout) not in (int, float) or timeout <= 0:
-            raise ValueError("unsupported helper request")
+                or not (cwd is None or type(cwd) is str) or type(timeout) not in (int, float) \
+                or not math.isfinite(timeout) or not 0 < timeout <= _MAX_TIMEOUT:
+            raise ValueError("unsupported helper request")         # refused before anything is registered
         deadline = time.monotonic() + timeout
         with self._lock:
             if self._closing:
@@ -268,32 +286,19 @@ class Broker:
             sent = self._send(data, deadline)
         except BrokerUnavailable:
             sent = None
+        except BaseException:                               # an unexpected failure while submitting: not sent
+            self._unsent(request, ident, "interrupted")
+            raise
         if not sent:                                        # never reached the broker: nothing can exist for it
-            with self._lock:
-                if request.state == _RETIRED:
-                    code = request.code
-                else:
-                    code = request.code if request.state == _GIVEN_UP else "lost" if sent is None else "timeout"
-                    self._retire(request, code)
-                self._children.pop(ident, None)
+            code = self._unsent(request, ident, "lost" if sent is None else "timeout")
             self.stats["not_sent"] += 1
             raise BrokerUnavailable(code)
-        while True:
-            request.event.wait(max(0.0, deadline - time.monotonic()))
-            with self._lock:
-                if request.state == _PENDING and time.monotonic() < deadline:
-                    continue                                # not yet decided: wait out the rest of the deadline
-                if request.state == _ANSWERED:              # accepted by the reader within the deadline: take it
-                    self._requests.pop(ident, None)
-                    reply, fds = request.reply, request.fds
-                    request.state, request.fds = _TAKEN, []
-                    self._held -= len(fds)
-                else:
-                    reply, fds = None, []
-                    if request.state == _PENDING:           # no accepted reply by the deadline: a late one is cleaned
-                        request.state, request.code = _GIVEN_UP, "timeout"
-                    code = request.code
-                break
+        expected = [n for n, s in (("stdin", stdin), ("stdout", stdout)) if s == subprocess.PIPE]
+        try:
+            reply, fds, code = self._decide(request, deadline)
+        except BaseException:                               # interrupted while waiting: the request is given up
+            self._interrupted(request, ident)
+            raise
         if reply is None:
             self.stats[f"gave_up_{code}"] += 1
             raise BrokerUnavailable(code)
@@ -303,27 +308,80 @@ class Broker:
                 self._children.pop(ident, None)
             self.stats["refused_by_broker"] += 1
             raise BrokerUnavailable("timeout" if reply.get("error") == "expired" else "spawn_failed")
-        return self._hand_off(child, reply, fds, [n for n, s in (("stdin", stdin), ("stdout", stdout))
-                                                  if s == subprocess.PIPE])
+        return self._hand_off(child, reply, fds, expected)
+
+    def _unsent(self, request: _Request, ident: int, code: str) -> str:
+        """A request that never reached the broker: retired with its helper record (nothing can exist for it)."""
+        with self._lock:
+            if request.state == _RETIRED:
+                code = request.code
+            else:
+                code = request.code if request.state == _GIVEN_UP else code
+                self._retire(request, code)
+            self._children.pop(ident, None)
+        return code
+
+    def _decide(self, request: _Request, deadline: float):
+        """Waits for the request's decision until its deadline: (reply, descriptors, None) if a reply was accepted -
+        it is taken here - else (None, [], outcome code)."""
+        while True:
+            request.event.wait(max(0.0, deadline - time.monotonic()))
+            with self._lock:
+                if request.state == _PENDING and time.monotonic() < deadline:
+                    continue                                # not yet decided: wait out the rest of the deadline
+                if request.state == _ANSWERED:              # accepted by the reader within the deadline: take it
+                    self._requests.pop(request.ident, None)
+                    reply, fds = request.reply, request.fds
+                    request.state, request.fds = _TAKEN, []
+                    self._held -= len(fds)
+                    return reply, fds, None
+                if request.state == _PENDING:               # no accepted reply by the deadline: a late one is cleaned
+                    request.state, request.code = _GIVEN_UP, "timeout"
+                return None, [], request.code
+
+    def _interrupted(self, request: _Request, ident: int) -> None:
+        """The caller was interrupted after sending: a pending request is given up (its late reply is cleaned up); an
+        accepted, untaken one is retired, its descriptors closed and its still-owned helper killed."""
+        with self._lock:
+            kill, released = False, []
+            if request.state == _PENDING:
+                request.state, request.code = _GIVEN_UP, "interrupted"
+            elif request.state == _ANSWERED:
+                kill = "pid" in request.reply
+                released = self._retire(request, "interrupted")
+                if not kill:
+                    self._children.pop(ident, None)
+        _close_all(released)
+        if kill:
+            self._kill(ident)
 
     def _hand_off(self, child: BrokeredProcess, reply: dict, fds: list, expected: list) -> BrokeredProcess:
-        """Turns every received descriptor into the caller's file object - all or nothing. On any failure every
-        stream and descriptor still held here is released and the helper, still owned, is killed; its record is
-        retired by its exit report."""
+        """Turns every received descriptor into the caller's file object - all or nothing, with explicit ownership at
+        every step: a descriptor belongs to this method until io.FileIO accepts it (a failed FileIO never closes a
+        descriptor it was given), then to that raw file until the buffered stream wraps it. On any failure everything
+        still held - streams, the raw file, unwrapped descriptors - is released exactly once and the helper, still
+        owned, is killed; its record is retired by its exit report."""
         names = reply.get("fds")
         if names != expected or len(fds) != len(names):
             _close_all(fds)
             child.kill()
             raise BrokerUnavailable("protocol")
-        remaining, opened = list(zip(names, fds)), []
+        remaining, opened, raw = list(zip(names, fds)), [], None
         try:
             while remaining:
                 name, fd = remaining[0]
                 os.set_inheritable(fd, False)
-                stream = os.fdopen(fd, "wb" if name == "stdin" else "rb")
-                remaining.pop(0)                            # the descriptor now belongs to its stream
+                raw = io.FileIO(fd, "w" if name == "stdin" else "r", closefd=True)
+                remaining.pop(0)                            # the descriptor now belongs to `raw` ...
+                stream = (io.BufferedWriter if name == "stdin" else io.BufferedReader)(raw)
+                raw = None                                  # ... and `raw` to its stream
                 opened.append((name, stream))
         except BaseException as error:
+            if raw is not None:
+                try:
+                    raw.close()                             # closes its descriptor, once
+                except OSError:
+                    pass
             for _name, stream in opened:
                 try:
                     stream.close()
@@ -433,6 +491,7 @@ class Broker:
         """End the broker: admissions stop, pending and untaken launches are cancelled, the broker kills and reaps
         every helper it owns and exits, and is reaped here. Returns its exit status - the same for every caller that
         observes completion; a concurrent caller whose wait ends first gets TimeoutError."""
+        _usable_timeout(timeout)
         with self._lock:
             first, self._closing = not self._closing, True
             released = []
@@ -523,14 +582,17 @@ class _Service:
         reaper.start()
 
     def _reap(self, ident, process):
+        """running -> reaped (exit status known) -> reported (exit sent, or the channel failed) -> retired. The helper
+        and this reaper stay registered until the report is resolved, so teardown waits for it."""
         returncode = process.wait()
-        with self.lock:
-            self.children.pop(ident, None)                 # retired once its exit is known ...
-            self.reapers.pop(ident, None)                  # ... and so is this reaper
         try:
             self.send({"event": "exit", "id": ident, "returncode": returncode})
         except OSError:
-            pass
+            pass                                           # the channel failed: nobody can receive the report
+        finally:
+            with self.lock:
+                self.children.pop(ident, None)             # retired once its report is resolved ...
+                self.reapers.pop(ident, None)              # ... and so is this reaper
 
     def run(self) -> None:
         try:
@@ -604,10 +666,11 @@ class _Service:
                 process.wait(timeout=_REAP_SECONDS)
             except subprocess.TimeoutExpired:
                 pass
+        reports_due = time.monotonic() + _REAP_SECONDS     # one bound for every report still in flight
         with self.lock:
             reapers = list(self.reapers.values())
         for reaper in reapers:                            # their exit reports, while the channel still works
-            reaper.join(_REAP_SECONDS)
+            reaper.join(max(0.0, reports_due - time.monotonic()))
         self.sock.close()
 
 
