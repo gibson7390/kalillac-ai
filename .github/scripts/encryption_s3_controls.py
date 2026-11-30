@@ -323,19 +323,19 @@ MECHANISMS = [
      [C + "test_a_lock_held_in_the_parent_at_fork_time_is_not_inherited"]),
     # S3-L: the helper-process broker (target: the broker module).
     ("broker_privileges_not_required", "Broker: no-new-privileges is neither set nor required (ready anyway)",
-     [("    privileged = not _no_new_privileges()\n", "    privileged = False\n", 1)],
+     [("        privileged = not _no_new_privileges()\n", "        privileged = False\n", 1)],
      [C + "test_the_broker_and_its_helpers_hold_no_privileges_and_nothing_of_this_process"], BROKER),
     ("broker_readiness_not_verified", "Broker: a broker that never confirms readiness is used",
-     [("        if not box[0].wait(timeout) or not isinstance(box[1], dict) or box[1].get(\"ready\") is not True \\\n"
-       "                or box[1].get(\"no_new_privileges\") is not True:\n",
-       "        if not box[0].wait(timeout):\n", 1)],
+     [("        if not isinstance(reply, dict) or reply.get(\"ready\") is not True or reply.get(\"no_new_privileges\") "
+       "is not True:\n", "        if False:\n", 1)],
      [C + "test_a_broker_that_cannot_start_or_confirm_readiness_fails_closed"], BROKER),
     ("lost_broker_not_fail_closed", "Broker: a lost broker leaves its helpers' status pending (no failure status)",
      [("        for child in children:\n            child._finish(_LOST)\n", "", 1)],
-     [C + "test_a_lost_broker_fails_closed", C + "test_closing_the_broker_ends_every_helper_it_started"], BROKER),
+     [C + "test_a_lost_broker_fails_closed"], BROKER),
     ("broker_helpers_outlive_it", "Broker: helpers are not ended when the encrypting process goes away",
-     [("    for process in list(children.values()):              # the encrypting process went away: end every helper\n"
-       "        try:\n            process.kill()\n        except OSError:\n            pass\n", "", 1)],
+     [("        for process in owned:                             # whatever ended the service: end every helper "
+       "still owned\n            if process.poll() is None:\n                try:\n                    process.kill()\n"
+       "                except OSError:\n                    pass\n", "", 1)],
      [C + "test_closing_the_broker_ends_every_helper_it_started"], BROKER),
     ("helper_inherits_broker_descriptors", "Broker: helpers inherit the broker's descriptors (its socket)",
      [("env=request[\"env\"], cwd=request[\"cwd\"], close_fds=True)\n",
@@ -345,6 +345,29 @@ MECHANISMS = [
      [("stdin not in streams or stdout not in streams or stderr != subprocess.DEVNULL \\\n"
        "                or close_fds is not True or ", "stdin not in streams or stdout not in streams or ", 1)],
      [C + "test_the_broker_refuses_every_request_outside_the_documented_subset"], BROKER),
+    # Broker request and helper ownership (this correction).
+    ("replies_not_retired", "Broker ownership: answered request records are never retired (they accumulate)",
+     [("                self._requests.pop(ident, None)\n                reply, fds = request.reply, request.fds\n",
+       "                reply, fds = request.reply, request.fds\n", 1)],
+     [C + "test_repeated_brokered_requests_retire_every_record_and_descriptor"], BROKER),
+    ("late_reply_descriptors_kept", "Broker ownership: a late reply's descriptors are counted but never closed",
+     [("        self.stats[\"late_descriptors_closed\"] += _close_all(fds)\n",
+       "        self.stats[\"late_descriptors_closed\"] += len(fds)\n", 1)],
+     [C + "test_a_late_reply_is_accounted_for_and_never_leaves_a_helper_or_a_descriptor"], BROKER),
+    ("send_without_deadline", "Broker ownership: a launch is sent by a blocking send (no deadline on submission)",
+     [("                    self._sock.send(data, socket.MSG_DONTWAIT)\n", "                    self._sock.send(data)\n", 1)],
+     [C + "test_blocked_communication_never_holds_a_caller_past_its_deadline"], BROKER),
+    ("close_admits_new_launches", "Broker ownership: launches are still admitted after shutdown has begun",
+     [("            if self._closing:\n                raise BrokerUnavailable(\"closed\")\n", "", 1)],
+     [C + "test_closing_with_a_launch_pending_cancels_it_and_ends_every_helper",
+      C + "test_concurrent_and_repeated_close_are_safe"], BROKER),
+    ("helper_registered_after_reply", "Broker ownership: a helper is registered only after its reply was sent",
+     [("            with lock:\n                children[ident] = process                 # owned before any reply names "
+       "it\n", "", 1),
+      ("            reaper = threading.Thread(target=reap, args=(ident, process), daemon=True)\n",
+       "            with lock:\n                children[ident] = process\n"
+       "            reaper = threading.Thread(target=reap, args=(ident, process), daemon=True)\n", 1)],
+     [C + "test_the_broker_ends_and_reaps_a_helper_whose_reply_cannot_be_sent"], BROKER),
     # Verification integrity: the isolated runner every S3 test uses (target: its module).
     ("runner_ignores_exit_status", "Runner: a pass frame followed by an abnormal end still passes (finding 2)",
      [("        clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0\n", "        clean = True\n", 1)],
@@ -354,11 +377,25 @@ MECHANISMS = [
      [RUNNER_CASES + "[thread_exception]", RUNNER_CASES + "[unraisable]"], RUNNER_FILE),
     ("runner_without_deadline", "Runner: a test process is waited for without a deadline",
      [("                if remaining <= 0 or not select.select([read], [], [], remaining)[0]:\n",
-       "                if False:\n", 1)],
+       "                if False:\n", 1),
+      ("            status = None if expired else _wait_for_exit(pid, deadline)\n",
+       "            status = None if expired else os.waitpid(pid, 0)[1]\n", 1)],
      [RUNNER_CASES + "[deadline]"], RUNNER_FILE),
     ("runner_skip_before_clean_end", "Runner: a skip is honoured although the test process did not end cleanly",
      [("        if not clean:\n", "        if not clean and frame[\"outcome\"] != \"skipped\":\n", 1)],
      [RUNNER_CASES + "[skipped_abnormal_exit]"], RUNNER_FILE),
+    ("runner_accepts_late_exit", "Runner completion: the child's termination is awaited without the deadline",
+     [("            status = None if expired else _wait_for_exit(pid, deadline)\n",
+       "            status = None if expired else os.waitpid(pid, 0)[1]\n", 1)],
+     [RUNNER_CASES + "[late_exit]"], RUNNER_FILE),
+    ("runner_ignores_final_reporting_failure", "Runner completion: a failure during final reporting still exits 0",
+     [("                if len(uncaught) == seen and not _unfinished_threads(before, 0.0):\n                    status = 0\n",
+       "                status = 0\n", 1)],
+     [RUNNER_CASES + "[helper_failure_during_reporting]"], RUNNER_FILE),
+    ("runner_ignores_unfinished_helpers", "Runner completion: test-owned threads are not awaited before the result",
+     [("                unfinished = _unfinished_threads(before, deadline - margin) if outcome != \"failed\" else []\n",
+       "                unfinished = []\n", 1)],
+     [RUNNER_CASES + "[unfinished_helper]"], RUNNER_FILE),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"

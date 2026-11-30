@@ -22,6 +22,7 @@ import os
 import platform
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -34,7 +35,7 @@ import pytest
 import kalillac_encryption_foundation as ef
 import kalillac_epoch_authority as ea
 import kalillac_process_broker as pb
-from test_epoch_authority_tickets import (ACCT, DEK, DEP, EPOCHS, FILE_ID, IDS, KEK, authenticating,
+from test_epoch_authority_tickets import (ACCT, DEK, DEP, EPOCHS, FILE_ID, IDS, KEK, abandon_thread, authenticating,
                                           count_completed_aead, counter, isolate_tests)
 
 needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is not available on this platform")
@@ -302,7 +303,10 @@ def _bounded(call, timeout=2.0):
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
     thread.join(timeout)
-    return ("blocked", None) if thread.is_alive() else ("done", box.get("value"))
+    if thread.is_alive():
+        abandon_thread(thread)                   # deliberately left waiting on the lock it proves is held
+        return ("blocked", None)
+    return ("done", box.get("value"))
 
 
 def _outcome(call):
@@ -1514,7 +1518,7 @@ def test_a_lost_broker_fails_closed():
                            stderr=subprocess.DEVNULL, env=None, cwd=None)
     assert process.stdout.read(7) == b"started"
     os.kill(broker.pid, signal.SIGKILL)
-    assert process.wait(timeout=30) == pb._LOST and broker.lost
+    assert process.wait(timeout=10) == pb._LOST and broker.lost
     with pytest.raises(pb.BrokerUnavailable, match="lost"):
         broker.popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL, env=None, cwd=None)
@@ -1537,10 +1541,261 @@ def test_closing_the_broker_ends_every_helper_it_started():
                             stderr=subprocess.DEVNULL, env=None, cwd=None) for _ in range(3)]
     assert [h.stdout.read(7) for h in helpers] == [b"started"] * 3
     assert broker.close() == 0 and _gone(broker.pid)
-    assert all(h.wait(timeout=30) is not None and _gone(h.pid) for h in helpers)
+    assert all(h.wait(timeout=10) is not None and _gone(h.pid) for h in helpers)
     with pytest.raises(pb.BrokerUnavailable):
         broker.popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      stderr=subprocess.DEVNULL, env=None, cwd=None)
+
+
+# ---------------------------------------------------------------- S3-L: broker request and helper ownership
+
+_MARK = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(float(sys.argv[2]))"
+
+
+def _descriptors():
+    return len(os.listdir("/proc/self/fd"))
+
+
+def _marker(path):
+    """(pid, still running) of a marker helper, or None if it never ran."""
+    if not path.exists() or not path.read_text():
+        return None
+    pid = int(path.read_text())
+    return pid, not _gone(pid, timeout=0.0)
+
+
+def _settled(broker, timeout=10.0):
+    """The broker's resources once every request and helper has been retired (or as they are at the timeout)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        resources = broker.resources()
+        if (resources["requests"], resources["children"], resources["held_descriptors"]) == (0, 0, 0) \
+                or time.monotonic() >= deadline:
+            return resources
+        time.sleep(0.02)
+
+
+@contextlib.contextmanager
+def _paused(broker):
+    """The broker process is stopped for the duration (SIGSTOP), and always resumed."""
+    os.kill(broker.pid, signal.SIGSTOP)
+    try:
+        yield
+    finally:
+        os.kill(broker.pid, signal.SIGCONT)
+
+
+@needs_boundary
+def test_repeated_brokered_requests_retire_every_record_and_descriptor():
+    """Twelve sequential launches with pipes, after activation: each request record is retired with its reply and each
+    helper's record with its exit, so nothing accumulates; every transferred descriptor is owned by the caller's file
+    objects and gone once they are closed; after close the broker is reaped and only this process's own descriptors
+    remain."""
+    baseline = _descriptors()
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    for i in range(12):
+        code, out = _brokered(broker, [sys.executable, "-I", "-c", _ECHO], f"request {i}".encode())
+        assert (code, out) == (len(f"request {i}") % 7, f"request {i}".encode()[::-1])
+        assert broker.resources()["requests"] == 0
+    assert {k: v for k, v in _settled(broker).items() if k != "broker_running"} == {
+        "requests": 0, "children": 0, "held_descriptors": 0, "lost": False, "closing": False}
+    assert _descriptors() == baseline + 1                       # the control socket
+    assert broker.close() == 0 and broker.resources()["broker_running"] is False
+    assert _descriptors() == baseline and broker.stats["completed"] == 12
+
+
+@needs_boundary
+def test_a_late_reply_is_accounted_for_and_never_leaves_a_helper_or_a_descriptor(tmp_path):
+    """Deadline and late reply, after activation. (1) The broker is paused past a launch's deadline: the caller gets
+    BrokerUnavailable("timeout") at its deadline, and the resumed broker refuses the expired request, so the helper
+    never runs. (2) The caller gives up while the broker answers (its wait is cut short): the late reply is accounted
+    for - its two descriptors are closed at once and its helper, still owned, is killed and its exit collected."""
+    baseline = _descriptors()
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    expired = tmp_path / "expired"
+    with _paused(broker):
+        began = time.monotonic()
+        with pytest.raises(pb.BrokerUnavailable, match="timeout"):
+            broker.popen([sys.executable, "-I", "-c", _MARK, str(expired), "20"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=0.3)
+        assert time.monotonic() - began < 1.0
+    assert _settled(broker)["requests"] == 0
+    assert (broker.stats["late_replies"], broker.stats["late_descriptors_closed"],
+            broker.stats["late_helpers_killed"]) == (1, 0, 0)  # the broker's "expired" answer, accounted for
+    time.sleep(0.2)
+    assert _marker(expired) is None                             # refused by the broker: it never ran
+
+    class Impatient(pb._Request):                               # its caller's wait ends before any reply arrives
+        def __init__(self, ident):
+            super().__init__(ident)
+            self.event = types.SimpleNamespace(wait=lambda timeout=None: False, set=lambda: None)
+
+    late = tmp_path / "late"
+    real = pb._Request
+    pb._Request = Impatient
+    try:
+        with _paused(broker), pytest.raises(pb.BrokerUnavailable, match="timeout"):   # no reply before it gives up
+            broker.popen([sys.executable, "-I", "-c", _MARK, str(late), "20"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=10)
+    finally:
+        pb._Request = real
+    resources = _settled(broker)
+    assert (resources["requests"], resources["children"], resources["held_descriptors"]) == (0, 0, 0)
+    assert (broker.stats["late_replies"], broker.stats["late_descriptors_closed"],
+            broker.stats["late_helpers_killed"]) == (2, 2, 1)
+    marker = _marker(late)
+    assert marker is None or marker[1] is False                 # killed (it may not even have started)
+    assert _descriptors() == baseline + 1
+    assert broker.close() == 0 and _descriptors() == baseline
+
+
+@needs_boundary
+def test_blocked_communication_never_holds_a_caller_past_its_deadline():
+    """Eight launches while the broker is paused and its channel fills up: every caller returns at its own deadline
+    (BrokerUnavailable("timeout")), none waits on the blocked channel; once resumed, the broker refuses the expired
+    requests, every record is retired and close is clean."""
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    results, threads = {}, []
+
+    def launch(i):
+        began = time.monotonic()
+        try:
+            broker.popen([sys.executable, "-I", "-c", "pass", "x" * 100_000], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=0.4)
+            results[i] = ("started", time.monotonic() - began)
+        except pb.BrokerUnavailable as error:
+            results[i] = (error.code, time.monotonic() - began)
+
+    with _paused(broker):
+        for i in range(8):
+            threads.append(threading.Thread(target=launch, args=(i,)))
+            threads[-1].start()
+        until = time.monotonic() + 3.0                              # one bound for all eight
+        for thread in threads:
+            thread.join(max(0.0, until - time.monotonic()))
+        returned = {i: (code, round(seconds, 2)) for i, (code, seconds) in results.items()}
+    for thread in threads:                                          # resumed: every caller has returned
+        thread.join(30)
+    assert len(returned) == 8 and all(code == "timeout" and seconds < 1.0 for code, seconds in returned.values()), \
+        returned
+    assert _settled(broker)["requests"] == 0
+    assert broker.close() == 0 and broker.resources()["broker_running"] is False
+
+
+@needs_boundary
+def test_closing_with_a_launch_pending_cancels_it_and_ends_every_helper(tmp_path):
+    """Ordinary close while a helper runs and another launch is queued in the paused broker: close refuses new
+    launches at once, cancels the queued one (BrokerUnavailable("closed")), and returns 0 once the resumed broker has
+    started, killed and reaped every helper - including the one it created for the cancelled launch - and exited."""
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    first = tmp_path / "first"
+    running = broker.popen([sys.executable, "-I", "-c", _MARK, str(first), "20"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None, cwd=None)
+    deadline = time.monotonic() + 10
+    while _marker(first) is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    box, queued = {}, tmp_path / "queued"
+
+    def launch():
+        try:
+            broker.popen([sys.executable, "-I", "-c", _MARK, str(queued), "20"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=10)
+            box["queued"] = "started"
+        except pb.BrokerUnavailable as error:
+            box["queued"] = error.code
+
+    def close():
+        box["close"] = broker.close()
+
+    os.kill(broker.pid, signal.SIGSTOP)
+    try:
+        launcher = threading.Thread(target=launch)
+        launcher.start()
+        time.sleep(0.15)
+        closer = threading.Thread(target=close)
+        closer.start()
+        time.sleep(0.15)
+        began = time.monotonic()
+        with pytest.raises(pb.BrokerUnavailable, match="closed"):
+            broker.popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, env=None, cwd=None)
+        assert time.monotonic() - began < 0.2                   # refused at admission, not after waiting
+        launcher.join(5)
+    finally:
+        os.kill(broker.pid, signal.SIGCONT)
+    closer.join(40)
+    assert box == {"queued": "closed", "close": 0}
+    assert running.wait(5) == -signal.SIGKILL and _gone(_marker(first)[0])
+    time.sleep(0.5)
+    marker = _marker(queued)
+    assert marker is None or marker[1] is False
+    resources = broker.resources()
+    assert (resources["requests"], resources["children"], resources["held_descriptors"],
+            resources["broker_running"]) == (0, 0, 0, False)
+
+
+@needs_boundary
+def test_concurrent_and_repeated_close_are_safe():
+    """Four threads close the broker at once, and it is closed again afterwards: one shutdown, one status for every
+    caller, nothing raised, and no launch admitted afterwards."""
+    broker = pb.start()
+    ea.EpochAuthority(cap=10)
+    statuses, errors = [], []
+
+    def close():
+        try:
+            statuses.append(broker.close())
+        except Exception as error:                                  # noqa: BLE001 - asserted below
+            errors.append(repr(error))
+
+    threads = [threading.Thread(target=close) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(40)
+    assert errors == [] and statuses == [0, 0, 0, 0] and broker.close() == 0
+    with pytest.raises(pb.BrokerUnavailable, match="closed"):
+        broker.popen([sys.executable, "-c", "pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, env=None, cwd=None)
+
+
+@needs_boundary
+def test_the_broker_ends_and_reaps_a_helper_whose_reply_cannot_be_sent(monkeypatch):
+    """Channel failure inside the broker, deterministically: the broker's service runs here (a dormant process),
+    its peer sends one launch and goes away before the reply. The helper is registered before its reply is sent, so
+    when that send fails the broker still kills and reaps it, and its service ends with status 1."""
+    created = []
+    real_popen = subprocess.Popen
+
+    def recording(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        created.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", recording)
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    outcome = {}
+
+    def serve():
+        try:
+            pb._serve(theirs.detach())
+        except SystemExit as stop:
+            outcome["status"] = stop.code
+
+    service = threading.Thread(target=serve)
+    service.start()
+    assert json.loads(ours.recv(1 << 16))["ready"] is True
+    ours.send(json.dumps({"op": "spawn", "id": 1, "args": [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+                          "env": None, "cwd": None, "stdin": "pipe", "stdout": "pipe",
+                          "deadline": time.monotonic() + 30}).encode())
+    ours.close()                                                # gone before the reply can be delivered
+    service.join(30)
+    assert outcome == {"status": 1} and len(created) == 1
+    assert created[0].returncode == -signal.SIGKILL and _gone(created[0].pid)
 
 
 # ---------------------------------------------------------------- S3-L: the actual file worker

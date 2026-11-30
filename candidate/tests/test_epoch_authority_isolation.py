@@ -55,7 +55,8 @@ def test_no_application_module_imports_the_authority():
 
 BROKER = CANDIDATE / "kalillac_process_broker"
 BROKER_NAME = "kalillac_process_broker"
-BROKER_IMPORTS = {"__future__", "ctypes", "json", "os", "pathlib", "socket", "subprocess", "sys", "threading"}
+BROKER_IMPORTS = {"__future__", "collections", "ctypes", "json", "os", "pathlib", "select", "socket", "subprocess",
+                  "sys", "threading", "time"}
 
 
 def test_the_process_broker_is_dormant_and_independent_of_the_authority_and_the_foundation():

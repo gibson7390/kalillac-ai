@@ -32,6 +32,39 @@ import kalillac_encryption_foundation as ef
 import kalillac_epoch_authority as ea
 
 TEST_PROCESS_DEADLINE = 180                                         # seconds; the longest sweep takes a few
+REPORTING_FAILED = 75             # the child's exit status when anything fails during or after its final reporting
+_ABANDONED = set()                # threads the running test explicitly leaves behind (child-local, see abandon_thread)
+
+
+def abandon_thread(thread):
+    """Declares that the running test deliberately leaves `thread` behind - a bounded probe that proves a lock is
+    held, for example. Only such threads may still be running when a test passes; every other thread the test started
+    must have finished first (see _in_fresh_process)."""
+    _ABANDONED.add(thread)
+
+
+def _unfinished_threads(before, until):
+    """Waits, until the monotonic time `until`, for every thread started since `before` that was not abandoned, and
+    returns the names of those still running."""
+    current = threading.current_thread()
+    pending = [t for t in threading.enumerate() if t not in before and t is not current and t not in _ABANDONED]
+    for thread in pending:
+        thread.join(max(0.0, until - time.monotonic()))
+    return [thread.name for thread in pending if thread.is_alive()]
+
+
+def _wait_for_exit(pid, deadline):
+    """The child's wait status if it ends by the monotonic `deadline`, else None (it is then still running)."""
+    pause = 0.001
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(pause, remaining))
+        pause = min(pause * 2, 0.02)
 
 
 def _in_fresh_process(function):
@@ -39,24 +72,33 @@ def _in_fresh_process(function):
     the boundary it installs, end with that child. Where os.fork does not exist (Windows) every process is a fresh
     interpreter and activation installs nothing, so the test runs in the runner itself.
 
-    The result protocol, all of which must hold for a pass:
+    One absolute deadline (TEST_PROCESS_DEADLINE from the start) covers the whole result lifecycle. All of the
+    following must hold for a pass (or a skip):
+    * test-owned activity is complete: every thread the test started has finished, unless the test explicitly
+      abandoned it (abandon_thread); before reporting a pass or a skip the child waits for them until shortly
+      before the deadline, and any still running make the test fail ("unfinished helper activity");
+    * no thread of the test raised an uncaught exception and no exception was raised unraisably - checked after that
+      wait, so a failure in a helper that was still finishing is seen; the child records them itself, because
+      pytest's capture lives in the runner, which never sees the child's threads;
     * the child writes exactly one result frame, carrying a token drawn for this run, with an outcome of passed,
       skipped or failed; anything else (no frame, a partial or malformed frame, another token, extra data) fails;
-    * the child then ends cleanly: exit status 0 and no signal. A frame followed by any other termination fails;
-    * no thread of the test raised an uncaught exception (and no exception was raised unraisably): the child records
-      them itself, because pytest's own capture of them lives in the runner, which never sees the child's threads;
-    * it finishes within the deadline (TEST_PROCESS_DEADLINE), after which the child is killed and the test fails.
-    A reported failure is never downgraded; a skip counts only when the child ended cleanly. The child is reaped in
-    every case."""
+    * final reporting succeeds: should writing the frame fail, or any uncaught exception or new unfinished thread
+      appear during or after it, the child ends with REPORTING_FAILED instead of 0;
+    * the child's termination is verified within the same deadline: exit status 0 and no signal. A result received
+      in time does not count if the child is still running at the deadline (it is then killed).
+    A reported failure is never downgraded; the reported outcome and the exit status must agree. The child is killed
+    if needed and reaped in every case."""
     @functools.wraps(function)
     def run(*args, **kwargs):
         if not hasattr(os, "fork"):
             return function(*args, **kwargs)
         assert not ea.lifecycle_established(), "the test runner itself must never activate"
         token = os.urandom(16).hex()
+        deadline = time.monotonic() + TEST_PROCESS_DEADLINE         # CLOCK_MONOTONIC: the same in the child
         read, write = os.pipe()
         pid = os.fork()
         if pid == 0:
+            status = REPORTING_FAILED
             try:
                 os.close(read)
                 uncaught = []
@@ -64,6 +106,7 @@ def _in_fresh_process(function):
                     hook.exc_type, hook.exc_value, hook.exc_traceback)))
                 sys.unraisablehook = lambda hook: uncaught.append(f"unraisable in {hook.object!r}: " + "".join(
                     traceback.format_exception(hook.exc_type, hook.exc_value, hook.exc_traceback)))
+                before = set(threading.enumerate())
                 try:
                     function(*args, **kwargs)
                     outcome, detail = "passed", ""
@@ -71,20 +114,28 @@ def _in_fresh_process(function):
                     outcome, detail = "skipped", str(error)
                 except BaseException:                                # noqa: BLE001 - reported to the runner
                     outcome, detail = "failed", traceback.format_exc()
+                margin = min(5.0, TEST_PROCESS_DEADLINE * 0.2)
+                # Only a pass or a skip waits for the test's own activity; a failure is already reported as one.
+                unfinished = _unfinished_threads(before, deadline - margin) if outcome != "failed" else []
+                if unfinished:
+                    outcome, detail = "failed", f"unfinished helper activity in the test's process: {unfinished}"
                 if uncaught and outcome != "failed":
                     outcome, detail = "failed", "uncaught exception in the test's process:\n" + "\n".join(uncaught)
+                seen = len(uncaught)
                 data = json.dumps({"token": token, "outcome": outcome, "detail": detail}).encode()
                 while data:
                     data = data[os.write(write, data):]
+                os.close(write)
+                if len(uncaught) == seen and not _unfinished_threads(before, 0.0):
+                    status = 0
             finally:
-                os._exit(0)
+                os._exit(status)
         os.close(write)
-        chunks, deadline, expired = [], time.monotonic() + TEST_PROCESS_DEADLINE, False
+        chunks, expired = [], False
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([read], [], [], remaining)[0]:
-                    os.kill(pid, signal.SIGKILL)
                     expired = True
                     break
                 chunk = os.read(read, 1 << 16)
@@ -93,7 +144,11 @@ def _in_fresh_process(function):
                 chunks.append(chunk)
         finally:
             os.close(read)
-            _, status = os.waitpid(pid, 0)
+            status = None if expired else _wait_for_exit(pid, deadline)
+            if status is None:                                       # still running at the deadline
+                expired = True
+                os.kill(pid, signal.SIGKILL)
+                _, status = os.waitpid(pid, 0)
         clean = os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
         try:
             frame = json.loads(b"".join(chunks))
@@ -101,12 +156,18 @@ def _in_fresh_process(function):
                      and frame["outcome"] in ("passed", "skipped", "failed") and type(frame["detail"]) is str)
         except ValueError:
             frame, valid = None, False
-        if expired:
-            pytest.fail(f"the test process exceeded its deadline of {TEST_PROCESS_DEADLINE} s", pytrace=False)
         if valid and frame["outcome"] == "failed":
             pytest.fail(frame["detail"], pytrace=False)
+        if expired:
+            reported = f" (after reporting {frame['outcome']})" if valid else ""
+            pytest.fail(f"the test process did not end within its deadline of {TEST_PROCESS_DEADLINE} s{reported}",
+                        pytrace=False)
         if not valid:
             pytest.fail(f"the test process gave no valid result (wait status {status})", pytrace=False)
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) == REPORTING_FAILED:
+            pytest.fail(f"the test process reported {frame['outcome']} but failed during final reporting: an uncaught "
+                        "exception or unfinished helper activity appeared while or after its result was written",
+                        pytrace=False)
         if not clean:
             pytest.fail(f"the test process reported {frame['outcome']} but did not end cleanly (wait status {status})",
                         pytrace=False)
@@ -839,7 +900,30 @@ def _synthetic(case):
         if case == "killed":                                 # ends before any result is written
             os.kill(os.getpid(), signal.SIGKILL)
         if case == "deadline":
-            time.sleep(60)
+            time.sleep(10)
+        if case == "late_exit":                              # a valid frame, the pipe closed, then exit 0 too late
+            real_exit = os._exit
+            os._exit = lambda status: (time.sleep(5), real_exit(status))
+        if case == "helper_failure_during_reporting":        # a helper fails while the result is being written
+            real_write = os.write
+
+            def write(fd, data):
+                os.write = real_write
+                helper = threading.Thread(target=lambda: 1 / 0)
+                helper.start()
+                helper.join()
+                return real_write(fd, data)
+            os.write = write
+        if case == "reporting_raises":                       # writing the result itself fails
+            def write(fd, data):
+                raise OSError(5, "synthetic write failure")
+            os.write = write
+        if case == "unfinished_helper":                      # a helper thread still running when the test returns
+            threading.Thread(target=time.sleep, args=(10,), daemon=True).start()
+        if case == "abandoned_helper":                       # the same, explicitly abandoned by the test
+            helper = threading.Thread(target=time.sleep, args=(10,), daemon=True)
+            helper.start()
+            abandon_thread(helper)
     return body
 
 
@@ -847,18 +931,26 @@ RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failur
                 ("thread_exception", "failed", "uncaught exception"), ("unraisable", "failed", "unraisable"),
                 ("abnormal_exit", "failed", "did not end cleanly"),
                 ("skipped_abnormal_exit", "failed", "did not end cleanly"), ("killed", "failed", "no valid result"),
-                ("deadline", "failed", "exceeded its deadline")]
+                ("deadline", "failed", "did not end within its deadline"),
+                ("late_exit", "failed", "did not end within its deadline of 1.0 s (after reporting passed)"),
+                ("helper_failure_during_reporting", "failed", "failed during final reporting"),
+                ("reporting_raises", "failed", "no valid result"),
+                ("unfinished_helper", "failed", "unfinished helper activity in the test's process"),
+                ("abandoned_helper", "passed", "")]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")
 @pytest.mark.parametrize("case, expected, reason", RUNNER_CASES, ids=[c[0] for c in RUNNER_CASES])
 def test_the_isolated_test_runner_reports_every_outcome_faithfully(case, expected, reason, monkeypatch):
-    """Result integrity of the runner every S3 test uses: a pass needs a valid result AND a clean end of the test's
-    process AND no uncaught exception in any of its threads. The two independently demonstrated false passes (an
-    uncaught helper-thread exception; a pass frame followed by exit status 73) must fail, as must an unraisable
-    exception, a skip followed by an abnormal end, a process killed before reporting and one that exceeds the
-    deadline; a real pass, a real failure and a real skip keep their outcome."""
-    monkeypatch.setattr(sys.modules[__name__], "TEST_PROCESS_DEADLINE", 3)
+    """Result and completion integrity of the runner every S3 test uses: a pass needs a valid result AND completed
+    test-owned activity AND no uncaught exception in any of its threads, including during final reporting, AND the
+    child's verified clean end within the same deadline. The independently demonstrated false passes (an uncaught
+    helper-thread exception; a pass frame followed by exit status 73; a helper failure during final reporting; a
+    clean exit after the result pipe closed but after the deadline) must fail, as must an unraisable exception, a
+    skip followed by an abnormal end, a failure to write the result, a helper left running, a process killed before
+    reporting and one that exceeds the deadline; a real pass, a real failure, a real skip and an explicitly
+    abandoned helper keep their outcome. The deadline is 1 s here."""
+    monkeypatch.setattr(sys.modules[__name__], "TEST_PROCESS_DEADLINE", 1.0)
     try:
         _in_fresh_process(_synthetic(case))()
         seen, message = "passed", ""

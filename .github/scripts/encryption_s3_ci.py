@@ -28,15 +28,15 @@ _junit = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_junit)
 
 EXPECTED_TESTS = pathlib.Path(".github/encryption-s3/expected-tests.txt")
-EXPECTED_TESTS_SHA256 = "1ddbe9549da69f33906683a8156f0c743dc0c09d6fdd8fca80241e8b7c4c4046"
-EXPECTED_TESTS_BLOB = "c61cfe272069ba66dc1d40f434fb92e019174e51"
+EXPECTED_TESTS_SHA256 = "340e845986d6400d2d2ce5f40867bc749bef905f1a6a047ac8e09e9e74a693ae"
+EXPECTED_TESTS_BLOB = "3361222ea7242fe23fae03cb0229ffa6f3603774"
 EXPECTED_PER_FILE = {
-    "tests.test_epoch_authority_tickets": 76,
-    "tests.test_epoch_authority_concurrency": 77,
+    "tests.test_epoch_authority_tickets": 81,
+    "tests.test_epoch_authority_concurrency": 83,
     "tests.test_epoch_authority_probes": 8,
     "tests.test_epoch_authority_isolation": 7,
 }
-EXPECTED_TOTAL = 168
+EXPECTED_TOTAL = 179
 
 
 def check_junit(args) -> dict:
