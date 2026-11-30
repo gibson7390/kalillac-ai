@@ -55,44 +55,42 @@ def abandon_thread(thread):
 
 
 class _ThreadLedger:
-    """Every thread started in the test's process after the test began (child-local): ``threading.Thread.start`` is
-    wrapped so each start is recorded, and counted, before the thread runs. A helper started by another helper is
-    therefore known even if it starts after any snapshot was taken."""
+    """Every thread *successfully* started in the test's process after the test began (child-local):
+    ``threading.Thread.start`` is wrapped so that a thread is recorded right after its start returns - in the thread
+    that started it, before that thread can finish. A failed start raises and records nothing. There is no lock:
+    ``list.append`` is atomic in CPython, so a dormant fork can never inherit a held ledger lock."""
 
     def __init__(self):
-        self.lock, self.started, self.count = threading.Lock(), [], 0
-        real_start, ledger = threading.Thread.start, self
+        self.started = []
+        real_start, started = threading.Thread.start, self.started
 
         def start(thread, *args, **kwargs):
-            with ledger.lock:
-                ledger.started.append(thread)
-                ledger.count += 1
-            return real_start(thread, *args, **kwargs)
+            real_start(thread, *args, **kwargs)                  # a failed start raises here: nothing recorded
+            started.append(thread)                               # recorded before its starter can finish
+
         threading.Thread.start = start
 
     def settle(self, before, until):
         """The stable completion boundary. Repeats until one complete pass finds every known, non-abandoned thread
-        finished (waiting for each until the monotonic time `until`) AND no thread started since the pass began;
+        finished (waiting for each until the monotonic time `until`) AND no thread recorded since the pass began;
         returns [] then, or the names of threads still running (or still being started) at `until`.
 
-        Why nothing can escape: a thread can only be started by a running thread. When such a pass completes, every
-        thread the test started is finished and none was started meanwhile, so the only threads still running are
-        the wrapper's own and explicitly abandoned ones - and every thread a finished helper started was recorded,
-        and counted, before that helper finished."""
+        Why nothing can escape: a thread can only be started by a running thread, which records it before it can
+        finish itself, and which is itself known - recorded, or listed by threading.enumerate() from the moment it
+        started. When such a pass completes, every known thread is finished and none was recorded meanwhile, so the
+        only threads still running are the wrapper's own and explicitly abandoned ones."""
         current = threading.current_thread()
         while True:
-            with self.lock:
-                seen, known = self.count, list(self.started)
-            pending = {t for t in known + threading.enumerate()
-                       if t not in before and t is not current and t not in _ABANDONED}
+            seen = len(self.started)
+            pending = {t for t in self.started[:seen] + threading.enumerate()
+                       if t not in before and t is not current and t not in _ABANDONED and t.ident is not None}
             for thread in pending:
                 thread.join(max(0.0, until - time.monotonic()))
             alive = sorted(thread.name for thread in pending if thread.is_alive())
             if alive:
                 return alive
-            with self.lock:
-                if self.count == seen:
-                    return []
+            if len(self.started) == seen:
+                return []
             if time.monotonic() >= until:
                 return ["(threads still being started)"]
 
@@ -1000,7 +998,65 @@ def _synthetic(case):
             _descendant_at_final_check()
             if case.endswith("_skipped"):
                 pytest.skip("synthetic skip")
+        if case == "handled_start_failure":                  # a failed thread start the test handles, then a healthy one
+            _handled_start_failure()
+        if case == "fork_while_threads_start":               # a dormant fork while another thread keeps starting threads
+            _fork_while_threads_start()
     return body
+
+
+def _handled_start_failure():
+    real, state = threading._start_new_thread, {"failed": False}
+
+    def start_new_thread(*args, **kwargs):
+        if not state["failed"]:
+            state["failed"] = True
+            raise RuntimeError("can't start new thread")
+        return real(*args, **kwargs)
+    threading._start_new_thread = start_new_thread
+    try:
+        threading.Thread(target=lambda: None).start()
+    except RuntimeError:
+        pass
+    finally:
+        threading._start_new_thread = real
+    healthy = threading.Thread(target=lambda: None)
+    healthy.start()
+    healthy.join()
+
+
+def _fork_while_threads_start():
+    stop = threading.Event()
+
+    def starter():                                           # registration activity at the moment of the fork
+        while not stop.is_set():
+            short = threading.Thread(target=lambda: None)
+            short.start()
+            short.join()
+
+    busy = threading.Thread(target=starter)
+    busy.start()
+    time.sleep(0.05)
+    read, write = os.pipe()
+    pid = os.fork()                                          # a supported dormant fork
+    if pid == 0:
+        try:
+            os.close(read)
+            child = threading.Thread(target=lambda: None)
+            child.start()
+            child.join(2)
+            os.write(write, b"ok" if not child.is_alive() else b"stuck")
+        finally:
+            os._exit(0)
+    os.close(write)
+    data = os.read(read, 8) if select.select([read], [], [], 2)[0] else b""
+    os.close(read)
+    if not data:
+        os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    stop.set()
+    busy.join(5)
+    assert data == b"ok", "the forked child could not start and join a thread"
 
 
 def _descendant_at_final_check():
@@ -1063,7 +1119,8 @@ RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failur
                 ("helper_failure_at_final_check", "failed", "failed during final reporting"),
                 ("unauthorized_abandonment", "failed", "reserved for the reviewed lock probes"),
                 ("descendant_at_final_check", "failed", "failed during final reporting"),
-                ("descendant_at_final_check_skipped", "failed", "failed during final reporting")]
+                ("descendant_at_final_check_skipped", "failed", "failed during final reporting"),
+                ("handled_start_failure", "passed", ""), ("fork_while_threads_start", "passed", "")]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")

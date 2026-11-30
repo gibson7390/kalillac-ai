@@ -1943,7 +1943,7 @@ def test_every_request_transition_ends_with_one_outcome_and_nothing_owned(transi
     assert _descriptors() == baseline
 
 
-_UNUSABLE_TIMEOUTS = [float("inf"), float("-inf"), float("nan"), 0, -1, 3600.5, True, "1", None]
+_UNUSABLE_TIMEOUTS = [float("inf"), float("-inf"), float("nan"), 0, -1, 3600.5, 10 ** 1000, True, "1", None]
 
 
 @needs_boundary
@@ -1953,8 +1953,9 @@ def test_unusable_timeouts_are_refused_before_anything_is_registered():
     record or descriptor exists; close() and start() refuse them likewise; and the same broker then serves a normal
     launch and closes cleanly."""
     baseline = _descriptors()
-    with pytest.raises(ValueError):
-        pb.start(timeout=float("inf"))
+    for value in (float("inf"), 10 ** 1000):
+        with pytest.raises(ValueError):
+            pb.start(timeout=value)
     assert _descriptors() == baseline                           # nothing started, nothing opened
     broker = pb.start()
     ea.EpochAuthority(cap=10)
@@ -1963,12 +1964,64 @@ def test_unusable_timeouts_are_refused_before_anything_is_registered():
             broker.popen([sys.executable, "-I", "-c", "pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, env=None, cwd=None, timeout=value)
         assert _owned(broker) == (0, 0, 0), value
-    with pytest.raises(ValueError):
-        broker.close(timeout=float("nan"))
+    for value in (float("nan"), 10 ** 1000):
+        with pytest.raises(ValueError):
+            broker.close(timeout=value)
     assert broker.resources()["closing"] is False
     assert _brokered(broker, [sys.executable, "-I", "-c", "pass"]) == (0, b"")
     assert _owned(_settled_broker(broker)) == (0, 0, 0) and broker.stats["admitted"] == 1
     assert broker.close() == 0 and _descriptors() == baseline
+
+
+STARTUP_FAILURES = ["process_not_started", "reader_not_started", "not_ready", "interrupted_before_ready"]
+
+
+@needs_boundary
+@pytest.mark.parametrize("failure", STARTUP_FAILURES)
+def test_every_startup_failure_releases_what_it_acquired(failure, monkeypatch):
+    """Broker startup is one acquisition. At each boundary where it can fail - the broker process cannot be started,
+    its reader thread cannot be started, it never confirms readiness, or the readiness wait is interrupted - start()
+    reports the failure truthfully (BrokerUnavailable not_started / not_ready, or the interruption itself), the
+    channel is closed (descriptors back to the baseline) and every broker process it created has been reaped. A
+    healthy start then works."""
+    created, real_popen = [], subprocess.Popen
+
+    def popen(*args, **kwargs):
+        process = real_popen(*args, **kwargs)
+        created.append(process)
+        return process
+
+    baseline = _descriptors()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    options = {}
+    if failure == "process_not_started":
+        options, raised, code = {"python": "/nonexistent/kalillac-python"}, pb.BrokerUnavailable, "not_started"
+    elif failure == "reader_not_started":
+        real_start = threading.Thread.start
+
+        def start(thread, *args, **kwargs):
+            if thread.name == "kalillac-process-broker":
+                raise RuntimeError("can't start new thread")
+            return real_start(thread, *args, **kwargs)
+        monkeypatch.setattr(threading.Thread, "start", start)
+        raised, code = pb.BrokerUnavailable, "not_started"
+    elif failure == "not_ready":
+        options, raised, code = {"python": "/bin/true", "timeout": 20}, pb.BrokerUnavailable, "not_ready"
+    else:
+        def interrupted(self, timeout):
+            raise KeyboardInterrupt
+        monkeypatch.setattr(pb.Broker, "_ready", interrupted)
+        raised, code = KeyboardInterrupt, None
+    with pytest.raises(raised) as refused:
+        pb.start(**options)
+    monkeypatch.undo()
+    assert code is None or refused.value.code == code
+    if failure == "reader_not_started":
+        assert isinstance(refused.value.__cause__, RuntimeError)
+    assert [p.poll() is not None for p in created] == [True] * len(created)   # every created broker reaped
+    assert _descriptors() == baseline
+    healthy = pb.start()
+    assert healthy.close() == 0 and _descriptors() == baseline
 
 
 def _owned(broker):

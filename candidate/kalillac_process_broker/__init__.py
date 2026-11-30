@@ -95,19 +95,49 @@ class BrokerUnavailable(OSError):
         self.code = code
 
 
+def _timeout_ok(timeout) -> bool:
+    """A finite int or float in (0, _MAX_TIMEOUT] seconds. An int is range-checked as an int (never converted), so
+    an oversized integer is simply out of range."""
+    if type(timeout) is int:
+        return 0 < timeout <= _MAX_TIMEOUT
+    return type(timeout) is float and math.isfinite(timeout) and 0 < timeout <= _MAX_TIMEOUT
+
+
 def _usable_timeout(timeout) -> None:
-    """A timeout must be a finite int or float in (0, _MAX_TIMEOUT] seconds - refused before anything is done."""
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= _MAX_TIMEOUT:
-        raise ValueError("unusable timeout")
+    if not _timeout_ok(timeout):
+        raise ValueError("unusable timeout")                       # refused before anything is done
+
+
+def _dispose(sock: socket.socket, process: subprocess.Popen) -> None:
+    """Releases what a failed start acquired: the channel is closed (the broker sees its end and exits), then the
+    broker process is reaped - killed if it has not exited within the bound."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+    try:
+        process.wait(_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
 def start(*, python: str | None = None, timeout: float = 30.0) -> "Broker":
     """Start the broker. Must happen before the calling process activates its cryptographic authority (afterwards
-    the kernel refuses to create it, and this raises BrokerUnavailable("not_started"))."""
+    the kernel refuses to create it, and this raises BrokerUnavailable("not_started")).
+
+    Startup is one acquisition: until readiness is confirmed it owns the channel and the broker process. If any step
+    fails - the process, the reader thread, the readiness wait - everything acquired is released (channel closed,
+    process reaped) and the failure is reported: BrokerUnavailable("not_started" | "not_ready"), with the original
+    cause attached; an interruption (BaseException) is re-raised after the same cleanup."""
     _usable_timeout(timeout)
     if not sys.platform.startswith("linux"):
         raise BrokerUnavailable("unsupported_platform")
-    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    except OSError as error:                                       # nothing acquired yet
+        raise BrokerUnavailable("not_started") from error
     try:
         environment = {name: os.environ[name] for name in _BROKER_ENVIRONMENT if name in os.environ}
         process = subprocess.Popen([python or sys.executable, "-I", "-B", "-c", _BOOT, _PACKAGE_PARENT,
@@ -118,8 +148,20 @@ def start(*, python: str | None = None, timeout: float = 30.0) -> "Broker":
         raise BrokerUnavailable("not_started") from None
     finally:
         theirs.close()
-    broker = Broker(ours, process)
-    broker._ready(timeout)
+    try:
+        broker = Broker(ours, process)                             # starts the reader thread
+    except BaseException as error:
+        _dispose(ours, process)
+        if isinstance(error, Exception):
+            raise BrokerUnavailable("not_started") from error
+        raise
+    try:
+        broker._ready(timeout)                                     # closes the broker itself when not ready
+    except BrokerUnavailable:
+        raise
+    except BaseException:
+        broker.close(timeout=5.0)
+        raise
     return broker
 
 
@@ -263,8 +305,7 @@ class Broker:
                 or stdin not in streams or stdout not in streams or stderr != subprocess.DEVNULL \
                 or close_fds is not True or not (env is None or (type(env) is dict and all(
                     type(k) is str and type(v) is str for k, v in env.items()))) \
-                or not (cwd is None or type(cwd) is str) or type(timeout) not in (int, float) \
-                or not math.isfinite(timeout) or not 0 < timeout <= _MAX_TIMEOUT:
+                or not (cwd is None or type(cwd) is str) or not _timeout_ok(timeout):
             raise ValueError("unsupported helper request")         # refused before anything is registered
         deadline = time.monotonic() + timeout
         with self._lock:

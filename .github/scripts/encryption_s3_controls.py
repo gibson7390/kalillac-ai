@@ -121,6 +121,7 @@ PROGRAM = C + "test_the_boundary_program_allows_threads_and_refuses_every_other_
 WORKER = C + "test_the_actual_file_worker_generates_through_the_broker_after_activation"
 TRANSITION = C + "test_every_request_transition_ends_with_one_outcome_and_nothing_owned"
 FAILURE = C + "test_a_failure_during_submission_or_waiting_leaves_nothing_owned"
+STARTUP = C + "test_every_startup_failure_releases_what_it_acquired"
 LIFECYCLE = C + "test_after_activation_every_process_duplication_is_refused_in_the_caller"
 FRESH_STARTS = C + "test_after_activation_threads_and_fresh_program_images_still_start"
 SCHEDULES = C + "test_the_three_reproduced_schedules_are_refused_before_any_child_exists"
@@ -392,9 +393,22 @@ MECHANISMS = [
      [C + "test_a_close_caller_whose_wait_ends_first_gets_a_timeout_and_completion_is_shared"], BROKER),
     # Admission, shutdown completion and handoff ownership (this correction).
     ("unusable_timeout_admitted", "Broker admission: a non-finite or out-of-range timeout reaches admission",
-     [("                or not math.isfinite(timeout) or not 0 < timeout <= _MAX_TIMEOUT:\n",
-       "                or timeout <= 0:\n", 1)],
+     [("    return type(timeout) is float and math.isfinite(timeout) and 0 < timeout <= _MAX_TIMEOUT\n",
+       "    return type(timeout) is float and timeout > 0\n", 1)],
      [C + "test_unusable_timeouts_are_refused_before_anything_is_registered"], BROKER),
+    ("oversized_int_timeout_overflows", "Broker admission: an integer timeout is converted to float (oversized -> "
+     "OverflowError, not ValueError)",
+     [("        return 0 < timeout <= _MAX_TIMEOUT\n",
+       "        return math.isfinite(timeout) and 0 < timeout <= _MAX_TIMEOUT\n", 1)],
+     [C + "test_unusable_timeouts_are_refused_before_anything_is_registered"], BROKER),
+    ("reader_failure_leaks_broker", "Broker startup: a reader-start failure leaves the channel and the process",
+     [("        _dispose(ours, process)\n        if isinstance(error, Exception):\n",
+       "        if isinstance(error, Exception):\n", 1)],
+     [STARTUP + "[reader_not_started]"], BROKER),
+    ("interrupted_start_leaks_broker", "Broker startup: an interrupted readiness wait leaves the broker running",
+     [("    except BaseException:\n        broker.close(timeout=5.0)\n        raise\n",
+       "    except BaseException:\n        raise\n", 1)],
+     [STARTUP + "[interrupted_before_ready]"], BROKER),
     ("submission_failure_keeps_records", "Broker admission: an unexpected failure while submitting keeps its records",
      [("        except BaseException:                               # an unexpected failure while submitting: not sent\n"
        "            self._unsent(request, ident, \"interrupted\")\n            raise\n", "", 1)],
@@ -443,8 +457,7 @@ MECHANISMS = [
      [("                unfinished = ledger.settle(before, 0.0)\n"
        "                if not unfinished and len(uncaught) == seen:\n",
        "                if len(uncaught) == seen and not ledger.settle(before, 0.0):\n", 1),
-      ("            with self.lock:\n                if self.count == seen:\n                    return []\n",
-       "            with self.lock:\n                return []\n", 1)],
+      ("            if len(self.started) == seen:\n                return []\n", "            return []\n", 1)],
      [RUNNER_CASES + "[helper_failure_at_final_check]"], RUNNER_FILE),
     ("abandonment_unrestricted", "Runner completion: thread abandonment accepted from any caller",
      [("    if site not in ABANDONMENT_SITES:\n", "    if False:\n", 1)],
@@ -454,10 +467,16 @@ MECHANISMS = [
        "                unfinished = []\n", 1)],
      [RUNNER_CASES + "[unfinished_helper]"], RUNNER_FILE),
     ("final_check_single_snapshot", "Runner finalization: one pass is trusted though threads were started during it",
-     [("            with self.lock:\n                if self.count == seen:\n                    return []\n",
-       "            with self.lock:\n                return []\n", 1)],
+     [("            if len(self.started) == seen:\n                return []\n", "            return []\n", 1)],
      [RUNNER_CASES + "[descendant_at_final_check]", RUNNER_CASES + "[descendant_at_final_check_skipped]"],
      RUNNER_FILE),
+    ("ledger_admits_failed_starts", "Runner registration: a thread is recorded before its start, and unstarted "
+     "threads are waited for (both layers that keep a handled start failure harmless removed)",
+     [("            real_start(thread, *args, **kwargs)                  # a failed start raises here: nothing recorded\n"
+       "            started.append(thread)                               # recorded before its starter can finish\n",
+       "            started.append(thread)\n            real_start(thread, *args, **kwargs)\n", 1),
+      (" and t not in _ABANDONED and t.ident is not None}\n", " and t not in _ABANDONED}\n", 1)],
+     [RUNNER_CASES + "[handled_start_failure]"], RUNNER_FILE),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"
