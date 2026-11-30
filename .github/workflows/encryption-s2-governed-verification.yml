@@ -90,13 +90,20 @@ jobs:
       PIP_NO_INPUT: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
-      RAW: ${{ runner.temp }}/s2-raw
+      # RAW (the private scratch directory under $RUNNER_TEMP) is set by the first step through $GITHUB_ENV: the
+      # `runner` context is not available in job-level `env` (GitHub's context-availability table).
       PUBLISH: ${{ github.workspace }}/s2-evidence
       PYTEST_ARGS: -p no:cacheprovider -q -rfE -o junit_logging=no -o junit_log_passing_tests=false
     defaults:
       run:
         shell: bash
     steps:
+      - name: Prepare the private raw scratch directory (outside the workspace; never uploaded)
+        run: |
+          raw="$RUNNER_TEMP/s2-raw"
+          mkdir -p "$raw"
+          echo "RAW=$raw" >> "$GITHUB_ENV"
+
       - name: Check out the repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -222,6 +229,8 @@ jobs:
         id: publish
         if: ${{ always() }}
         run: |
+          # Never read anything but the private scratch directory as raw evidence: without RAW, publish nothing.
+          [ -n "${RAW:-}" ] && [ "$RAW" = "$RUNNER_TEMP/s2-raw" ] || { echo "raw scratch directory unavailable"; exit 1; }
           python -I -B .github/scripts/encryption_s2_ci.py publish \
             --expected .github/encryption-s2/expected-tests.txt --raw "$RAW" --out "$PUBLISH" \
             --candidate candidate --github-output "$GITHUB_OUTPUT"
