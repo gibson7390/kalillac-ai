@@ -484,10 +484,13 @@ MECHANISMS = [
        1)],
      [RUNNER_CASES + "[start_before_identity]", RUNNER_CASES + "[start_before_identity_skipped]"], RUNNER_FILE),
     ("settle_joins_before_joinable", "Runner completion: a thread is joined before it is joinable (no startup wait)",
-     [("            if not thread._started.wait(max(0.0, until - time.monotonic())):\n"
-       "                return False                                     # still starting at the bound: unresolved\n",
-       "", 1)],
+     [("            while not thread._started.is_set():\n", "            while False:\n", 1)],
      [RUNNER_CASES + "[identity_before_joinable]"], RUNNER_FILE),
+    ("settle_keeps_refused_starts", "Runner completion: a refused start seen in a snapshot is held as unfinished work",
+     [("                if thread not in self.started and thread not in threading.enumerate():\n"
+       "                    return True                                  # refused: CPython removed the attempt; nothing ran\n",
+       "", 1)],
+     [RUNNER_CASES + "[refused_start_during_snapshot]"], RUNNER_FILE),
 ]
 
 C1_EXEMPTION = "        if path in DORMANT_CONSUMER_FILES:\n"

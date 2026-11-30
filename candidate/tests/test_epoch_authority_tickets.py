@@ -84,12 +84,19 @@ class _ThreadLedger:
         or not its identity is published yet, for example because its starter's Thread.start() wait was interrupted
         - is unresolved work: it is waited for until it becomes joinable (its _started event, CPython 3.12) and then
         until it finishes, both within `until`; one still starting at `until` is reported, never ignored and never
-        joined early. A refused start is neither recorded nor enumerated."""
+        joined early. A refused start is neither recorded nor enumerated: a snapshot entry that has not started is
+        re-checked against both while it is waited for, and retires once absent from both (CPython has removed the
+        refused attempt); one still listed stays subject to the bound."""
         current = threading.current_thread()
 
         def finished(thread):
-            if not thread._started.wait(max(0.0, until - time.monotonic())):
-                return False                                     # still starting at the bound: unresolved
+            while not thread._started.is_set():
+                if thread not in self.started and thread not in threading.enumerate():
+                    return True                                  # refused: CPython removed the attempt; nothing ran
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return False                                 # still starting at the bound: unresolved
+                thread._started.wait(min(remaining, 0.01))       # re-checked: a refusal sets no event
             thread.join(max(0.0, until - time.monotonic()))
             return not thread.is_alive()
 
@@ -1022,7 +1029,42 @@ def _synthetic(case):
                 pytest.skip("synthetic skip")
         if case == "identity_before_joinable":               # identity published, joinable shortly after: completes
             _interrupted_start("_set_tstate_lock", 0.4)
+        if case == "refused_start_during_snapshot":          # a start refused right after the runner's snapshot
+            _refused_during_snapshot()
     return body
+
+
+def _refused_during_snapshot():
+    """A helper's Thread.start() attempt is held inside CPython's native start call (already listed as starting); the
+    runner's own thread snapshot is taken, and right after it the native start is refused with the ordinary
+    RuntimeError. The helper handles it and ends: CPython removes the attempt and no target ever runs."""
+    release = threading.Event()
+    real_start_new_thread, real_enumerate = threading._start_new_thread, threading.enumerate
+
+    def held_then_refused(*args, **kwargs):
+        release.wait(5)
+        raise RuntimeError("can't start new thread")
+
+    def starter():
+        attempt = threading.Thread(target=lambda: None, name="refused-attempt")
+        threading._start_new_thread = held_then_refused
+        try:
+            attempt.start()
+        except RuntimeError:
+            pass
+        finally:
+            threading._start_new_thread = real_start_new_thread
+
+    def enumerate_():
+        snapshot = real_enumerate()
+        if not release.is_set() and any(t.name == "refused-attempt" for t in snapshot):
+            release.set()                                    # refused just after this snapshot was taken
+        return snapshot
+
+    threading.Thread(target=starter, name="refusing-starter").start()
+    while not any(t.name == "refused-attempt" for t in real_enumerate()):
+        time.sleep(0.001)
+    threading.enumerate = enumerate_
 
 
 class _StartInterrupted(Exception):
@@ -1174,7 +1216,7 @@ RUNNER_CASES = [("passed", "passed", ""), ("failed", "failed", "synthetic failur
                 ("handled_start_failure", "passed", ""), ("fork_while_threads_start", "passed", ""),
                 ("start_before_identity", "failed", "unfinished helper activity in the test's process"),
                 ("start_before_identity_skipped", "failed", "unfinished helper activity in the test's process"),
-                ("identity_before_joinable", "passed", "")]
+                ("identity_before_joinable", "passed", ""), ("refused_start_during_snapshot", "passed", "")]
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="the isolated runner forks only where os.fork exists")
