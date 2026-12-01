@@ -1,0 +1,166 @@
+# Verification of Phase 4C.3B stage S3, the dormant process key-epoch and usage-budget authority: its four test
+# files only, on the same pinned runtime and with the same bootstrap, installer, isolation and evidence rules as the
+# accepted S1 job (whose checker runs those steps unchanged). The authority is dormant: no application module
+# imports it (its isolation test proves that). The S1 job keeps verifying the foundation's 618 tests.
+#
+# * Exact: the run must execute exactly the 207 test identities listed in .github/encryption-s3/expected-tests.txt
+#   (92 + 99 + 8 + 8), every one passing, with no failure, error or skip (the fork, native-fork and lifecycle-boundary
+#   cases run on this Linux job), nothing missing and nothing unexpected. Each S3 test runs in its own process forked
+#   from the never-activated test runner, because activation installs the irreversible process lifecycle boundary;
+#   that runner accepts a pass only from a valid result, completed test-owned activity and a clean exit, verified
+#   within one deadline, with no uncaught exception, final reporting included. Helper
+#   processes, the real file worker's included, are exercised through the dormant process broker.
+# * Negative controls (readiness CI plan section 2.3), only after the bootstrap and the exact S3 gate have succeeded:
+#   on disposable copies outside the checkout, the unmutated copy must give exactly one passing result per pinned
+#   identity; every named mechanism mutation and guard control must give exactly the pinned identities with no skip or
+#   error and a genuine failure of its intended tests; every S3 JUnit gate case must fail exactly its intended checks
+#   through a readable result; and the runner's own integrity controls must be rejected
+#   (.github/scripts/encryption_s3_controls.py). A control that no longer applies fails the job.
+# * No secret, credential, database, provider or deployment is used; permissions are read-only.
+name: encryption-s3-verification
+
+on:
+  pull_request:
+  # Also on pushes to feature branches: a workflow that is not yet on the default branch cannot be
+  # dispatched by hand.
+  push:
+    branches: ["feat/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: encryption-s3-verification-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      # python:3.12.15-bookworm (linux/amd64 manifest sha256:dc0705844ae55b4c07e4c06de75c4e706ca7debfbb9ce017bdceeb3922ea5c29)
+      image: python@sha256:14a4933e6cef421424f7a66d89a3f4eafcbd0d90e0a822251f298e05132dc735
+    env:
+      FOUNDATION_CI_IMAGE: python@sha256:14a4933e6cef421424f7a66d89a3f4eafcbd0d90e0a822251f298e05132dc735
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PIP_NO_INPUT: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+      EVIDENCE: ${{ github.workspace }}/s3-evidence
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify the image's interpreter, bundled seed, installer pin and userspace
+        run: |
+          mkdir -p "$EVIDENCE"
+          python -I -B .github/scripts/encryption_foundation_ci.py bootstrap --image \
+            --report "$EVIDENCE/bootstrap-check.json"
+
+      - name: Create the isolated virtual environment from the bundled pip seed
+        run: |
+          echo "FOUNDATION_VENV=$RUNNER_TEMP/foundation-venv" >> "$GITHUB_ENV"
+          python -I -m venv --clear "$RUNNER_TEMP/foundation-venv"
+          "$RUNNER_TEMP/foundation-venv/bin/python" -I -B .github/scripts/encryption_foundation_ci.py installer \
+            --stage seed --report "$EVIDENCE/installer-seed-check.json"
+
+      - name: Obtain the pinned installer wheel by hash and verify it
+        run: |
+          echo "FOUNDATION_INSTALLER=$RUNNER_TEMP/foundation-installer" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/foundation-installer"
+          "$FOUNDATION_VENV/bin/python" -I -m pip download \
+            --isolated --no-cache-dir --require-hashes --only-binary=:all: --no-deps \
+            --index-url https://pypi.org/simple --dest "$RUNNER_TEMP/foundation-installer" \
+            -r requirements-encryption-foundation-installer.txt
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py installer \
+            --stage obtained --wheel-dir "$RUNNER_TEMP/foundation-installer" \
+            --report "$EVIDENCE/installer-obtained-check.json"
+
+      - name: Replace the seed with the verified installer from the local wheel only
+        run: |
+          "$FOUNDATION_VENV/bin/python" -I -m pip install \
+            --isolated --no-cache-dir --require-hashes --only-binary=:all: --no-deps \
+            --no-index --find-links "$FOUNDATION_INSTALLER" \
+            -r requirements-encryption-foundation-installer.txt
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py installer \
+            --stage final --report "$EVIDENCE/installer-final-check.json"
+
+      - name: Install exactly the pinned, hash-verified wheels
+        run: >-
+          "$FOUNDATION_VENV/bin/python" -I -m pip install
+          --isolated --no-cache-dir --require-hashes --only-binary=:all: --no-deps
+          --index-url https://pypi.org/simple
+          -r requirements-encryption-foundation-ci.txt
+
+      - name: Check dependency consistency
+        run: '"$FOUNDATION_VENV/bin/python" -I -m pip --isolated check'
+
+      - name: Assert the runtime, the installed closure, its wheels and the OpenSSL in use
+        run: >-
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py environment
+          --requirements requirements-encryption-foundation-ci.txt --exact
+          --report "$EVIDENCE/environment-check.json"
+
+      - name: Assert the accepted test-vector hashes and Git blob IDs
+        run: >-
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_foundation_ci.py vectors --require-git-tree
+          --report "$EVIDENCE/vectors-check.json"
+
+      - name: Run the four S3 test files in an isolated environment
+        working-directory: candidate
+        run: |
+          set -o pipefail
+          FOUNDATION_TMP="$(mktemp -d "$RUNNER_TEMP/foundation-tmp.XXXXXXXX")"
+          echo "FOUNDATION_TMP=$FOUNDATION_TMP" >> "$GITHUB_ENV"
+          mkdir "$FOUNDATION_TMP/home"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME="$FOUNDATION_TMP/home" \
+            TMPDIR="$FOUNDATION_TMP" TMP="$FOUNDATION_TMP" TEMP="$FOUNDATION_TMP" \
+            PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+            "$FOUNDATION_VENV/bin/python" -I -B -m pytest -c /dev/null --rootdir=. --confcutdir=. \
+              -p no:cacheprovider -rA --basetemp="$FOUNDATION_TMP/pytest" \
+              --junitxml="$EVIDENCE/s3-junit.xml" \
+              tests/test_epoch_authority_tickets.py \
+              tests/test_epoch_authority_concurrency.py \
+              tests/test_epoch_authority_probes.py \
+              tests/test_epoch_authority_isolation.py \
+            2>&1 | tee "$EVIDENCE/s3-pytest.log"
+
+      - name: Assert exactly the 207 S3 tests ran and passed
+        if: ${{ !cancelled() }}
+        run: >-
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_s3_ci.py junit "$EVIDENCE/s3-junit.xml"
+          --report "$EVIDENCE/junit-check.json"
+
+      # No condition: this step runs only when every earlier step (bootstrap through the exact S3 gate) succeeded.
+      # Its scratch lives in the runner's own temp, outside the uploaded evidence, and is removed on any exit.
+      - name: Run the S3 negative controls on disposable copies
+        run: |
+          set -o pipefail
+          CONTROLS_WORK="$(mktemp -d "$RUNNER_TEMP/s3-controls.XXXXXXXX")"
+          trap 'rm -rf -- "$CONTROLS_WORK"' EXIT
+          "$FOUNDATION_VENV/bin/python" -I -B .github/scripts/encryption_s3_controls.py \
+            --python "$FOUNDATION_VENV/bin/python" --work "$CONTROLS_WORK" \
+            --junit "$EVIDENCE/s3-junit.xml" --report "$EVIDENCE/s3-controls.json" \
+            2>&1 | tee "$EVIDENCE/s3-controls.log"
+
+      - name: Record the execution identity
+        if: ${{ always() }}
+        run: |
+          mkdir -p "$EVIDENCE"
+          PY="$FOUNDATION_VENV/bin/python"; [ -x "$PY" ] || PY=python
+          "$PY" -I -B .github/scripts/encryption_foundation_ci.py metadata --report "$EVIDENCE/run-metadata.json" > /dev/null
+
+      - name: Keep the execution evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: encryption-s3-evidence
+          path: s3-evidence/
+          if-no-files-found: error
+          retention-days: 90

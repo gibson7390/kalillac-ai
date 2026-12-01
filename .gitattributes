@@ -36,3 +36,6 @@ candidate/tests/vectors/encryption_foundation/rfc5869_hkdf_sha256.json text eol=
 candidate/tests/vectors/encryption_foundation/rfc8452_aes256_gcm_siv.json text eol=lf
 candidate/tests/vectors/encryption_foundation/wycheproof_aes256_gcm_siv.json text eol=lf
 .github/encryption-foundation/expected-tests.txt text eol=lf
+
+# The stage-S3 CI job checks its expected-test inventory by SHA-256 and Git blob ID: LF in every working copy.
+.github/encryption-s3/expected-tests.txt text eol=lf
