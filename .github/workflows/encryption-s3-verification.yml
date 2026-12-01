@@ -37,7 +37,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     container:
       # python:3.12.15-bookworm (linux/amd64 manifest sha256:dc0705844ae55b4c07e4c06de75c4e706ca7debfbb9ce017bdceeb3922ea5c29)
       image: python@sha256:14a4933e6cef421424f7a66d89a3f4eafcbd0d90e0a822251f298e05132dc735
