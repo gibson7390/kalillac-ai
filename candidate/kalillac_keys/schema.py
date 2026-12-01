@@ -25,7 +25,7 @@ from .errors import KeyStartupRefused
 FUNCTIONS = {
     "kalillac.service_gate_shared()": "a889709063388c4a014935933be7979f5c0ea24cc84912b01dbbd05c9a652e74",
     "kalillac.ensure_account_key(uuid,text,bytea,bytea,bytea)":
-        "352a7847ac3f423ebc3fec2f5e3abb30214cf682e9415273edabb6568bdaa796",
+        "71e87fde25ac16ada49c41f3edd1c381ce45122bcc67562278c24526c7733392",
     "kalillac.create_account_key(uuid,integer,text,bytea,bytea,bytea)":
         "d27bbd3224a66f1c436ad5bf910dcd29b141000f2df8abbb1c2db40f67bb08b4",
     "kalillac.switch_write_version(uuid,bigint,integer,integer)":

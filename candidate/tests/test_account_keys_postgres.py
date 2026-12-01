@@ -446,25 +446,44 @@ def test_the_first_key_is_created_once_and_every_refusal_writes_nothing(world):
     assert ensure(w, fresh, kek="kek-v2") == ("provisioned", 1, 1)
 
 
+CONVERGENCE_ROUNDS = 120
+
+
 def test_concurrent_callers_converge_on_one_key(world):
+    """Eight callers at once, for one account after another: every caller gets an answer (one provisions, seven
+    find its key), never an error. A writable key row is in two unique indexes, so the insert must let every
+    unique index arbitrate; with one named, a loser that has passed the first check can fail on the other. That
+    window is narrow, which is why the rounds are repeated and why the statement itself is also pinned here."""
     w = world
     deployment(w)
-    user, _ = customer(w)
-    candidates = [material(bytes([i])) for i in range(8)]
-    barrier, results = threading.Barrier(8), [None] * 8
+    body = _migration("0030_service_gate_and_key_state.py").FUNCTIONS["ensure_account_key"][2]
+    first_key = body[body.index("INSERT INTO kalillac.account_data_keys"):]
+    assert first_key[:first_key.index(";")].endswith("ON CONFLICT DO NOTHING")
+    with w.admin_engine.connect() as c:
+        unique = c.execute(text("SELECT count(*) FROM pg_index WHERE indrelid='kalillac.account_data_keys'::regclass"
+                                " AND indisunique")).scalar_one()
+    assert unique == 2                                  # the primary key and the one-writable-key index
+    for round_number in range(CONVERGENCE_ROUNDS):
+        user, _ = customer(w)
+        candidates = [material(bytes([i])) for i in range(8)]
+        barrier, results = threading.Barrier(8), [None] * 8
 
-    def call(i):
-        barrier.wait()
-        results[i] = ensure(w, user, m=candidates[i])
-    threads = [threading.Thread(target=call, args=(i,)) for i in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(60)
-    outcomes = sorted(r[0] for r in results)
-    assert outcomes == ["exists"] * 7 + ["provisioned"] and {r[1:] for r in results} == {(1, 1)}
-    winner = candidates[[r[0] for r in results].index("provisioned")]
-    assert key_rows(w, user) == ([(1, 1)], [(1, "writable", "kek-v1", winner["w"])])
+        def call(i):
+            barrier.wait()
+            try:
+                results[i] = ensure(w, user, m=candidates[i])
+            except DBAPIError as error:
+                results[i] = ("error", sqlstate(error), None)
+        threads = [threading.Thread(target=call, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        outcomes = sorted(r[0] for r in results)
+        assert outcomes == ["exists"] * 7 + ["provisioned"], (round_number, results)
+        assert {r[1:] for r in results} == {(1, 1)}
+        winner = candidates[[r[0] for r in results].index("provisioned")]
+        assert key_rows(w, user) == ([(1, 1)], [(1, "writable", "kek-v1", winner["w"])])
 
 
 @pytest.mark.parametrize("first_ends", ["commit", "rollback"])

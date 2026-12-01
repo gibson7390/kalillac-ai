@@ -270,9 +270,11 @@ BEGIN
   RETURN;
  END IF;
  -- A concurrent caller's uncommitted first key makes this insert wait; once it commits, nothing is inserted here.
+ -- No single arbiter is named. A writable row is in two unique indexes (the primary key and the one writable key
+ -- per account); with only one of them named, a concurrent loser could fail on the other instead of converging.
  INSERT INTO kalillac.account_data_keys (user_id, dek_version, state, kek_version, wrap_epoch, wrap_nonce, wrapped_dek)
   VALUES (p_user_id, 1, 'writable', p_kek_version, p_wrap_epoch, p_wrap_nonce, p_wrapped_dek)
-  ON CONFLICT ON CONSTRAINT pk_account_data_keys DO NOTHING;
+  ON CONFLICT DO NOTHING;
  GET DIAGNOSTICS v_rows = ROW_COUNT;
  IF v_rows = 1 THEN
   INSERT INTO kalillac.account_key_state (user_id, write_dek_version, key_state_generation) VALUES (p_user_id, 1, 1);
