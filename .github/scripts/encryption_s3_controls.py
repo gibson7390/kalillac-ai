@@ -297,9 +297,15 @@ MECHANISMS = [
      [(THREAD_RULE, THREAD_RULE.replace("_CLONE_THREAD,", "_CLONE_THREAD | 17,"), 1)],     # 17: SIGCHLD
      [LIFECYCLE + "[os_fork]", LIFECYCLE + "[libc_fork]", LIFECYCLE + "[raw_clone]", PROGRAM + "[x86_64]",
       PROGRAM + "[aarch64]"]),
+    # The two static program checks must fail: they evaluate the generated filter's own clone3 verdict under each ABI,
+    # independently of any surrounding policy. The behavioural LIFECYCLE[raw_clone3] case stays in the pinned
+    # inventory (it must pass unmutated) but is not required to fail here. In the hosted job container, Docker's
+    # default seccomp profile already returns the same ENOSYS for clone3 (no CAP_SYS_ADMIN), so under this mutation
+    # that case cannot attribute the refusal to S3's filter (hosted run 46563663281: it passed). Where no outer
+    # filter exists it does fail under this mutation (accepted local campaign of 2b6c528, WSL2).
     ("clone3_allowed", "S3-L: clone3 (whose flags cannot be inspected) is allowed",
      [("    emit(jeq, clone3, \"enosys\", None)", "    emit(jeq, clone3, \"allow\", None)", 1)],
-     [LIFECYCLE + "[raw_clone3]", PROGRAM + "[x86_64]", PROGRAM + "[aarch64]"]),
+     [PROGRAM + "[x86_64]", PROGRAM + "[aarch64]"]),
     ("threads_refused", "S3-L positive: threads can no longer be started after activation",
      [(THREAD_RULE, THREAD_RULE.replace("\"allow\", \"deny\"", "\"deny\", \"deny\""), 1)],
      [FRESH_STARTS + "[thread]", PROGRAM + "[x86_64]", PROGRAM + "[aarch64]"]),
