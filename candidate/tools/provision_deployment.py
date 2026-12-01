@@ -11,9 +11,10 @@ Options: --deployment-id ID  --release-sha <40 hex>  --database NAME  --db-host 
          --migration-login ROLE  --admin-url-file PATH  --directory DIR  --service-group GROUP
 
 What `provision --apply` does, in this order:
-  1. roles, in one transaction on the administrative connection: owner, executor, service and operator
-     (NOLOGIN) and the migration, runtime and registration logins, each with no attribute and no
-     inheritance; the migration login may assume the owner, the owner may SET to the executor. Passwords
+  1. roles, in one transaction on the administrative connection: owner, executor, service, operator and
+     key-maintenance (NOLOGIN) and the migration, runtime and registration logins, each with no attribute
+     and no inheritance; the migration login may assume the owner, the owner may SET to the executor and to
+     the key-maintenance role. Passwords
      are 32 random bytes and reach the server only as SCRAM-SHA-256 verifiers;
   2. the database, owned by the owner role, with CONNECT taken from PUBLIC and given to the migration and
      runtime logins;
@@ -70,7 +71,9 @@ MARK = "kalillac-provision:"
 ROLE_SETTINGS = {
     "owner": "KALILLAC_MIGRATION_OWNER_ROLE", "runtime": "KALILLAC_MIGRATION_APP_ROLE",
     "registration": "KALILLAC_MIGRATION_REGISTRATION_ROLE", "service": "KALILLAC_V1_SECURITY_SERVICE_ROLE",
-    "executor": "KALILLAC_V1_SECURITY_EXECUTOR_ROLE", "operator": "KALILLAC_V1_SECURITY_OPERATOR_ROLE"}
+    "executor": "KALILLAC_V1_SECURITY_EXECUTOR_ROLE", "operator": "KALILLAC_V1_SECURITY_OPERATOR_ROLE",
+    # Phase 4C.3B stage S4: the NOLOGIN role that owns the account-key and service-gate functions (migration 0030).
+    "maintenance": "KALILLAC_KEY_MAINTENANCE_ROLE"}
 LOGINS = ("migrate", "runtime", "registration")
 NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 DEPLOYMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -128,7 +131,7 @@ class Options:
             raise Refused("--migration-login must be a role name")
         roles["migrate"] = args.migration_login
         if len(set(roles.values())) != len(roles):
-            raise Refused("the seven roles must have seven different names")
+            raise Refused("the eight roles must have eight different names")
         if not DEPLOYMENT.fullmatch(args.deployment_id or ""):
             raise Refused("--deployment-id is not a deployment id")
         if not SHA.fullmatch(args.release_sha or ""):
@@ -232,6 +235,8 @@ def _create_roles(admin, options, state, passwords):
         connection.exec_driver_sql(f"GRANT {r['owner']} TO {r['migrate']}")
         # The prerequisite of the V1 migrations: the owner may SET to the executor, and inherits nothing.
         connection.exec_driver_sql(f"GRANT {r['executor']} TO {r['owner']} WITH INHERIT FALSE, SET TRUE")
+        # The prerequisite of migration 0030 (stage S4): the same single edge to the key-maintenance role.
+        connection.exec_driver_sql(f"GRANT {r['maintenance']} TO {r['owner']} WITH INHERIT FALSE, SET TRUE")
 
 
 def _create_database(admin, options, state):

@@ -281,6 +281,24 @@ EXECUTOR_COLUMN_GRANTS_V6 = {**EXECUTOR_COLUMN_GRANTS_V5,
                              ("account_recovery_tokens", "INSERT"): RESET_TOKEN_INSERT_COLUMNS}
 
 
+# 0031 (stage S4): the ten authorities that lock an account or session row take the service gate first. Each is its
+# reviewed body with one statement added; v1_credential takes no row lock and is unchanged. E additionally holds
+# EXECUTE on the gate function, which the key-maintenance role owns (0030).
+GATE_FUNCTION = "service_gate_shared"
+GATE_SIGNATURE = "kalillac.service_gate_shared()"
+GATED_SOURCE_SHA256 = {
+    "v1_revoke_sessions": "f369bb816b92d4845d446d5a7ad40aadf724f11bbacb85bbc03ecdc43bb0668d",
+    "v1_issue_session": "a41bf4a29df3a77434bc54b0f69c3dc8a57537921b1b33f7fd0f97f2edcf7a62",
+    "v1_end_session": "72428f0d2c20b7df006e1bb09143d79abadb26c484a4581c76f7abc7ce94a527",
+    "v1_reset_password": "bc208a973bbc36bf94e3cb1afadaadfc3efca0120e70a2fe39bd0fdcb5ad4053",
+    "v1_change_password": "6f9a945b2d297cb2b4a3514578c1e7e8c7e26e1f7343f8dd15f29602b6e5e07e",
+    "v1_quarantine": "5fcb68f22547c62ce44c941d66c57f1a82b6cb58369b6bf0ccd0b0e5c4414f68",
+    "v1_reinstate": "2a74bd23fe32894a47f610db83094b93deee6422937b0f084c7a12ee76b8093d",
+    "v1_request_deletion": "a9862026b5bbd920fe92634a979f60f8a091ddb25fa6155198cef0ac51cdccc1",
+    "v1_request_own_deletion": "cd0115b5a02fa5437a8210ae59170b83ca784695884d02060efe03263107ada8",
+    "v1_issue_reset_token": "4eb5331efb07ad317235867121ec523c7bdde3a3fa45a7312f0d40414d090af4",
+}
+
 # 0025: the inert row-lock anchor (E1 prerequisite); no grant. E1a later gives R UPDATE on it alone.
 ROW_LOCK_ANCHOR_CONSTRAINT = "ck_users_row_lock_anchor_null"
 
@@ -341,12 +359,26 @@ def classify(session) -> str:
     deleting = DELETION_REQUEST_FUNCTION in installed
     crediting = ISSUE_RESET_FUNCTION in installed
     _require((deleting or not crediting) and (CREDENTIAL_FUNCTION in installed) == crediting)
+    # Stage S4. keyed: 0030's gate and key functions are installed. gating: 0031 gave E the gate, and the ten
+    # authorities that lock an account or session row take it first.
+    keyed = bool(_rows(session, "SELECT 1 WHERE to_regprocedure(:g) IS NOT NULL", g=GATE_SIGNATURE))
+    gating = keyed and bool(_rows(session, "SELECT 1 WHERE has_function_privilege(:e, to_regprocedure(:g), 'EXECUTE')",
+                                  e=roles[1], g=GATE_SIGNATURE))
+    _require(crediting or not keyed)
     _require((revocation or not issuance) and (issuance or not ending) and (ending or not resetting)
              and (resetting or not changing) and (changing or not quarantining)
              and (REINSTATE_FUNCTION in installed) == quarantining
              and (quarantining or not deleting) and (OWN_DELETION_FUNCTION in installed) == deleting)
     owner = _catalog(session, roles, revocation, issuance, ending, resetting, changing, quarantining, deleting,
-                     crediting)
+                     crediting, keyed)
+    if keyed:
+        # The key schema's own exact definitions (functions, guards, triggers, the runtime role's rights).
+        from kalillac_keys.errors import KeyStartupRefused
+        from kalillac_keys.schema import verify_key_schema
+        try:
+            verify_key_schema(session, gated_executor=gating)
+        except KeyStartupRefused:
+            raise V1SchemaRefused("inconsistent_schema") from None
     *principals, runtime_state = _authority(session, owner)
     # The latch, when this role may read it. The runtime login can only once E1a granted it (an active
     # latch); a role that cannot read it is checked against the prepared shape and, exactly as before,
@@ -359,7 +391,7 @@ def classify(session) -> str:
     # Only the transition (E2) activates, and only at this release's head.
     _require(not active or crediting)
     _security_principals(session, owner, roles, principals, revocation, issuance, ending, resetting, changing,
-                         quarantining, deleting, crediting, active=active)
+                         quarantining, deleting, crediting, active=active, gating=gating)
     anchored = _row_lock_anchor(session)
     _require(crediting or not anchored)
     # _authority accepted the identity guard as exactly v1 or v2; v2 belongs to 0014 alone.
@@ -421,7 +453,7 @@ def _security_roles():
 
 
 def _catalog(session, roles, revocation, issuance, ending=False, resetting=False, changing=False,
-             quarantining=False, deleting=False, crediting=False) -> str:
+             quarantining=False, deleting=False, crediting=False, keyed=False) -> str:
     """Exact definitions of every 0012 object, not names; returns their owner."""
     executor = roles[1]
     # Permanent ordinary tables (never UNLOGGED, temporary, partitioned, typed or
@@ -501,8 +533,13 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
     events = _rows(session, "SELECT evtname FROM pg_event_trigger WHERE evtenabled<>'D'")
     activation_guard = ACTIVATION_GUARD_FUNCTION in functions
     _require(changing or not activation_guard)
-    _require(triggers == TRIGGERS | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
-             and functions == FUNCTIONS | ({REVOCATION_FUNCTION} if revocation else set())
+    key_functions, key_triggers = set(), set()
+    if keyed:
+        # Stage S4's exact inventory (their definitions are compared by kalillac_keys.schema.verify_key_schema).
+        from kalillac_keys.schema import FUNCTION_NAMES, TRIGGER_NAMES
+        key_functions, key_triggers = set(FUNCTION_NAMES), set(TRIGGER_NAMES)
+    _require(triggers == TRIGGERS | key_triggers | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
+             and functions == FUNCTIONS | key_functions | ({REVOCATION_FUNCTION} if revocation else set())
              | ({ISSUANCE_FUNCTION} if issuance else set()) | ({END_SESSION_FUNCTION} if ending else set())
              | ({RESET_PASSWORD_FUNCTION} if resetting else set())
              | ({CHANGE_PASSWORD_FUNCTION} if changing else set())
@@ -668,7 +705,7 @@ def _authority(session, owner) -> None:
 
 def _security_principals(session, owner, roles, principals, revocation, issuance, ending=False,
                          resetting=False, changing=False, quarantining=False, deleting=False,
-                         crediting=False, active=False) -> None:
+                         crediting=False, active=False, gating=False) -> None:
     """S and E: exact NOLOGIN attributes, the operator's single owner->E SET
     edge, and no ownership, grant or default privilege but 0013's, or 0014's,
     exact set.
@@ -731,6 +768,11 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
         expected[ISSUE_RESET_FUNCTION] = (ISSUE_RESET_DEFINITION, ISSUE_RESET_SOURCE_SHA256)
         expected[CREDENTIAL_FUNCTION] = (CREDENTIAL_DEFINITION, CREDENTIAL_SOURCE_SHA256)
         callers.update({ISSUE_RESET_FUNCTION: service, CREDENTIAL_FUNCTION: service})
+    if gating:
+        # 0031: the same definitions with the gate-first bodies.
+        _require(crediting)
+        expected = {name: (declared, GATED_SOURCE_SHA256.get(name, digest))
+                    for name, (declared, digest) in expected.items()}
     functions = []
     for name, (declared, digest) in expected.items():
         definition = _rows(session, """SELECT p.oid,pg_get_function_identity_arguments(p.oid),
@@ -758,6 +800,15 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
                              *((caller, "pg_proc", function, "a") for function, caller in functions),
                              *((executor, "pg_class", oid, "a") for oid in relations.values()),
                              *([(operator, "pg_namespace", schema, "a")] if operator else [])}
+    if gating:
+        # The one right E holds outside its own objects: EXECUTE on the gate, granted by the gate's owner.
+        gate = _rows(session, """SELECT p.oid,pg_get_userbyid(p.proowner),
+            ARRAY(SELECT ARRAY[a.privilege_type,a.is_grantable::text,pg_get_userbyid(a.grantor)]
+                  FROM aclexplode(p.proacl) a WHERE pg_get_userbyid(a.grantee)=:e)
+            FROM pg_proc p WHERE p.oid=to_regprocedure(:g)""", e=executor, g=GATE_SIGNATURE)
+        _require(len(gate) == 1 and gate[0][1] not in (executor, service, owner, *principals)
+                 and [list(entry) for entry in gate[0][2]] == [["EXECUTE", "false", gate[0][1]]])
+        expected_dependencies.add((executor, "pg_proc", gate[0][0], "a"))
     # Active only: a CONNECT grant on this database for S and P, when the transition had to make one.
     here = _rows(session, "SELECT oid FROM pg_database WHERE datname=current_database()")[0][0]
     optional = {(role, "pg_database", here, "a") for role in (service, operator) if role and active}
@@ -786,7 +837,10 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
                            for (table, right), columns in columns_granted.items() for column in columns)})
 
 
-AUTHORITY_VERSION = 1           # The authority catalog this release qualifies: 0013 to 0025 with E1a.
+# The authority catalog this release qualifies: 0013 to 0025 with E1a, and from 0031 the same authorities taking the
+# service gate first. The classifier requires the level the database is at to be exact, and an older release
+# refuses the gated catalog.
+AUTHORITY_VERSION = 1
 _RELEASE_SHA = __import__("re").compile(r"[0-9a-f]{40}")
 
 

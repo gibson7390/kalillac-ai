@@ -48,6 +48,19 @@ _SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT)
 _INHERITED = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL")
 
 
+def bind_process_launcher(interface):
+    """Start every child of this module through `interface` from now on (Phase 4C.3B stage S4, lifecycle L-4).
+
+    A process whose cryptographic authority is active cannot create a process at all, so its launcher binds this
+    module to the helper broker's subprocess interface at startup, before the first request. `interface` must offer
+    exactly what this module uses (Popen, PIPE, DEVNULL, TimeoutExpired). Unbound in such a process, every launch
+    fails in the kernel and is reported as `worker_failed`: nothing is ever generated in the serving process."""
+    global subprocess
+    if any(not hasattr(interface, name) for name in ("Popen", "PIPE", "DEVNULL", "TimeoutExpired")):
+        raise TypeError("process_launcher")
+    subprocess = interface
+
+
 class WorkerError(RuntimeError):
     """The isolated run failed or was refused. `code` is stable."""
 

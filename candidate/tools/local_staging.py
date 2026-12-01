@@ -77,7 +77,8 @@ DEPLOYMENT = "kalillac-local-staging"
 DATABASE = "kalillac_local"
 ROLES = {"owner": "kalillac_local_owner", "runtime": "kalillac_local_runtime", "registration": "kalillac_local_registration",
          "service": "kalillac_local_v1_service", "executor": "kalillac_local_v1_executor",
-         "operator": "kalillac_local_v1_operator", "migrate": "kalillac_local_migrate"}
+         "operator": "kalillac_local_v1_operator", "maintenance": "kalillac_local_key_maintenance",
+         "migrate": "kalillac_local_migrate"}
 DEMO = {"free": "demo.free@kalillac-local.test", "premium": "demo.premium@kalillac-local.test"}
 HEADER = """# KALILLAC LOCAL STAGING: settings for local evaluation on this machine only.
 # Every allowance, budget, price and attempt ceiling below is a SYNTHETIC TEST INPUT (the CI boot

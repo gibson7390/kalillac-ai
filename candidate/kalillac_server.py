@@ -419,8 +419,10 @@ class SingletonMonitor:
 
 
 def main(argv=None):
-    lease = monitor = fatal = None
+    lease = monitor = fatal = keys = None
     result = 1
+    # Fixed-code refusals of the account-key start-up (stage S4). Importing the package's errors loads nothing else.
+    from kalillac_keys.errors import KeyStartupRefused
     try:
         config = settings(argv)
         # These imports remain lazy: disabled database/account mode does not
@@ -435,6 +437,14 @@ def main(argv=None):
         fatal = FatalShutdown()
         fatal.start()
         import uvicorn
+        # Stage S4 (default off). With account keys on, this process is an encrypting process: the application is
+        # imported, the helper broker started, the cryptographic authority activated and verified, the keyring and
+        # key schema checked and the document worker bound to the broker, all before the server exists. Any failure
+        # is fatal (KeyStartupRefused): it never serves with encryption deferred or without its broker.
+        from kalillac_keys.launcher import prepare
+        keys = prepare(os.environ)
+        if keys is not None:
+            print("ACCOUNT_KEYS_STARTED keyring=" + ("synthetic" if keys.synthetic else "protected"), flush=True)
         class ControlledServer(uvicorn.Server):
             async def shutdown(self, sockets=None):
                 # Uvicorn calls this before closing listeners or draining work.
@@ -457,6 +467,9 @@ def main(argv=None):
     except SingletonHeld:
         print("SINGLETON_LOCK_HELD", flush=True)
         result = 1
+    except KeyStartupRefused as refused:
+        print("ACCOUNT_KEYS_START_REFUSED code=" + str(refused.code), flush=True)
+        result = 1
     except Exception:
         print("SINGLETON_START_FAILED", flush=True)
         result = 1
@@ -470,8 +483,12 @@ def main(argv=None):
                 # fallback; a constructed monitor owns final cleanup.
                 lease.close()
         finally:
-            if fatal is not None:
-                fatal.close()
+            try:
+                if keys is not None:
+                    keys.close()        # The broker ends every helper it still owns, then exits.
+            finally:
+                if fatal is not None:
+                    fatal.close()
     return result
 
 

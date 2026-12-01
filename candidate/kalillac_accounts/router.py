@@ -253,6 +253,10 @@ def _profile(session: Session, user_id: uuid.UUID) -> dict[str, Any] | None:
     return {"user": {"id": str(row.id), "email": row.email, "created_at": row.created_at.isoformat()}}
 
 
+# Stage S4 (AL-4): the answer of a deletion request whose COMMIT outcome is not known.
+_OUTCOME_UNKNOWN = object()
+
+
 def _contract_outcome(result: Any, kind: type, outcomes: frozenset[str]) -> str | None:
     """The outcome of the authority's own result type, only when it is exactly a str and one the
     contract defines; None (an unavailable authority) for anything else."""
@@ -292,6 +296,7 @@ def build_account_router(
     v1_authority=None,
     profiles: ProfileAccess | None = None,
     reasoning_modes_for=None,
+    account_keys=None,
 ) -> APIRouter:
     """Build the /api/account router.
 
@@ -416,6 +421,21 @@ def build_account_router(
             content=payload,
             headers={"Cache-Control": "no-store"},
         )
+
+    async def first_key(user_id) -> None:
+        """Stage S4 (K-2): once sign-in is durable and before the first write that will be encrypted (the display
+        name assigned below), the account gets its first data key, or its existing key is verified. `account_keys`
+        returns the service the launcher started, or None when account keys are off: nothing is ever started or
+        activated here. A refusal does not fail the sign-in at this stage, because nothing is encrypted yet; the
+        next sign-in, or the first writer that needs the key, provisions it. Only a fixed code is printed."""
+        service = account_keys() if account_keys is not None else None
+        if service is None:
+            return
+        from kalillac_keys import KeyOutcomeUnknown, KeyUnavailable
+        try:
+            await run_in_threadpool(service.ensure, user_id)
+        except (KeyUnavailable, KeyOutcomeUnknown) as refused:
+            print("ACCOUNT_KEY_NOT_PROVISIONED code=" + str(refused.code), flush=True)
 
     @router.post("/login")
     async def login(request: Request):
@@ -595,6 +615,7 @@ def build_account_router(
             return _error(503, "account_unavailable")
 
         limiter.record_success(limit_keys)
+        await first_key(user_id)
         await run_in_threadpool(profiles.assign_at_sign_in, hash_session_token(token))
         response = JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
         set_session_cookie(response, token)
@@ -875,12 +896,16 @@ def build_account_router(
         """The authority's answer, or None when there is none or it cannot answer (the credential read
         answers _UNAVAILABLE instead, since None is its "no such account"). Anything else raised
         (cancellation, a server error) propagates to the caller."""
-        from .v1_authority import V1AuthorityUnavailable
+        from .v1_authority import V1AuthorityUnavailable, V1OutcomeUnknown
         unavailable = _UNAVAILABLE if name == "credential" else None
         if v1_authority is None:
             return unavailable
         try:
             return await run_in_threadpool(lambda: getattr(v1_authority, name)(**arguments))
+        except V1OutcomeUnknown:
+            # Stage S4 (AL-4): a deletion request whose COMMIT outcome is unknown is answered as unknown, never as
+            # refused and never as done. Every other operation keeps its existing "cannot answer" response.
+            return _OUTCOME_UNKNOWN if name == "request_own_deletion" else unavailable
         except V1AuthorityUnavailable:
             return unavailable
 
@@ -992,6 +1017,11 @@ def build_account_router(
         except BaseException:
             limiter.release(limit_keys)
             raise
+        if result is _OUTCOME_UNKNOWN:
+            # Not known to have committed and not known to have rolled back. The cookie is kept: the read-only
+            # status (GET /deletion-request) answers from what the database holds, with this same session binding.
+            limiter.release(limit_keys)
+            return _error(503, "deletion_outcome_unknown")
         outcome = _contract_outcome(result, kind, outcomes)
         if outcome != success:
             # Not a wrong password: the session ended, the password changed meanwhile, or the
@@ -1032,6 +1062,36 @@ def build_account_router(
             return await v1_proven(request, {"current_password", "new_password"}, "new_password",
                                    "change_password", PasswordChanged, CHANGE_OUTCOMES, "changed",
                                    end_session_cookie=False)
+
+        @router.get("/deletion-request")
+        async def deletion_status(request: Request):
+            """Stage S4 (AL-4): the read-only report of an earlier deletion request. It writes nothing and admits
+            nothing. The account is the one the presented session cookie is bound to, whether that session is
+            live or was ended (a deletion request ends every session, this one included), read with the service
+            gate held and the account row locked, so the answer is the committed state: 'pending' or 'none'.
+            No binding at all is 401. Erasure and its follow-up are a later stage; until they exist there is no
+            'completed' state to report."""
+            from sqlalchemy import text as _text
+            from .auth import RequestRejected, session_token_hash
+            from .v1_security import V1SecurityUnavailable
+            token_hash = session_token_hash(request.cookies, settings.cookie_name)
+            if token_hash is None:
+                return _error(401, "not_authenticated")
+
+            def read(session, account, identity):
+                found = session.execute(_text("SELECT deletion_requested_at IS NOT NULL FROM kalillac.users"
+                                              " WHERE id = :u FOR SHARE"), {"u": identity.user_id}).all()
+                return None if len(found) != 1 else bool(found[0][0])
+            try:
+                pending = await v1_security.read_async(token_hash, read, with_identity=True, authorize=False)
+            except RequestRejected as rejected:
+                return _error(rejected.status, rejected.code)
+            except V1SecurityUnavailable:
+                return _error(503, "account_unavailable")
+            if pending is None:
+                return _error(401, "not_authenticated")
+            return JSONResponse(content={"deletion": "pending" if pending else "none"},
+                                headers={"Cache-Control": "no-store"})
 
         @router.post("/deletion-request")
         async def request_deletion(request: Request):

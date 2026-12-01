@@ -2,7 +2,7 @@
 
 Run as root only in an isolated test environment (CI, or a development machine's own disposable
 PostgreSQL). Everything is synthetic and removed afterwards: one uniquely named /run fixture, one
-database and seven roles with unique test names on the loopback cluster named by
+database and eight roles with unique test names on the loopback cluster named by
 KALILLAC_REGISTRATION_TEST_POSTGRES_URL. It never reads deployment files and contacts no provider.
 
 The sequence is the staging runbook's, with the real commands:
@@ -268,7 +268,7 @@ def main():
             connection.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :d"
                                     " AND pid <> pg_backend_pid()"), {"d": database})
             connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {database}")
-            for key in ("migrate", "registration", "runtime", "service", "executor", "operator", "owner"):
+            for key in ("migrate", "registration", "runtime", "service", "executor", "operator", "maintenance", "owner"):
                 connection.exec_driver_sql(f"DROP ROLE IF EXISTS {names[key]}")
         admin.dispose()
         if base.exists():

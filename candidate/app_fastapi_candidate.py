@@ -15035,9 +15035,14 @@ if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() in {
                 return None, refusal
         return frozenset(config.allowed(verified is not None and verified.paid)), None
 
+    # Phase 4C.3B S4 (default off): the account-key service the controlled launcher started before this application
+    # served a request, or None when KALILLAC_ACCOUNT_KEYS is off. The application never starts, activates or builds
+    # it; it only asks for it (kalillac_keys.runtime loads none of the cryptographic packages).
+    from kalillac_keys import runtime as _account_keys_runtime
     api.include_router(build_account_router(settings=_account_settings, registration_http=_registration_http,
                                             v1_security=_v1_account_security, v1_authority=_v1_authority,
-                                            reasoning_modes_for=_preference_reasoning_modes))
+                                            reasoning_modes_for=_preference_reasoning_modes,
+                                            account_keys=_account_keys_runtime.installed))
     # Phase 4C.3: GET /api/account/storage. Where files are offered the files package serves it (the quota's own
     # figure); without them it says so explicitly, authenticated like every account read.
     if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:

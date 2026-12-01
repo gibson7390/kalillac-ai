@@ -52,7 +52,7 @@ def test_single_head_revision():
 
     script = ScriptDirectory.from_config(_config())
 
-    assert script.get_heads() == ["0029_account_preferences"]
+    assert script.get_heads() == ["0031_v1_service_gate"]
     assert script.get_revision("0029_account_preferences").down_revision == "0028_account_profiles"
     assert script.get_revision("0028_account_profiles").down_revision == "0027_space_files"
     assert script.get_revision("0027_space_files").down_revision == "0026_account_provider_attempts"

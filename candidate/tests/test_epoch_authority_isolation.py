@@ -1,6 +1,7 @@
 """S3 epoch authority: dormancy, imports, no I/O, and the single path to new-encryption keys (EP-6).
 
-* No application module imports the authority: S3 activates nothing.
+* No application module imports the authority: S3 activates nothing. (From stage S4, the stage that activates, the
+  reviewed adoption files listed below are the one exception, each by its full path.)
 * The authority imports only the standard library and the accepted foundation, and performs no file, network,
   database, environment or subprocess access.
 * Outside the foundation package (and its own tests), this package and its tests, no source in candidate/ uses the
@@ -26,6 +27,15 @@ FOUNDATION_TESTS = {"test_encryption_foundation_vectors.py", "test_encryption_fo
 SKIP_DIRS = {"node_modules", ".venv", "__pycache__", ".git", "dist"}
 ENTRY_POINTS = {"seal_record", "wrap_dek", "seal_file", "derive_record_key", "derive_wrap_key",
                 "_seal_record_for_vectors", "_seal_file_for_vectors", "_wrap_dek_for_vectors"}
+# Reviewed adoption (Phase 4C.3B stage S4): the stage that activates. Exactly these files, each by its full path,
+# may name the authority and the broker (process.py: the start-up order and wrap tickets) or call a ticket's
+# wrap_dek (service.py: the first key). No directory is exempt, and nothing else in the application may:
+# test_account_keys_isolation pins this list, what each file may import and that every new wrap is a ticket's.
+S4_ADOPTION_FILES = {
+    CANDIDATE / "kalillac_keys" / "process.py",
+    CANDIDATE / "kalillac_keys" / "service.py",
+    CANDIDATE / "tests" / "test_account_keys_isolation.py",
+}
 
 
 def _python_sources():
@@ -39,7 +49,8 @@ def _excluded(path, *, allow_s3_tests=True):
     tests = CANDIDATE / "tests"
     return (PACKAGE in path.parents or FOUNDATION in path.parents
             or (path.parent == tests and path.name in FOUNDATION_TESTS)
-            or (allow_s3_tests and path.parent == tests and path.name in S3_TESTS))
+            or (allow_s3_tests and path.parent == tests and path.name in S3_TESTS)
+            or path in S4_ADOPTION_FILES)
 
 
 def test_no_application_module_imports_the_authority():
@@ -122,7 +133,11 @@ def test_the_process_broker_is_dormant_and_independent_of_the_authority_and_the_
 def test_only_this_package_uses_the_foundations_new_encryption_entry_points():
     users = {}
     for path in _python_sources():
-        if _excluded(path):
+        # Stage S4: an adoption file is still scanned here. The one entry-point name it may contain is wrap_dek,
+        # as a wrap ticket's method (test_account_keys_isolation pins that its receiver is a ticket); deriving a
+        # key or sealing anything is refused there exactly as everywhere else.
+        adopted = path in S4_ADOPTION_FILES
+        if _excluded(path) and not adopted:
             continue
         # utf-8-sig: a file that starts with a byte-order mark is still parsed and scanned, never skipped. Baseline
         # files' own syntax warnings (for example an invalid escape sequence) are not this guard's concern.
@@ -132,8 +147,9 @@ def test_only_this_package_uses_the_foundations_new_encryption_entry_points():
         found = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | {
             n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
             a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
-        if found & ENTRY_POINTS:
-            users[str(path.relative_to(CANDIDATE))] = sorted(found & ENTRY_POINTS)
+        found = (found & ENTRY_POINTS) - ({"wrap_dek"} if adopted else set())
+        if found:
+            users[str(path.relative_to(CANDIDATE))] = sorted(found)
     assert users == {}
 
 

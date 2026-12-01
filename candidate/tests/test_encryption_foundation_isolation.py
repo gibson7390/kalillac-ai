@@ -2,7 +2,8 @@
 
 * No application, migration, tool, deployment or frontend module references the package: it adds no
   runtime dependency to the existing application path. The only other files admitted are the reviewed dormant
-  consumers listed below, which no application module imports either.
+  consumers listed below, which no application module imports either, and (from stage S4) the reviewed adoption
+  files in the second list below.
 * The package imports only the standard library and pyca/cryptography (already pinned at 50.0.2 in
   requirements-database.txt), and performs no file, network, database, environment or process access.
 * No public function has a default for any key, nonce, epoch or generation parameter.
@@ -38,6 +39,16 @@ DORMANT_CONSUMER_FILES = {
     CANDIDATE / "tests" / "test_epoch_authority_isolation.py",
 }
 
+# Reviewed adoption (Phase 4C.3B stage S4), a second and separate list: C-1 above is unchanged. S4 is the stage that
+# gives accounts their keys, so one application module must read stored key material through this package
+# (unwrapping a DEK, the key check value, the known-answer self-test); its new wraps go through the S3 authority's
+# tickets, never through this package directly. Exactly these files are admitted, each by its full path; no
+# directory is exempt, and test_account_keys_isolation pins this list and what the admitted module may use.
+S4_ADOPTION_FILES = {
+    CANDIDATE / "kalillac_keys" / "service.py",
+    CANDIDATE / "tests" / "test_account_keys_isolation.py",
+}
+
 
 def _sources():
     for path in REPO.rglob("*"):
@@ -48,6 +59,8 @@ def _sources():
         if PACKAGE in path.parents or (path.parent == CANDIDATE / "tests" and path.name in OWN_TESTS):
             continue
         if path in DORMANT_CONSUMER_FILES:
+            continue
+        if path in S4_ADOPTION_FILES:
             continue
         yield path
 

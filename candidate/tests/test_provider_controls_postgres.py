@@ -53,8 +53,10 @@ WORKFLOW_FILE = ".github/workflows/provider-ceilings-postgres.yml"
 CANDIDATE_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 5432
-HEAD = "0029_account_preferences"
+HEAD = "0031_v1_service_gate"
 CHAIN = (
+    "0031_v1_service_gate",
+    "0030_service_gate_key_state",
     "0029_account_preferences",
     "0028_account_profiles",
     "0027_space_files",
@@ -91,6 +93,8 @@ REGISTRATION = "ceiling_registration"
 # NOLOGIN V1 security service/executor roles required by migration 0013.
 SERVICE, EXECUTOR = "ceiling_v1_security_service", "ceiling_v1_security_executor"
 OPERATOR = "ceiling_v1_security_operator"
+# NOLOGIN key-maintenance role required by migration 0030 (Phase 4C.3B stage S4).
+MAINTENANCE = "ceiling_key_maintenance"
 ANONYMOUS_TABLES = ("anonymous_usage_days", "anonymous_usage_slots")
 PROVIDERS = ("openai", "brave", "tavily")
 PERIOD = 2_000_000_000  # One accounting period for the whole job: no rollover.
@@ -273,14 +277,16 @@ def database():
         assert conn.execute("SELECT count(*) FROM pg_database WHERE datname = %s", [DATABASE]).fetchone() == (0,), \
             "expected a fresh disposable server"
         assert conn.execute("SELECT count(*) FROM pg_roles WHERE rolname = ANY(%s)",
-                            [[OWNER, MIGRATE, APP, REGISTRATION, SERVICE, EXECUTOR, OPERATOR]]).fetchone() == (0,), \
+                            [[OWNER, MIGRATE, APP, REGISTRATION, SERVICE, EXECUTOR, OPERATOR, MAINTENANCE]]).fetchone() == (0,), \
             "expected a fresh disposable server"
         conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT").format(ident(OWNER)))
-        for role in (SERVICE, EXECUTOR, OPERATOR):
+        for role in (SERVICE, EXECUTOR, OPERATOR, MAINTENANCE):
             conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION"
                                  " NOBYPASSRLS").format(ident(role)))
         # The operator's prerequisite for 0013: owner->executor, SET only.
         conn.execute(sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE").format(ident(EXECUTOR), ident(OWNER)))
+        # The operator's prerequisite for 0030: owner->key-maintenance, SET only.
+        conn.execute(sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE").format(ident(MAINTENANCE), ident(OWNER)))
         for role in (MIGRATE, APP):
             conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOINHERIT PASSWORD {}").format(ident(role), literal(_password(role))))
         # Separate disposable authority principal required by migration 0011.
@@ -307,6 +313,7 @@ def database():
     os.environ[migration_roles.V1_SECURITY_SERVICE_ROLE_ENV] = SERVICE
     os.environ[migration_roles.V1_SECURITY_EXECUTOR_ROLE_ENV] = EXECUTOR
     os.environ[migration_roles.V1_SECURITY_OPERATOR_ROLE_ENV] = OPERATOR
+    os.environ[migration_roles.KEY_MAINTENANCE_ROLE_ENV] = MAINTENANCE
     migrator = _engine(MIGRATE, poolclass=pool.NullPool)  # Fresh physical connection, discarded after.
     try:
         with migrator.begin() as conn:
@@ -724,8 +731,9 @@ def test_roles_have_expected_identities_and_limited_privileges(database):
             "JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member "
             "WHERE g.rolname = ANY(%s) OR m.rolname = ANY(%s)", [[OWNER, MIGRATE, APP]] * 2).fetchall())
         # The migration login's owner membership, and the operator's approved
-        # owner->executor edge for 0013: SET only, never INHERIT or ADMIN.
-        assert members == {(OWNER, MIGRATE, False, False, True), (EXECUTOR, OWNER, False, False, True)}
+        # owner->executor edge for 0013 and owner->key-maintenance edge for 0030: SET only, never INHERIT or ADMIN.
+        assert members == {(OWNER, MIGRATE, False, False, True), (EXECUTOR, OWNER, False, False, True),
+                           (MAINTENANCE, OWNER, False, False, True)}
         owners = {r[0] for r in conn.execute(
             "SELECT pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE n.nspname = 'kalillac'").fetchall()}
@@ -1761,7 +1769,8 @@ def _migrate(revision, downgrade=False):
                 "KALILLAC_MIGRATION_REGISTRATION_ROLE": REGISTRATION,
                 migration_roles.V1_SECURITY_SERVICE_ROLE_ENV: SERVICE,
                 migration_roles.V1_SECURITY_EXECUTOR_ROLE_ENV: EXECUTOR,
-                migration_roles.V1_SECURITY_OPERATOR_ROLE_ENV: OPERATOR}
+                migration_roles.V1_SECURITY_OPERATOR_ROLE_ENV: OPERATOR,
+                migration_roles.KEY_MAINTENANCE_ROLE_ENV: MAINTENANCE}
     saved = {name: os.environ.get(name) for name in settings}
     os.environ.update(settings)
     migrator = _engine(MIGRATE, poolclass=pool.NullPool)
@@ -1786,7 +1795,8 @@ def _render_offline(revisions):
                 "KALILLAC_MIGRATION_REGISTRATION_ROLE": REGISTRATION,
                 migration_roles.V1_SECURITY_SERVICE_ROLE_ENV: SERVICE,
                 migration_roles.V1_SECURITY_EXECUTOR_ROLE_ENV: EXECUTOR,
-                migration_roles.V1_SECURITY_OPERATOR_ROLE_ENV: OPERATOR}
+                migration_roles.V1_SECURITY_OPERATOR_ROLE_ENV: OPERATOR,
+                migration_roles.KEY_MAINTENANCE_ROLE_ENV: MAINTENANCE}
     saved = {name: os.environ.get(name) for name in settings}
     os.environ.update(settings)
     buffer = io.StringIO()

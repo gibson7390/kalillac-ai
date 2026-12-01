@@ -232,6 +232,8 @@ jobs:
       KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_security_service
       KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_security_executor
       KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_security_operator
+      # Mandatory, no default: the NOLOGIN key-maintenance role of migration 0030 (Phase 4C.3B stage S4).
+      KALILLAC_KEY_MAINTENANCE_ROLE: kalillac_key_maintenance
       KALILLAC_REGISTRATION_TEST_POSTGRES_URL: postgresql+psycopg://postgres:disposable-admin-only@127.0.0.1:5432/postgres
       KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
       KALILLAC_DB_HOST: 127.0.0.1
@@ -290,10 +292,13 @@ jobs:
               service = os.environ["KALILLAC_V1_SECURITY_SERVICE_ROLE"]
               executor = os.environ["KALILLAC_V1_SECURITY_EXECUTOR_ROLE"]
               operator = os.environ["KALILLAC_V1_SECURITY_OPERATOR_ROLE"]   # Migration 0022's operator role P.
-              for role in (service, executor, operator):
+              maintenance = os.environ["KALILLAC_KEY_MAINTENANCE_ROLE"]     # Migration 0030's function owner K.
+              for role in (service, executor, operator, maintenance):
                   conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS").format(
                       ident(role)))
               conn.execute(sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE").format(ident(executor), ident(owner)))
+              # Migration 0030's operator prerequisite: the single owner->key-maintenance edge, SET only.
+              conn.execute(sql.SQL("GRANT {} TO {} WITH INHERIT FALSE, SET TRUE").format(ident(maintenance), ident(owner)))
               conn.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(ident(database), ident(owner)))
               conn.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(ident(database)))
               conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}, {}").format(

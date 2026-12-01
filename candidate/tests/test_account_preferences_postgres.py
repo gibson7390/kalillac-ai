@@ -23,7 +23,8 @@ from test_v1_login_postgres import COOKIE, SETTINGS, customer, operator_request,
 from test_v1_revocation_postgres import admin_sql
 from test_v1_session_end_postgres import head_world
 
-BEFORE, HEAD = "0028_account_profiles", "0029_account_preferences"
+# The head is 0031 since Phase 4C.3B stage S4; 0029 is still the migration this file is about.
+BEFORE, HEAD = "0028_account_profiles", "0031_v1_service_gate"
 
 
 def preferences(w):

@@ -170,7 +170,21 @@ def effective_privileges(session,role,runtime,owner):
         if memberships:raise RegistrationUnavailable()
         if session.execute(text("SELECT pg_catalog.has_schema_privilege(:p,'kalillac','CREATE')"),{"p":principal}).scalar_one():raise RegistrationUnavailable()
         functions=session.execute(text("SELECT p.oid,n.nspname,p.proname,p.prosecdef,p.proowner,p.proconfig FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND pg_catalog.has_function_privilege(:p,p.oid,'EXECUTE')"),{"p":principal}).all()
-        if any(f[3] and (f[1],f[2])!=("kalillac","registration_control_lock") for f in functions):raise RegistrationUnavailable()
+        # Stage S4: the runtime login, and only it, may also execute exactly the two reviewed account-key functions
+        # (the shared service gate and ensure_account_key), each by its exact signature, fixed search_path, reviewed
+        # body and an owner that is neither application login. Nothing else is a permitted SECURITY DEFINER bridge.
+        permitted={("kalillac","registration_control_lock")}
+        if principal==runtime:
+            from kalillac_keys.schema import FUNCTIONS as key_functions,RUNTIME_FUNCTIONS as key_runtime
+            import hashlib
+            for signature in sorted(key_runtime):
+                found=session.execute(text("SELECT p.oid,p.proname,p.prosrc,p.proconfig,pg_catalog.pg_get_userbyid(p.proowner) FROM pg_catalog.pg_proc p WHERE p.oid=pg_catalog.to_regprocedure(:f)"),{"f":signature}).all()
+                if not found:continue
+                oid,name,source,config,function_owner=found[0]
+                if hashlib.sha256(source.encode()).hexdigest()!=key_functions[signature] or list(config or [])!=["search_path=pg_catalog, pg_temp"] or function_owner in (role,runtime):raise RegistrationUnavailable()
+                if sum(1 for f in functions if (f[1],f[2])==("kalillac",name))>1 or any((f[1],f[2])==("kalillac",name) and f[0]!=oid for f in functions):raise RegistrationUnavailable()
+                permitted.add(("kalillac",name))
+        if any(f[3] and (f[1],f[2]) not in permitted for f in functions):raise RegistrationUnavailable()
         for table in ["account_registration_activation","account_registration_intents","users"]:
             for right in ["TRUNCATE","TRIGGER","REFERENCES"]:
                 if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise RegistrationUnavailable()

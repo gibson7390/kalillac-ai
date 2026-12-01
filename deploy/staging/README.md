@@ -98,6 +98,7 @@ export KALILLAC_MIGRATION_REGISTRATION_ROLE=kalillac_stg_registration
 export KALILLAC_V1_SECURITY_SERVICE_ROLE=kalillac_stg_v1_service
 export KALILLAC_V1_SECURITY_EXECUTOR_ROLE=kalillac_stg_v1_executor
 export KALILLAC_V1_SECURITY_OPERATOR_ROLE=kalillac_stg_v1_operator
+export KALILLAC_KEY_MAINTENANCE_ROLE=kalillac_stg_key_maintenance
 ```
 
 ## 4. Provision the database and the protected files
@@ -114,7 +115,7 @@ $P plan $A                 # reports what exists; changes nothing. Expect every 
 $P provision $A --apply
 ```
 
-It creates the seven roles and the database, migrates to the release's head, writes
+It creates the eight roles and the database, migrates to the release's head, writes
 `DIR/protected/` (six files, root:GROUP 0440), `DIR/private/` (the runtime login's password and the
 migration login, root 0600) and `DIR/deployment.env`, records the registration activation, and
 verifies the result. Exit 2 is a refusal with nothing changed; exit 1 before the activation is safe

@@ -81,6 +81,12 @@ class V1AuthorityUnavailable(RuntimeError):
         super().__init__("V1 account authority unavailable.")
 
 
+class V1OutcomeUnknown(V1AuthorityUnavailable):
+    """The authority's transaction failed at or after the point its COMMIT was sent: whether it committed is not
+    known, and nothing may be assumed either way (stage S4, AL-4). A failure before that point is a known rollback
+    and stays V1AuthorityUnavailable. Every existing handler of V1AuthorityUnavailable still sees this one."""
+
+
 @dataclass(frozen=True)
 class SessionIssued:
     outcome: str                       # issued | not_authenticated | security_unavailable
@@ -128,12 +134,21 @@ def _reviewed_functions():
                             ISSUE_RESET_SOURCE_SHA256, OWN_DELETION_SIGNATURE, OWN_DELETION_SOURCE_SHA256,
                             RESET_PASSWORD_SIGNATURE, RESET_PASSWORD_SOURCE_SHA256, REVOCATION_SIGNATURE,
                             REVOCATION_SOURCE_SHA256_V2)
-    return {REVOCATION_SIGNATURE: REVOCATION_SOURCE_SHA256_V2, ISSUANCE_SIGNATURE: ISSUANCE_SOURCE_SHA256,
-            END_SESSION_SIGNATURE: END_SESSION_SOURCE_SHA256,
-            RESET_PASSWORD_SIGNATURE: RESET_PASSWORD_SOURCE_SHA256,
-            CHANGE_PASSWORD_SIGNATURE: CHANGE_PASSWORD_SOURCE_SHA256,
-            OWN_DELETION_SIGNATURE: OWN_DELETION_SOURCE_SHA256,
-            ISSUE_RESET_SIGNATURE: ISSUE_RESET_SOURCE_SHA256,
+    from .v1_schema import GATED_SOURCE_SHA256 as gated
+    # At this release's head (0031) every authority that locks an account or session row takes the service gate
+    # first; the credential read path locks nothing and keeps its reviewed body. The reviewed (ungated) digests stay
+    # imported above: they are what 0031 requires before it replaces a body.
+    reviewed = (REVOCATION_SOURCE_SHA256_V2, ISSUANCE_SOURCE_SHA256, END_SESSION_SOURCE_SHA256,
+                RESET_PASSWORD_SOURCE_SHA256, CHANGE_PASSWORD_SOURCE_SHA256, OWN_DELETION_SOURCE_SHA256,
+                ISSUE_RESET_SOURCE_SHA256)
+    if not all(reviewed):
+        raise V1AuthorityUnavailable()
+    return {REVOCATION_SIGNATURE: gated["v1_revoke_sessions"], ISSUANCE_SIGNATURE: gated["v1_issue_session"],
+            END_SESSION_SIGNATURE: gated["v1_end_session"],
+            RESET_PASSWORD_SIGNATURE: gated["v1_reset_password"],
+            CHANGE_PASSWORD_SIGNATURE: gated["v1_change_password"],
+            OWN_DELETION_SIGNATURE: gated["v1_request_own_deletion"],
+            ISSUE_RESET_SIGNATURE: gated["v1_issue_reset_token"],
             CREDENTIAL_SIGNATURE: CREDENTIAL_SOURCE_SHA256}
 
 
@@ -181,8 +196,11 @@ def _operator_functions():
     exact set P may execute, and never S's."""
     from .v1_schema import (DELETION_REQUEST_SIGNATURE, DELETION_REQUEST_SOURCE_SHA256, QUARANTINE_SIGNATURE,
                             QUARANTINE_SOURCE_SHA256, REINSTATE_SIGNATURE, REINSTATE_SOURCE_SHA256)
-    return {QUARANTINE_SIGNATURE: QUARANTINE_SOURCE_SHA256, REINSTATE_SIGNATURE: REINSTATE_SOURCE_SHA256,
-            DELETION_REQUEST_SIGNATURE: DELETION_REQUEST_SOURCE_SHA256}
+    from .v1_schema import GATED_SOURCE_SHA256 as gated
+    if not (QUARANTINE_SOURCE_SHA256 and REINSTATE_SOURCE_SHA256 and DELETION_REQUEST_SOURCE_SHA256):
+        raise V1AuthorityUnavailable()
+    return {QUARANTINE_SIGNATURE: gated["v1_quarantine"], REINSTATE_SIGNATURE: gated["v1_reinstate"],
+            DELETION_REQUEST_SIGNATURE: gated["v1_request_deletion"]}
 
 
 def verify_service_boundary(session, service, executor, reviewed=None):
@@ -258,20 +276,25 @@ class V1Authority:
         from sqlalchemy import text
         session = self.__factory()
         connection = None
+        commit_sent = False
         try:
-            with session.begin():
-                connection = session.connection()
-                if session.get_bind().dialect.name != "postgresql":
-                    raise V1AuthorityUnavailable()
-                session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-                who = session.execute(text("SELECT session_user, current_user, system_user")).one()
-                if (who[0] != self.role or who[1] != self.role
-                        or (self.production and who[2] != "scram-sha-256:" + self.role)):
-                    raise V1AuthorityUnavailable()
-                session.execute(text("SET LOCAL lock_timeout = '" + LOCK_TIMEOUT + "'"))
-                session.execute(text("SET LOCAL statement_timeout = '" + STATEMENT_TIMEOUT + "'"))
-                session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '10s'"))
-                yield session
+            session.begin()
+            connection = session.connection()
+            if session.get_bind().dialect.name != "postgresql":
+                raise V1AuthorityUnavailable()
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+            who = session.execute(text("SELECT session_user, current_user, system_user")).one()
+            if (who[0] != self.role or who[1] != self.role
+                    or (self.production and who[2] != "scram-sha-256:" + self.role)):
+                raise V1AuthorityUnavailable()
+            session.execute(text("SET LOCAL lock_timeout = '" + LOCK_TIMEOUT + "'"))
+            session.execute(text("SET LOCAL statement_timeout = '" + STATEMENT_TIMEOUT + "'"))
+            session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '10s'"))
+            yield session
+            # The phase mark, immediately before the driver's COMMIT: a failure from here on is an unknown
+            # outcome, never a known rollback.
+            commit_sent = True
+            session.commit()
         except Exception:
             # Never return a connection in an unknown protocol state to the pool.
             if connection is not None:
@@ -279,8 +302,11 @@ class V1Authority:
                     connection.invalidate()
                 except Exception:
                     pass
+            if commit_sent:
+                raise V1OutcomeUnknown() from None
             raise V1AuthorityUnavailable() from None
         finally:
+            # Anything not committed above (an early exit, an interruption) is rolled back here.
             session.close()
 
     def verify(self):

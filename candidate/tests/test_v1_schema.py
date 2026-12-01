@@ -57,8 +57,10 @@ ANCHOR = "0025_v1_row_lock_anchor"  # The inert row-lock anchor (E1 prerequisite
 ATTEMPTS = "0026_account_provider_attempts"  # Per-account provider attempts (F3), above the anchor.
 SPACE_FILES = "0027_space_files"  # Files in Space conversations (Phase 3E), above 0026.
 PROFILES = "0028_account_profiles"  # Account display names (Phase 4C.2), above 0027.
-PREFERENCES = "0029_account_preferences"  # Account preferences (Phase 4C.3), the head, above 0028.
-CHAIN = (PREFERENCES, PROFILES, SPACE_FILES, ATTEMPTS, ANCHOR, CREDENTIAL, DELETION, QUARANTINE, ACTIVATION, CHANGE, RESET, SESSION_END, BILLING_CASES, FINANCE_HEAD, FINANCE, ISSUANCE, REVOCATION, HEAD, "0011_registration_intents", "0010_spaces", "0009_account_email_verification",
+PREFERENCES = "0029_account_preferences"  # Account preferences (Phase 4C.3), above 0028.
+KEY_STATE = "0030_service_gate_key_state"  # The service gate and account key state (Phase 4C.3B stage S4), above 0029.
+SERVICE_GATE = "0031_v1_service_gate"  # The V1 authorities take the service gate first (stage S4), the head, above 0030.
+CHAIN = (SERVICE_GATE, KEY_STATE, PREFERENCES, PROFILES, SPACE_FILES, ATTEMPTS, ANCHOR, CREDENTIAL, DELETION, QUARANTINE, ACTIVATION, CHANGE, RESET, SESSION_END, BILLING_CASES, FINANCE_HEAD, FINANCE, ISSUANCE, REVOCATION, HEAD, "0011_registration_intents", "0010_spaces", "0009_account_email_verification",
          "0008_account_recovery_tokens", "0007_anonymous_usage", "0006_provider_usage_pools",
          "0005_account_usage_slots", "0004_account_billing", "0003_account_usage_daily",
          "0002_account_entitlements", "0001_account_tables")
@@ -81,7 +83,9 @@ def forbidden():
 
 def test_0012_follows_the_exact_0011_chain_directly_below_0013():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == [PREFERENCES]
+    assert script.get_heads() == [SERVICE_GATE]
+    assert script.get_revision(SERVICE_GATE).down_revision == KEY_STATE
+    assert script.get_revision(KEY_STATE).down_revision == PREFERENCES
     assert script.get_revision(PREFERENCES).down_revision == PROFILES
     assert script.get_revision(PROFILES).down_revision == SPACE_FILES
     assert script.get_revision(SPACE_FILES).down_revision == ATTEMPTS

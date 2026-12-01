@@ -26,6 +26,13 @@ at all; an unset or blank setting raises RoleNameRequired:
 - KALILLAC_V1_SECURITY_EXECUTOR_ROLE: NOLOGIN executor role E that owns them
 - KALILLAC_V1_SECURITY_OPERATOR_ROLE: NOLOGIN operator role P, the only grantee
   of the operator functions (quarantine, reinstatement), never S
+
+The key-maintenance role (Phase 4C.3B stage S4) is operator-provisioned in the
+same way and has no default either:
+
+- KALILLAC_KEY_MAINTENANCE_ROLE: NOLOGIN role K that owns the fixed account-key
+  and service-gate functions (migration 0030); reachable only through the
+  operator's single owner->K SET edge
 """
 
 from __future__ import annotations
@@ -44,6 +51,7 @@ APP_ROLE_ENV = "KALILLAC_MIGRATION_APP_ROLE"
 V1_SECURITY_SERVICE_ROLE_ENV = "KALILLAC_V1_SECURITY_SERVICE_ROLE"
 V1_SECURITY_EXECUTOR_ROLE_ENV = "KALILLAC_V1_SECURITY_EXECUTOR_ROLE"
 V1_SECURITY_OPERATOR_ROLE_ENV = "KALILLAC_V1_SECURITY_OPERATOR_ROLE"
+KEY_MAINTENANCE_ROLE_ENV = "KALILLAC_KEY_MAINTENANCE_ROLE"
 
 # Unquoted PostgreSQL identifier, lowercase only (unquoted names fold to
 # lowercase, so uppercase would silently name a different role), at most
@@ -100,6 +108,10 @@ def v1_security_executor_role() -> str:
 
 def v1_security_operator_role() -> str:
     return _required_role(V1_SECURITY_OPERATOR_ROLE_ENV)
+
+
+def key_maintenance_role() -> str:
+    return _required_role(KEY_MAINTENANCE_ROLE_ENV)
 
 
 def assume_migration_owner(connection: Connection) -> None:

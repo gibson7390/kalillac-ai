@@ -34,7 +34,7 @@ def _module():
 
 def test_0024_sits_directly_after_0023_below_0025():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == ["0029_account_preferences"]
+    assert script.get_heads() == ["0031_v1_service_gate"]
     assert script.get_revision("0025_v1_row_lock_anchor").down_revision == "0024_v1_recovery_credential"
     module = _module()
     assert (module.revision, module.down_revision, module.branch_labels, module.depends_on) == (
@@ -53,8 +53,11 @@ def test_the_classifier_knows_both_bodies_and_es_new_rights():
         ("users", "SELECT"): set(v1_schema.EXECUTOR_COLUMN_GRANTS_V5[("users", "SELECT")]) | {"email"},
         ("account_recovery_tokens", "INSERT"): {"id", "user_id", "purpose", "token_hash", "created_at", "expires_at"}}
     assert module.EXECUTOR_TABLE_GRANTS == v1_schema.EXECUTOR_TABLE_GRANTS
+    # Since stage S4 (migration 0031) the issuing body is this reviewed body with the service gate taken first;
+    # the credential read locks nothing and keeps its reviewed body.
     reviewed = v1_authority._reviewed_functions()
-    assert reviewed[v1_schema.ISSUE_RESET_SIGNATURE] == v1_schema.ISSUE_RESET_SOURCE_SHA256
+    gated = v1_schema.GATED_SOURCE_SHA256["v1_issue_reset_token"]
+    assert reviewed[v1_schema.ISSUE_RESET_SIGNATURE] == gated != v1_schema.ISSUE_RESET_SOURCE_SHA256
     assert reviewed[v1_schema.CREDENTIAL_SIGNATURE] == v1_schema.CREDENTIAL_SOURCE_SHA256
     assert len(reviewed) == 8 and v1_schema.DELETION_REQUEST_SIGNATURE not in reviewed
 

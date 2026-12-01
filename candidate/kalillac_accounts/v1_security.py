@@ -48,6 +48,11 @@ def _prepare(session):
         raise V1SecurityUnavailable()
     if session.scalar(text("SELECT current_setting('transaction_read_only')")) != "off":
         raise V1SecurityUnavailable()
+    # Stage S4 (admission boundary): the checked current-session read takes the service gate, shared, before it
+    # locks the account or reads the session, so that decision is taken with the gate held. A database below
+    # migration 0030 has no gate; its authorization is unchanged.
+    if session.scalar(text("SELECT pg_catalog.to_regprocedure('kalillac.service_gate_shared()') IS NOT NULL")):
+        session.execute(text("SELECT kalillac.service_gate_shared()"))
 
 
 def _schema(session):

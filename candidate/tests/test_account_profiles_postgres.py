@@ -24,9 +24,16 @@ from test_v1_login_postgres import (COOKIE, STORED, customer, http, login, opera
 from test_v1_revocation_postgres import admin_sql
 from test_v1_session_end_postgres import head_world
 
-# The head is 0029 since Phase 4C.3 (preference columns on this same table): upgrading from 0027 to it still names
-# every account, and rolling back below 0028 still discards every name.
-BEFORE, HEAD = "0027_space_files", "0029_account_preferences"
+# The head is 0031 since Phase 4C.3B stage S4 (0029 added preference columns on this same table; 0030 and 0031
+# add the service gate and the account-key tables): upgrading from 0027 to it still names every account, and
+# rolling back below 0028 still discards every name.
+BEFORE, HEAD = "0027_space_files", "0031_v1_service_gate"
+# The tables migration 0030 creates and its step down drops. They exist only at the head, so a comparison across
+# 0030 names them here and leaves them out; every other table is still compared row for row. Nothing in these
+# tests gives an account a key, and 0030 refuses to step down while any key row exists, so a completed step down
+# is itself the evidence that it discarded no account data.
+S4_TABLES = frozenset({"service_gate", "content_deployment", "content_key_versions", "account_key_state",
+                       "account_data_keys", "account_key_rotations"})
 OTHER_ROLES = ("registration", "service", "executor", "operator")
 RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -46,12 +53,13 @@ def version(w):
 
 
 def tables(w):
-    """Every kalillac table but the profiles and the version: (row count, digest of every row's every column)."""
+    """Every kalillac table but the profiles, the version and the stage S4 tables (S4_TABLES above): (row count,
+    digest of every row's every column)."""
     with w.admin_engine.connect() as c:
         names = [r[0] for r in c.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='kalillac' ORDER BY 1"))]
         return {t: tuple(c.execute(text(f"SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), ''))"
                                         f' FROM kalillac."{t}" x')).one())
-                for t in names if t not in ("account_profiles", "alembic_version")}
+                for t in names if t not in ("account_profiles", "alembic_version") and t not in S4_TABLES}
 
 
 def profiles(w):

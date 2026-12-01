@@ -32,7 +32,7 @@ def _module():
 
 def test_0023_sits_directly_after_0022_below_0024():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == ["0029_account_preferences"]
+    assert script.get_heads() == ["0031_v1_service_gate"]
     assert script.get_revision("0024_v1_recovery_credential").down_revision == "0023_v1_deletion_request"
     module = _module()
     assert (module.revision, module.down_revision, module.branch_labels, module.depends_on) == (
@@ -52,8 +52,11 @@ def test_the_classifier_knows_both_bodies_the_event_type_and_es_new_grant():
         ("users", "UPDATE"): set(v1_schema.EXECUTOR_COLUMN_GRANTS_V4[("users", "UPDATE")]) | {"deletion_requested_at"}}
     assert module.EXECUTOR_TABLE_GRANTS == v1_schema.EXECUTOR_TABLE_GRANTS
     # The S connection's reviewed inventory gains exactly the customer's function, never the operator's.
+    # Since stage S4 (migration 0031) the installed body is this reviewed body with the service gate taken first:
+    # the inventory pins that exact gate-first digest, which is not the reviewed one.
     reviewed = v1_authority._reviewed_functions()
-    assert reviewed[v1_schema.OWN_DELETION_SIGNATURE] == v1_schema.OWN_DELETION_SOURCE_SHA256
+    gated = v1_schema.GATED_SOURCE_SHA256["v1_request_own_deletion"]
+    assert reviewed[v1_schema.OWN_DELETION_SIGNATURE] == gated != v1_schema.OWN_DELETION_SOURCE_SHA256
     assert v1_schema.DELETION_REQUEST_SIGNATURE not in reviewed and v1_schema.QUARANTINE_SIGNATURE not in reviewed
 
 

@@ -113,7 +113,7 @@ def fresh(monkeypatch):
             c.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = :d"
                            " AND pid <> pg_backend_pid()"), {"d": w.database})
             c.exec_driver_sql(f"DROP DATABASE IF EXISTS {w.database}")
-            for key in ("migrate", "registration", "runtime", "service", "executor", "operator", "owner"):
+            for key in ("migrate", "registration", "runtime", "service", "executor", "operator", "maintenance", "owner"):
                 c.exec_driver_sql(f"DROP ROLE IF EXISTS {w.names[key]}")
         w.admin.dispose()
 
