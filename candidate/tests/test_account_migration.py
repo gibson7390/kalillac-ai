@@ -52,7 +52,10 @@ def test_single_head_revision():
 
     script = ScriptDirectory.from_config(_config())
 
-    assert script.get_heads() == ["0029_account_preferences"]
+    assert script.get_heads() == ["0032_commercial_support_admin"]
+    assert script.get_revision("0032_commercial_support_admin").down_revision == "0031_finance_spending_controls"
+    assert script.get_revision("0031_finance_spending_controls").down_revision == "0030_commercial_billing_closure"
+    assert script.get_revision("0030_commercial_billing_closure").down_revision == "0029_account_preferences"
     assert script.get_revision("0029_account_preferences").down_revision == "0028_account_profiles"
     assert script.get_revision("0028_account_profiles").down_revision == "0027_space_files"
     assert script.get_revision("0027_space_files").down_revision == "0026_account_provider_attempts"
