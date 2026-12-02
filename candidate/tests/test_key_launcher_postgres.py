@@ -57,8 +57,12 @@ def launch(w, path, tmp_path, arguments, **extra):
     """Run the launcher child to its end; returns (exit status, stdout lines, parsed JSON lines)."""
     env = {name: value for name, value in os.environ.items()
            if name not in ("WEB_CONCURRENCY", "UVICORN_WORKERS", "GUNICORN_CMD_ARGS", "UVICORN_RELOAD")}
-    env.update(KALILLAC_ACCOUNT_KEYS="1", KALILLAC_DB_ENABLED="true",
-               KALILLAC_DATABASE_URL=w.runtime_engine.url.render_as_string(hide_password=False),
+    env.pop("KALILLAC_DATABASE_URL", None)
+    url = w.runtime_engine.url
+    # Enabled mode uses the governed engine: the component settings of one literal address and an explicit sslmode.
+    env.update(KALILLAC_ACCOUNT_KEYS="1", KALILLAC_DB_ENABLED="true", KALILLAC_DB_HOST="127.0.0.1",
+               KALILLAC_DB_HOSTADDR="127.0.0.1", KALILLAC_DB_PORT=str(url.port), KALILLAC_DB_NAME=url.database,
+               KALILLAC_DB_USER=url.username, KALILLAC_DB_PASSWORD=url.password, KALILLAC_DB_SSLMODE="disable",
                KALILLAC_CONTENT_KEYRING_FILE=str(path), KALILLAC_CONTENT_KEYRING_SYNTHETIC="1",
                KALILLAC_SINGLETON_LOCK_DIRECTORY=str(tmp_path / "locks"), PYTHONDONTWRITEBYTECODE="1")
     env.update(extra)
@@ -96,8 +100,24 @@ def test_the_serving_process_starts_in_order_and_generates_every_format_through_
     assert probe["worker_bound"] and probe["worker"] == {"formats": FORMATS, "errors": []}
     assert set(probe["worker_matches_pre_activation"]) == set(FORMATS)
     assert all(probe["worker_matches_pre_activation"][name] for name in ("md", "txt", "csv", "json"))
-    assert not [name for name, value in probe["helpers"].items() if value.endswith("worker_failed")], probe["helpers"]
-    assert all(probe["helpers"]["inspect." + name] == "Inspected" for name in FORMATS)
+    # The other tasks give exactly the functional results they give before activation, and real ones: every format
+    # inspected, a Word outline, a word replaced in a Word file and a cell set in a workbook (each found again by
+    # inspecting the edited file), and a sanitized image of the right size.
+    helpers = probe["helpers"]
+    assert probe["helpers_match_pre_activation"], "S4-WORKER-HELPERS"
+    assert not [k for k, v in helpers.items() if isinstance(v, str) and v.startswith("code:")], helpers
+    assert all(helpers["inspect." + name]["kind"] and helpers["inspect." + name]["units"] is not None
+               for name in FORMATS)
+    assert helpers["outline.docx"]["units"] and helpers["edit.docx"]["mark_present"] is True
+    assert helpers["edit.docx"]["replaced"] >= 1 and helpers["edit.xlsx"]["mark_present"] is True
+    assert helpers["image.png"]["width"] == 12 and helpers["image.png"]["height"] == 8
+    # An explicit cancellation through the broker: the running helper is killed and reaped; nothing is left held.
+    cancellation = probe["cancellation"]
+    assert cancellation["running_before_cancel"] and cancellation["children_during"] == 1, "S4-BROKER-CANCEL"
+    assert cancellation["returncode"] == -9
+    assert cancellation["resources_after"] == {"requests": 0, "children": 0, "held_descriptors": 0, "lost": False,
+                                               "closing": False, "broker_running": True}
+    assert probe["after_cancellation"] is True
     # A deadline kills the child and is reported as a timeout; the worker then works again and nothing leaked.
     assert probe["deadline"] == "timeout" and probe["after_deadline"] is True
     assert probe["resources_after"] == {"requests": 0, "children": 0, "held_descriptors": 0, "lost": False,

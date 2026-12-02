@@ -1474,30 +1474,34 @@ def load_governed_params(environ=None) -> dict:
     Requires KALILLAC_DB_HOSTADDR (one literal IP, with KALILLAC_DB_HOST kept as the TLS name) for TCP, or an
     absolute socket directory as KALILLAC_DB_HOST; and an explicit KALILLAC_DB_SSLMODE with no fallback leg.
     Raises DatabaseConfigError naming the setting, never its value."""
+    return _component_params(environ, "KALILLAC_GOVERNED_SPACES", "kalillac-spaces-governed")
+
+
+def _component_params(environ, setting: str, application_name: str) -> dict:
     from .config import DatabaseConfigError, load_database_config, load_database_url
     environ = os.environ if environ is None else environ
     if not PINS_OK:
         # The accepted runtime is required before anything governed starts (versions and identifiers only).
-        raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires the pinned database runtime ("
+        raise DatabaseConfigError(setting + " requires the pinned database runtime ("
                                   + "; ".join(PIN_PROBLEMS) + ").")
     if load_database_url() is not None:
-        raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires the component database settings "
+        raise DatabaseConfigError(setting + " requires the component database settings "
                                   "(KALILLAC_DB_HOST, KALILLAC_DB_HOSTADDR, ...), not KALILLAC_DATABASE_URL.")
     config = load_database_config()
     if config is None:
-        raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires KALILLAC_DB_ENABLED.")
+        raise DatabaseConfigError(setting + " requires KALILLAC_DB_ENABLED.")
     sslmode = environ.get("KALILLAC_DB_SSLMODE", "").strip()
     if not sslmode:
-        raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires KALILLAC_DB_SSLMODE.")
+        raise DatabaseConfigError(setting + " requires KALILLAC_DB_SSLMODE.")
     params = {"host": config.host, "port": str(config.port), "dbname": config.database, "user": config.user,
               "password": config.password, "target_session_attrs": "any", "load_balance_hosts": "disable",
-              "gssencmode": "disable", "sslmode": sslmode, "application_name": "kalillac-spaces-governed"}
+              "gssencmode": "disable", "sslmode": sslmode, "application_name": application_name}
     if config.host.startswith("/"):
         params["hostaddr"] = ""
     else:
         hostaddr = environ.get("KALILLAC_DB_HOSTADDR", "").strip()
         if not hostaddr:
-            raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES requires KALILLAC_DB_HOSTADDR for a TCP target.")
+            raise DatabaseConfigError(setting + " requires KALILLAC_DB_HOSTADDR for a TCP target.")
         params["hostaddr"] = hostaddr
     rootcert = environ.get("KALILLAC_DB_SSLROOTCERT", "").strip()
     if rootcert:
@@ -1505,7 +1509,7 @@ def load_governed_params(environ=None) -> dict:
     try:
         validate_endpoint(params, environ)
     except Ungovernable as refused:
-        raise DatabaseConfigError("KALILLAC_GOVERNED_SPACES: the database target is not governable ("
+        raise DatabaseConfigError(setting + ": the database target is not governable ("
                                   + str(refused) + ").") from None
     return params
 
@@ -1553,3 +1557,60 @@ def begin_governed_lifecycle() -> None:
     global _SHUT_DOWN
     with _ENGINE_LOCK:
         _SHUT_DOWN = False
+
+
+# --- Stage S4 adoption: the account-key and V1 account authorities (Phase 4C.3B) ----------------------------------
+# The S2 closure left the adoption of these semantics by the account-key service and the V1 account authority to S4.
+# Nothing above changes: the entry points below reuse the accepted owner protocol (_owned_transaction), admission
+# boundary (G1/G2), warm-up (_ensure_warm) and endpoint validation for an engine created for one database login. They
+# are used only by S4's callers, which exist only while KALILLAC_ACCOUNT_KEYS is on; the Space boundary is unchanged.
+OWNED_POOL = {"max_overflow": 0, "pool_timeout": 2.0, "pool_recycle": 1800, "pool_pre_ping": True,
+              "connect_timeout": 3}
+
+
+def load_owned_params(environ=None, *, setting: str, application_name: str, user=None, password=None) -> dict:
+    """The validated component target (exactly as load_governed_params), for `setting`'s own engine. `user` and
+    `password` replace the runtime login's for an engine that logs in as another role (the V1 service role). Raises
+    DatabaseConfigError naming the setting, never a value."""
+    params = _component_params(environ, setting, application_name)
+    if user is not None:
+        params["user"] = user
+    if password is not None:
+        params["password"] = password
+    return params
+
+
+def create_owned_engine(params: dict, *, pool_size: int = 2) -> GovernedEngine:
+    """A governed engine for one database login. It opens no connection: the first owned transaction warms it up
+    inside that transaction's own deadline and cancellation. Raises Ungovernable when the running driver stack or
+    the target is not the accepted one."""
+    if type(pool_size) is not int or not 1 <= pool_size <= 8:
+        raise Refused("owned engine pool size")
+    return GovernedEngine(params, pool_size=pool_size, **OWNED_POOL)
+
+
+def run_owned_transaction(engine: GovernedEngine, work, *, deadline: float, clock=time.monotonic,
+                          cancelled=lambda: False, cap: float = 3.0, read_only: bool = False):
+    """One owned transaction under one absolute monotonic deadline, fixed by the caller before acquisition.
+
+    The deadline and `cancelled` govern every admission: the first-use warm-up (cold acquisition), the checkout, the
+    BEGIN, every statement (limits refreshed to the remaining time first) and the root COMMIT. `work(session)` runs
+    every statement; the owner then commits. Never retries.
+
+    Returns (outcome, result): 'committed' (the server acknowledged COMMIT) or 'no_work' (nothing was sent, nothing to
+    commit). Raises UnknownCommit when COMMIT was admitted without a verified acknowledgement. Every other exception
+    means COMMIT was never admitted, so nothing was committed: DeadlineExceeded or Cancelled (a command was refused
+    before it was sent), Refused (any other governed refusal), or the failure raised by `work` or by the server."""
+    if type(deadline) is not float or not math.isfinite(deadline):
+        raise Refused("an owned transaction needs one absolute deadline")
+    if type(cap) not in (int, float) or not 0 < cap <= 60:
+        raise Refused("an owned transaction needs a per-statement cap")
+    bounds = {"cap": float(cap), "absolute_deadline": deadline, "clock": clock, "cancelled": cancelled}
+    _ensure_warm(engine, bounds)
+    with Attempt(engine, kind="request", **bounds) as a:
+        def steps(session):
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED" + (", READ ONLY" if read_only else "")))
+            a.apply_limits(session)
+            return work(session)
+        outcome, result, _failure = _owned_transaction(a, steps)
+        return outcome, result

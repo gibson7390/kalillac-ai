@@ -32,7 +32,10 @@ class V1SecurityUnavailable(RuntimeError):
     pass
 
 
-def _prepare(session):
+_GATE_PRESENT = "SELECT pg_catalog.to_regprocedure('kalillac.service_gate_shared()') IS NOT NULL"
+
+
+def _prepare(session, gated):
     from sqlalchemy import text
     if session.get_bind().dialect.name != "postgresql" or session.new or session.dirty or session.deleted:
         raise V1SecurityUnavailable()
@@ -49,10 +52,15 @@ def _prepare(session):
     if session.scalar(text("SELECT current_setting('transaction_read_only')")) != "off":
         raise V1SecurityUnavailable()
     # Stage S4 (admission boundary): the checked current-session read takes the service gate, shared, before it
-    # locks the account or reads the session, so that decision is taken with the gate held. A database below
-    # migration 0030 has no gate; its authorization is unchanged.
-    if session.scalar(text("SELECT pg_catalog.to_regprocedure('kalillac.service_gate_shared()') IS NOT NULL")):
+    # locks the account or reads the session, so that decision is taken with the gate held. Whether the gate is
+    # required was decided once, from the catalog this process qualified (gated); it is never re-decided from what a
+    # request finds. Required: taken unconditionally (a missing gate fails the statement: 503). Not required (a
+    # supported catalog below migration 0030): the gate must still be absent, so a catalog that changed under a
+    # running process refuses instead of being read ungated.
+    if gated:
         session.execute(text("SELECT kalillac.service_gate_shared()"))
+    elif session.scalar(text(_GATE_PRESENT)):
+        raise V1SecurityUnavailable()
 
 
 def _schema(session):
@@ -145,8 +153,25 @@ def _report(failure):
 
 
 class V1AccountSecurity:
-    def __init__(self, session_factory):
+    def __init__(self, session_factory, *, gated=None):
+        """gated: whether this process's catalog has the service gate (True: required on every request; False: must
+        stay absent). None: decided once, by the first validate() or read(), from the catalog found then, and fixed
+        for the life of this object. The application passes the qualified catalog's level (load_v1_security)."""
         self._factory = session_factory
+        self._gated = gated
+        self._decide = threading.Lock()
+
+    @property
+    def gated(self):
+        return self._gated
+
+    def _gate_mode(self, session):
+        if self._gated is None:
+            from sqlalchemy import text
+            with self._decide:
+                if self._gated is None:
+                    self._gated = bool(session.scalar(text(_GATE_PRESENT)))
+        return self._gated
 
     def validate(self):
         factory = self._factory()
@@ -156,7 +181,7 @@ class V1AccountSecurity:
             if session.in_transaction():
                 raise V1SecurityUnavailable()
             with session.begin(), session.no_autoflush:
-                _prepare(session)
+                _prepare(session, self._gate_mode(session))
                 _schema(session)
 
     def read(self, token_hash, work, stopped=None, with_identity=False, authorize=True):
@@ -179,7 +204,7 @@ class V1AccountSecurity:
                 if session.in_transaction():
                     raise V1SecurityUnavailable()
                 with session.begin(), session.no_autoflush:
-                    _prepare(session)
+                    _prepare(session, self._gate_mode(session))
                     if stopped.is_set():
                         raise V1SecurityUnavailable()
                     identity = resolve_original_identity(session, token_hash)
@@ -264,17 +289,19 @@ def load_v1_startup(session_factory=None, environ=None):
     except V1SchemaRefused as refused:
         raise V1SecurityConfigError(
             FLAG + " requires a qualified V1 private-authority catalog (" + refused.reason + ").") from None
+    # Whether the service gate is required (stage S4) is decided once, by validate() below, from the catalog this
+    # startup qualified, and then enforced on every request (V1AccountSecurity._gate_mode).
     return load_v1_security(session_factory, env)
 
 
-def load_v1_security(session_factory=None, environ=None):
+def load_v1_security(session_factory=None, environ=None, *, gated=None):
     env = os.environ if environ is None else environ
     if not _enabled(env):
         return None
     if session_factory is None:
         from kalillac_db.engine import get_session_factory
         session_factory = get_session_factory
-    security = V1AccountSecurity(session_factory)
+    security = V1AccountSecurity(session_factory, gated=gated)
     try:
         security.validate()
     except Exception:

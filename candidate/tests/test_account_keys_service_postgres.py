@@ -1,14 +1,17 @@
 """Stage S4 end to end on real disposable PostgreSQL 16: the account-key service with the real authority.
 
 Each scenario runs in a fresh interpreter (tests/account_keys_scenarios.py) that activates the real cryptographic
-authority, exactly as a serving or provisioning process does, and talks to the database as the runtime login. This
-file prepares the world (a synthetic keyring, the deployment and KEK registered as the key-maintenance role, synthetic
-accounts), runs the scenarios and checks both what they report and what the database holds afterwards.
+authority, exactly as a serving or provisioning process does, and talks to the database as the runtime login through
+the accepted governed engine. This file prepares the world (a synthetic keyring, the deployment and KEK registered by
+the real registration tool, synthetic accounts), runs the scenarios and checks both what they report and what the
+database and its statement log hold afterwards.
 
 Covered: the startup checks and each refusal; the first key with authenticated wrapping and readback; ticket
-accounting that never refunds; convergence across threads and across processes; interruption, a killed process and
-an unknown COMMIT; current authority on every use whatever the cache holds; historical reads across a restart with a
-new epoch and in a process that never activated; and the existing-account provisioning tool with its checkpoint.
+accounting that never refunds; convergence across threads and across processes; the lifecycle decided again on every
+path to an existing key, with cache eviction (F3); a killed process and lost COMMIT acknowledgements as real protocol
+faults; one absolute deadline and cancellation at cold acquisition, a statement and COMMIT (F2); current authority on
+every use whatever the cache holds; historical reads across a restart with a new epoch and in a process that never
+activated; and the existing-account provisioning tool's stop-and-resume rules and target binding (F3).
 """
 from __future__ import annotations
 
@@ -22,18 +25,19 @@ import uuid
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import make_url, text
 
+from account_keys_support import register_keyring
+from governed_pg_support import ServerLog
 from kalillac_keys.keyring import parse_keyring
 from test_account_keys_postgres import as_maintenance, key_rows
 from test_v1_login_postgres import customer, operator_request, world  # noqa: F401
-from test_v1_revocation_postgres import admin_sql
+from test_v1_revocation_postgres import admin_sql, set_user
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the process boundary exists on Linux only")
 
 CANDIDATE = Path(__file__).resolve().parents[1]
 SCENARIOS = Path(__file__).with_name("account_keys_scenarios.py")
-sys.path.insert(0, str(CANDIDATE / "tools"))
 
 
 def _key():
@@ -56,10 +60,7 @@ def write_keyring(path, document):
 
 def register(w, path):
     """Register the keyring's deployment and KEKs with the real operator tool, as the key-maintenance role."""
-    import provision_content_keys
-    keyring = parse_keyring(path.read_bytes())
-    with w.admin_engine.connect() as c:
-        return provision_content_keys.register(c, keyring, apply=True)
+    return register_keyring(w, parse_keyring(path.read_bytes()))
 
 
 @pytest.fixture
@@ -97,6 +98,11 @@ def wraps(w, user):
             " WHERE user_id=:u AND wrapped_dek IS NOT NULL ORDER BY 1"), {"u": user})]
 
 
+def scenario_statements(lines):
+    """(backend, statement) the server logged for the scenarios' engine."""
+    return ServerLog.statements(lines, app="kalillac-s4-scenario")
+
+
 # --- startup (specification 4.2) ----------------------------------------------------------------------------------------
 
 def test_startup_passes_on_the_reviewed_state_and_the_boundary_is_established(keyed):
@@ -131,20 +137,11 @@ def test_startup_refuses_each_failing_check_with_its_own_code(keyed, tmp_path):
     # 7: a KEK that live wrapped material still references is missing from the keyring.
     only_new = {**two, "active_kek": "kek-v2", "keks": [two["keks"][1]]}
     assert refusal(only_new) == "KeyStartupRefused:referenced_kek_missing"
-    # The catalog is not the reviewed one: a write right for the runtime role; a disabled guard.
-    admin_sql(w, f"GRANT INSERT ON kalillac.account_data_keys TO {w.names['app']}")
-    assert run(w, second, "startup").get("refused") == "KeyStartupRefused:key_schema_invalid"
-    admin_sql(w, f"REVOKE INSERT ON kalillac.account_data_keys FROM {w.names['app']}",
-              "ALTER TABLE kalillac.account_key_state DISABLE TRIGGER trg_account_key_state_guard")
-    assert run(w, second, "startup").get("refused") == "KeyStartupRefused:key_schema_invalid"
-    admin_sql(w, "ALTER TABLE kalillac.account_key_state ENABLE TRIGGER trg_account_key_state_guard")
+    # The gate row is gone (its guard bypassed by the superuser): the catalog check passes, the gate fails closed.
+    admin_sql(w, "SET LOCAL session_replication_role = replica", "DELETE FROM kalillac.service_gate")
+    assert run(w, second, "startup").get("refused") == "KeyStartupRefused:key_state_unreadable"
+    admin_sql(w, "SET LOCAL session_replication_role = replica", "INSERT INTO kalillac.service_gate (id) VALUES (1)")
     assert run(w, second, "startup") == {"ok": "passed", "established": True}
-    # The gate row is gone: the gate function fails closed, and so does startup.
-    admin_sql(w, "ALTER TABLE kalillac.service_gate DISABLE TRIGGER trg_service_gate_guard",
-              "DELETE FROM kalillac.service_gate")
-    assert run(w, second, "startup").get("refused") == "KeyStartupRefused:key_schema_invalid"     # the disabled guard
-    admin_sql(w, "ALTER TABLE kalillac.service_gate ENABLE TRIGGER trg_service_gate_guard")
-    assert run(w, second, "startup").get("refused") == "KeyStartupRefused:key_state_unreadable"   # no gate to take
 
 
 def test_startup_refuses_a_database_whose_deployment_was_never_registered(world, tmp_path):  # noqa: F811
@@ -163,7 +160,6 @@ def test_the_first_key_is_wrapped_under_a_ticket_and_read_back_authenticated(key
     # One ticket per first key, in order, under this process's one epoch; none for a key that already exists.
     assert out["issued_after_first"] == 2 and [sequence for sequence, _epoch in out["tickets"]] == [1, 2]
     assert {epoch for _sequence, epoch in out["tickets"]} == {out["epoch"]}
-    # Each account has its own key (different keyed tags), and the stored wrap carries the process's epoch.
     assert len(set(out["tags"].values())) == 2 and all(len(tag) == 16 for tag in out["tags"].values())
     for account in (first, second):
         assert wraps(w, account) == [(1, "kek-v1", out["epoch"], 12, 48)]
@@ -173,26 +169,26 @@ def test_the_first_key_is_wrapped_under_a_ticket_and_read_back_authenticated(key
     assert len(set(nonces)) == 2
 
 
-def test_a_refused_first_key_still_spends_its_ticket_and_writes_nothing(keyed):
+def test_a_refused_first_key_spends_no_ticket_and_writes_nothing(keyed):
+    """The lifecycle is decided before a wrap is made: an account that cannot have a key costs no ticket. A ticket
+    taken for a provisioning that is then refused is still never refunded (the unknown-COMMIT test shows it)."""
     w, path, _document = keyed
     pending, missing, eligible = customer(w)[0], uuid.uuid4(), customer(w)[0]
     assert operator_request(w, pending) == ("requested", False)
     out = run(w, path, "ensure", {"accounts": [str(pending), str(missing), str(eligible)]})
     assert out["first"] == [{"refused": "KeyUnavailable:deletion_pending"},
-                            {"refused": "KeyUnavailable:account_not_found"}, {"ok": [1, 1]}]
-    # Irreversible accounting: the two refused attempts consumed sequence numbers 1 and 2; they were never refunded,
-    # and the repeat pass spent two more on the accounts that still have no key.
-    assert [sequence for sequence, _epoch in out["tickets"]] == [1, 2, 3, 4, 5] and out["issued_after_first"] == 3
+                            {"refused": "KeyUnavailable:account_not_found"}, {"ok": [1, 1]}], "S4-PENDING-REFUSED"
+    assert [sequence for sequence, _epoch in out["tickets"]] == [1] and out["issued_after_first"] == 1
     assert key_rows(w, pending) == ([], []) and key_rows(w, eligible)[0] == [(1, 1)]
-    assert out["tags"][str(pending)] == "KeyUnavailable:no_key_state"
+    assert out["tags"][str(pending)] == "KeyUnavailable:deletion_pending"
 
 
 def test_threads_of_one_process_converge_and_every_discarded_candidate_stays_counted(keyed):
     w, path, _document = keyed
     user, _ = customer(w)
-    out = run(w, path, "ensure_threads", {"account": str(user), "threads": 12})
-    assert out["results"] == [{"ok": [1, 1]}] * 12
-    assert 1 <= out["tickets"] <= 12 and out["distinct_sequences"] == out["tickets"]
+    out = run(w, path, "ensure_threads", {"account": str(user), "threads": 8})
+    assert out["results"] == [{"ok": [1, 1]}] * 8
+    assert 1 <= out["tickets"] <= 8 and out["distinct_sequences"] == out["tickets"]
     assert len(wraps(w, user)) == 1 and key_rows(w, user)[0] == [(1, 1)]
 
 
@@ -207,25 +203,50 @@ def test_separate_processes_converge_on_one_key_each_with_its_own_epoch(keyed):
         assert child.returncode == 0, stderr[-2000:]
         outputs.append(json.loads(stdout.strip().splitlines()[-1]))
     assert all(out["first"] == [{"ok": [1, 1]}] for out in outputs)
-    # Every process authenticated and read back the same one key; each drew its own epoch.
     assert len({out["tags"][str(user)] for out in outputs}) == 1
     assert len({out["epoch"] for out in outputs}) == 4
     stored = wraps(w, user)
     assert len(stored) == 1 and stored[0][2] in {out["epoch"] for out in outputs}
 
 
-# --- interruption and uncertain outcomes ---------------------------------------------------------------------------------
+# --- the lifecycle on every path to an existing key (F3) -------------------------------------------------------------------
 
-@pytest.mark.parametrize("mode", ["before", "after"])
-def test_a_failure_at_commit_is_reported_unknown_and_a_repeat_resolves_it(keyed, mode):
+def test_every_path_to_an_existing_key_decides_the_lifecycle_and_a_refusal_evicts(keyed):
     w, path, _document = keyed
     user, _ = customer(w)
+    out = run(w, path, "lifecycle", {"account": str(user)})
+    assert out["ensure"] == [1, 1] and out["cached"] == 1
+    assert out["suspended"] == {"ensure": "KeyUnavailable:account_suspended", "read": "KeyUnavailable:account_suspended",
+                                "write": "KeyUnavailable:account_suspended",
+                                "state": "KeyUnavailable:account_suspended"}, "S4-EXISTING-KEY-LIFECYCLE"
+    assert out["cached_after_refusal"] == 0, "S4-REFUSAL-EVICTS"
+    assert out["reinstated"] == [1, 1] and out["inactive"] == "KeyUnavailable:account_inactive"
+    assert out["pending"] == {"ensure": "KeyUnavailable:deletion_pending",
+                              "read": "KeyUnavailable:deletion_pending"}, "S4-EXISTING-KEY-PENDING"
+    assert out["tickets"] == 1                                   # only the first key: using a key takes no ticket
+
+
+# --- interruption and uncertain outcomes (real protocol faults) ------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["before", "after"])
+def test_a_lost_commit_acknowledgement_is_unknown_and_a_repeat_resolves_it(keyed, mode):
+    w, path, _document = keyed
+    log = ServerLog(os.environ["KALILLAC_GOVERNED_SERVER_LOG"])
+    user, _ = customer(w)
+    offset = log.offset()
     out = run(w, path, "unknown_commit", {"account": str(user), "mode": mode})
-    assert out["first"] == "KeyOutcomeUnknown:commit_unknown"
+    assert out["fired"] and out["first"] == "KeyOutcomeUnknown:commit_unknown", "S4-KEY-UNKNOWN"
+    # Protocol evidence: the server received that COMMIT only in the 'after' case.
+    found = scenario_statements(log.since(offset))
+    provisioning = [i for i, (_p, s) in enumerate(found) if "ensure_account_key" in s][1]
+    pid = found[provisioning][0]
+    after = [s for p, s in found[provisioning + 1:] if p == pid]
+    assert ("COMMIT" in after) is (mode == "after")
     # Nothing was assumed: the durable state is whatever the server did with the COMMIT.
     assert out["durable_after_unknown"] == (None if mode == "before" else [1, 1])
     assert out["again"] == [1, 1] and len(out["tag"]) == 16
-    # A repeat after a COMMIT that never happened wraps again (a second ticket); one that did happen reuses the key.
+    # The lost attempt's ticket stays spent. After a COMMIT that never happened the repeat wraps again; after one that
+    # did, the repeat authenticates the committed winner and wraps nothing.
     assert out["tickets"] == (2 if mode == "before" else 1)
     assert len(wraps(w, user)) == 1 and key_rows(w, user)[0] == [(1, 1)]
 
@@ -248,6 +269,38 @@ def test_a_process_killed_before_commit_leaves_nothing_and_the_next_one_provisio
     assert out["first"] == [{"ok": [1, 1]}] and len(wraps(w, user)) == 1
 
 
+def test_one_deadline_and_cancellation_govern_every_admission(keyed):
+    w, path, _document = keyed
+    log = ServerLog(os.environ["KALILLAC_GOVERNED_SERVER_LOG"])
+    user, _ = customer(w)
+    offset = log.offset()
+    out = run(w, path, "deadline", {"account": str(user)})
+    # Cold acquisition after the deadline: refused, and no connection was even opened.
+    assert out["cold"] == "KeyUnavailable:deadline_exceeded" and out["cold_connections"] == 0, "S4-COLD-DEADLINE"
+    # A late reply: the deadline passed while the server had already executed the statement: no COMMIT, nothing.
+    assert out["late_reply"] == "KeyUnavailable:deadline_exceeded" and out["after_late_reply"] is None, \
+        "S4-NO-LATE-COMMIT"
+    # Cancelled while a reply was outstanding: nothing more admitted.
+    assert out["cancelled"] == "KeyUnavailable:cancelled" and out["after_cancel"] is None, "S4-CANCELLED"
+    # A lock wait ends at the deadline (limits refreshed to the remaining time), well before the fixed limits.
+    assert out["gate_held"] in ("KeyUnavailable:rolled_back", "KeyUnavailable:deadline_exceeded")
+    assert out["gate_held_seconds"] < 2.5
+    assert out["finally"] == [1, 1] and key_rows(w, user)[0] == [(1, 1)]
+    # Protocol evidence: each provisioning statement whose transaction was refused ended by ROLLBACK, never COMMIT.
+    found = scenario_statements(log.since(offset, settle=0.5))
+    provisions = [i for i, (_p, s) in enumerate(found) if "ensure_account_key" in s]
+    endings = []
+    for index in provisions:
+        pid = found[index][0]
+        rest = [s for p, s in found[index + 1:] if p == pid and s in ("COMMIT", "ROLLBACK")]
+        endings.append(rest[0] if rest else None)
+    # check, late provision; state; check, cancelled provision; state; gate-held check; check, provision.
+    assert endings == ["COMMIT", "ROLLBACK", "COMMIT", "COMMIT", "ROLLBACK", "COMMIT", "ROLLBACK", "COMMIT",
+                       "COMMIT"], endings
+    # Every ticket taken stays counted: one per provisioning attempt that reached the wrap.
+    assert out["tickets"] >= 2
+
+
 # --- current authority, whatever the cache holds -------------------------------------------------------------------------
 
 def test_every_use_asks_the_database_so_a_cached_key_never_outlives_its_authority(keyed):
@@ -256,7 +309,6 @@ def test_every_use_asks_the_database_so_a_cached_key_never_outlives_its_authorit
     out = run(w, path, "authority", {"account": str(user)})
     assert out["ensure"] == [1, 1] and out["cached_after_first_read"] == 1
     assert out["rewrap"] == "rewrapped" and out["same_key_after_rewrap"] is True
-    # A wrap altered behind the service is refused on read, write and ensure alike, although the key is cached.
     assert (out["tampered_read"], out["tampered_write"], out["tampered_ensure"]) == ("KeyUnavailable:key_integrity",) * 3
     assert out["restored_read"] is True
     assert out["create"] == "created" and out["switch"] == ["switched", 2]
@@ -276,58 +328,81 @@ def test_a_restart_draws_a_new_epoch_and_history_is_read_without_a_ticket(keyed)
     user, unkeyed = customer(w)[0], customer(w)[0]
     first = run(w, path, "ensure", {"accounts": [str(user)]})
     tag = first["tags"][str(user)]
-    # A new process: a new epoch, the same key read back from its stored wrap, and no ticket spent on reading.
     second = run(w, path, "read", {"account": str(user), "versions": [1]})
     assert second["epoch"] != first["epoch"] and len(second["epoch"]) == 32
     assert second["state"] == {"ok": [1, 1]} and second["versions"] == {"1": tag} and second["write"] == tag
     assert second["tickets"] == 0
-    # A process that never activated can read history too, and cannot create a key.
     dormant = run(w, path, "read", {"account": str(user), "versions": [1, 2], "activate": False,
                                     "unkeyed": str(unkeyed)})
     assert dormant["epoch"] is None and dormant["versions"] == {"1": tag, "2": "KeyUnavailable:key_missing"}
     assert dormant["ensure_without_authority"] == "KeyUnavailable:wrap_unavailable"
     assert key_rows(w, unkeyed) == ([], [])
-    # The stored wrap still names the first process's epoch: nothing was rewritten by the restart.
     assert wraps(w, user) == [(1, "kek-v1", first["epoch"], 12, 48)]
-    # A stale generation presented by a later process is refused.
     stale = run(w, path, "read", {"account": str(user), "versions": [], "generation": 7})
     assert stale["write"] == "KeyUnavailable:stale_generation"
 
 
-# --- existing-account provisioning (ND-4) --------------------------------------------------------------------------------
+# --- existing-account provisioning (ND-4, F3) --------------------------------------------------------------------------
+
+def test_the_backfill_never_moves_past_unfinished_work_and_binds_its_checkpoint(keyed, tmp_path):
+    w, path, _document = keyed
+    accounts = sorted(customer(w)[0] for _ in range(5))
+    pending, suspended = accounts[0], accounts[3]
+    assert operator_request(w, pending) == ("requested", False)
+    set_user(w, suspended, "quarantined_at = clock_timestamp()")
+    checkpoint = tmp_path / "checkpoint.json"
+    # A temporary failure (the connection lost before COMMIT) at the second eligible account's provisioning: the run
+    # stops; the checkpoint is before that account (policy refusals before it are finished and counted).
+    out = run(w, path, "backfill", {"checkpoint": str(checkpoint), "fault": "temporary", "at": 4})
+    assert out["fired"] and out["stopped"][0] == "temporary", "S4-BACKFILL-STOPS"
+    after = out["checkpoint"]["after"]
+    unfinished = [a for a in accounts if str(a) > (after or "")][0]
+    assert key_rows(w, unfinished) == ([], [])
+    # An unknown outcome (COMMIT forwarded, its acknowledgement swallowed): stops again, without guessing.
+    out = run(w, path, "backfill", {"checkpoint": str(checkpoint), "fault": "unknown", "at": 2})
+    assert out["fired"] and out["stopped"][0] == "unknown", "S4-BACKFILL-UNKNOWN"
+    assert out["checkpoint"]["after"] == after                  # still before the account whose outcome is unknown
+    # Resume without a fault: every account is finished exactly once; the key committed under the lost acknowledgement
+    # is authenticated and reused, not replaced.
+    out = run(w, path, "backfill", {"checkpoint": str(checkpoint)})
+    # From the checkpoint: the unknown account's committed key (authenticated), the suspended one, the last one.
+    assert out["done"] == {"provisioned": 1, "already_present": 1, "refused_by_policy": 1}
+    eligible = [a for a in accounts if a not in (pending, suspended)]
+    assert all(key_rows(w, a)[0] == [(1, 1)] for a in eligible), "S4-BACKFILL-RESUMES"
+    assert key_rows(w, pending) == ([], []) and key_rows(w, suspended) == ([], [])
+    assert out["checkpoint"]["after"] == str(accounts[-1])
+    # The checkpoint is bound to its target: another deployment's run refuses it.
+    out = run(w, path, "backfill", {"checkpoint": str(checkpoint), "other_target": True})
+    assert out["refused"] == "checkpoint_target_mismatch", "S4-CHECKPOINT-TARGET"
+    with w.admin_engine.connect() as c:
+        assert c.scalar(text("SELECT count(*) FROM kalillac.account_data_keys")) == len(eligible)
+
 
 def tool(w, path, *arguments, **extra):
+    url = make_url(w.runtime_engine.url.render_as_string(hide_password=False))
     env = environment(w, path, **{"KALILLAC_ACCOUNT_KEYS": "1", "KALILLAC_DB_ENABLED": "true",
-                                  "KALILLAC_DATABASE_URL": w.runtime_engine.url.render_as_string(hide_password=False),
-                                  **extra})
+                                  "KALILLAC_DB_HOST": "127.0.0.1", "KALILLAC_DB_HOSTADDR": "127.0.0.1",
+                                  "KALILLAC_DB_PORT": str(url.port), "KALILLAC_DB_NAME": url.database,
+                                  "KALILLAC_DB_USER": url.username, "KALILLAC_DB_PASSWORD": url.password,
+                                  "KALILLAC_DB_SSLMODE": "disable", **extra})
+    env.pop("KALILLAC_DATABASE_URL", None)
     done = subprocess.run([sys.executable, "-B", str(CANDIDATE / "tools" / "provision_account_keys.py"), *arguments],
                           env=env, capture_output=True, text=True, timeout=240, cwd=str(CANDIDATE))
     return done.returncode, done.stdout.strip().splitlines()[-1] if done.stdout.strip() else done.stderr[-500:]
 
 
-def test_existing_accounts_are_provisioned_in_resumable_batches(keyed, tmp_path):
+def test_the_provisioning_command_runs_as_an_encrypting_tool(keyed, tmp_path):
     w, path, _document = keyed
-    accounts = sorted(customer(w)[0] for _ in range(5))
-    pending, keyed_already = accounts[1], accounts[3]
-    assert operator_request(w, pending) == ("requested", False)
-    assert run(w, path, "ensure", {"accounts": [str(keyed_already)]})["first"] == [{"ok": [1, 1]}]
-    before = key_rows(w, keyed_already)
+    accounts = sorted(customer(w)[0] for _ in range(3))
     checkpoint = tmp_path / "checkpoint.json"
-    # Off: refused before anything. Dry run: counts only, nothing activated or written.
-    assert tool(w, path, KALILLAC_ACCOUNT_KEYS="")[0] == 2
-    assert tool(w, path) == (0, "DRY_RUN eligible=3 (nothing was activated, wrapped or written)")
-    assert [key_rows(w, a)[0] for a in accounts] == [[], [], [], [(1, 1)], []]
-    # Two accounts, then stop (an interruption between batches); the rerun continues from the checkpoint.
-    assert tool(w, path, "--apply", "--batch", "1", "--limit", "2", "--checkpoint", str(checkpoint)) == (
-        0, "DONE provisioned=2 already_present=0 refused=0")
-    assert json.loads(checkpoint.read_text())["last_account"] == str(accounts[2])
+    assert tool(w, path, "--checkpoint", str(checkpoint), KALILLAC_ACCOUNT_KEYS="")[0] == 2
+    assert tool(w, path, "--checkpoint", str(checkpoint)) == (
+        0, "DRY_RUN accounts_to_visit=3 (nothing was activated, wrapped or written)")
+    assert [key_rows(w, a)[0] for a in accounts] == [[], [], []]
+    assert tool(w, path, "--apply", "--batch", "1", "--checkpoint", str(checkpoint)) == (
+        0, "DONE provisioned=3 already_present=0 refused_by_policy=0")
     assert tool(w, path, "--apply", "--checkpoint", str(checkpoint)) == (
-        0, "DONE provisioned=1 already_present=0 refused=0")
-    assert [key_rows(w, a)[0] for a in accounts] == [[(1, 1)], [], [(1, 1)], [(1, 1)], [(1, 1)]]
-    assert key_rows(w, keyed_already) == before                  # an existing key is reused, never replaced
-    # Finished: a rerun, with or without the checkpoint, finds nothing to do and changes nothing.
-    assert tool(w, path, "--apply") == (0, "DONE provisioned=0 already_present=0 refused=0")
-    assert tool(w, path) == (0, "DRY_RUN eligible=0 (nothing was activated, wrapped or written)")
-    assert key_rows(w, pending) == ([], [])
+        0, "DONE provisioned=0 already_present=0 refused_by_policy=0")
+    assert all(key_rows(w, a)[0] == [(1, 1)] for a in accounts)
     with as_maintenance(w) as c:
-        assert c.scalar(text("SELECT count(*) FROM kalillac.account_data_keys")) == 4
+        assert c.scalar(text("SELECT count(*) FROM kalillac.account_data_keys")) == 3

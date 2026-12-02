@@ -71,10 +71,10 @@ def test_the_migration_gives_every_account_todays_behaviour_and_changes_nothing_
     migrate(w, BEFORE, "downgrade")
     assert version(w) == BEFORE and preferences(w) is None
     seed(w)
-    names, before = profiles(w), tables(w)
+    names, before = profiles(w), tables(w, across_versions=True)
     migrate(w, HEAD)
     assert version(w) == HEAD
-    assert tables(w) == before                                   # Every other table, row and column: unchanged.
+    assert tables(w, across_versions=True) == before             # Every other table, row and column: unchanged.
     assert profiles(w) == names                                  # Every display name: unchanged.
     # Every profile row (accounts seeded at 0028 that never signed in have none yet) gets today's behaviour.
     assert names and preferences(w) == {account: (None, "standard") for account in names}

@@ -28,12 +28,13 @@ from test_v1_session_end_postgres import head_world
 # add the service gate and the account-key tables): upgrading from 0027 to it still names every account, and
 # rolling back below 0028 still discards every name.
 BEFORE, HEAD = "0027_space_files", "0031_v1_service_gate"
-# The tables migration 0030 creates and its step down drops. They exist only at the head, so a comparison across
-# 0030 names them here and leaves them out; every other table is still compared row for row. Nothing in these
-# tests gives an account a key, and 0030 refuses to step down while any key row exists, so a completed step down
-# is itself the evidence that it discarded no account data.
+# The tables stage S4 adds (0030: the gate and key state; 0031: the deletion evidence). They exist only from 0030, so a
+# comparison ACROSS that revision leaves them out (across_versions); a comparison at one revision includes them, so an
+# unexpected write to them is still seen. Nothing in these tests gives an account a key, and 0030 refuses to step down
+# while any key row exists.
 S4_TABLES = frozenset({"service_gate", "content_deployment", "content_key_versions", "account_key_state",
-                       "account_data_keys", "account_key_rotations"})
+                       "account_data_keys", "account_key_rotations", "account_deletion_outcomes",
+                       "account_deletion_bindings"})
 OTHER_ROLES = ("registration", "service", "executor", "operator")
 RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -52,14 +53,15 @@ def version(w):
         return c.scalar(text("SELECT version_num FROM kalillac.alembic_version"))
 
 
-def tables(w):
-    """Every kalillac table but the profiles, the version and the stage S4 tables (S4_TABLES above): (row count,
-    digest of every row's every column)."""
+def tables(w, across_versions=False):
+    """Every kalillac table but the profiles and the version, and, for a comparison across revisions, but the stage S4
+    tables (S4_TABLES above): (row count, digest of every row's every column)."""
     with w.admin_engine.connect() as c:
         names = [r[0] for r in c.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='kalillac' ORDER BY 1"))]
         return {t: tuple(c.execute(text(f"SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), ''))"
                                         f' FROM kalillac."{t}" x')).one())
-                for t in names if t not in ("account_profiles", "alembic_version") and t not in S4_TABLES}
+                for t in names if t not in ("account_profiles", "alembic_version")
+                and not (across_versions and t in S4_TABLES)}
 
 
 def profiles(w):
@@ -128,12 +130,12 @@ def test_the_migration_names_every_existing_account_and_changes_nothing_else(wor
     migrate(w, BEFORE, "downgrade")
     assert version(w) == BEFORE and profiles(w) is None
     accounts = seed(w)
-    before = tables(w)
+    before = tables(w, across_versions=True)
     assert before["users"][0] == 6 and before["account_sessions"][0] == 3 and before["messages"][0] == 2
 
     migrate(w, HEAD)
     assert version(w) == HEAD
-    assert tables(w) == before                                   # Every other row, every column, unchanged.
+    assert tables(w, across_versions=True) == before             # Every other row, every column, unchanged.
     named = profiles(w)
     assert set(named) == set(users(w))                           # Every account, in every lifecycle state.
     for name in named.values():
@@ -154,18 +156,18 @@ def test_the_rollback_discards_every_name_and_nothing_else(world):
         email = c.scalar(text("SELECT email FROM kalillac.users WHERE id=:u"), {"u": accounts["free"]})
     token = signed_in(w, email)
     assert put(w, token, "Chosen By Me").status_code == 200
-    before = tables(w)
+    before = tables(w, across_versions=True)
     migrate(w, BEFORE, "downgrade")
-    assert profiles(w) is None and tables(w) == before           # Only the names went.
+    assert profiles(w) is None and tables(w, across_versions=True) == before    # Only the names went.
     assert me(w, token).status_code == 200                       # The account works; it greets without a name.
     assert me(w, token).json()["user"]["display_name"] is None
     refused = put(w, token, "While Rolled Back")                 # And a save is refused, changing nothing.
     assert (refused.status_code, refused.json()) == (503, {"error": "account_unavailable"})
-    assert tables(w) == before
+    assert tables(w, across_versions=True) == before
     migrate(w, HEAD)
     renamed = profiles(w)
     assert set(renamed) == set(users(w)) and renamed[accounts["free"]] != "Chosen By Me"
-    assert tables(w) == before
+    assert tables(w, across_versions=True) == before
 
 
 def test_only_the_runtime_role_may_read_and_write_profiles(world):

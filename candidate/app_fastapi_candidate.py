@@ -14939,6 +14939,17 @@ def _reserve_chat():
 
 api = FastAPI(title="Kalillac AI API", docs_url=None, redoc_url=None, openapi_url=None)
 
+# Phase 4C.3B S4 (default off). With KALILLAC_ACCOUNT_KEYS on, this application serves only in the process the
+# controlled launcher (kalillac_server.py) prepared before serving: its startup event refuses readiness otherwise,
+# and every request is answered 503 until then, so no other entry point (a direct ASGI server, a lifespan-less run,
+# a test client) can serve. With it off nothing here is installed and nothing changes.
+from kalillac_keys import account_keys_enabled as _account_keys_enabled
+if _account_keys_enabled(os.environ):
+    from kalillac_keys.runtime import ReadinessGuard as _AccountKeysReadiness
+    from kalillac_keys.runtime import require_ready as _require_account_keys_ready
+    api.add_middleware(_AccountKeysReadiness)
+    api.add_event_handler("startup", _require_account_keys_ready)
+
 # Bounded shutdown of the budgeted OpenAI transport (closes only one that
 # exists). add_event_handler runs with the default lifespan and, unlike
 # on_event, is not deprecated.

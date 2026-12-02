@@ -112,8 +112,16 @@ TABLE_STATEMENTS = [
   CHECK ((phase IN ('created', 'switched', 'converting', 'retiring', 'done', 'abandoned')) IS TRUE),
  started_at timestamptz NOT NULL,
  updated_at timestamptz NOT NULL,
+ switched_generation bigint,
+ switched_at timestamptz,
  CONSTRAINT ck_account_key_rotations_order CHECK ((to_version = from_version + 1) IS TRUE),
- CONSTRAINT ck_account_key_rotations_times CHECK ((updated_at >= started_at) IS TRUE))""",
+ CONSTRAINT ck_account_key_rotations_times CHECK ((updated_at >= started_at) IS TRUE),
+ CONSTRAINT ck_account_key_rotations_switched CHECK (((switched_generation IS NULL) = (switched_at IS NULL)
+  AND (switched_generation IS NULL) = (phase IN ('created', 'abandoned'))
+  AND (switched_generation IS NULL OR switched_generation >= 2)) IS TRUE))""",
+    # One audit record per generation of an account: a successful switch is recorded exactly once.
+    "CREATE UNIQUE INDEX uq_account_key_rotations_generation ON kalillac.account_key_rotations (user_id, switched_generation)"
+    " WHERE switched_generation IS NOT NULL",
 ]
 
 # Guards: ordinary (not SECURITY DEFINER) trigger functions owned by the tables' owner, executable by nobody directly.
@@ -169,7 +177,9 @@ BEGIN
  RAISE EXCEPTION USING ERRCODE = 'KL050', MESSAGE = 'KL050';
 END
 """,
-    # Deferred: at commit, the version the generation row names is the account's writable key, and it has one.
+    # Deferred: at commit, the version the generation row names is the account's writable key, it has one, and every
+    # generation after the first was reached by a switch that recorded itself (the audit of ND-8, F7): an unaudited
+    # transition cannot commit, whoever made it.
     "account_key_consistency": """
 DECLARE
  v_user uuid := NEW.user_id;
@@ -182,10 +192,41 @@ BEGIN
                                AND s.write_dek_version = k.dek_version))
     OR EXISTS (SELECT 1 FROM kalillac.account_data_keys k WHERE k.user_id = v_user
                AND k.dek_version > (SELECT pg_catalog.max(s.write_dek_version) + 1 FROM kalillac.account_key_state s
-                                    WHERE s.user_id = v_user)) THEN
+                                    WHERE s.user_id = v_user))
+    OR EXISTS (SELECT 1 FROM kalillac.account_key_state s WHERE s.user_id = v_user AND s.key_state_generation > 1
+               AND NOT EXISTS (SELECT 1 FROM kalillac.account_key_rotations r WHERE r.user_id = s.user_id
+                               AND r.switched_generation = s.key_state_generation
+                               AND r.to_version = s.write_dek_version)) THEN
   RAISE EXCEPTION USING ERRCODE = 'KL051', MESSAGE = 'KL051';
  END IF;
  RETURN NULL;
+END
+""",
+    # The rotation record: created only as 'created'; then only forward, its identity never changes, and the switch
+    # step records exactly the generation the account now has (bound to the committed CAS, never a claimed value).
+    "account_key_rotations_guard": """
+BEGIN
+ IF TG_OP = 'INSERT' THEN
+  IF NEW.phase = 'created' AND NEW.switched_generation IS NULL THEN
+   RETURN NEW;
+  END IF;
+ ELSIF TG_OP = 'UPDATE' AND NEW.rotation_id IS NOT DISTINCT FROM OLD.rotation_id
+    AND NEW.user_id IS NOT DISTINCT FROM OLD.user_id AND NEW.from_version IS NOT DISTINCT FROM OLD.from_version
+    AND NEW.to_version IS NOT DISTINCT FROM OLD.to_version AND NEW.reason IS NOT DISTINCT FROM OLD.reason
+    AND NEW.started_at IS NOT DISTINCT FROM OLD.started_at THEN
+  IF OLD.phase = 'created' AND NEW.phase = 'switched' AND EXISTS (
+      SELECT 1 FROM kalillac.account_key_state s WHERE s.user_id = NEW.user_id
+      AND s.write_dek_version = NEW.to_version AND s.key_state_generation = NEW.switched_generation) THEN
+   RETURN NEW;
+  END IF;
+  IF NEW.switched_generation IS NOT DISTINCT FROM OLD.switched_generation
+     AND NEW.switched_at IS NOT DISTINCT FROM OLD.switched_at
+     AND ((OLD.phase = 'created' AND NEW.phase = 'abandoned') OR (OLD.phase = 'switched' AND NEW.phase = 'converting')
+          OR (OLD.phase = 'converting' AND NEW.phase = 'retiring') OR (OLD.phase = 'retiring' AND NEW.phase = 'done')) THEN
+   RETURN NEW;
+  END IF;
+ END IF;
+ RAISE EXCEPTION USING ERRCODE = 'KL050', MESSAGE = 'KL050';
 END
 """,
 }
@@ -201,6 +242,8 @@ TRIGGER_STATEMENTS = [
     " FOR EACH ROW EXECUTE FUNCTION kalillac.key_table_immutable_guard()",
     "CREATE TRIGGER trg_service_gate_guard BEFORE INSERT OR DELETE ON kalillac.service_gate"
     " FOR EACH ROW EXECUTE FUNCTION kalillac.key_table_immutable_guard()",
+    "CREATE TRIGGER trg_account_key_rotations_guard BEFORE INSERT OR UPDATE OR DELETE ON kalillac.account_key_rotations"
+    " FOR EACH ROW EXECUTE FUNCTION kalillac.account_key_rotations_guard()",
     *(f"CREATE TRIGGER trg_{table}_truncate_guard BEFORE TRUNCATE ON kalillac.{table}"
       " FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()" for table in TABLES),
     "CREATE CONSTRAINT TRIGGER trg_account_key_state_consistency AFTER INSERT OR UPDATE ON kalillac.account_key_state"
@@ -231,21 +274,29 @@ END
         "p_user_id uuid, p_kek_version text, p_wrap_epoch bytea, p_wrap_nonce bytea, p_wrapped_dek bytea",
         "TABLE(outcome text, dek_version integer, key_state_generation bigint)", """
 DECLARE
+ v_active boolean;
+ v_verified timestamptz;
+ v_quarantined timestamptz;
  v_deletion timestamptz;
+ v_check boolean;
  v_state text;
  v_rows integer;
 BEGIN
  outcome := 'invalid';
  dek_version := NULL;
  key_state_generation := NULL;
- IF p_user_id IS NULL OR """ + _MATERIAL + """ THEN
+ -- No material at all: a check-only call (no key is created); otherwise every part of one wrap.
+ v_check := p_kek_version IS NULL AND p_wrap_epoch IS NULL AND p_wrap_nonce IS NULL AND p_wrapped_dek IS NULL;
+ IF p_user_id IS NULL OR (NOT v_check AND (""" + _MATERIAL + """)) THEN
   RETURN NEXT;
   RETURN;
  END IF;
- -- Gate, then the account, then key state: the accepted order. The account lock conflicts with a deletion
- -- request's, so eligibility read here is the committed state.
+ -- Gate, then the account, then key state: the accepted order. The account row stays locked (shared) until the
+ -- caller's transaction ends, so a lifecycle change (deletion request, suspension) waits for it, and whatever the
+ -- caller reads of the key state in the same transaction is the state this decision admitted.
  PERFORM kalillac.service_gate_shared();
- SELECT u.deletion_requested_at INTO v_deletion FROM kalillac.users u WHERE u.id = p_user_id FOR SHARE;
+ SELECT u.is_active, u.email_verified_at, u.quarantined_at, u.deletion_requested_at
+  INTO v_active, v_verified, v_quarantined, v_deletion FROM kalillac.users u WHERE u.id = p_user_id FOR SHARE;
  IF NOT FOUND THEN
   outcome := 'account_not_found';
   RETURN NEXT;
@@ -256,10 +307,26 @@ BEGIN
   RETURN NEXT;
   RETURN;
  END IF;
+ -- Interim policy (owner decision open): a suspended account is refused, for an existing key as for a new one.
+ IF v_quarantined IS NOT NULL THEN
+  outcome := 'account_suspended';
+  RETURN NEXT;
+  RETURN;
+ END IF;
+ IF v_active IS NOT TRUE OR v_verified IS NULL THEN
+  outcome := 'account_inactive';
+  RETURN NEXT;
+  RETURN;
+ END IF;
  SELECT s.write_dek_version, s.key_state_generation INTO dek_version, key_state_generation
   FROM kalillac.account_key_state s WHERE s.user_id = p_user_id;
  IF FOUND THEN
   outcome := 'exists';
+  RETURN NEXT;
+  RETURN;
+ END IF;
+ IF v_check THEN
+  outcome := 'no_key';
   RETURN NEXT;
   RETURN;
  END IF;
@@ -295,16 +362,21 @@ BEGIN
 END
 """),
     "create_account_key": (
-        "p_user_id uuid, p_dek_version integer, p_kek_version text, p_wrap_epoch bytea, p_wrap_nonce bytea,"
-        " p_wrapped_dek bytea", "TABLE(outcome text)", """
+        "p_rotation_id uuid, p_user_id uuid, p_dek_version integer, p_reason text, p_kek_version text,"
+        " p_wrap_epoch bytea, p_wrap_nonce bytea, p_wrapped_dek bytea", "TABLE(outcome text)", """
 DECLARE
  v_deletion timestamptz;
  v_current integer;
  v_state text;
  v_rows integer;
+ v_user uuid;
+ v_from integer;
+ v_to integer;
+ v_reason text;
 BEGIN
  outcome := 'invalid';
- IF p_user_id IS NULL OR p_dek_version IS NULL OR """ + _MATERIAL + """ THEN
+ IF p_rotation_id IS NULL OR p_user_id IS NULL OR p_dek_version IS NULL OR p_reason IS NULL
+    OR p_reason NOT IN ('budget', 'compromise', 'policy', 'post_unlock', 'compaction') OR """ + _MATERIAL + """ THEN
   RETURN NEXT;
   RETURN;
  END IF;
@@ -322,7 +394,16 @@ BEGIN
  END IF;
  -- The generation row, shared: a switch (which updates it) is serialized with this read.
  SELECT s.write_dek_version INTO v_current FROM kalillac.account_key_state s WHERE s.user_id = p_user_id FOR SHARE;
- IF NOT FOUND OR p_dek_version <> v_current + 1 THEN
+ -- A repeat of this rotation is reported, never applied twice; the same id with other values is a conflict.
+ SELECT r.user_id, r.from_version, r.to_version, r.reason INTO v_user, v_from, v_to, v_reason
+  FROM kalillac.account_key_rotations r WHERE r.rotation_id = p_rotation_id;
+ IF FOUND THEN
+  outcome := CASE WHEN v_user = p_user_id AND v_to = p_dek_version AND v_reason = p_reason
+                  THEN 'exists' ELSE 'conflict' END;
+  RETURN NEXT;
+  RETURN;
+ END IF;
+ IF v_current IS NULL OR p_dek_version <> v_current + 1 THEN
   outcome := 'stale_version';
   RETURN NEXT;
   RETURN;
@@ -335,22 +416,32 @@ BEGIN
  END IF;
  INSERT INTO kalillac.account_data_keys (user_id, dek_version, state, kek_version, wrap_epoch, wrap_nonce, wrapped_dek)
   VALUES (p_user_id, p_dek_version, 'readable', p_kek_version, p_wrap_epoch, p_wrap_nonce, p_wrapped_dek)
-  ON CONFLICT ON CONSTRAINT pk_account_data_keys DO NOTHING;
+  ON CONFLICT DO NOTHING;
  GET DIAGNOSTICS v_rows = ROW_COUNT;
- outcome := CASE WHEN v_rows = 1 THEN 'created' ELSE 'exists' END;
+ IF v_rows <> 1 THEN
+  -- The next version already exists under another rotation: never a second claim on it.
+  outcome := 'conflict';
+  RETURN NEXT;
+  RETURN;
+ END IF;
+ INSERT INTO kalillac.account_key_rotations (rotation_id, user_id, from_version, to_version, reason, phase,
+                                            started_at, updated_at)
+  VALUES (p_rotation_id, p_user_id, v_current, p_dek_version, p_reason, 'created', clock_timestamp(), clock_timestamp());
+ outcome := 'created';
  RETURN NEXT;
  RETURN;
 END
 """),
     "switch_write_version": (
-        "p_user_id uuid, p_expected_generation bigint, p_expected_version integer, p_new_version integer",
-        "TABLE(outcome text, key_state_generation bigint)", """
+        "p_rotation_id uuid, p_user_id uuid, p_expected_generation bigint, p_expected_version integer,"
+        " p_new_version integer", "TABLE(outcome text, key_state_generation bigint)", """
 DECLARE
  v_rows integer;
 BEGIN
  outcome := 'invalid';
  key_state_generation := NULL;
- IF p_user_id IS NULL OR p_expected_generation IS NULL OR p_expected_version IS NULL OR p_new_version IS NULL THEN
+ IF p_rotation_id IS NULL OR p_user_id IS NULL OR p_expected_generation IS NULL OR p_expected_version IS NULL
+    OR p_new_version IS NULL THEN
   RETURN NEXT;
   RETURN;
  END IF;
@@ -380,6 +471,17 @@ BEGIN
  GET DIAGNOSTICS v_rows = ROW_COUNT;
  IF v_rows <> 1 THEN
   RAISE EXCEPTION USING ERRCODE = 'KL053', MESSAGE = 'KL053';
+ END IF;
+ -- The audit of this exact transition, in the same transaction: the rotation that created the new version records
+ -- the generation the CAS just produced. Without that rotation the switch is refused and nothing commits.
+ UPDATE kalillac.account_key_rotations r
+  SET phase = 'switched', switched_generation = key_state_generation, switched_at = clock_timestamp(),
+      updated_at = clock_timestamp()
+  WHERE r.rotation_id = p_rotation_id AND r.user_id = p_user_id AND r.from_version = p_expected_version
+    AND r.to_version = p_new_version AND r.phase = 'created';
+ GET DIAGNOSTICS v_rows = ROW_COUNT;
+ IF v_rows <> 1 THEN
+  RAISE EXCEPTION USING ERRCODE = 'KL054', MESSAGE = 'KL054';
  END IF;
  outcome := 'switched';
  RETURN NEXT;
@@ -421,6 +523,7 @@ BEGIN
   RETURN NEXT;
   RETURN;
  END IF;
+ PERFORM kalillac.service_gate_shared();
  -- No ciphertext column exists at this stage, so no reference can. The stage that adds the first one replaces
  -- this function with the reviewed reference scan; until then it refuses outright.
  IF EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
@@ -429,7 +532,6 @@ BEGIN
             AND (a.attname LIKE '%\\_enc' OR a.attname = 'payload')) THEN
   RAISE EXCEPTION USING ERRCODE = 'KL052', MESSAGE = 'KL052';
  END IF;
- PERFORM kalillac.service_gate_shared();
  UPDATE kalillac.account_data_keys k
   SET state = 'retired', kek_version = NULL, wrap_epoch = NULL, wrap_nonce = NULL, wrapped_dek = NULL,
       state_changed_at = clock_timestamp()
@@ -449,6 +551,8 @@ BEGIN
   RETURN NEXT;
   RETURN;
  END IF;
+ -- Deployment metadata is a lower class than the gate: admitted with the gate held, like every other write here.
+ PERFORM kalillac.service_gate_shared();
  INSERT INTO kalillac.content_deployment (singleton, deployment_id) VALUES (true, p_deployment_id)
   ON CONFLICT ON CONSTRAINT pk_content_deployment DO NOTHING;
  GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -533,7 +637,8 @@ RUNTIME_FUNCTIONS = ("service_gate_shared", "ensure_account_key")
 # locking read needs UPDATE on a column, and these are the only UPDATE rights K has outside the key tables.
 MAINTENANCE_GRANTS = [
     "SELECT, UPDATE (gate_anchor) ON kalillac.service_gate",
-    "SELECT (id, deletion_requested_at), UPDATE (row_lock_anchor) ON kalillac.users",
+    "SELECT (id, is_active, email_verified_at, quarantined_at, deletion_requested_at), UPDATE (row_lock_anchor)"
+    " ON kalillac.users",
     "SELECT, INSERT ON kalillac.content_deployment",
     "SELECT, INSERT, UPDATE ON kalillac.content_key_versions",
     "SELECT, INSERT, UPDATE ON kalillac.account_key_state",
@@ -679,7 +784,8 @@ def downgrade_statements(names):
         f"SET ROLE {owner}",
         *(f"DROP TABLE kalillac.{table} CASCADE" for table in reversed(TABLES)),
         *(f"DROP FUNCTION kalillac.{name}()" for name in GUARD_FUNCTIONS),
-        f"REVOKE SELECT (id, deletion_requested_at), UPDATE (row_lock_anchor) ON kalillac.users FROM {maintenance}",
+        f"REVOKE SELECT (id, is_active, email_verified_at, quarantined_at, deletion_requested_at),"
+        f" UPDATE (row_lock_anchor) ON kalillac.users FROM {maintenance}",
         f"REVOKE USAGE ON SCHEMA kalillac FROM {maintenance}",
         _absent(names, "S4_KEY_STATE_DOWNGRADE_INVALID"),
     ]

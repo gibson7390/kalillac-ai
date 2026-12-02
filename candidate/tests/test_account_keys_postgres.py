@@ -26,15 +26,16 @@ from kalillac_keys import schema as key_schema
 from test_account_profiles_postgres import migrate, version
 from test_v1_login_postgres import (COOKIE, customer, customer_request, http, login, me, operator_request, rows,  # noqa: F401
                                     signed_in, world)
-from test_v1_revocation_postgres import admin_sql
+from test_v1_revocation_postgres import admin_sql, set_user
 from test_v1_session_end_postgres import head_world
 
 HEAD, KEYS, BEFORE = "0031_v1_service_gate", "0030_service_gate_key_state", "0029_account_preferences"
 VERSIONS = Path(__file__).resolve().parents[1] / "migrations" / "versions"
 KEY_TABLES = key_schema.KEY_TABLES
 ENSURE = "SELECT * FROM kalillac.ensure_account_key(:u, :k, :e, :n, :w)"
-CREATE = "SELECT * FROM kalillac.create_account_key(:u, :v, :k, :e, :n, :w)"
-SWITCH = "SELECT * FROM kalillac.switch_write_version(:u, :g, :f, :t)"
+CREATE = "SELECT * FROM kalillac.create_account_key(:r, :u, :v, :reason, :k, :e, :n, :w)"
+SWITCH = "SELECT * FROM kalillac.switch_write_version(:r, :u, :g, :f, :t)"
+CHECK = "SELECT * FROM kalillac.ensure_account_key(:u, NULL, NULL, NULL, NULL)"
 REWRAP = "SELECT * FROM kalillac.rewrap_account_key(:u, :v, :x, :k, :e, :n, :w)"
 RETIRE = "SELECT * FROM kalillac.retire_account_key(:u, :v)"
 
@@ -139,9 +140,18 @@ def test_the_head_installs_the_reviewed_inventory_and_every_startup_check_accept
     assert key_schema.GUARD_FUNCTIONS == {n: hashlib.sha256(b.encode()).hexdigest() for n, b in keys.GUARD_FUNCTIONS.items()}
     assert v1_schema.GATED_SOURCE_SHA256 == gate.GATED_SHA256 and set(gate.REVIEWED) == set(gate.GATED_SHA256)
     for name in gate.REVIEWED:
-        # Each gated body is its reviewed body plus exactly the one gate statement, first.
+        # Each gated body is its reviewed body plus exactly the one gate statement, first; the two deletion requests
+        # also record their durable outcome (F1): one block of two INSERTs at one anchor, on the success path only.
         reviewed, gated = gate.reviewed_body(name), gate.gated_body(name)
-        assert gated.replace(gate.GATE_STATEMENT, "", 1) == reviewed and gated.count("service_gate_shared") == 1
+        delta = gated.replace(gate.GATE_STATEMENT, "", 1)
+        if name in gate.RECORDED:
+            anchor, record = gate.RECORDED[name]
+            assert delta.count(anchor + record) == 1 and record.count("INSERT INTO") == 2
+            assert "account_deletion_outcomes" in record and "account_deletion_bindings" in record
+            assert not any(word in record for word in ("UPDATE", "DELETE", "RETURN", "outcome :=", "RAISE"))
+            assert delta.count(anchor + record + "  outcome := 'requested';") == 1
+            delta = delta.replace(anchor + record, anchor, 1)
+        assert delta == reviewed and gated.count("service_gate_shared") == 1
         assert gated.index("PERFORM kalillac.service_gate_shared();") < gated.index("outcome :=")
     with w.admin_engine.connect() as c:
         stored = {r[0]: hashlib.sha256(r[1].encode()).hexdigest() for r in c.execute(text(
@@ -198,6 +208,32 @@ def test_each_step_down_is_exact_and_the_database_comes_back_up(plain):
     assert version(w) == HEAD
     with w.owner_factory() as session, session.begin():
         assert v1_schema.classify(session) == v1_schema.PREPARED
+
+
+def test_the_current_session_reader_decides_the_gate_once_and_never_reads_a_changed_catalog_ungated(plain):
+    """F2: the checked current-session reader decides once, from the catalog it qualified, whether the gate is
+    required. Required: taken on every read, and a missing gate fails the read. Not required (a catalog below 0030):
+    the gate must stay absent, so a catalog that gains the gate under a running process is refused, never read
+    ungated."""
+    from kalillac_accounts.v1_security import V1AccountSecurity, V1SecurityUnavailable
+    w = plain
+    factory = lambda: w.runtime_factory  # noqa: E731
+    at_head = V1AccountSecurity(factory)
+    at_head.validate()
+    assert at_head.gated is True
+    migrate(w, BEFORE, "downgrade")
+    below = V1AccountSecurity(factory)
+    below.validate()
+    assert below.gated is False
+    with pytest.raises(DBAPIError) as failed:
+        at_head.validate()                                   # the gate it requires is gone: the read fails
+    assert failed.value.orig.sqlstate == "42883"
+    migrate(w, HEAD)
+    with pytest.raises(V1SecurityUnavailable):
+        below.validate()
+        pytest.fail("S4-UNGATED-REFUSED")
+    at_head.validate()
+    assert (at_head.gated, below.gated) == (True, False)     # never re-decided from what a request found
 
 
 def test_the_downgrade_refuses_while_any_key_exists(plain):
@@ -350,8 +386,8 @@ def test_the_runtime_role_reads_and_calls_exactly_what_it_was_given(world):
             "INSERT INTO kalillac.content_deployment(deployment_id) VALUES (gen_random_uuid())",
             "INSERT INTO kalillac.account_key_rotations(rotation_id,user_id,from_version,to_version,reason,phase,"
             "started_at,updated_at) VALUES (gen_random_uuid(),:u,1,2,'policy','created',now(),now())",
-            "SELECT * FROM kalillac.switch_write_version(:u, 1, 1, 2)",
-            "SELECT * FROM kalillac.create_account_key(:u, 2, 'kek-v1', :e, :n, :w)",
+            "SELECT * FROM kalillac.switch_write_version(gen_random_uuid(), :u, 1, 1, 2)",
+            "SELECT * FROM kalillac.create_account_key(gen_random_uuid(), :u, 2, 'policy', 'kek-v1', :e, :n, :w)",
             "SELECT * FROM kalillac.rewrap_account_key(:u, 1, 'kek-v1', 'kek-v1', :e, :n, :w)",
             "SELECT * FROM kalillac.retire_account_key(:u, 1)",
             "SELECT * FROM kalillac.initialize_content_deployment(gen_random_uuid())",
@@ -401,7 +437,9 @@ def test_no_other_role_holds_anything_and_k_is_reachable_only_through_the_owner(
         users = {(r[0], r[1]) for r in c.execute(text(
             "SELECT a.attname::text, x.privilege_type FROM pg_attribute a, aclexplode(a.attacl) x"
             " WHERE a.attrelid = 'kalillac.users'::regclass AND pg_get_userbyid(x.grantee) = :k"), {"k": k})}
-        assert users == {("id", "SELECT"), ("deletion_requested_at", "SELECT"), ("row_lock_anchor", "UPDATE")}
+        assert users == {("id", "SELECT"), ("is_active", "SELECT"), ("email_verified_at", "SELECT"),
+                         ("quarantined_at", "SELECT"), ("deletion_requested_at", "SELECT"),
+                         ("row_lock_anchor", "UPDATE")}
         assert not c.scalar(text("SELECT has_table_privilege(:k, 'kalillac.account_sessions', 'SELECT')"), {"k": k})
         assert not c.scalar(text("SELECT has_table_privilege(:k, 'kalillac.users', 'SELECT')"), {"k": k})
     for engine in (w.runtime_engine, w.engine):                   # neither application login can become K
@@ -555,12 +593,27 @@ def test_a_pending_deletion_and_a_first_key_are_serialized_on_the_account(world,
 
 # --- generation fencing (ND-8) ----------------------------------------------------------------------------------------
 
-def rotate(c, user, version, kek="kek-v1"):
-    return c.execute(text(CREATE), {"u": user, "v": version, "k": kek, **material()}).scalar_one()
+def rotation(user, version):
+    """The rotation that creates `version` of `user`'s key (a stable identity, so a repeat is the same rotation)."""
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"s4-test-rotation:{user}:{version}")
 
 
-def switch(c, user, generation, source, target):
-    return tuple(c.execute(text(SWITCH), {"u": user, "g": generation, "f": source, "t": target}).one())
+def rotate(c, user, version, kek="kek-v1", reason="policy", rotation_id=None):
+    return c.execute(text(CREATE), {"r": rotation_id or rotation(user, version), "u": user, "v": version,
+                                    "reason": reason, "k": kek, **material()}).scalar_one()
+
+
+def switch(c, user, generation, source, target, rotation_id=None):
+    return tuple(c.execute(text(SWITCH), {"r": rotation_id or rotation(user, target), "u": user, "g": generation,
+                                          "f": source, "t": target}).one())
+
+
+def audit(w, user):
+    """The account's rotation records: (from, to, phase, switched generation)."""
+    with w.admin_engine.connect() as c:
+        return [tuple(r) for r in c.execute(text(
+            "SELECT from_version, to_version, phase, switched_generation FROM kalillac.account_key_rotations"
+            " WHERE user_id = :u ORDER BY to_version"), {"u": user})]
 
 
 def test_the_switch_is_a_compare_and_set_and_stale_callers_are_refused(world):
@@ -569,9 +622,11 @@ def test_the_switch_is_a_compare_and_set_and_stale_callers_are_refused(world):
     user, _ = customer(w)
     assert ensure(w, user) == ("provisioned", 1, 1)
     with as_maintenance(w) as c:
-        # Only the next version can be created, once.
+        # Only the next version can be created, once, by one rotation; a repeat of that rotation is reported.
         assert rotate(c, user, 3) == "stale_version" and rotate(c, user, 1) == "stale_version"
         assert rotate(c, user, 2) == "created" and rotate(c, user, 2) == "exists"
+        assert rotate(c, user, 2, rotation_id=uuid.uuid4()) == "conflict"    # version 2 belongs to another rotation
+        assert rotate(c, user, 2, reason="budget") == "conflict"              # the same rotation, other values
         assert rotate(c, uuid.uuid4(), 2) == "account_not_found"
         c.commit()
         assert switch(c, user, 2, 1, 2) == ("stale", None)        # a generation that is not the committed one
@@ -580,7 +635,7 @@ def test_the_switch_is_a_compare_and_set_and_stale_callers_are_refused(world):
         c.commit()
         assert key_rows(w, user)[0] == [(1, 1)]
         with pytest.raises(DBAPIError) as raised:                 # the target is not the next version
-            c.execute(text(SWITCH), {"u": user, "g": 1, "f": 1, "t": 5})
+            c.execute(text(SWITCH), {"r": rotation(user, 5), "u": user, "g": 1, "f": 1, "t": 5})
         assert sqlstate(raised.value) == "KL050"
         c.rollback()
         assert key_rows(w, user)[0] == [(1, 1)]                   # the whole switch rolled back
@@ -592,15 +647,17 @@ def test_the_switch_is_a_compare_and_set_and_stale_callers_are_refused(world):
         c.commit()
         # The next version does not exist yet: the switch is refused as a whole (KL053) and nothing moves.
         with pytest.raises(DBAPIError) as raised:
-            c.execute(text(SWITCH), {"u": user, "g": 2, "f": 2, "t": 3})
+            c.execute(text(SWITCH), {"r": rotation(user, 3), "u": user, "g": 2, "f": 2, "t": 3})
         assert sqlstate(raised.value) == "KL053"
         c.rollback()
         assert key_rows(w, user)[0] == [(2, 2)]
-        assert rotate(c, user, 2) == "stale_version" and rotate(c, user, 3) == "created"
+        assert rotate(c, user, 2, rotation_id=uuid.uuid4()) == "stale_version" and rotate(c, user, 3) == "created"
         assert switch(c, user, 2, 2, 3) == ("switched", 3)
         c.commit()
     assert key_rows(w, user)[0] == [(3, 3)]
     assert ensure(w, user) == ("exists", 3, 3)                    # the first-key path never moves a generation
+    # Every successful transition, and only those, is audited with exactly the generation it produced.
+    assert audit(w, user) == [(1, 2, "switched", 2), (2, 3, "switched", 3)], "S4-SWITCH-AUDIT"
 
 
 def test_concurrent_switches_have_exactly_one_winner(world):
@@ -626,6 +683,8 @@ def test_concurrent_switches_have_exactly_one_winner(world):
     assert sorted(results, key=str) == sorted([("switched", 2)] + [("stale", None)] * 5, key=str)
     state, keys = key_rows(w, user)
     assert state == [(2, 2)] and [(v, s) for v, s, _k, _d in keys] == [(1, "readable"), (2, "writable")]
+    # One winner, one audit record; the five losers wrote nothing.
+    assert audit(w, user) == [(1, 2, "switched", 2)], "S4-SWITCH-AUDIT"
 
 
 def test_a_held_generation_row_makes_the_second_switch_wait_then_lose(world):
@@ -677,7 +736,7 @@ def test_rewrap_and_retirement_follow_the_reviewed_transitions(world):
         # A rewrap changes no write version and no generation.
         assert key_rows(w, user) == ([(1, 1)], [(1, "writable", "kek-v2", second["w"])])
         assert retire(1) == "not_retirable"                                        # the writable key is never retired
-        assert rotate(c, user, 2, "kek-v2") == "created"
+        assert rotate(c, user, 2, kek="kek-v2") == "created"
         assert switch(c, user, 1, 1, 2) == ("switched", 2)
         assert retire(2) == "not_retirable"
         assert retire(1) == "retired" and retire(1) == "not_retirable"             # terminal
@@ -889,3 +948,186 @@ def test_many_admissions_and_a_repeated_closure_never_deadlock(world):
     assert sorted(done) == [0, 1, 2, 3] and "40P01" not in errors and not [e for e in errors if e != "55P03"]
     with w.admin_engine.connect() as c:
         assert c.scalar(text("SELECT count(*) FROM kalillac.account_key_state")) >= 2
+
+
+
+# --- the generation audit (ND-8, F7) -----------------------------------------------------------------------------------
+
+def test_a_switch_commits_with_its_audit_record_or_not_at_all(world):
+    """The CAS and the rotation record of exactly that transition commit together. A switch without its rotation is
+    refused (KL054) and nothing moves; a rolled-back switch leaves no audit; a generation advanced by any other means,
+    even by a superuser bypassing the function, cannot commit without an audit record (KL051 at commit)."""
+    w = world
+    deployment(w)
+    user, _ = customer(w)
+    assert ensure(w, user) == ("provisioned", 1, 1)
+    with as_maintenance(w) as c:
+        assert rotate(c, user, 2) == "created"
+        c.commit()
+        assert audit(w, user) == [(1, 2, "created", None)]
+        # Another rotation's identity: the CAS would succeed, the audit cannot be bound: refused as a whole.
+        with pytest.raises(DBAPIError) as raised:
+            switch(c, user, 1, 1, 2, rotation_id=uuid.uuid4())
+        assert sqlstate(raised.value) == "KL054", "S4-SWITCH-NEEDS-ROTATION"
+        c.rollback()
+        assert key_rows(w, user)[0] == [(1, 1)] and audit(w, user) == [(1, 2, "created", None)]
+        # A switch rolled back by its caller: neither the transition nor its audit survives.
+        assert switch(c, user, 1, 1, 2) == ("switched", 2)
+        c.rollback()
+        assert key_rows(w, user)[0] == [(1, 1)] and audit(w, user) == [(1, 2, "created", None)]
+    # The rotation record cannot be forged: created only as 'created', moved only forward, bound to the real state.
+    with w.admin_engine.connect() as c:
+        for statement in (
+                "INSERT INTO kalillac.account_key_rotations(rotation_id,user_id,from_version,to_version,reason,phase,"
+                "started_at,updated_at,switched_generation,switched_at) VALUES (gen_random_uuid(),:u,1,2,'policy',"
+                "'switched',now(),now(),2,now())",
+                "UPDATE kalillac.account_key_rotations SET phase='switched', switched_generation=2, switched_at=now()"
+                " WHERE user_id=:u",                                   # the account is still at generation 1
+                "UPDATE kalillac.account_key_rotations SET phase='done' WHERE user_id=:u",
+                "UPDATE kalillac.account_key_rotations SET to_version=3, from_version=2 WHERE user_id=:u",
+                "DELETE FROM kalillac.account_key_rotations WHERE user_id=:u"):
+            assert refused(c, statement, u=user) == "KL050", statement
+    # A superuser moving the generation by hand, guards and all, still cannot commit an unaudited transition.
+    with pytest.raises(DBAPIError) as raised:
+        with w.admin_engine.begin() as c:
+            c.execute(text("UPDATE kalillac.account_data_keys SET state='readable' WHERE user_id=:u AND dek_version=1"),
+                      {"u": user})
+            c.execute(text("UPDATE kalillac.account_data_keys SET state='writable' WHERE user_id=:u AND dek_version=2"),
+                      {"u": user})
+            c.execute(text("UPDATE kalillac.account_key_state SET write_dek_version=2, key_state_generation=2"
+                           " WHERE user_id=:u"), {"u": user})
+    assert sqlstate(raised.value) == "KL051", "S4-UNAUDITED-TRANSITION"
+    assert key_rows(w, user)[0] == [(1, 1)]
+    with as_maintenance(w) as c:
+        assert switch(c, user, 1, 1, 2) == ("switched", 2)
+        c.commit()
+    assert audit(w, user) == [(1, 2, "switched", 2)]
+    # The audit record moves forward only, and keeps the generation it recorded.
+    with w.admin_engine.connect() as c:
+        assert refused(c, "UPDATE kalillac.account_key_rotations SET switched_generation=3 WHERE user_id=:u",
+                       u=user) == "KL050"
+        assert refused(c, "UPDATE kalillac.account_key_rotations SET phase='converting', updated_at=now()"
+                          " WHERE user_id=:u", u=user) is None
+
+
+# --- the lifecycle decision in every branch of ensure_account_key (F3) -------------------------------------------------
+
+def test_every_branch_of_the_first_key_decides_the_account_lifecycle(world):
+    """Check mode (no material) and provisioning alike: an account that is not found, pending deletion, suspended,
+    inactive or unverified is refused, for an existing key as for a new one, and nothing is written."""
+    w = world
+    deployment(w)
+    keyed, _ = customer(w)
+    fresh, _ = customer(w)
+    assert ensure(w, keyed) == ("provisioned", 1, 1)
+    with w.runtime_engine.begin() as c:
+        assert tuple(c.execute(text(CHECK), {"u": keyed}).one()) == ("exists", 1, 1)
+        assert tuple(c.execute(text(CHECK), {"u": fresh}).one()) == ("no_key", None, None)
+        assert tuple(c.execute(text(CHECK), {"u": uuid.uuid4()}).one()) == ("account_not_found", None, None)
+        # Part of a wrap is never a check: invalid.
+        assert tuple(c.execute(text("SELECT * FROM kalillac.ensure_account_key(:u, 'kek-v1', NULL, NULL, NULL)"),
+                               {"u": fresh}).one()) == ("invalid", None, None)
+    states = {"account_suspended": ("quarantined_at = clock_timestamp()", "quarantined_at = NULL"),
+              "account_inactive": ("is_active = false", "is_active = true")}
+    for expected, (enter, leave) in states.items():
+        for account in (keyed, fresh):
+            set_user(w, account, enter)
+            with w.runtime_engine.begin() as c:
+                assert tuple(c.execute(text(CHECK), {"u": account}).one()) == (expected, None, None), expected
+            assert ensure(w, account) == (expected, None, None), "S4-LIFECYCLE-REFUSED"
+            set_user(w, account, leave)
+    unverified, _ = customer(w)
+    set_user(w, unverified, "email_verified_at = NULL")
+    assert ensure(w, unverified) == ("account_inactive", None, None)
+    assert key_rows(w, fresh) == ([], []) and key_rows(w, unverified) == ([], [])
+    assert key_rows(w, keyed)[0] == [(1, 1)]
+    # Pending deletion: refused for the existing key too (the request locks the account; the check waits for it).
+    assert operator_request(w, keyed) == ("requested", False)
+    with w.runtime_engine.begin() as c:
+        assert tuple(c.execute(text(CHECK), {"u": keyed}).one()) == ("deletion_pending", None, None), \
+            "S4-EXISTING-KEY-PENDING"
+    # Rotation refuses a pending deletion as well.
+    with as_maintenance(w) as c:
+        assert rotate(c, keyed, 2) == "deletion_pending"
+        c.rollback()
+
+
+def test_the_lifecycle_decision_holds_the_account_until_the_caller_ends(world):
+    """The check's account lock (shared) lasts as long as the caller's transaction: a deletion request waits for it, so
+    a key row the caller reads in that transaction belongs to a state the deletion cannot change meanwhile."""
+    w = world
+    deployment(w)
+    user, _ = customer(w)
+    assert ensure(w, user) == ("provisioned", 1, 1)
+    holder, result = w.runtime_engine.connect(), {}
+    try:
+        holder.begin()
+        assert tuple(holder.execute(text(CHECK), {"u": user}).one()) == ("exists", 1, 1)
+        thread = threading.Thread(target=lambda: result.update(request=operator_request(w, user)))
+        thread.start()
+        waiting(w, "v1_request_deletion")
+        assert holder.execute(text("SELECT count(*) FROM kalillac.account_data_keys WHERE user_id = :u"),
+                              {"u": user}).scalar_one() == 1
+        holder.commit()
+        thread.join(60)
+    finally:
+        holder.close()
+    assert result["request"] == ("requested", False)
+
+
+# --- gate first in every function (F2) ---------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("call", ["initialize", "register", "retire", "rewrap", "create", "switch"])
+def test_every_maintenance_function_waits_at_the_gate_before_any_lower_lock(world, call):
+    """Behind an exclusive fixture gate, each maintenance function waits for the gate itself and holds no lock on any
+    key table or account row while it waits; released, it completes."""
+    w = world
+    user, _ = customer(w)
+    if call != "initialize":
+        deployment(w)
+        assert ensure(w, user) == ("provisioned", 1, 1)
+        if call == "switch":
+            with as_maintenance(w) as c:
+                assert rotate(c, user, 2) == "created"
+                c.commit()
+    statements = {
+        "initialize": ("SELECT * FROM kalillac.initialize_content_deployment(:d)", {"d": uuid.uuid4()},
+                       "initialize_content_deployment"),
+        "register": ("SELECT * FROM kalillac.register_key_version('kek-v2', :c, :p)",
+                     {"c": b"\x01" * 16, "p": uuid.uuid4()}, "register_key_version"),
+        "retire": (RETIRE, {"u": user, "v": 1}, "retire_account_key"),
+        "rewrap": (REWRAP, {"u": user, "v": 1, "x": "kek-v1", "k": "kek-v1", **material()}, "rewrap_account_key"),
+        "create": (CREATE, {"r": uuid.uuid4(), "u": user, "v": 2, "reason": "policy", "k": "kek-v1", **material()},
+                   "create_account_key"),
+        "switch": (SWITCH, {"r": rotation(user, 2), "u": user, "g": 1, "f": 1, "t": 2}, "switch_write_version"),
+    }
+    statement, parameters, fragment = statements[call]
+    holder, result = closure(w), {}
+    holder_pid = holder.scalar(text("SELECT pg_backend_pid()"))
+    try:
+        def run():
+            with as_maintenance(w) as c:
+                result["value"] = c.execute(text(statement), parameters).all()
+                c.commit()
+        thread = threading.Thread(target=run)
+        thread.start()
+        waiting(w, fragment)
+        with w.admin_engine.connect() as c:
+            waiter = c.scalar(text("SELECT a.pid FROM pg_stat_activity a WHERE a.wait_event_type = 'Lock'"
+                                   " AND :holder = ANY (pg_blocking_pids(a.pid))"), {"holder": holder_pid})
+            assert waiter is not None, "S4-GATE-FIRST"
+            # Nothing of any lower class is held or queued by the waiting function.
+            held = c.execute(text(
+                "SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation"
+                " WHERE l.pid = :p AND l.locktype IN ('relation', 'tuple') AND c.relname = ANY (:t)"),
+                {"p": waiter, "t": [*KEY_TABLES, "users"]}).all()
+            # (A waiter holds the heavyweight tuple lock of the row it waits for: the gate row, and only that.)
+            tuples = c.execute(text("SELECT count(*) FROM pg_locks l WHERE l.pid = :p AND l.locktype = 'tuple'"
+                                    " AND l.relation <> 'kalillac.service_gate'::regclass"), {"p": waiter}).scalar_one()
+            assert [r for r in held if r[1] not in ("AccessShareLock",)] == [] and tuples == 0, "S4-GATE-FIRST"
+            assert account_is_free(w, user)
+        holder.rollback()
+        thread.join(60)
+    finally:
+        holder.close()
+    assert result.get("value"), call

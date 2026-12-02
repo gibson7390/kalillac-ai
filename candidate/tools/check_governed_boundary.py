@@ -65,7 +65,11 @@ INTERCEPTION_HOOKS = {"do_execute", "do_execute_no_params", "do_executemany", "d
 ASSIGNMENT_HOOKS = INTERCEPTION_HOOKS | {"execute", "executemany", "commit", "rollback", "cursor", "connect",
                                          "pipeline", "creator", "_creator", "_invoke_creator"}
 GOVERNED_PUBLIC = {"GovernedSessionFactory", "run_space_transaction", "get_governed_engine",
-                   "dispose_governed_engine", "load_governed_params", "begin_governed_lifecycle"}
+                   "dispose_governed_engine", "load_governed_params", "begin_governed_lifecycle",
+                   # Stage S4 adoption (the account-key service and the V1 account authority, enabled mode only): the
+                   # owned-transaction entry point, its engine and target, and the exceptions that classify outcomes.
+                   "load_owned_params", "create_owned_engine", "run_owned_transaction", "GovernedError", "Refused",
+                   "DeadlineExceeded", "Cancelled", "UnknownCommit"}
 
 # Pre-existing runtime uses, each justified. The count is exact: a new use of the same kind in the same file fails.
 ALLOWED = {

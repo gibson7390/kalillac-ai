@@ -2,10 +2,14 @@
 #
 # What it runs, on the exact checkout:
 #   1. the S4 tests that need no database (keyring, cache, isolation, the launcher's fatal refusal);
-#   2. the S4 tests on a fresh disposable PostgreSQL 16 cluster (migrations 0030 and 0031, effective privileges,
-#      the first key, generation fencing, the service gate's lock order with the real V1 authorities, the deletion
-#      outcomes, the real authority in fresh processes, and the real launcher with the real document worker);
-#   3. an exact-inventory check: every expected test identity ran and passed, none skipped, none unexpected.
+#   2. the S4 tests on a fresh disposable PostgreSQL 16 cluster (migrations 0030 and 0031, the catalog fingerprint and
+#      effective privileges, the owned-transaction outcome classes, the first key and its lifecycle checks, generation
+#      fencing with its rotation audit, the service gate's lock order with the real V1 authorities, the deletion
+#      outcomes and status, the operator tools, the real authority in fresh processes, and the real launcher with
+#      the real document worker);
+#   3. the committed S4 oracle (.github/scripts/encryption_s4_ci.py): every report structurally valid with consistent
+#      totals and owned identities, and exactly the inventory ran and passed (none skipped, missing, unexpected or
+#      duplicated); it prints no failure text and no identity outside the inventory.
 #
 # It encrypts no content and uses a synthetic development keyring generated inside each test. It publishes no
 # artifact: raw JUnit and logs stay in the runner's temporary directory. Nothing here deploys or activates anything.
@@ -86,39 +90,31 @@ jobs:
         working-directory: candidate
         run: |
           python -B -m pytest $PYTEST_ARGS tests/test_account_keys_unit.py tests/test_account_keys_isolation.py \
+            tests/test_account_keys_readiness.py tests/test_encryption_s4_ci.py \
             --junitxml="$RUNNER_TEMP/s4-static.xml"
 
       - name: S4 tests on a disposable PostgreSQL 16 cluster
         working-directory: candidate
         run: |
           python -B tools/run_with_disposable_postgres.py -- python -B -m pytest $PYTEST_ARGS \
-            tests/test_account_keys_postgres.py tests/test_account_keys_service_postgres.py \
-            tests/test_account_deletion_outcomes_postgres.py tests/test_key_launcher_postgres.py \
+            tests/test_account_keys_postgres.py tests/test_account_keys_catalog_postgres.py \
+            tests/test_account_keys_transactions_postgres.py tests/test_account_keys_service_postgres.py \
+            tests/test_account_keys_tools_postgres.py tests/test_account_deletion_outcomes_postgres.py \
+            tests/test_key_launcher_postgres.py \
             --junitxml="$RUNNER_TEMP/s4-postgres.xml"
 
+      # The committed oracle (.github/scripts/encryption_s4_ci.py, tested by tests/test_encryption_s4_ci.py) reads each
+      # report strictly (structure, per-suite totals, each case owned by one of the report's own modules) and requires
+      # exactly the inventory, each identity once and passed. It prints counts, check names and inventory identities
+      # only: never a failure message, and any identity outside the inventory only as a digest.
       - name: Assert exactly the expected S4 tests ran and passed
+        if: ${{ always() }}
+        env:
+          STATIC_MODULES: >-
+            tests.test_account_keys_unit,tests.test_account_keys_isolation,tests.test_account_keys_readiness,tests.test_encryption_s4_ci
+          POSTGRES_MODULES: >-
+            tests.test_account_keys_postgres,tests.test_account_keys_catalog_postgres,tests.test_account_keys_transactions_postgres,tests.test_account_keys_service_postgres,tests.test_account_keys_tools_postgres,tests.test_account_deletion_outcomes_postgres,tests.test_key_launcher_postgres
         run: |
-          python - <<'PY'
-          import os
-          import sys
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          expected = set(Path(".github/encryption-s4/expected-tests.txt").read_text(encoding="utf-8").split("\n")) - {""}
-          seen, bad = [], []
-          for name in ("s4-static.xml", "s4-postgres.xml"):
-              root = ET.parse(Path(os.environ["RUNNER_TEMP"]) / name).getroot()
-              for case in root.iter("testcase"):
-                  identity = case.get("classname", "") + "::" + case.get("name", "")
-                  seen.append(identity)
-                  if any(child.tag in ("failure", "error", "skipped") for child in case):
-                      bad.append(identity)
-          problems = {"not_passed": sorted(bad), "missing": sorted(expected - set(seen)),
-                      "unexpected": sorted(set(seen) - expected),
-                      "duplicates": sorted({i for i in seen if seen.count(i) > 1})}
-          print({"expected": len(expected), "ran": len(seen), **{k: len(v) for k, v in problems.items()}})
-          for kind, identities in problems.items():
-              for identity in identities:
-                  print(kind, identity)
-          sys.exit(1 if any(problems.values()) or len(seen) != len(expected) else 0)
-          PY
+          python -I -B .github/scripts/encryption_s4_ci.py gate --inventory .github/encryption-s4/expected-tests.txt \
+            --report "$RUNNER_TEMP/s4-static.xml" --owns "$STATIC_MODULES" \
+            --report "$RUNNER_TEMP/s4-postgres.xml" --owns "$POSTGRES_MODULES"

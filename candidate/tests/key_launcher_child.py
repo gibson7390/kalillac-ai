@@ -33,6 +33,7 @@ sys.path[:0] = [str(CANDIDATE), str(Path(__file__).resolve().parent)]
 PORT = int(sys.argv[1])
 ARGUMENTS = json.loads(sys.argv[2])
 MAGIC = {"pdf": b"%PDF", "docx": b"PK", "xlsx": b"PK", "pptx": b"PK"}
+BASELINE_HELPERS = None
 
 
 def refused(call):
@@ -120,29 +121,97 @@ def worker_formats():
             "digests": {name: sorted(set(digests)) for name, digests in results.items()}}
 
 
-def worker_helpers(baseline):
-    """The worker's other tasks through the broker: inspection, outline and edit of generated files, and an image."""
+MARK = "KALILLACSYNTHETICMARK"
+
+
+def _image():
+    import io
+    from PIL import Image
+    buffer = io.BytesIO()
+    image = Image.new("RGB", (12, 8), (10, 20, 30))
+    image.putpixel((3, 4), (200, 100, 50))
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def helper_results(baseline):
+    """The worker's other tasks, each reduced to a comparable functional result (never only its type): inspection
+    (kind, text, truncation, units) of every format, the Word outline, a real edit (a word replaced, then the edited
+    file inspected), a spreadsheet cell edit, and an image sanitized (kind, size, content digest). Run once before
+    activation with the standard launcher and once through the broker: the two must be equal."""
     from kalillac_files import worker
     out = {}
 
-    def outcome(call):
+    def safely(call):
         try:
-            return type(call()).__name__
+            return call()
         except worker.WorkerError as error:
             return "code:" + error.code
     for name in ("pdf", "docx", "xlsx", "pptx", "md", "txt", "csv", "json"):
-        out["inspect." + name] = outcome(lambda: worker.run_inspect(baseline[name], "file." + name))
-    out["outline.docx"] = outcome(lambda: worker.run_outline(baseline["docx"], "file.docx"))
-    out["edit.docx"] = outcome(lambda: worker.run_edit(baseline["docx"], "file.docx", []))
-    try:
-        import io
-        from PIL import Image
-        buffer = io.BytesIO()
-        Image.new("RGB", (8, 8), (10, 20, 30)).save(buffer, "PNG")
-        out["image.png"] = outcome(lambda: worker.run_image(buffer.getvalue(), "image.png"))
-    except ImportError:
-        out["image.png"] = "pillow-missing"
+        out["inspect." + name] = safely(lambda: _inspected(worker.run_inspect(baseline[name], "file." + name)))
+    out["outline.docx"] = safely(lambda: _outline(worker.run_outline(baseline["docx"], "file.docx")))
+    text = worker.run_inspect(baseline["docx"], "file.docx").text
+    word = next(token for token in text.split() if token.isalpha() and len(token) >= 5)
+    out["edit.word"] = word
+
+    def edited_docx():
+        made = worker.run_edit(baseline["docx"], "file.docx", [{"op": "replace_text", "find": word, "replace": MARK}])
+        again = worker.run_inspect(made.data, made.filename)
+        return {"filename": made.filename, "mark_present": MARK in again.text,
+                "replaced": text.count(word) - again.text.count(word)}
+    out["edit.docx"] = safely(edited_docx)
+
+    def edited_xlsx():
+        # The synthetic workbook's "Inputs" sheet (test_file_generation.WORKBOOK): its principal set to a marker value.
+        made = worker.run_edit(baseline["xlsx"], "file.xlsx", [{"op": "set_cell", "at": "Inputs!B2", "value": 314159}])
+        before = worker.run_inspect(baseline["xlsx"], "file.xlsx").text
+        return {"filename": made.filename, "mark_present": "314159" in worker.run_inspect(made.data, made.filename).text
+                and "314159" not in before}
+    out["edit.xlsx"] = safely(edited_xlsx)
+    out["image.png"] = safely(lambda: _image_result(worker.run_image(_image(), "image.png")))
     return out
+
+
+def _inspected(result):
+    return {"kind": result.kind, "text_sha256": hashlib.sha256(result.text.encode()).hexdigest(),
+            "truncated": result.truncated, "units": result.units}
+
+
+def _outline(result):
+    return {"kind": result.kind, "units": json.loads(json.dumps(result.units, default=str)),
+            "truncated": result.truncated}
+
+
+def _image_result(result):
+    return {"kind": result.kind, "width": result.width, "height": result.height,
+            "data_sha256": hashlib.sha256(result.data).hexdigest()}
+
+
+def brokered_cancellation(process):
+    """Explicit cancellation of a helper through the broker: the worker's own child, started through the broker's
+    interface and waiting for its request, is killed through that interface; the broker reaps it and holds nothing."""
+    from kalillac_files import worker
+    interface = process.broker.subprocess_interface()
+    child = interface.Popen(worker._command(), stdin=interface.PIPE, stdout=interface.PIPE,
+                            stderr=interface.DEVNULL, env=worker._environment(), cwd=worker._PACKAGE_PARENT,
+                            close_fds=True)
+    time.sleep(0.3)
+    during = process.broker.resources()
+    running = child.poll() is None
+    child.kill()
+    code = child.wait(timeout=10)
+    for stream in (child.stdin, child.stdout):
+        try:
+            stream.close()
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5
+    after = process.broker.resources()
+    while (after["children"] or after["requests"] or after["held_descriptors"]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+        after = process.broker.resources()
+    return {"running_before_cancel": running, "children_during": during["children"], "returncode": code,
+            "resources_after": after}
 
 
 def probe(baseline):
@@ -174,7 +243,11 @@ def probe(baseline):
     out["worker"] = {"formats": generated["formats"], "errors": generated["errors"]}
     out["worker_matches_pre_activation"] = {
         name: digests == [hashlib.sha256(baseline[name]).hexdigest()] for name, digests in generated["digests"].items()}
-    out["helpers"] = worker_helpers(baseline)
+    out["helpers"] = helper_results(baseline)
+    out["helpers_match_pre_activation"] = out["helpers"] == BASELINE_HELPERS
+    out["cancellation"] = brokered_cancellation(process)
+    out["after_cancellation"] = worker.run_generate(copy.deepcopy(specifications()["document"]), "txt").data == \
+        baseline["txt"]
     # A deadline: the child is killed through the broker and reported as a timeout; the next call works.
     specs = specifications()
     try:
@@ -322,7 +395,11 @@ if __name__ == "__main__":
     import kalillac_server
     apply_fault(ARGUMENTS.get("fault"))
     if ARGUMENTS.get("probe"):
-        threading.Thread(target=watch, args=(baseline_documents(),), daemon=True).start()
+        documents = baseline_documents()
+        if ARGUMENTS.get("probe") is True:
+            # The helper tasks before activation, through the standard launcher (process creation is still allowed).
+            BASELINE_HELPERS = helper_results(documents)
+        threading.Thread(target=watch, args=(documents,), daemon=True).start()
     else:
         threading.Thread(target=watch_unexpected, daemon=True).start()
     code = kalillac_server.main(["--deployment-id", ARGUMENTS.get("deployment", "s4-launcher"), "--port", str(PORT),

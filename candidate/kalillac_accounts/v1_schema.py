@@ -283,7 +283,8 @@ EXECUTOR_COLUMN_GRANTS_V6 = {**EXECUTOR_COLUMN_GRANTS_V5,
 
 # 0031 (stage S4): the ten authorities that lock an account or session row take the service gate first. Each is its
 # reviewed body with one statement added; v1_credential takes no row lock and is unchanged. E additionally holds
-# EXECUTE on the gate function, which the key-maintenance role owns (0030).
+# EXECUTE on the gate function, which the key-maintenance role owns (0030). The two deletion requests also record
+# their durable outcome (one more block on their success path), which a read-only status function reports.
 GATE_FUNCTION = "service_gate_shared"
 GATE_SIGNATURE = "kalillac.service_gate_shared()"
 GATED_SOURCE_SHA256 = {
@@ -294,10 +295,25 @@ GATED_SOURCE_SHA256 = {
     "v1_change_password": "6f9a945b2d297cb2b4a3514578c1e7e8c7e26e1f7343f8dd15f29602b6e5e07e",
     "v1_quarantine": "5fcb68f22547c62ce44c941d66c57f1a82b6cb58369b6bf0ccd0b0e5c4414f68",
     "v1_reinstate": "2a74bd23fe32894a47f610db83094b93deee6422937b0f084c7a12ee76b8093d",
-    "v1_request_deletion": "a9862026b5bbd920fe92634a979f60f8a091ddb25fa6155198cef0ac51cdccc1",
-    "v1_request_own_deletion": "cd0115b5a02fa5437a8210ae59170b83ca784695884d02060efe03263107ada8",
+    "v1_request_deletion": "eb0f9e1770607ef3e43086933482f59714a1d173002a3d8778c1f4a8b2e63a24",
+    "v1_request_own_deletion": "fade9ea6ddf31465bbdec8a38484acf3831d1c58152b342a54ee0e72af008634",
     "v1_issue_reset_token": "4eb5331efb07ad317235867121ec523c7bdde3a3fa45a7312f0d40414d090af4",
 }
+
+# 0031: the deletion evidence (owner's tables, E may read and add rows) and the status authority (E's, S may execute).
+DELETION_STATUS_FUNCTION = "v1_deletion_status"
+DELETION_STATUS_SIGNATURE = "kalillac.v1_deletion_status(text)"
+DELETION_STATUS_DEFINITION = ("p_token_hash text",
+                              "TABLE(outcome text, account_id uuid, follow_up text, this_session_requested boolean)",
+                              "plpgsql", "v", True, False, False, "u", "f", ["search_path=pg_catalog, pg_temp"],
+                              100.0, 1000.0)
+DELETION_STATUS_SOURCE_SHA256 = "4b81ab3dcf80d831b4263499bb85d7eaeda1fb6279de39dbf03f68bbbaaa85ed"
+DELETION_TABLES = ("account_deletion_outcomes", "account_deletion_bindings")
+DELETION_GUARD_FUNCTION = "account_deletion_outcomes_guard"
+DELETION_TRIGGERS = frozenset({"trg_account_deletion_outcomes_guard", "trg_account_deletion_bindings_guard",
+                                "trg_account_deletion_outcomes_truncate_guard",
+                                "trg_account_deletion_bindings_truncate_guard"})
+EXECUTOR_TABLE_GRANTS_GATED = {**EXECUTOR_TABLE_GRANTS, **{table: ("SELECT", "INSERT") for table in DELETION_TABLES}}
 
 # 0025: the inert row-lock anchor (E1 prerequisite); no grant. E1a later gives R UPDATE on it alone.
 ROW_LOCK_ANCHOR_CONSTRAINT = "ck_users_row_lock_anchor_null"
@@ -370,7 +386,7 @@ def classify(session) -> str:
              and (REINSTATE_FUNCTION in installed) == quarantining
              and (quarantining or not deleting) and (OWN_DELETION_FUNCTION in installed) == deleting)
     owner = _catalog(session, roles, revocation, issuance, ending, resetting, changing, quarantining, deleting,
-                     crediting, keyed)
+                     crediting, keyed, gating)
     if keyed:
         # The key schema's own exact definitions (functions, guards, triggers, the runtime role's rights).
         from kalillac_keys.errors import KeyStartupRefused
@@ -453,7 +469,7 @@ def _security_roles():
 
 
 def _catalog(session, roles, revocation, issuance, ending=False, resetting=False, changing=False,
-             quarantining=False, deleting=False, crediting=False, keyed=False) -> str:
+             quarantining=False, deleting=False, crediting=False, keyed=False, gating=False) -> str:
     """Exact definitions of every 0012 object, not names; returns their owner."""
     executor = roles[1]
     # Permanent ordinary tables (never UNLOGGED, temporary, partitioned, typed or
@@ -538,6 +554,10 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         # Stage S4's exact inventory (their definitions are compared by kalillac_keys.schema.verify_key_schema).
         from kalillac_keys.schema import FUNCTION_NAMES, TRIGGER_NAMES
         key_functions, key_triggers = set(FUNCTION_NAMES), set(TRIGGER_NAMES)
+    if gating:
+        # 0031's deletion evidence and status authority (definitions: _security_principals and the key schema).
+        key_functions |= {DELETION_STATUS_FUNCTION, DELETION_GUARD_FUNCTION}
+        key_triggers |= set(DELETION_TRIGGERS)
     _require(triggers == TRIGGERS | key_triggers | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
              and functions == FUNCTIONS | key_functions | ({REVOCATION_FUNCTION} if revocation else set())
              | ({ISSUANCE_FUNCTION} if issuance else set()) | ({END_SESSION_FUNCTION} if ending else set())
@@ -621,7 +641,9 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
            *([CHANGE_PASSWORD_SIGNATURE] if changing else []),
            *([QUARANTINE_SIGNATURE, REINSTATE_SIGNATURE] if quarantining else []),
            *([DELETION_REQUEST_SIGNATURE, OWN_DELETION_SIGNATURE] if deleting else []),
-           *([ISSUE_RESET_SIGNATURE, CREDENTIAL_SIGNATURE] if crediting else [])],
+           *([ISSUE_RESET_SIGNATURE, CREDENTIAL_SIGNATURE] if crediting else []),
+           # 0031's read-only deletion status (E's): its definition is compared in _security_principals.
+           *([DELETION_STATUS_SIGNATURE] if gating else [])],
         t=list(TABLES),
         w=list(WRITE_RIGHTS), c=list(USER_COLUMNS))
     _require(not bridges and not definers)
@@ -768,11 +790,15 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
         expected[ISSUE_RESET_FUNCTION] = (ISSUE_RESET_DEFINITION, ISSUE_RESET_SOURCE_SHA256)
         expected[CREDENTIAL_FUNCTION] = (CREDENTIAL_DEFINITION, CREDENTIAL_SOURCE_SHA256)
         callers.update({ISSUE_RESET_FUNCTION: service, CREDENTIAL_FUNCTION: service})
+    table_grants = EXECUTOR_TABLE_GRANTS
     if gating:
-        # 0031: the same definitions with the gate-first bodies.
+        # 0031: the same definitions with the gate-first bodies, and the read-only deletion status for S.
         _require(crediting)
         expected = {name: (declared, GATED_SOURCE_SHA256.get(name, digest))
                     for name, (declared, digest) in expected.items()}
+        expected[DELETION_STATUS_FUNCTION] = (DELETION_STATUS_DEFINITION, DELETION_STATUS_SOURCE_SHA256)
+        callers[DELETION_STATUS_FUNCTION] = service
+        table_grants = EXECUTOR_TABLE_GRANTS_GATED
     functions = []
     for name, (declared, digest) in expected.items():
         definition = _rows(session, """SELECT p.oid,pg_get_function_identity_arguments(p.oid),
@@ -793,7 +819,7 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
     relations = {r[0]: r[1] for r in _rows(session, """SELECT c.relname,c.oid FROM pg_class c
         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='kalillac' AND c.relname=ANY(:t)""",
         t=["users", "account_sessions", *(["account_recovery_tokens"] if resetting else []),
-           *EXECUTOR_TABLE_GRANTS])}
+           *table_grants])}
     schema = _rows(session, "SELECT oid FROM pg_namespace WHERE nspname='kalillac'")[0][0]
     expected_dependencies = {(executor, "pg_namespace", schema, "a"), (service, "pg_namespace", schema, "a"),
                              *((executor, "pg_proc", function, "o") for function, _caller in functions),
@@ -832,7 +858,7 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
     _require(granted == {("schema", None, executor, "USAGE", False, owner), ("schema", None, service, "USAGE", False, owner),
                          *([("schema", None, operator, "USAGE", False, owner)] if operator else []),
                          *((table, None, executor, right, False, owner)
-                           for table, rights in EXECUTOR_TABLE_GRANTS.items() for right in rights),
+                           for table, rights in table_grants.items() for right in rights),
                          *((table, column, executor, right, False, owner)
                            for (table, right), columns in columns_granted.items() for column in columns)})
 

@@ -442,7 +442,10 @@ def main(argv=None):
         # key schema checked and the document worker bound to the broker, all before the server exists. Any failure
         # is fatal (KeyStartupRefused): it never serves with encryption deferred or without its broker.
         from kalillac_keys.launcher import prepare
-        keys = prepare(os.environ)
+        from kalillac_keys.runtime import LAUNCHER_TOPOLOGY
+        # The attestation that this is the controlled launcher's topology (one worker, no reload, the singleton
+        # held): the application's readiness rule (kalillac_keys.runtime.ready) requires it.
+        keys = prepare(os.environ, topology=LAUNCHER_TOPOLOGY)
         if keys is not None:
             print("ACCOUNT_KEYS_STARTED keyring=" + ("synthetic" if keys.synthetic else "protected"), flush=True)
         class ControlledServer(uvicorn.Server):

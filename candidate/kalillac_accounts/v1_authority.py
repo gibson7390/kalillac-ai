@@ -68,6 +68,13 @@ _OWN_DELETION = ("SELECT outcome, retry_after_seconds, replayed"
                  " FROM kalillac.v1_request_own_deletion(:o, :s, :t, :v)")
 _ISSUE_RESET = "SELECT outcome FROM kalillac.v1_issue_reset_token(:i, :e, :t)"
 _CREDENTIAL = "SELECT account_id, stored_hash FROM kalillac.v1_credential(:e)"
+_DELETION_STATUS = ("SELECT outcome, account_id, follow_up, this_session_requested"
+                    " FROM kalillac.v1_deletion_status(:t)")
+DELETION_STATUS_OUTCOMES = frozenset({"none", "pending", "erased", "not_authenticated"})
+FOLLOW_UP_STATES = frozenset({"required", "interrupted", "complete"})
+# S4's enabled mode: one absolute deadline per call, fixed before acquisition (kalillac_db.governed).
+GOVERNED_DEADLINE_SECONDS = 5.0
+GOVERNED_STATEMENT_CAP = 3.0
 # The Argon2id encoding the application's hasher produces; the function re-checks the same shape.
 _ARGON2ID = re.compile(r"\$argon2id\$v=19\$m=[0-9]{1,10},t=[0-9]{1,10},p=[0-9]{1,3}\$[A-Za-z0-9+/]{11,}"
                        r"\$[A-Za-z0-9+/]{16,}")
@@ -82,9 +89,20 @@ class V1AuthorityUnavailable(RuntimeError):
 
 
 class V1OutcomeUnknown(V1AuthorityUnavailable):
-    """The authority's transaction failed at or after the point its COMMIT was sent: whether it committed is not
-    known, and nothing may be assumed either way (stage S4, AL-4). A failure before that point is a known rollback
-    and stays V1AuthorityUnavailable. Every existing handler of V1AuthorityUnavailable still sees this one."""
+    """The authority's COMMIT was admitted and its acknowledgement was not verified: whether it committed is not
+    known, and nothing may be assumed either way (stage S4, AL-4). In S4's enabled mode this is decided at the driver
+    boundary by the governed engine (its COMMIT admission), not by a flag; otherwise (the accepted pre-S4 transaction)
+    conservatively from the moment commit() is called. A failure before that point is a known rollback and stays
+    V1AuthorityUnavailable. Every existing handler of V1AuthorityUnavailable still sees this one."""
+
+
+@dataclass(frozen=True)
+class DeletionStatus:
+    """The read-only status of a deletion, by the presented session binding (AL-4, NR-C9). Writes nothing."""
+    outcome: str                       # none | pending | erased | not_authenticated
+    account_id: uuid.UUID | None
+    follow_up: str | None              # required | interrupted | complete (pending and erased only)
+    this_session_requested: bool | None
 
 
 @dataclass(frozen=True)
@@ -143,13 +161,16 @@ def _reviewed_functions():
                 ISSUE_RESET_SOURCE_SHA256)
     if not all(reviewed):
         raise V1AuthorityUnavailable()
+    from .v1_schema import DELETION_STATUS_SIGNATURE, DELETION_STATUS_SOURCE_SHA256
     return {REVOCATION_SIGNATURE: gated["v1_revoke_sessions"], ISSUANCE_SIGNATURE: gated["v1_issue_session"],
             END_SESSION_SIGNATURE: gated["v1_end_session"],
             RESET_PASSWORD_SIGNATURE: gated["v1_reset_password"],
             CHANGE_PASSWORD_SIGNATURE: gated["v1_change_password"],
             OWN_DELETION_SIGNATURE: gated["v1_request_own_deletion"],
             ISSUE_RESET_SIGNATURE: gated["v1_issue_reset_token"],
-            CREDENTIAL_SIGNATURE: CREDENTIAL_SOURCE_SHA256}
+            CREDENTIAL_SIGNATURE: CREDENTIAL_SOURCE_SHA256,
+            # Stage S4 (AL-4): the read-only deletion status, gate first; it writes nothing.
+            DELETION_STATUS_SIGNATURE: DELETION_STATUS_SOURCE_SHA256}
 
 
 def parse_service_credential(raw, *, role, database_instance_id, deployment_id, forbidden_passwords=()):
@@ -264,9 +285,46 @@ def verify_service_boundary(session, service, executor, reviewed=None):
 class V1Authority:
     """Calls to the V1 authorities as S. Use build_v1_authority(); tests may pass a factory directly."""
 
-    def __init__(self, factory, *, role, executor, production=True):
+    def __init__(self, factory, *, role, executor, production=True, governed=None, clock=None):
         self.__factory = factory
+        self.__governed = governed
+        self.__clock = clock
         self.role, self.executor, self.production = role, executor, production
+
+    @property
+    def governed(self) -> bool:
+        """True in S4's enabled mode: every call is an owned transaction on the governed engine."""
+        return self.__governed is not None
+
+    def _call(self, work, cancelled=None):
+        """work(session) in one transaction as S; its result once committed. Default: the accepted pre-S4
+        transaction (_transaction). Enabled mode: the accepted S2 owned transaction (kalillac_db.governed) under one
+        absolute deadline fixed here, before acquisition, with the caller's cancellation, both checked at every
+        command admission including the warm-up and the root COMMIT; V1OutcomeUnknown only when COMMIT was
+        admitted without a verified acknowledgement, V1AuthorityUnavailable for everything else (nothing committed)."""
+        if self.__governed is None:
+            with self._transaction() as session:
+                return work(session)
+        import time
+        from sqlalchemy import text
+        from kalillac_db.governed import UnknownCommit, run_owned_transaction
+        clock = self.__clock or time.monotonic
+
+        def owned(session):
+            who = session.execute(text("SELECT session_user, current_user, system_user")).one()
+            if (who[0] != self.role or who[1] != self.role
+                    or (self.production and who[2] != "scram-sha-256:" + self.role)):
+                raise V1AuthorityUnavailable()
+            return work(session)
+        try:
+            _outcome, result = run_owned_transaction(
+                self.__governed, owned, deadline=float(clock() + GOVERNED_DEADLINE_SECONDS), clock=clock,
+                cancelled=cancelled if cancelled is not None else (lambda: False), cap=GOVERNED_STATEMENT_CAP)
+            return result
+        except UnknownCommit:
+            raise V1OutcomeUnknown() from None
+        except Exception:
+            raise V1AuthorityUnavailable() from None
 
     def __repr__(self):
         return "V1Authority()"
@@ -309,12 +367,13 @@ class V1Authority:
             # Anything not committed above (an early exit, an interruption) is rolled back here.
             session.close()
 
-    def verify(self):
+    def verify(self, *, cancelled=None):
         """Re-check S's boundary through this authority's own connection (startup and tests)."""
-        with self._transaction() as session:
+        def work(session):
             verify_service_boundary(session, self.role, self.executor)
+        return self._call(work, cancelled)
 
-    def issue_session(self, *, session_id, token_hash, user_id, verified_password_hash, lifetime_days):
+    def issue_session(self, *, session_id, token_hash, user_id, verified_password_hash, lifetime_days, cancelled=None):
         """One session for a user whose stored password hash the caller has just verified."""
         from sqlalchemy import text
         if (type(session_id) is not uuid.UUID or type(user_id) is not uuid.UUID
@@ -322,7 +381,7 @@ class V1Authority:
                 or type(verified_password_hash) is not str or not verified_password_hash
                 or type(lifetime_days) is not int or not 1 <= lifetime_days <= MAX_LIFETIME_DAYS):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_ISSUE), {"s": session_id, "t": token_hash, "u": user_id,
                                                    "h": verified_password_hash, "d": lifetime_days}).all()
             if len(found) != 1:
@@ -337,20 +396,22 @@ class V1Authority:
             elif issued_at is not None or valid_until is not None or replayed:
                 raise V1AuthorityUnavailable()
             return SessionIssued(outcome, issued_at, valid_until, replayed)
+        return self._call(work, cancelled)
 
-    def end_session(self, *, session_id, token_hash):
+    def end_session(self, *, session_id, token_hash, cancelled=None):
         """Sign out: revoke exactly the presented session. Always 'ended' for a well-formed call,
         whether or not anything matched (idempotent, and it reveals nothing)."""
         from sqlalchemy import text
         if type(session_id) is not uuid.UUID or type(token_hash) is not str or not _TOKEN_HASH.fullmatch(token_hash):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_END), {"s": session_id, "t": token_hash}).all()
             if len(found) != 1 or found[0][0] != "ended":
                 raise V1AuthorityUnavailable()
             return "ended"
+        return self._call(work, cancelled)
 
-    def reset_password(self, *, operation_id, token_hash, new_password_hash):
+    def reset_password(self, *, operation_id, token_hash, new_password_hash, cancelled=None):
         """Complete recovery: the digest of a reset token and the Argon2id hash the caller computed from
         the new password (never the password). Replaces the hash, consumes the account's open reset
         tokens, revokes every session and advances the epoch, once per operation id."""
@@ -359,7 +420,7 @@ class V1Authority:
                 or not _TOKEN_HASH.fullmatch(token_hash) or type(new_password_hash) is not str
                 or len(new_password_hash) > 255 or not _ARGON2ID.fullmatch(new_password_hash)):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_RESET), {"o": operation_id, "t": token_hash,
                                                    "h": new_password_hash}).all()
             if len(found) != 1:
@@ -375,8 +436,9 @@ class V1Authority:
             if replayed and outcome != "reset":
                 raise V1AuthorityUnavailable()
             return PasswordReset(outcome, retry_after, replayed)
+        return self._call(work, cancelled)
 
-    def change_password(self, *, operation_id, session_id, token_hash, verified_password_hash, new_password_hash):
+    def change_password(self, *, operation_id, session_id, token_hash, verified_password_hash, new_password_hash, cancelled=None):
         """A signed-in customer's password change, proven by the exact original session and the stored hash
         the caller has just verified the current password against. Every other session ends; this one
         stays. The new password itself never reaches this module, only its Argon2id hash."""
@@ -387,7 +449,7 @@ class V1Authority:
                 or len(verified_password_hash) > 255 or type(new_password_hash) is not str
                 or len(new_password_hash) > 255 or not _ARGON2ID.fullmatch(new_password_hash)):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_CHANGE), {"o": operation_id, "s": session_id, "t": token_hash,
                                                     "v": verified_password_hash, "h": new_password_hash}).all()
             if len(found) != 1:
@@ -403,8 +465,9 @@ class V1Authority:
             if replayed and outcome != "changed":
                 raise V1AuthorityUnavailable()
             return PasswordChanged(outcome, retry_after, replayed)
+        return self._call(work, cancelled)
 
-    def request_own_deletion(self, *, operation_id, session_id, token_hash, verified_password_hash):
+    def request_own_deletion(self, *, operation_id, session_id, token_hash, verified_password_hash, cancelled=None):
         """A signed-in customer's own deletion request, proven by the exact original session and the stored
         hash the caller has just verified the current password against. Marks the account, ends every
         session (this one too) and advances the epoch, once per operation id. Nothing is erased here."""
@@ -414,7 +477,7 @@ class V1Authority:
                 or type(verified_password_hash) is not str or not verified_password_hash
                 or len(verified_password_hash) > 255):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_OWN_DELETION), {"o": operation_id, "s": session_id, "t": token_hash,
                                                           "v": verified_password_hash}).all()
             if len(found) != 1:
@@ -430,8 +493,9 @@ class V1Authority:
             if replayed and outcome != "requested":
                 raise V1AuthorityUnavailable()
             return DeletionRequested(outcome, retry_after, replayed)
+        return self._call(work, cancelled)
 
-    def issue_reset_token(self, *, token_id, email, token_hash):
+    def issue_reset_token(self, *, token_id, email, token_hash, cancelled=None):
         """A reset token (its digest, never the token) for exactly this normalized email, only when the
         account may reset; 'issued' or 'not_issued' (send the link only for 'issued'), or
         'security_unavailable'. The caller has already answered the public request."""
@@ -440,19 +504,20 @@ class V1Authority:
                 or len(email) > MAX_EMAIL_LENGTH or email != email.strip().lower()
                 or type(token_hash) is not str or not _TOKEN_HASH.fullmatch(token_hash)):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_ISSUE_RESET), {"i": token_id, "e": email, "t": token_hash}).all()
             if len(found) != 1 or type(found[0][0]) is not str or found[0][0] not in RESET_ISSUE_OUTCOMES:
                 raise V1AuthorityUnavailable()
             return found[0][0]
+        return self._call(work, cancelled)
 
-    def credential(self, *, email):
+    def credential(self, *, email, cancelled=None):
         """(account id, stored password hash) for exactly this normalized email, or None. The hash is only
         ever verified against and handed back to an authority, which compares it under the account lock."""
         from sqlalchemy import text
         if type(email) is not str or not email or len(email) > MAX_EMAIL_LENGTH or email != email.strip().lower():
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_CREDENTIAL), {"e": email}).all()
             if not found:
                 return None
@@ -463,15 +528,43 @@ class V1Authority:
                     or len(stored) > 255):
                 raise V1AuthorityUnavailable()
             return account_id, stored
+        return self._call(work, cancelled)
 
-    def revoke_sessions(self, *, operation_id, session_id, token_hash, scope):
+    def deletion_status(self, *, token_hash, cancelled=None):
+        """The durable status of a deletion for exactly the presented binding (its token's digest, never the token),
+        through the read-only status authority: the gate, then the account row shared (a request in flight is
+        decided first), then what is durable. It writes nothing. A binding no deletion ended is answered only while
+        it is a live, unexpired session; any other binding is not_authenticated."""
+        from sqlalchemy import text
+        if type(token_hash) is not str or not _TOKEN_HASH.fullmatch(token_hash):
+            raise V1AuthorityUnavailable()
+
+        def work(session):
+            found = session.execute(text(_DELETION_STATUS), {"t": token_hash}).all()
+            if len(found) != 1:
+                raise V1AuthorityUnavailable()
+            outcome, account_id, follow_up, requested = found[0]
+            if type(outcome) is not str or outcome not in DELETION_STATUS_OUTCOMES:
+                raise V1AuthorityUnavailable()
+            if outcome == "not_authenticated":
+                if account_id is not None or follow_up is not None or requested is not None:
+                    raise V1AuthorityUnavailable()
+            elif (type(account_id) is not uuid.UUID or type(requested) is not bool
+                  or (outcome == "none") != (follow_up is None)
+                  or (follow_up is not None and follow_up not in FOLLOW_UP_STATES)
+                  or (outcome == "erased" and follow_up != "complete")):
+                raise V1AuthorityUnavailable()
+            return DeletionStatus(outcome, account_id, follow_up, requested)
+        return self._call(work, cancelled)
+
+    def revoke_sessions(self, *, operation_id, session_id, token_hash, scope, cancelled=None):
         """Revoke the account's other sessions, or all of them, proven by the exact original session."""
         from sqlalchemy import text
         if (type(operation_id) is not uuid.UUID or type(session_id) is not uuid.UUID
                 or type(token_hash) is not str or not _TOKEN_HASH.fullmatch(token_hash)
                 or scope not in REVOKE_SCOPES):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(_REVOKE), {"o": operation_id, "s": session_id, "t": token_hash,
                                                     "c": scope}).all()
             if len(found) != 1:
@@ -487,6 +580,7 @@ class V1Authority:
             if replayed and outcome != "revoked":
                 raise V1AuthorityUnavailable()
             return SessionsRevoked(outcome, retry_after, replayed)
+        return self._call(work, cancelled)
 
 
 QUARANTINE_OUTCOMES = frozenset({"quarantined", "already_quarantined", "not_found", "security_unavailable"})
@@ -514,17 +608,18 @@ class V1Operator(V1Authority):
     def __repr__(self):
         return "V1Operator()"
 
-    def verify(self):
-        with self._transaction() as session:
+    def verify(self, *, cancelled=None):
+        def work(session):
             verify_service_boundary(session, self.role, self.executor, _operator_functions())
+        return self._call(work, cancelled)
 
-    def operate(self, action, *, operation_id, account_id):
+    def operate(self, action, *, operation_id, account_id, cancelled=None):
         """One operator function; its contract outcome, or V1AuthorityUnavailable."""
         from sqlalchemy import text
         if action not in _OPERATOR_CALLS or type(operation_id) is not uuid.UUID or type(account_id) is not uuid.UUID:
             raise V1AuthorityUnavailable()
         sql, outcomes, success = _OPERATOR_CALLS[action]
-        with self._transaction() as session:
+        def work(session):
             found = session.execute(text(sql), {"o": operation_id, "u": account_id}).all()
             if len(found) != 1:
                 raise V1AuthorityUnavailable()
@@ -534,6 +629,7 @@ class V1Operator(V1Authority):
             if replayed and outcome != success:
                 raise V1AuthorityUnavailable()
             return OperatorResult(outcome, replayed)
+        return self._call(work, cancelled)
 
     # The application's calls are not P's.
     def issue_session(self, **arguments):
@@ -541,10 +637,11 @@ class V1Operator(V1Authority):
 
     end_session = reset_password = change_password = request_own_deletion = revoke_sessions = issue_session
     issue_reset_token = credential = issue_session
+    deletion_status = issue_session
 
 
 def build_v1_authority(ordinary_url, *, role, executor, credential, database_instance_id, deployment_id,
-                       ordinary_password=None, production=True, authority_class=None):
+                       ordinary_password=None, production=True, authority_class=None, governed_params=None):
     """The authority over its own small pool, logged in as S with the protected credential's password,
     after verifying S's boundary through that pool. Raises V1AuthorityUnavailable; the engine is
     disposed on any failure. `credential` is the credential file's bytes. authority_class=V1Operator
@@ -562,6 +659,16 @@ def build_v1_authority(ordinary_url, *, role, executor, credential, database_ins
         password = parse_service_credential(credential, role=role, database_instance_id=database_instance_id,
                                             deployment_id=deployment_id,
                                             forbidden_passwords=(ordinary_password, ordinary_url.password))
+        if governed_params is not None:
+            # Stage S4's enabled mode: the same login on the accepted governed engine (no pool listener: the
+            # identity is checked inside every owned transaction instead).
+            from kalillac_db.governed import create_owned_engine
+            engine = create_owned_engine(dict(governed_params, user=role, password=password,
+                                              application_name="kalillac-v1-authority"), pool_size=POOL_SIZE)
+            authority = authority_class(None, role=role, executor=executor, production=production, governed=engine)
+            authority.verify()
+            authority.dispose = engine.close
+            return authority
         engine = create_engine(
             ordinary_url.set(username=role, password=password), pool_size=POOL_SIZE, max_overflow=0,
             pool_timeout=POOL_TIMEOUT_SECONDS, pool_pre_ping=True, hide_parameters=True,
@@ -585,7 +692,7 @@ def build_v1_authority(ordinary_url, *, role, executor, credential, database_ins
         return authority
     except Exception:
         if engine is not None:
-            engine.dispose()
+            (engine.close if hasattr(engine, "warm_up") else engine.dispose)()
         raise V1AuthorityUnavailable() from None
 
 
@@ -609,8 +716,16 @@ def load_v1_authority(ordinary_factory, environ, *, read_file=None, production=T
         if instance is None:
             raise V1AuthorityUnavailable()
         credential = read_file(environ.get(CREDENTIAL_FILE_ENV, ""), CREDENTIAL_MAX_BYTES)
+        governed_params = None
+        from kalillac_keys import account_keys_enabled
+        if account_keys_enabled(environ):
+            # Stage S4's enabled mode adopts the accepted S2 transaction semantics for the V1 authority.
+            from kalillac_db.governed import load_owned_params
+            governed_params = load_owned_params(environ, setting="KALILLAC_ACCOUNT_KEYS",
+                                                application_name="kalillac-v1-authority")
         return build_v1_authority(ordinary_url, role=v1_security_service_role(), executor=v1_security_executor_role(),
                                   credential=credential, database_instance_id=instance,
-                                  deployment_id=environ.get("KALILLAC_DEPLOYMENT_ID", ""), production=production)
+                                  deployment_id=environ.get("KALILLAC_DEPLOYMENT_ID", ""), production=production,
+                                  governed_params=governed_params)
     except Exception:
         raise V1AuthorityUnavailable() from None

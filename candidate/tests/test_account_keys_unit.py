@@ -178,14 +178,14 @@ class _Session:
         self.closed = True
 
 
-def test_the_service_refuses_an_ambient_transaction_a_wrong_account_and_never_wraps_without_an_authority():
+def test_the_service_refuses_a_wrong_account_before_any_work_and_never_wraps_without_an_authority():
     parsed = parse_keyring(raw(document()))
-    ambient = _Session(in_transaction=True)
-    service = AccountKeys(parsed, None, lambda: ambient)
-    with pytest.raises(KeyUnavailable) as refused:
-        service.state(uuid.uuid4())
-    # Refused before any work, and the connection is discarded rather than pooled.
-    assert refused.value.code == "ambient_transaction" and ambient.invalidated and ambient.closed
+
+    class NoEngine:
+        """Any use of the database here is a failure of the test: every refusal below comes first."""
+        def __getattr__(self, name):
+            raise AssertionError("the database was asked")
+    service = AccountKeys(parsed, None, NoEngine(), login="kalillac_runtime_probe")
     for wrong in ("b3f1c0de-0000-4000-8000-000000000000", b"x" * 16, None, 5):
         for call in (service.state, service.ensure, service.write_key, lambda account: service.read_key(account, 1)):
             with pytest.raises(KeyUnavailable) as refused:
@@ -194,8 +194,51 @@ def test_the_service_refuses_an_ambient_transaction_a_wrong_account_and_never_wr
     for version in (0, -1, "1", None, 1.0, True):
         with pytest.raises(KeyUnavailable) as refused:
             service.read_key(uuid.uuid4(), version)
-        assert refused.value.code in ("invalid_version", "ambient_transaction")
+        assert refused.value.code == "invalid_version"
+    # Without an authority no wrap can be made: refused, retryable, never a plaintext fallback.
+    with pytest.raises(KeyUnavailable) as refused:
+        service.wrap(uuid.uuid4(), 1, b"\x01" * 32)
+    assert refused.value.code == "wrap_unavailable" and refused.value.retryable
     assert repr(service) == "AccountKeys()"
+
+
+def test_outcomes_are_classified_by_evidence_never_by_message(monkeypatch):
+    """kalillac_keys.owned: only the governed engine's own evidence decides; a work's own exception passes through."""
+    from sqlalchemy.exc import OperationalError
+    import kalillac_db.governed as governed
+    from kalillac_keys import KeyOutcomeUnknown
+    from kalillac_keys import owned
+
+    class State(Exception):
+        def __init__(self, sqlstate):
+            self.sqlstate = sqlstate
+
+    def raising(error):
+        def fake(engine, work, **kwargs):
+            raise error
+        return fake
+    cases = [(governed.UnknownCommit("x"), KeyOutcomeUnknown, "commit_unknown", None),
+             (governed.DeadlineExceeded("x"), KeyUnavailable, "deadline_exceeded", True),
+             (governed.Cancelled("x"), KeyUnavailable, "cancelled", True),
+             (governed.Refused("x"), KeyUnavailable, "database_refused", True),
+             (OperationalError("s", {}, State("55P03")), KeyUnavailable, "rolled_back", True),
+             (OperationalError("s", {}, State("57014")), KeyUnavailable, "rolled_back", True),
+             (OperationalError("s", {}, State("KL050")), KeyUnavailable, "refused_kl050", False),
+             (OperationalError("s", {}, State("08006")), KeyUnavailable, "database_unavailable", True)]
+    for error, kind, code, retryable in cases:
+        monkeypatch.setattr(governed, "run_owned_transaction", raising(error))
+        with pytest.raises(kind) as raised:
+            owned.run(object(), lambda s: None, deadline=1.0)
+        assert raised.value.code == code
+        if retryable is not None:
+            assert raised.value.retryable is retryable
+    own = ValueError("the work's own refusal")
+    monkeypatch.setattr(governed, "run_owned_transaction", raising(own))
+    with pytest.raises(ValueError) as raised:
+        owned.run(object(), lambda s: None, deadline=1.0)
+    assert raised.value is own
+    # Policy refusals are terminal (a decision about the account); others are not.
+    assert KeyUnavailable("deletion_pending").terminal and not KeyUnavailable("rolled_back", retryable=True).terminal
 
 
 def test_the_flag_is_off_by_default_and_on_only_for_its_exact_spellings():
@@ -213,13 +256,24 @@ def test_start_up_refuses_before_any_activation_when_a_prerequisite_is_missing(m
     with pytest.raises(KeyStartupRefused) as refused:
         launcher.prepare(on)
     assert refused.value.code == "database_disabled"
-    factory = lambda: _Session()  # noqa: E731
+    params = {"host": "127.0.0.1", "hostaddr": "127.0.0.1", "port": "5432", "dbname": "absent", "user": "absent",
+              "password": "", "sslmode": "disable", "target_session_attrs": "any", "load_balance_hosts": "disable",
+              "gssencmode": "disable", "application_name": "kalillac-unit"}
     with pytest.raises(KeyStartupRefused) as refused:
-        launcher.prepare(on, application="kalillac_no_such_application", session_factory=factory)
+        launcher.prepare(on, application="kalillac_no_such_application", params=params)
     assert refused.value.code == "application_import_failed"
     with pytest.raises(KeyStartupRefused) as refused:
-        launcher.prepare(on, application=None, session_factory=factory)
+        launcher.prepare(on, application=None, params=params)
     assert refused.value.code == "keyring_unconfigured"
+    # An ungovernable target is refused as such: a host name instead of one literal address, a missing sslmode, or
+    # no component settings at all.
+    for wrong in ({**params, "host": "db.internal", "hostaddr": ""}, {**params, "sslmode": ""}):
+        with pytest.raises(KeyStartupRefused) as refused:
+            launcher.key_engine(on, wrong)
+        assert refused.value.code == "database_ungovernable"
+    with pytest.raises(KeyStartupRefused) as refused:
+        launcher.key_engine({}, None)
+    assert refused.value.code == "database_ungovernable"
     # Nothing was installed for request code.
     from kalillac_keys import runtime
     assert runtime.installed() is None

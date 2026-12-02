@@ -1,0 +1,173 @@
+column|account_data_keys|1|user_id|uuid|true|||-|
+column|account_data_keys|2|dek_version|integer|true|||-|
+column|account_data_keys|3|state|text|true|||"default"|
+column|account_data_keys|4|kek_version|text|false|||"default"|
+column|account_data_keys|5|wrap_epoch|bytea|false|||-|
+column|account_data_keys|6|wrap_nonce|bytea|false|||-|
+column|account_data_keys|7|wrapped_dek|bytea|false|||-|
+column|account_data_keys|8|created_at|timestamp with time zone|true|now()||-|
+column|account_data_keys|9|state_changed_at|timestamp with time zone|true|now()||-|
+column|account_deletion_bindings|1|token_hash|character varying(64)|true|||"default"|
+column|account_deletion_bindings|2|request_id|uuid|true|||-|
+column|account_deletion_bindings|3|session_id|uuid|true|||-|
+column|account_deletion_outcomes|1|request_id|uuid|true|||-|
+column|account_deletion_outcomes|2|account_id|uuid|true|||-|
+column|account_deletion_outcomes|3|origin|text|true|||"default"|
+column|account_deletion_outcomes|4|requested_by_session|uuid|false|||-|
+column|account_deletion_outcomes|5|requested_at|timestamp with time zone|true|||-|
+column|account_deletion_outcomes|6|follow_up|text|true|'required'::text||"default"|
+column|account_deletion_outcomes|7|follow_up_at|timestamp with time zone|false|||-|
+column|account_deletion_outcomes|8|completed_at|timestamp with time zone|false|||-|
+column|account_key_rotations|10|switched_at|timestamp with time zone|false|||-|
+column|account_key_rotations|1|rotation_id|uuid|true|||-|
+column|account_key_rotations|2|user_id|uuid|true|||-|
+column|account_key_rotations|3|from_version|integer|true|||-|
+column|account_key_rotations|4|to_version|integer|true|||-|
+column|account_key_rotations|5|reason|text|true|||"default"|
+column|account_key_rotations|6|phase|text|true|||"default"|
+column|account_key_rotations|7|started_at|timestamp with time zone|true|||-|
+column|account_key_rotations|8|updated_at|timestamp with time zone|true|||-|
+column|account_key_rotations|9|switched_generation|bigint|false|||-|
+column|account_key_state|1|user_id|uuid|true|||-|
+column|account_key_state|2|write_dek_version|integer|true|||-|
+column|account_key_state|3|key_state_generation|bigint|true|||-|
+column|account_key_state|4|updated_at|timestamp with time zone|true|now()||-|
+column|content_deployment|1|singleton|boolean|true|true||-|
+column|content_deployment|2|deployment_id|uuid|true|||-|
+column|content_deployment|3|created_at|timestamp with time zone|true|now()||-|
+column|content_key_versions|1|kek_version|text|true|||"default"|
+column|content_key_versions|2|kcv|bytea|true|||-|
+column|content_key_versions|3|state|text|true|||"default"|
+column|content_key_versions|4|provisioning_id|uuid|true|||-|
+column|content_key_versions|5|created_at|timestamp with time zone|true|now()||-|
+column|content_key_versions|6|retired_at|timestamp with time zone|false|||-|
+column|service_gate|1|id|smallint|true|||-|
+column|service_gate|2|gate_anchor|smallint|false|||-|maintenance:UPDATE:false:owner
+column|service_gate|3|changed_at|timestamp with time zone|true|now()||-|
+constraint|account_data_keys|ck_account_data_keys_lengths|c|CHECK ((wrapped_dek IS NULL OR octet_length(wrapped_dek) = 48 AND octet_length(wrap_nonce) = 12 AND octet_length(wrap_epoch) = 16) IS TRUE)|false|false|true|false
+constraint|account_data_keys|ck_account_data_keys_material|c|CHECK (((wrapped_dek IS NULL) = (wrap_nonce IS NULL) AND (wrapped_dek IS NULL) = (wrap_epoch IS NULL) AND (wrapped_dek IS NULL) = (kek_version IS NULL)) IS TRUE)|false|false|true|false
+constraint|account_data_keys|ck_account_data_keys_retired|c|CHECK (((state = 'retired'::text) = (wrapped_dek IS NULL)) IS TRUE)|false|false|true|false
+constraint|account_data_keys|ck_account_data_keys_state|c|CHECK ((state = ANY (ARRAY['writable'::text, 'readable'::text, 'retired'::text])) IS TRUE)|false|false|true|false
+constraint|account_data_keys|ck_account_data_keys_version|c|CHECK ((dek_version >= 1) IS TRUE)|false|false|true|false
+constraint|account_data_keys|fk_account_data_keys_kek|f|FOREIGN KEY (kek_version) REFERENCES kalillac.content_key_versions(kek_version)|false|false|true|true
+constraint|account_data_keys|fk_account_data_keys_state|f|FOREIGN KEY (user_id) REFERENCES kalillac.account_key_state(user_id) DEFERRABLE INITIALLY DEFERRED|true|true|true|true
+constraint|account_data_keys|fk_account_data_keys_user|f|FOREIGN KEY (user_id) REFERENCES kalillac.users(id) ON DELETE RESTRICT|false|false|true|true
+constraint|account_data_keys|pk_account_data_keys|p|PRIMARY KEY (user_id, dek_version)|false|false|true|true
+constraint|account_data_keys|trg_account_data_keys_consistency|t|TRIGGER DEFERRABLE INITIALLY DEFERRED|true|true|true|true
+constraint|account_deletion_bindings|ck_account_deletion_bindings_token|c|CHECK ((token_hash::text ~ '^[0-9a-f]{64}$'::text) IS TRUE)|false|false|true|false
+constraint|account_deletion_bindings|fk_account_deletion_bindings_request|f|FOREIGN KEY (request_id) REFERENCES kalillac.account_deletion_outcomes(request_id) ON DELETE RESTRICT|false|false|true|true
+constraint|account_deletion_bindings|pk_account_deletion_bindings|p|PRIMARY KEY (token_hash)|false|false|true|true
+constraint|account_deletion_outcomes|ck_account_deletion_outcomes_completed|c|CHECK ((completed_at IS NULL OR follow_up = 'complete'::text) IS TRUE)|false|false|true|false
+constraint|account_deletion_outcomes|ck_account_deletion_outcomes_follow_up_at|c|CHECK (((follow_up = 'required'::text) = (follow_up_at IS NULL)) IS TRUE)|false|false|true|false
+constraint|account_deletion_outcomes|ck_account_deletion_outcomes_follow_up|c|CHECK ((follow_up = ANY (ARRAY['required'::text, 'interrupted'::text, 'complete'::text])) IS TRUE)|false|false|true|false
+constraint|account_deletion_outcomes|ck_account_deletion_outcomes_origin|c|CHECK ((origin = ANY (ARRAY['customer'::text, 'operator'::text, 'recorded'::text])) IS TRUE)|false|false|true|false
+constraint|account_deletion_outcomes|ck_account_deletion_outcomes_session|c|CHECK (((origin = 'customer'::text) = (requested_by_session IS NOT NULL)) IS TRUE)|false|false|true|false
+constraint|account_deletion_outcomes|pk_account_deletion_outcomes|p|PRIMARY KEY (request_id)|false|false|true|true
+constraint|account_deletion_outcomes|uq_account_deletion_outcomes_account|u|UNIQUE (account_id)|false|false|true|true
+constraint|account_key_rotations|ck_account_key_rotations_from|c|CHECK ((from_version >= 1) IS TRUE)|false|false|true|false
+constraint|account_key_rotations|ck_account_key_rotations_order|c|CHECK ((to_version = (from_version + 1)) IS TRUE)|false|false|true|false
+constraint|account_key_rotations|ck_account_key_rotations_phase|c|CHECK ((phase = ANY (ARRAY['created'::text, 'switched'::text, 'converting'::text, 'retiring'::text, 'done'::text, 'abandoned'::text])) IS TRUE)|false|false|true|false
+constraint|account_key_rotations|ck_account_key_rotations_reason|c|CHECK ((reason = ANY (ARRAY['budget'::text, 'compromise'::text, 'policy'::text, 'post_unlock'::text, 'compaction'::text])) IS TRUE)|false|false|true|false
+constraint|account_key_rotations|ck_account_key_rotations_switched|c|CHECK (((switched_generation IS NULL) = (switched_at IS NULL) AND (switched_generation IS NULL) = (phase = ANY (ARRAY['created'::text, 'abandoned'::text])) AND (switched_generation IS NULL OR switched_generation >= 2)) IS TRUE)|false|false|true|false
+constraint|account_key_rotations|ck_account_key_rotations_times|c|CHECK ((updated_at >= started_at) IS TRUE)|false|false|true|false
+constraint|account_key_rotations|fk_account_key_rotations_user|f|FOREIGN KEY (user_id) REFERENCES kalillac.users(id) ON DELETE RESTRICT|false|false|true|true
+constraint|account_key_rotations|pk_account_key_rotations|p|PRIMARY KEY (rotation_id)|false|false|true|true
+constraint|account_key_state|ck_account_key_state_generation|c|CHECK ((key_state_generation >= 1) IS TRUE)|false|false|true|false
+constraint|account_key_state|ck_account_key_state_version|c|CHECK ((write_dek_version >= 1) IS TRUE)|false|false|true|false
+constraint|account_key_state|fk_account_key_state_user|f|FOREIGN KEY (user_id) REFERENCES kalillac.users(id) ON DELETE RESTRICT|false|false|true|true
+constraint|account_key_state|fk_account_key_state_write_key|f|FOREIGN KEY (user_id, write_dek_version) REFERENCES kalillac.account_data_keys(user_id, dek_version) DEFERRABLE INITIALLY DEFERRED|true|true|true|true
+constraint|account_key_state|pk_account_key_state|p|PRIMARY KEY (user_id)|false|false|true|true
+constraint|account_key_state|trg_account_key_state_consistency|t|TRIGGER DEFERRABLE INITIALLY DEFERRED|true|true|true|true
+constraint|content_deployment|ck_content_deployment_singleton|c|CHECK (singleton IS TRUE)|false|false|true|false
+constraint|content_deployment|pk_content_deployment|p|PRIMARY KEY (singleton)|false|false|true|true
+constraint|content_key_versions|ck_content_key_versions_kcv|c|CHECK ((octet_length(kcv) = 16) IS TRUE)|false|false|true|false
+constraint|content_key_versions|ck_content_key_versions_name|c|CHECK ((kek_version ~ '^kek-v[1-9][0-9]{0,8}$'::text) IS TRUE)|false|false|true|false
+constraint|content_key_versions|ck_content_key_versions_retired|c|CHECK (((state = 'retired'::text) = (retired_at IS NOT NULL)) IS TRUE)|false|false|true|false
+constraint|content_key_versions|ck_content_key_versions_state|c|CHECK ((state = ANY (ARRAY['active'::text, 'decrypt'::text, 'retired'::text])) IS TRUE)|false|false|true|false
+constraint|content_key_versions|pk_content_key_versions|p|PRIMARY KEY (kek_version)|false|false|true|true
+constraint|content_key_versions|uq_content_key_versions_provisioning|u|UNIQUE (provisioning_id)|false|false|true|true
+constraint|service_gate|ck_service_gate_anchor_null|c|CHECK ((gate_anchor IS NULL) IS TRUE)|false|false|true|false
+constraint|service_gate|ck_service_gate_single|c|CHECK ((id = 1) IS TRUE)|false|false|true|false
+constraint|service_gate|pk_service_gate|p|PRIMARY KEY (id)|false|false|true|true
+function|kalillac.account_data_keys_guard()|kalillac.account_data_keys_guard()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|f728ecc1453a3f01dc9304b4dc63ebf62d41793d2e14603d4410dfaabd0cef9c|trigger|owner:EXECUTE:false:owner
+function|kalillac.account_deletion_outcomes_guard()|kalillac.account_deletion_outcomes_guard()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|24c4f0c2495c7a286378fe50d3c461c357d163f4a0a04519d946272976e086c2|trigger|owner:EXECUTE:false:owner
+function|kalillac.account_key_consistency()|kalillac.account_key_consistency()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|e98450c18142120020869289d2014b530d322ec5c8b39688ac914a06413e9aa5|trigger|owner:EXECUTE:false:owner
+function|kalillac.account_key_rotations_guard()|kalillac.account_key_rotations_guard()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|4832d9299f2f81db7dc1d98c8637d1e86cc15c0aaee22280642d26521abb9d2a|trigger|owner:EXECUTE:false:owner
+function|kalillac.account_key_state_guard()|kalillac.account_key_state_guard()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|8788a3fc6d0e008b505ea5566d609ff6003905e7ad6d594658c6941c5592ef15|trigger|owner:EXECUTE:false:owner
+function|kalillac.content_key_versions_guard()|kalillac.content_key_versions_guard()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|b12a40b3895810fb6e7032b0cddf21336633474aa46fb39fae6fea67c789adc3|trigger|owner:EXECUTE:false:owner
+function|kalillac.create_account_key(uuid,uuid,integer,text,text,bytea,bytea,bytea)|kalillac.create_account_key(uuid,uuid,integer,text,text,bytea,bytea,bytea)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|f439dfd79f06127656735187be99b8cd7b1eaef1a1079fe94ba68f1d80e49a94|TABLE(outcome text)|maintenance:EXECUTE:false:maintenance
+function|kalillac.ensure_account_key(uuid,text,bytea,bytea,bytea)|kalillac.ensure_account_key(uuid,text,bytea,bytea,bytea)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|0ceb415fd09cdc5255a526b03a38d859df0dd4876ed52ab56ff4043b46a35cf8|TABLE(outcome text, dek_version integer, key_state_generation bigint)|maintenance:EXECUTE:false:maintenance,runtime:EXECUTE:false:maintenance
+function|kalillac.initialize_content_deployment(uuid)|kalillac.initialize_content_deployment(uuid)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|fae0f8f7d12965da1000fd2d88f933294f2a0861825ac4ff8cc2e79ca6db6432|TABLE(outcome text)|maintenance:EXECUTE:false:maintenance
+function|kalillac.key_table_immutable_guard()|kalillac.key_table_immutable_guard()|owner|false|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|06bccac4ccdf39c3cacbb2c9200887d48aadc4b093b26080bc04a86aa91a86fc|trigger|owner:EXECUTE:false:owner
+function|kalillac.register_key_version(text,bytea,uuid)|kalillac.register_key_version(text,bytea,uuid)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|d3d6698878c1ee5eab3d0874a0be79cb097f2add0bb9007bbea9abe77345c74e|TABLE(outcome text)|maintenance:EXECUTE:false:maintenance
+function|kalillac.retire_account_key(uuid,integer)|kalillac.retire_account_key(uuid,integer)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|52775743bb15f838f632f1eb173ad0a04041ac57d164af693498789441d8abe8|TABLE(outcome text)|maintenance:EXECUTE:false:maintenance
+function|kalillac.rewrap_account_key(uuid,integer,text,text,bytea,bytea,bytea)|kalillac.rewrap_account_key(uuid,integer,text,text,bytea,bytea,bytea)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|e02d4ccdfb6734514dfde3064ae9cc3983f4a17eb59a5107b693e4ffde0492f1|TABLE(outcome text)|maintenance:EXECUTE:false:maintenance
+function|kalillac.service_gate_shared()|kalillac.service_gate_shared()|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|a889709063388c4a014935933be7979f5c0ea24cc84912b01dbbd05c9a652e74|void|executor:EXECUTE:false:maintenance,maintenance:EXECUTE:false:maintenance,runtime:EXECUTE:false:maintenance
+function|kalillac.switch_write_version(uuid,uuid,bigint,integer,integer)|kalillac.switch_write_version(uuid,uuid,bigint,integer,integer)|maintenance|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|cdfb4e2f028748ffaaa2db6525f29ef86f5298435d8f3c05c3589ee51b3c5249|TABLE(outcome text, key_state_generation bigint)|maintenance:EXECUTE:false:maintenance
+function|kalillac.v1_deletion_status(text)|kalillac.v1_deletion_status(text)|executor|true|search_path=pg_catalog, pg_temp|v|false|false|u|plpgsql|4b81ab3dcf80d831b4263499bb85d7eaeda1fb6279de39dbf03f68bbbaaa85ed|TABLE(outcome text, account_id uuid, follow_up text, this_session_requested boolean)|executor:EXECUTE:false:executor,service:EXECUTE:false:executor
+index|account_data_keys|pk_account_data_keys|CREATE UNIQUE INDEX pk_account_data_keys ON kalillac.account_data_keys USING btree (user_id, dek_version)|true|true|true|true
+index|account_data_keys|uq_account_data_keys_writable|CREATE UNIQUE INDEX uq_account_data_keys_writable ON kalillac.account_data_keys USING btree (user_id) WHERE (state = 'writable'::text)|true|true|true|true
+index|account_deletion_bindings|ix_account_deletion_bindings_request|CREATE INDEX ix_account_deletion_bindings_request ON kalillac.account_deletion_bindings USING btree (request_id)|true|true|true|true
+index|account_deletion_bindings|pk_account_deletion_bindings|CREATE UNIQUE INDEX pk_account_deletion_bindings ON kalillac.account_deletion_bindings USING btree (token_hash)|true|true|true|true
+index|account_deletion_outcomes|pk_account_deletion_outcomes|CREATE UNIQUE INDEX pk_account_deletion_outcomes ON kalillac.account_deletion_outcomes USING btree (request_id)|true|true|true|true
+index|account_deletion_outcomes|uq_account_deletion_outcomes_account|CREATE UNIQUE INDEX uq_account_deletion_outcomes_account ON kalillac.account_deletion_outcomes USING btree (account_id)|true|true|true|true
+index|account_key_rotations|pk_account_key_rotations|CREATE UNIQUE INDEX pk_account_key_rotations ON kalillac.account_key_rotations USING btree (rotation_id)|true|true|true|true
+index|account_key_rotations|uq_account_key_rotations_generation|CREATE UNIQUE INDEX uq_account_key_rotations_generation ON kalillac.account_key_rotations USING btree (user_id, switched_generation) WHERE (switched_generation IS NOT NULL)|true|true|true|true
+index|account_key_state|pk_account_key_state|CREATE UNIQUE INDEX pk_account_key_state ON kalillac.account_key_state USING btree (user_id)|true|true|true|true
+index|content_deployment|pk_content_deployment|CREATE UNIQUE INDEX pk_content_deployment ON kalillac.content_deployment USING btree (singleton)|true|true|true|true
+index|content_key_versions|pk_content_key_versions|CREATE UNIQUE INDEX pk_content_key_versions ON kalillac.content_key_versions USING btree (kek_version)|true|true|true|true
+index|content_key_versions|uq_content_key_versions_active|CREATE UNIQUE INDEX uq_content_key_versions_active ON kalillac.content_key_versions USING btree ((true)) WHERE (state = 'active'::text)|true|true|true|true
+index|content_key_versions|uq_content_key_versions_provisioning|CREATE UNIQUE INDEX uq_content_key_versions_provisioning ON kalillac.content_key_versions USING btree (provisioning_id)|true|true|true|true
+index|service_gate|pk_service_gate|CREATE UNIQUE INDEX pk_service_gate ON kalillac.service_gate USING btree (id)|true|true|true|true
+overloads|account_data_keys_guard|1
+overloads|account_deletion_outcomes_guard|1
+overloads|account_key_consistency|1
+overloads|account_key_rotations_guard|1
+overloads|account_key_state_guard|1
+overloads|content_key_versions_guard|1
+overloads|create_account_key|1
+overloads|ensure_account_key|1
+overloads|initialize_content_deployment|1
+overloads|key_table_immutable_guard|1
+overloads|register_key_version|1
+overloads|retire_account_key|1
+overloads|rewrap_account_key|1
+overloads|service_gate_shared|1
+overloads|switch_write_version|1
+overloads|v1_deletion_status|1
+referenced-by|account_data_keys|fk_account_key_state_write_key|kalillac.account_key_state
+referenced-by|account_deletion_outcomes|fk_account_deletion_bindings_request|kalillac.account_deletion_bindings
+referenced-by|account_key_state|fk_account_data_keys_state|kalillac.account_data_keys
+referenced-by|content_key_versions|fk_account_data_keys_kek|kalillac.account_data_keys
+relation|account_data_keys|r|p|owner|false|false|false|maintenance:INSERT:false:owner,maintenance:SELECT:false:owner,maintenance:UPDATE:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner,runtime:SELECT:false:owner
+relation|account_deletion_bindings|r|p|owner|false|false|false|executor:INSERT:false:owner,executor:SELECT:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner
+relation|account_deletion_outcomes|r|p|owner|false|false|false|executor:INSERT:false:owner,executor:SELECT:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner
+relation|account_key_rotations|r|p|owner|false|false|false|maintenance:INSERT:false:owner,maintenance:SELECT:false:owner,maintenance:UPDATE:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner,runtime:SELECT:false:owner
+relation|account_key_state|r|p|owner|false|false|false|maintenance:INSERT:false:owner,maintenance:SELECT:false:owner,maintenance:UPDATE:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner,runtime:SELECT:false:owner
+relation|content_deployment|r|p|owner|false|false|false|maintenance:INSERT:false:owner,maintenance:SELECT:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner,runtime:SELECT:false:owner
+relation|content_key_versions|r|p|owner|false|false|false|maintenance:INSERT:false:owner,maintenance:SELECT:false:owner,maintenance:UPDATE:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner,runtime:SELECT:false:owner
+relation|service_gate|r|p|owner|false|false|false|maintenance:SELECT:false:owner,owner:DELETE:false:owner,owner:INSERT:false:owner,owner:REFERENCES:false:owner,owner:SELECT:false:owner,owner:TRIGGER:false:owner,owner:TRUNCATE:false:owner,owner:UPDATE:false:owner
+trigger|account_data_keys|trg_account_data_keys_consistency|CREATE CONSTRAINT TRIGGER trg_account_data_keys_consistency AFTER INSERT OR UPDATE ON kalillac.account_data_keys DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kalillac.account_key_consistency()|O|true|true
+trigger|account_data_keys|trg_account_data_keys_guard|CREATE TRIGGER trg_account_data_keys_guard BEFORE DELETE OR UPDATE ON kalillac.account_data_keys FOR EACH ROW EXECUTE FUNCTION kalillac.account_data_keys_guard()|O|false|false
+trigger|account_data_keys|trg_account_data_keys_truncate_guard|CREATE TRIGGER trg_account_data_keys_truncate_guard BEFORE TRUNCATE ON kalillac.account_data_keys FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|account_deletion_bindings|trg_account_deletion_bindings_guard|CREATE TRIGGER trg_account_deletion_bindings_guard BEFORE DELETE OR UPDATE ON kalillac.account_deletion_bindings FOR EACH ROW EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|account_deletion_bindings|trg_account_deletion_bindings_truncate_guard|CREATE TRIGGER trg_account_deletion_bindings_truncate_guard BEFORE TRUNCATE ON kalillac.account_deletion_bindings FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|account_deletion_outcomes|trg_account_deletion_outcomes_guard|CREATE TRIGGER trg_account_deletion_outcomes_guard BEFORE DELETE OR UPDATE ON kalillac.account_deletion_outcomes FOR EACH ROW EXECUTE FUNCTION kalillac.account_deletion_outcomes_guard()|O|false|false
+trigger|account_deletion_outcomes|trg_account_deletion_outcomes_truncate_guard|CREATE TRIGGER trg_account_deletion_outcomes_truncate_guard BEFORE TRUNCATE ON kalillac.account_deletion_outcomes FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|account_key_rotations|trg_account_key_rotations_guard|CREATE TRIGGER trg_account_key_rotations_guard BEFORE INSERT OR DELETE OR UPDATE ON kalillac.account_key_rotations FOR EACH ROW EXECUTE FUNCTION kalillac.account_key_rotations_guard()|O|false|false
+trigger|account_key_rotations|trg_account_key_rotations_truncate_guard|CREATE TRIGGER trg_account_key_rotations_truncate_guard BEFORE TRUNCATE ON kalillac.account_key_rotations FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|account_key_state|trg_account_key_state_consistency|CREATE CONSTRAINT TRIGGER trg_account_key_state_consistency AFTER INSERT OR UPDATE ON kalillac.account_key_state DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION kalillac.account_key_consistency()|O|true|true
+trigger|account_key_state|trg_account_key_state_guard|CREATE TRIGGER trg_account_key_state_guard BEFORE DELETE OR UPDATE ON kalillac.account_key_state FOR EACH ROW EXECUTE FUNCTION kalillac.account_key_state_guard()|O|false|false
+trigger|account_key_state|trg_account_key_state_truncate_guard|CREATE TRIGGER trg_account_key_state_truncate_guard BEFORE TRUNCATE ON kalillac.account_key_state FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|content_deployment|trg_content_deployment_guard|CREATE TRIGGER trg_content_deployment_guard BEFORE DELETE OR UPDATE ON kalillac.content_deployment FOR EACH ROW EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|content_deployment|trg_content_deployment_truncate_guard|CREATE TRIGGER trg_content_deployment_truncate_guard BEFORE TRUNCATE ON kalillac.content_deployment FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|content_key_versions|trg_content_key_versions_guard|CREATE TRIGGER trg_content_key_versions_guard BEFORE DELETE OR UPDATE ON kalillac.content_key_versions FOR EACH ROW EXECUTE FUNCTION kalillac.content_key_versions_guard()|O|false|false
+trigger|content_key_versions|trg_content_key_versions_truncate_guard|CREATE TRIGGER trg_content_key_versions_truncate_guard BEFORE TRUNCATE ON kalillac.content_key_versions FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|service_gate|trg_service_gate_guard|CREATE TRIGGER trg_service_gate_guard BEFORE INSERT OR DELETE ON kalillac.service_gate FOR EACH ROW EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+trigger|service_gate|trg_service_gate_truncate_guard|CREATE TRIGGER trg_service_gate_truncate_guard BEFORE TRUNCATE ON kalillac.service_gate FOR EACH STATEMENT EXECUTE FUNCTION kalillac.key_table_immutable_guard()|O|false|false
+users-column|deletion_requested_at|SELECT:false:owner
+users-column|email_verified_at|SELECT:false:owner
+users-column|id|SELECT:false:owner
+users-column|is_active|SELECT:false:owner
+users-column|quarantined_at|SELECT:false:owner
+users-column|row_lock_anchor|UPDATE:false:owner

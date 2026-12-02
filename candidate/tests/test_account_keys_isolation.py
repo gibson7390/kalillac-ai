@@ -156,27 +156,35 @@ def test_the_key_module_reads_through_the_foundation_and_encrypts_only_through_a
     # The one new wrap: a ticket's method, on the ticket this process's authority just issued.
     wraps = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and node.attr == "wrap_dek"]
     assert wraps == ["ticket.wrap_dek"]
-    functions = {node.name: ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    service = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AccountKeys")
+    functions = {node.name: ast.unparse(node) for node in service.body if isinstance(node, ast.FunctionDef)}
     # That one call is in `wrap`, on the ticket this process's authority has just issued.
     assert functions["wrap"].index("self._process.wrap_ticket(") < functions["wrap"].index("ticket.wrap_dek(")
     assert [name for name, source in functions.items() if "wrap_ticket(" in source] == ["wrap"]
-    # The first key is wrapped (its ticket spent) before the transaction that asks the database begins.
-    assert functions["ensure"].index("self.wrap(") < functions["ensure"].index("self._owned(")
+    # The first key is wrapped (its ticket spent) before the provisioning transaction that asks the database begins,
+    # and the only path that wraps a new key is `provision` (ensure is its alias, with no wrap of its own).
+    assert functions["provision"].index("self.wrap(") < functions["provision"].index("self._run(provision")
+    assert [name for name, source in functions.items() if "self.wrap(" in source] == ["provision"]
 
 
 def test_the_entry_points_reach_the_mechanisms_only_through_the_key_package():
     for entry in (CANDIDATE / "kalillac_server.py", CANDIDATE / "app_fastapi_candidate.py"):
         names = _imports(entry)
         assert not any(name.startswith((FOUNDATION, AUTHORITY, BROKER)) for name in names)
+    # The launcher starts the service (and names its topology attestation); the application only asks whether it is
+    # on and, if so, refuses readiness unless the launcher installed it in this process.
     assert {name for name in _imports(CANDIDATE / "kalillac_server.py") if name.startswith("kalillac_keys")} == {
-        "kalillac_keys.errors", "kalillac_keys.launcher"}
+        "kalillac_keys.errors", "kalillac_keys.launcher", "kalillac_keys.runtime"}
+    assert {name for name in _imports(CANDIDATE / "app_fastapi_candidate.py") if name.startswith("kalillac_keys")} == {
+        "kalillac_keys", "kalillac_keys.runtime"}
     # Inside the package, only process.py and service.py load them; every other module is free of them, so importing
     # the package, its errors, its launcher or its runtime holder loads none of the three.
     for path in (CANDIDATE / "kalillac_keys").glob("*.py"):
         text = path.read_text(encoding="utf-8")
         assert any(name in text for name in (FOUNDATION, AUTHORITY, BROKER)) == (path in ADOPTION), path.name
     assert sorted(path.name for path in (CANDIDATE / "kalillac_keys").iterdir() if path.is_file()) == [
-        "__init__.py", "errors.py", "keyring.py", "launcher.py", "process.py", "runtime.py", "schema.py", "service.py"]
+        "__init__.py", "errors.py", "keyring.py", "launcher.py", "owned.py", "process.py", "runtime.py", "schema.py",
+        "service.py"]
 
 
 def test_with_the_feature_off_nothing_is_activated_started_or_even_imported():
@@ -206,9 +214,16 @@ def test_request_code_never_starts_the_service():
     assert refused.value.code == "not_started"
     # The holder has no constructor path: it only ever returns what the launcher installed.
     tree = _tree(CANDIDATE / "kalillac_keys" / "runtime.py")
-    assert _imports(CANDIDATE / "kalillac_keys" / "runtime.py") == {"__future__", "threading", ".errors"}
+    # It reads the process's authority state (.process, lazily, in ready()) and the feature flag ("."), nothing else.
+    assert _imports(CANDIDATE / "kalillac_keys" / "runtime.py") == {
+        "__future__", "os", "threading", ".errors", ".process", "."}
+    from_process = {alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module == "process"
+                    for alias in node.names}
+    assert from_process == {"lifecycle_established"}
     calls = {ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
-    assert calls == {"threading.Lock", "KeyStartupRefused", "KeyUnavailable"}
+    assert calls == {"threading.Lock", "KeyStartupRefused", "KeyUnavailable", "RuntimeError", "ready", "bool",
+                     "os.getpid", "str", "str(len(body)).encode", "len", "scope.get", "print", "account_keys_enabled",
+                     "lifecycle_established", "self.app", "send"}
 
 
 def test_the_document_worker_binding_refuses_an_incomplete_launcher():

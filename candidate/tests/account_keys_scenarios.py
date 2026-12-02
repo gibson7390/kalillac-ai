@@ -1,13 +1,16 @@
 """Stage S4 scenarios, each run in its own fresh interpreter (never inside pytest's process).
 
-A scenario activates the real cryptographic authority (an activated process can never create a process again, which
-a test runner must still be able to do), builds the real account-key service against the disposable database as the
-runtime login, and prints exactly one JSON line. Usage: python -I -B account_keys_scenarios.py <scenario> '<json>'
+A scenario activates the real cryptographic authority (an activated process can never create a process again, which a
+test runner must still be able to do), builds the real account-key service on the governed engine against the
+disposable database as the runtime login, and prints exactly one JSON line. Usage:
+python -I -B account_keys_scenarios.py <scenario> '<json>'
 
 The environment carries: S4_RUNTIME_URL (the runtime login), S4_ADMIN_URL (the disposable superuser, only for the
-steps that stand in for an operator), the keyring settings and the role settings. Everything is synthetic. Keys never
-leave this process: where two processes must show they hold the same key, each prints a truncated keyed tag of a
-fixed public label (the way a key check value identifies a key), never material.
+steps that stand in for an operator or a closure), the keyring settings and the role settings. Faults are real
+protocol faults: the engine can be routed through the accepted wire-protocol proxy (tests/governed_pg_support.Proxy),
+which drops a message and closes, forwards it and swallows the reply, or delays the reply. Everything is synthetic.
+Keys never leave this process: where two processes must show they hold the same key, each prints a truncated keyed tag
+of a fixed public label (the way a key check value identifies a key), never material.
 """
 from __future__ import annotations
 
@@ -17,17 +20,21 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from sqlalchemy import create_engine, text  # noqa: E402
-from sqlalchemy.orm import sessionmaker  # noqa: E402
+from sqlalchemy import create_engine, make_url, text  # noqa: E402
 
 from kalillac_keys import KeyOutcomeUnknown, KeyStartupRefused, KeyUnavailable  # noqa: E402
 from kalillac_keys.keyring import load_keyring  # noqa: E402
+from kalillac_keys.owned import deadline_after  # noqa: E402
 from kalillac_keys.service import AccountKeys  # noqa: E402
+
+APP = "kalillac-s4-scenario"
 
 
 def tag(material: bytes) -> str:
@@ -47,15 +54,28 @@ class Recording:
         return ticket
 
 
-def build(*, activate=True, helpers=False, pool=8):
+def engine_params(port=None):
+    from account_keys_support import owned_params
+    url = make_url(os.environ["S4_RUNTIME_URL"])
+    return owned_params(url, APP, **({} if port is None else {"port": str(port)}))
+
+
+def build(*, activate=True, helpers=False, pool=8, proxy=False):
+    """The real service; with proxy=True its engine talks to the database through the wire-protocol proxy."""
+    from kalillac_db.governed import create_owned_engine
     keyring, _synthetic = load_keyring(os.environ)
     process = recording = None
     if activate:
         from kalillac_keys.process import start_encrypting_process
         process = start_encrypting_process(helpers=helpers)
         recording = Recording(process)
-    engine = create_engine(os.environ["S4_RUNTIME_URL"], hide_parameters=True, pool_size=pool, max_overflow=0)
-    service = AccountKeys(keyring, recording, sessionmaker(bind=engine, expire_on_commit=False))
+    relay = None
+    if proxy:
+        from governed_pg_support import Proxy
+        relay = Proxy(make_url(os.environ["S4_RUNTIME_URL"]).port)
+    engine = create_owned_engine(engine_params(None if relay is None else relay.port), pool_size=min(pool, 8))
+    service = AccountKeys(keyring, recording, engine, login=make_url(os.environ["S4_RUNTIME_URL"]).username)
+    service.relay = relay
     return service, recording, process, keyring
 
 
@@ -91,6 +111,36 @@ def as_superuser(*statements, **parameters):
                 c.execute(text(statement), parameters if ":u" in statement else {})
     finally:
         engine.dispose()
+
+
+def set_user(account, assignment):
+    """An operator-level change of the account's lifecycle (the 0011 identity guard paused for it alone)."""
+    as_superuser("ALTER TABLE kalillac.users DISABLE TRIGGER trg_users_registration_identity",
+                 f"UPDATE kalillac.users SET {assignment} WHERE id = :u",
+                 "ALTER TABLE kalillac.users ENABLE ALWAYS TRIGGER trg_users_registration_identity", u=account)
+
+
+def nth_statement_then(fragment, n, action, on_commit=False):
+    """A proxy rule. on_commit=False: `action` on the n-th frontend message whose SQL contains `fragment`.
+    on_commit=True: `action` on the COMMIT that follows the n-th such statement on its connection."""
+    seen = {"count": 0, "armed": {}}
+
+    def rule(st, mtype, payload):
+        data = payload.decode(errors="replace")
+        if mtype in ("P", "Q") and fragment in data:
+            seen["count"] += 1
+            if seen["count"] == n:
+                if not on_commit:
+                    rule.fired = True
+                    return action
+                seen["armed"][st["id"]] = True
+            return None
+        if on_commit and mtype == "Q" and data.rstrip("\0").strip().upper() == "COMMIT" and seen["armed"].pop(st["id"], 0):
+            rule.fired = True
+            return action
+        return None
+    rule.fired = False
+    return rule
 
 
 # --- scenarios ----------------------------------------------------------------------------------------------------------
@@ -182,25 +232,25 @@ def authority(arguments):
                                    n=wrapped.wrap_nonce, w=wrapped.wrapped_dek)[0][0]
     out["same_key_after_rewrap"] = hmac.compare_digest(service.read_key(account, 1), first)
     # 2. The stored wrap is altered behind the service's back: the cached material is not served for it.
-    as_superuser("ALTER TABLE kalillac.account_data_keys DISABLE TRIGGER trg_account_data_keys_guard",
-                 "UPDATE kalillac.account_data_keys SET wrapped_dek = set_byte(wrapped_dek, 5, get_byte(wrapped_dek, 5) # 1)"
-                 " WHERE user_id = :u AND dek_version = 1",
+    flip = ("UPDATE kalillac.account_data_keys SET wrapped_dek = set_byte(wrapped_dek, 5, get_byte(wrapped_dek, 5) # 1)"
+            " WHERE user_id = :u AND dek_version = 1")
+    as_superuser("ALTER TABLE kalillac.account_data_keys DISABLE TRIGGER trg_account_data_keys_guard", flip,
                  "ALTER TABLE kalillac.account_data_keys ENABLE TRIGGER trg_account_data_keys_guard", u=account)
     out["tampered_read"] = code(lambda: tag(service.read_key(account, 1))).get("refused")
     out["tampered_write"] = code(lambda: tag(service.write_key(account)[1])).get("refused")
     out["tampered_ensure"] = code(lambda: state(service.ensure(account))).get("refused")
-    as_superuser("ALTER TABLE kalillac.account_data_keys DISABLE TRIGGER trg_account_data_keys_guard",
-                 "UPDATE kalillac.account_data_keys SET wrapped_dek = set_byte(wrapped_dek, 5, get_byte(wrapped_dek, 5) # 1)"
-                 " WHERE user_id = :u AND dek_version = 1",
+    as_superuser("ALTER TABLE kalillac.account_data_keys DISABLE TRIGGER trg_account_data_keys_guard", flip,
                  "ALTER TABLE kalillac.account_data_keys ENABLE TRIGGER trg_account_data_keys_guard", u=account)
     out["restored_read"] = hmac.compare_digest(service.read_key(account, 1), first)
-    # 3. A second version, the switch, and the old generation presented afterwards.
+    # 3. A second version, the switch with its audit, and the old generation presented afterwards.
     second = os.urandom(32)
     wrapped = service.wrap(account, 2, second)
-    out["create"] = as_maintenance("SELECT * FROM kalillac.create_account_key(:u, 2, :k, :e, :n, :w)", u=account,
-                                   k=keyring.active_kek, e=wrapped.wrap_epoch, n=wrapped.wrap_nonce,
-                                   w=wrapped.wrapped_dek)[0][0]
-    out["switch"] = list(as_maintenance("SELECT * FROM kalillac.switch_write_version(:u, 1, 1, 2)", u=account)[0])
+    rotation = uuid.uuid4()
+    out["create"] = as_maintenance("SELECT * FROM kalillac.create_account_key(:r, :u, 2, 'policy', :k, :e, :n, :w)",
+                                   r=rotation, u=account, k=keyring.active_kek, e=wrapped.wrap_epoch,
+                                   n=wrapped.wrap_nonce, w=wrapped.wrapped_dek)[0][0]
+    out["switch"] = list(as_maintenance("SELECT * FROM kalillac.switch_write_version(:r, :u, 1, 1, 2)", r=rotation,
+                                        u=account)[0])
     current, material = service.write_key(account)
     out["write_after_switch"] = [state(current), hmac.compare_digest(material, second)]
     out["stale_generation"] = code(lambda: tag(service.write_key(account, expected_generation=1)[1])).get("refused")
@@ -212,38 +262,129 @@ def authority(arguments):
     return out
 
 
-class _LostCommit:
-    """A session factory whose sessions fail at COMMIT: before it is sent, or after the server applied it."""
-
-    def __init__(self, factory, mode) -> None:
-        self._factory, self._mode, self.armed = factory, mode, False
-
-    def __call__(self):
-        session = self._factory()
-        if self.armed:
-            real, mode = session.commit, self._mode
-
-            def commit():
-                if mode == "after":
-                    real()
-                raise ConnectionError("synthetic: the acknowledgement of COMMIT was lost")
-            session.commit = commit
-        return session
+def lifecycle(arguments):
+    """F3: every path to an existing key decides the account's lifecycle again; a refusal evicts the cache; no ticket is
+    ever taken to use an existing key."""
+    service, recording, process, _keyring = build()
+    account = uuid.UUID(arguments["account"])
+    out = {"ensure": state(service.ensure(account))}
+    service.read_key(account, 1)
+    out["cached"] = service.cached()
+    set_user(account, "quarantined_at = clock_timestamp()")
+    out["suspended"] = {name: code(call).get("refused") for name, call in (
+        ("ensure", lambda: state(service.ensure(account))), ("read", lambda: tag(service.read_key(account, 1))),
+        ("write", lambda: tag(service.write_key(account)[1])), ("state", lambda: state(service.state(account))))}
+    out["cached_after_refusal"] = service.cached()
+    set_user(account, "quarantined_at = NULL")
+    out["reinstated"] = code(lambda: state(service.ensure(account))).get("ok")
+    set_user(account, "is_active = false")
+    out["inactive"] = code(lambda: tag(service.read_key(account, 1))).get("refused")
+    set_user(account, "is_active = true")
+    engine = create_engine(os.environ["S4_ADMIN_URL"], hide_parameters=True)
+    try:
+        with engine.begin() as c:                              # the operator's deletion request, as P
+            c.exec_driver_sql("SET LOCAL ROLE " + os.environ["KALILLAC_V1_SECURITY_OPERATOR_ROLE"])
+            c.execute(text("SELECT * FROM kalillac.v1_request_deletion(gen_random_uuid(), :u)"), {"u": account})
+    finally:
+        engine.dispose()
+    out["pending"] = {name: code(call).get("refused") for name, call in (
+        ("ensure", lambda: state(service.ensure(account))), ("read", lambda: tag(service.read_key(account, 1))))}
+    out["tickets"] = len(recording.tickets)
+    service.evict()
+    return out
 
 
 def unknown_commit(arguments):
-    """A failure at the COMMIT of the first key: reported as unknown, never as done or refused; a repeat resolves it."""
-    service, recording, process, keyring = build()
+    """A lost acknowledgement of the first key's COMMIT (a real protocol fault): reported unknown, never as done or
+    refused; a repeat resolves it from the database."""
+    service, recording, process, keyring = build(proxy=True)
     account = uuid.UUID(arguments["account"])
-    failing = _LostCommit(service._factory, arguments["mode"])
-    service._factory = failing
-    failing.armed = True
+    # The provisioning transaction is the second ensure_account_key statement (the first is the check).
+    rule = nth_statement_then("ensure_account_key", 2, "drop_close" if arguments["mode"] == "before"
+                              else "forward_swallow", on_commit=True)
+    service.relay.rules.append(rule)
     first = code(lambda: state(service.ensure(account)))
-    failing.armed = False
-    durable = state(service.state(account))
+    service.relay.rules.remove(rule)
+    time.sleep(0.2)
+    durable = code(lambda: state(service.state(account)))
     again = code(lambda: state(service.ensure(account)))
-    return {"first": first.get("refused"), "durable_after_unknown": durable, "again": again.get("ok"),
-            "tickets": len(recording.tickets), "tag": tag(service.write_key(account)[1])}
+    return {"fired": rule.fired, "first": first.get("refused"), "durable_after_unknown": durable.get("ok"),
+            "again": again.get("ok"), "tickets": len(recording.tickets), "tag": tag(service.write_key(account)[1])}
+
+
+def deadline(arguments):
+    """F2 through the service: one absolute deadline before acquisition and the caller's cancellation, enforced at the
+    cold acquisition, a statement and the root COMMIT (real protocol: the proxy delays a reply)."""
+    service, recording, process, keyring = build(proxy=True)
+    account = uuid.UUID(arguments["account"])
+    out = {}
+    # Cold acquisition: the deadline has passed before anything is sent. The engine never connects.
+    out["cold"] = code(lambda: state(service.ensure(account, deadline=time.monotonic() - 0.001))).get("refused")
+    out["cold_connections"] = service.relay.accepts
+    # A statement's reply arrives after the deadline: COMMIT is never sent, the attempt ends by ROLLBACK.
+    rule = nth_statement_then("ensure_account_key", 2, ("delay_reply", 1.2))
+    service.relay.rules.append(rule)
+    started = time.monotonic()
+    out["late_reply"] = code(lambda: state(service.ensure(account, deadline=deadline_after(0.8)))).get("refused")
+    out["late_reply_seconds"] = round(time.monotonic() - started, 2)
+    service.relay.rules.remove(rule)
+    out["after_late_reply"] = code(lambda: state(service.state(account))).get("ok")
+    # Cancellation while a reply is outstanding: nothing more is admitted, COMMIT included.
+    cancel = threading.Event()
+    rule = nth_statement_then("ensure_account_key", 2, ("delay_reply", 1.0))
+    service.relay.rules.append(rule)
+    threading.Timer(0.4, cancel.set).start()
+    out["cancelled"] = code(lambda: state(service.ensure(account, deadline=deadline_after(10.0),
+                                                         cancelled=cancel.is_set))).get("refused")
+    service.relay.rules.remove(rule)
+    out["after_cancel"] = code(lambda: state(service.state(account))).get("ok")
+    # A lock wait bounded by the remaining time: the gate is held exclusively; the deadline ends the wait.
+    holder = create_engine(os.environ["S4_ADMIN_URL"], hide_parameters=True)
+    try:
+        with holder.connect() as c:
+            c.execute(text("BEGIN"))
+            c.execute(text("SELECT 1 FROM kalillac.service_gate WHERE id = 1 FOR UPDATE"))
+            started = time.monotonic()
+            out["gate_held"] = code(lambda: state(service.ensure(account, deadline=deadline_after(1.0)))).get("refused")
+            out["gate_held_seconds"] = round(time.monotonic() - started, 2)
+            c.execute(text("ROLLBACK"))
+    finally:
+        holder.dispose()
+    # Afterwards, with time: provisioned once.
+    out["finally"] = code(lambda: state(service.ensure(account))).get("ok")
+    out["tickets"] = len(recording.tickets)
+    return out
+
+
+def backfill(arguments):
+    """The existing-account provisioning tool's provision(), in an encrypting process, with an optional fault."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import provision_account_keys as tool
+    service, recording, process, keyring = build(proxy=True)
+    fault = arguments.get("fault")
+    rule = None
+    if fault == "temporary":
+        # The n-th ensure statement never reaches the server: the connection is lost before COMMIT was admitted.
+        rule = nth_statement_then("ensure_account_key", arguments["at"], "drop_close")
+    elif fault == "unknown":
+        rule = nth_statement_then("ensure_account_key", arguments["at"], "forward_swallow", on_commit=True)
+    if rule is not None:
+        service.relay.rules.append(rule)
+    target = tool.target_of(keyring) if not arguments.get("other_target") else {**tool.target_of(keyring),
+                                                                                "deployment_id": str(uuid.uuid4())}
+    checkpoint = Path(arguments["checkpoint"])
+    try:
+        counts = tool.provision(service, service._engine, target=target, checkpoint=checkpoint,
+                                batch=arguments.get("batch", 100))
+        result = {"done": counts}
+    except tool.Stopped as stopped:
+        result = {"stopped": [stopped.kind, stopped.code], "counts": stopped.counts}
+    except tool.Refused as refused:
+        result = {"refused": str(refused)}
+    result["fired"] = None if rule is None else rule.fired
+    result["tickets"] = len(recording.tickets)
+    result["checkpoint"] = json.loads(checkpoint.read_text()) if checkpoint.exists() else None
+    return result
 
 
 def hold_open(arguments):
@@ -251,19 +392,20 @@ def hold_open(arguments):
     service, recording, process, keyring = build()
     account = uuid.UUID(arguments["account"])
     wrapped = service.wrap(account, 1, os.urandom(32))
-    session = service._factory()
-    session.begin()
-    found = session.execute(text("SELECT outcome FROM kalillac.ensure_account_key(:u, :k, :e, :n, :w)"),
-                            {"u": account, "k": wrapped.kek_version, "e": wrapped.wrap_epoch, "n": wrapped.wrap_nonce,
-                             "w": wrapped.wrapped_dek}).scalar_one()
+    engine = create_engine(os.environ["S4_RUNTIME_URL"], hide_parameters=True)
+    connection = engine.connect()
+    connection.execute(text("BEGIN"))
+    found = connection.execute(text("SELECT outcome FROM kalillac.ensure_account_key(:u, :k, :e, :n, :w)"),
+                               {"u": account, "k": wrapped.kek_version, "e": wrapped.wrap_epoch,
+                                "n": wrapped.wrap_nonce, "w": wrapped.wrapped_dek}).scalar_one()
     print(json.dumps({"holding": found}), flush=True)
     threading.Event().wait(120)
     return {"unreachable": True}
 
 
 SCENARIOS = {name: function for name, function in list(globals().items())
-             if callable(function) and name in ("startup", "ensure", "ensure_threads", "read", "authority",
-                                                "unknown_commit", "hold_open")}
+             if callable(function) and name in ("startup", "ensure", "ensure_threads", "read", "authority", "lifecycle",
+                                                "unknown_commit", "deadline", "backfill", "hold_open")}
 
 if __name__ == "__main__":
     print(json.dumps(SCENARIOS[sys.argv[1]](json.loads(sys.argv[2]))), flush=True)
