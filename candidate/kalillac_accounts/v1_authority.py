@@ -243,6 +243,14 @@ def verify_service_boundary(session, service, executor, reviewed=None):
             raise V1AuthorityUnavailable()
 
 
+class V1BillingClosureBlocked(V1AuthorityUnavailable):
+    """The account lock protected a known refusal before closure could commit."""
+
+
+class V1ClosureOutcomeUnknown(V1AuthorityUnavailable):
+    """Completion of a closure transaction was not verified."""
+
+
 class V1Authority:
     """Calls to the V1 authorities as S. Use build_v1_authority(); tests may pass a factory directly."""
 
@@ -254,10 +262,12 @@ class V1Authority:
         return "V1Authority()"
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, billing_closure=False):
         from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
         session = self.__factory()
         connection = None
+        finishing = False
         try:
             with session.begin():
                 connection = session.connection()
@@ -271,14 +281,26 @@ class V1Authority:
                 session.execute(text("SET LOCAL lock_timeout = '" + LOCK_TIMEOUT + "'"))
                 session.execute(text("SET LOCAL statement_timeout = '" + STATEMENT_TIMEOUT + "'"))
                 session.execute(text("SET LOCAL idle_in_transaction_session_timeout = '10s'"))
+                if billing_closure:
+                    from kalillac_billing.closure import guard_verified
+                    if not guard_verified(session):
+                        raise V1AuthorityUnavailable()
                 yield session
-        except Exception:
+                finishing = True
+        except Exception as exc:
             # Never return a connection in an unknown protocol state to the pool.
             if connection is not None:
                 try:
                     connection.invalidate()
                 except Exception:
                     pass
+            if billing_closure:
+                from kalillac_billing.closure import BLOCKED_SQLSTATE
+                sqlstate = getattr(exc.orig, "sqlstate", None) if isinstance(exc, DBAPIError) else None
+                if sqlstate == BLOCKED_SQLSTATE:
+                    raise V1BillingClosureBlocked() from None
+                if finishing:
+                    raise V1ClosureOutcomeUnknown() from None
             raise V1AuthorityUnavailable() from None
         finally:
             session.close()
@@ -388,22 +410,25 @@ class V1Authority:
                 or type(verified_password_hash) is not str or not verified_password_hash
                 or len(verified_password_hash) > 255):
             raise V1AuthorityUnavailable()
-        with self._transaction() as session:
-            found = session.execute(text(_OWN_DELETION), {"o": operation_id, "s": session_id, "t": token_hash,
-                                                          "v": verified_password_hash}).all()
-            if len(found) != 1:
-                raise V1AuthorityUnavailable()
-            outcome, retry_after, replayed = found[0]
-            if outcome not in OWN_DELETION_OUTCOMES or type(replayed) is not bool:
-                raise V1AuthorityUnavailable()
-            if outcome == "too_many_operations":
-                if type(retry_after) is not int or retry_after < 1:
+        try:
+            with self._transaction(billing_closure=True) as session:
+                found = session.execute(text(_OWN_DELETION), {"o": operation_id, "s": session_id, "t": token_hash,
+                                                              "v": verified_password_hash}).all()
+                if len(found) != 1:
                     raise V1AuthorityUnavailable()
-            elif retry_after is not None:
-                raise V1AuthorityUnavailable()
-            if replayed and outcome != "requested":
-                raise V1AuthorityUnavailable()
-            return DeletionRequested(outcome, retry_after, replayed)
+                outcome, retry_after, replayed = found[0]
+                if outcome not in OWN_DELETION_OUTCOMES or type(replayed) is not bool:
+                    raise V1AuthorityUnavailable()
+                if outcome == "too_many_operations":
+                    if type(retry_after) is not int or retry_after < 1:
+                        raise V1AuthorityUnavailable()
+                elif retry_after is not None:
+                    raise V1AuthorityUnavailable()
+                if replayed and outcome != "requested":
+                    raise V1AuthorityUnavailable()
+                return DeletionRequested(outcome, retry_after, replayed)
+        except V1BillingClosureBlocked:
+            return DeletionRequested("billing_resolution_required", None, False)
 
     def issue_reset_token(self, *, token_id, email, token_hash):
         """A reset token (its digest, never the token) for exactly this normalized email, only when the
@@ -498,16 +523,19 @@ class V1Operator(V1Authority):
         if action not in _OPERATOR_CALLS or type(operation_id) is not uuid.UUID or type(account_id) is not uuid.UUID:
             raise V1AuthorityUnavailable()
         sql, outcomes, success = _OPERATOR_CALLS[action]
-        with self._transaction() as session:
-            found = session.execute(text(sql), {"o": operation_id, "u": account_id}).all()
-            if len(found) != 1:
-                raise V1AuthorityUnavailable()
-            outcome, replayed = found[0]
-            if type(outcome) is not str or outcome not in outcomes or type(replayed) is not bool:
-                raise V1AuthorityUnavailable()
-            if replayed and outcome != success:
-                raise V1AuthorityUnavailable()
-            return OperatorResult(outcome, replayed)
+        try:
+            with self._transaction(billing_closure=action == "request_deletion") as session:
+                found = session.execute(text(sql), {"o": operation_id, "u": account_id}).all()
+                if len(found) != 1:
+                    raise V1AuthorityUnavailable()
+                outcome, replayed = found[0]
+                if type(outcome) is not str or outcome not in outcomes or type(replayed) is not bool:
+                    raise V1AuthorityUnavailable()
+                if replayed and outcome != success:
+                    raise V1AuthorityUnavailable()
+                return OperatorResult(outcome, replayed)
+        except V1BillingClosureBlocked:
+            return OperatorResult("billing_resolution_required", False)
 
     # The application's calls are not P's.
     def issue_session(self, **arguments):

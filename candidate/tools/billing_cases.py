@@ -6,6 +6,7 @@ respond to a dispute) and records here that the case was seen or settled.
 
 Usage (from the candidate/ directory, with the application's database environment):
     python tools/billing_cases.py list [--all]
+    python tools/billing_cases.py show <case-uuid>
     python tools/billing_cases.py acknowledge <case-uuid> --apply
     python tools/billing_cases.py close <case-uuid> --apply
 
@@ -13,8 +14,8 @@ Output is one line per case: its id, kind, Stripe's status, the review status, w
 to an account, the Stripe object to look up in the dashboard (where the amounts are), and when it
 opened. Never an email address, an amount, a card detail, a secret or a database URL.
 
-Exit codes: 0 done; 1 unexpected error (rolled back); 2 refused (arguments, missing --apply, unknown
-case, or database support disabled).
+Exit codes: 0 done, 1 unexpected error, 2 refused (arguments, missing --apply, unknown case, or
+database support disabled). After a connection failure, inspect the case before retrying an update.
 """
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ def run(argv, session_factory):
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list")
     listing.add_argument("--all", action="store_true")
+    commands.add_parser("show").add_argument("case_id")
     for name in TRANSITIONS:
         command = commands.add_parser(name)
         command.add_argument("case_id")
@@ -63,13 +65,21 @@ def run(argv, session_factory):
         print(f"{len(cases)} case{'s' if len(cases) != 1 else ''}")
         return 0
 
-    if not args.apply:
-        print("refused: add --apply to change a case")
-        return 2
     try:
         case_id = uuid.UUID(args.case_id)
     except ValueError:
         print("refused: not a case id")
+        return 2
+    if args.command == "show":
+        with session_factory() as session:
+            case = session.get(BillingCase, case_id)
+            if case is None:
+                print("refused: no such case")
+                return 2
+            print(describe(case))
+        return 0
+    if not args.apply:
+        print("refused: add --apply to change a case")
         return 2
     with session_factory() as session, session.begin():
         case = session.get(BillingCase, case_id, with_for_update=True)
@@ -80,7 +90,8 @@ def run(argv, session_factory):
             print(f"refused: the case is {case.review_status}")
             return 2
         case.review_status = TARGET[args.command]
-        print(describe(case))
+        outcome = describe(case)
+    print(outcome)
     return 0
 
 

@@ -37,8 +37,34 @@ LIMIT_NAMES = {(period, scope): f"KALILLAC_FINANCE_{period.upper()}_{scope.value
 PROVIDER_LIMIT_NAMES = {(period, provider): f"KALILLAC_FINANCE_{period.upper()}_{provider.upper()}_LIMIT_USD"
                         for period in PERIODS for provider in PROVIDERS}
 MAX_REQUEST_NAMES = {scope: f"KALILLAC_FINANCE_MAX_REQUEST_{scope.value.upper()}_USD" for scope in REQUEST_SCOPES}
+ACCOUNT_EXPOSURE_REQUIRED = "KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS"
+ACCOUNT_LIMIT_NAMES = {(period, scope): f"KALILLAC_FINANCE_ACCOUNT_{period.upper()}_{scope.value.upper()}_LIMIT_USD"
+                       for period in PERIODS for scope in REQUEST_SCOPES}
 REQUIRED = (*LIMIT_NAMES.values(), MIN_HEADROOM_PERCENT, *PROVIDER_LIMIT_NAMES.values(),
             *MAX_REQUEST_NAMES.values())
+
+
+@dataclass(frozen=True)
+class AccountExposureLimits:
+    free_day: int
+    paid_day: int
+    free_month: int
+    paid_month: int
+
+    def __post_init__(self):
+        if not all(is_count(amount, MAX_MICROUSD) for amount in (
+                self.free_day, self.paid_day, self.free_month, self.paid_month)):
+            raise MoneyError("Invalid account financial ceiling.")
+        if self.free_day > self.free_month or self.paid_day > self.paid_month:
+            raise MoneyError("An account day ceiling exceeds its month ceiling.")
+
+    def limit(self, period, scope):
+        return {
+            ("day", FinancialScope.FREE): self.free_day,
+            ("day", FinancialScope.PAID): self.paid_day,
+            ("month", FinancialScope.FREE): self.free_month,
+            ("month", FinancialScope.PAID): self.paid_month,
+        }[(period, FinancialScope(scope))]
 
 
 @dataclass(frozen=True)
@@ -68,6 +94,7 @@ class FinancialLimits:
     provider_month: ProviderCeilings
     max_request_free: int
     max_request_paid: int
+    account_exposure: AccountExposureLimits | None = None
 
     def __post_init__(self):
         if type(self.min_headroom_percent) is not int or not 1 <= self.min_headroom_percent <= 90:
@@ -93,6 +120,12 @@ class FinancialLimits:
                 raise MoneyError("Invalid request ceiling.")
             if value > ceiling:
                 raise MoneyError("A request ceiling exceeds its scope's day ceiling.")
+        if self.account_exposure is not None:
+            if type(self.account_exposure) is not AccountExposureLimits:
+                raise MoneyError("Invalid account financial ceilings.")
+            for period, scope in ACCOUNT_LIMIT_NAMES:
+                if self.account_limit(period, scope) > self.limit(period, scope):
+                    raise MoneyError("An account ceiling exceeds its scope ceiling.")
 
     @staticmethod
     def headroom_of(ceilings):
@@ -129,6 +162,18 @@ class FinancialLimits:
         if scope is FinancialScope.PAID:
             return self.max_request_paid
         raise MoneyError("Requests are charged to FREE or PAID.")
+
+    def account_limit(self, period, scope):
+        if self.account_exposure is None:
+            raise MoneyError("Account financial ceilings are not configured.")
+        return self.account_exposure.limit(period, scope)
+
+
+def require_account_exposure(environ, error):
+    raw = environ.get(ACCOUNT_EXPOSURE_REQUIRED, "")
+    if type(raw) is not str or raw.strip().lower() not in {"", "true", "false"}:
+        raise error(ACCOUNT_EXPOSURE_REQUIRED + " must be true or false.")
+    return raw.strip().lower() == "true"
 
 
 def load_limits(environ, error):
@@ -170,7 +215,12 @@ def load_limits(environ, error):
         if requests[scope] > periods["day"].limit(scope):
             raise error(name + " must not exceed the scope's day ceiling.")
     try:
+        account_exposure = None
+        if require_account_exposure(environ, error) or any(name in environ for name in ACCOUNT_LIMIT_NAMES.values()):
+            account_exposure = AccountExposureLimits(**{
+                f"{scope.value}_{period}": usd(name) for (period, scope), name in ACCOUNT_LIMIT_NAMES.items()
+            })
         return FinancialLimits(periods["day"], periods["month"], int(percent), providers["day"], providers["month"],
-                               requests[FinancialScope.FREE], requests[FinancialScope.PAID])
+                               requests[FinancialScope.FREE], requests[FinancialScope.PAID], account_exposure)
     except MoneyError as refused:
         raise error("Financial ceilings refused: " + str(refused)) from None

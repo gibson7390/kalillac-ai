@@ -500,8 +500,12 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='kalillac' AND r.rulename<>'_RETURN'""")
     events = _rows(session, "SELECT evtname FROM pg_event_trigger WHERE evtenabled<>'D'")
     activation_guard = ACTIVATION_GUARD_FUNCTION in functions
+    from kalillac_billing.closure import GUARD_FUNCTION, GUARD_TRIGGER, guard_verified
+    billing_guard = GUARD_FUNCTION in functions
+    _require(not billing_guard or (deleting and guard_verified(session)))
     _require(changing or not activation_guard)
     _require(triggers == TRIGGERS | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
+             | ({GUARD_TRIGGER} if billing_guard else set())
              and functions == FUNCTIONS | ({REVOCATION_FUNCTION} if revocation else set())
              | ({ISSUANCE_FUNCTION} if issuance else set()) | ({END_SESSION_FUNCTION} if ending else set())
              | ({RESET_PASSWORD_FUNCTION} if resetting else set())
@@ -510,6 +514,7 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
              | ({QUARANTINE_FUNCTION, REINSTATE_FUNCTION} if quarantining else set())
              | ({DELETION_REQUEST_FUNCTION, OWN_DELETION_FUNCTION} if deleting else set())
              | ({ISSUE_RESET_FUNCTION, CREDENTIAL_FUNCTION} if crediting else set())
+             | ({GUARD_FUNCTION} if billing_guard else set())
              and not rules and not events)
     if activation_guard:
         import hashlib
@@ -578,7 +583,8 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
                      OR (r IN ('INSERT','UPDATE') AND has_any_column_privilege(o.oid,'kalillac.'||t,r)))
           OR EXISTS (SELECT 1 FROM unnest(CAST(:c AS text[])) c CROSS JOIN unnest(ARRAY['INSERT','UPDATE']) r
                      WHERE has_column_privilege(o.oid,'kalillac.users',c,r)))""",
-        g=[*REVIEWED_GUARDS, *([REVOCATION_SIGNATURE] if revocation else []),
+        g=[*REVIEWED_GUARDS, *(["kalillac.commercial_billing_closure_guard()"] if billing_guard else []),
+           *([REVOCATION_SIGNATURE] if revocation else []),
            *([ISSUANCE_SIGNATURE] if issuance else []), *([END_SESSION_SIGNATURE] if ending else []),
            *([RESET_PASSWORD_SIGNATURE] if resetting else []),
            *([CHANGE_PASSWORD_SIGNATURE] if changing else []),
@@ -811,6 +817,10 @@ def require_qualified_authority(session_factory, environ=None) -> None:
             session.execute(text("SET LOCAL lock_timeout = '3s'"))
             session.execute(text("SET LOCAL statement_timeout = '3s'"))
             state = classify(session)
+            if env.get("KALILLAC_BILLING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+                from kalillac_billing.closure import guard_verified
+                if not guard_verified(session):
+                    raise V1SchemaRefused("billing_closure_unqualified")
             binding = None
             if state == ACTIVE:
                 binding = session.execute(text(

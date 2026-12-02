@@ -24,6 +24,7 @@ Invariants (every bucket, every period, every scope):
 
 Lock order, the same in every transaction (no deadlock):
   provider_usage_pools row (attempt ceiling, when present)
+  -> operator hold advisory gate (admission only)
   -> this attempt's finance_reservations row (release/settle only)
   -> finance_ledger_buckets in (period kind: day < month, period start,
      scope: global < free < paid) order
@@ -113,6 +114,8 @@ def latch(session, scope, reason, now, reservation_id=None):
 def reserve(session, charge, now, limits):
     """Admit and durably reserve `charge` (runtime.Charge) at database time now."""
     from kalillac_routing.provider_controls import CeilingBusy, CeilingUnavailable
+    from .finance_spending_hold import require_spending_open
+
     day = now.date()
     month = day.replace(day=1)
     scope = charge.scope.value
@@ -120,6 +123,7 @@ def reserve(session, charge, now, limits):
         raise CeilingUnavailable()
     if charge.provider not in ("openai", "brave", "tavily"):
         raise CeilingUnavailable()
+    require_spending_open(session)
     rows = lock_buckets(session, bucket_keys(day, month, scope))
     provider_rows = lock_provider_buckets(session, day, month, charge.provider)
     latched = latched_scopes(session)

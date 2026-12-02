@@ -32,6 +32,12 @@ Commands (run from the candidate/ directory):
         a latch only after its cause is understood and corrected: the latch is
         what stops spending when a reservation's assumption failed.
 
+    python tools/finance_ledger_admin.py pause-spending --apply
+    python tools/finance_ledger_admin.py resume-spending --apply
+        Record or lift the database-wide hold on new financial admissions.
+        Both use the migration login's environment and the owner role.
+        Neither action clears any automatic latch or reverses a reservation.
+
 Exit codes:
   0 done (report: the ledger is consistent)
   1 unexpected error, rolled back
@@ -99,17 +105,21 @@ def _limits():
 
 
 def report(factory, as_json, out):
-    from kalillac_db.repositories import finance_admin
+    from kalillac_db.repositories import finance_admin, finance_spending_hold
     limits, state = _limits()
     with factory() as session, session.begin():
         finance_admin.read_snapshot(session)   # First: every read below sees one committed state.
         _bounded(session)
         data = finance_admin.summary(session, _now(session), limits)
+        data["spending_hold"] = finance_spending_hold.status(session)
     data["configuration"] = state
     if as_json:
         print(json.dumps(data, indent=2, sort_keys=True), file=out)
     else:
         print(f"financial safeguards configuration: {state}", file=out)
+        hold = data["spending_hold"]
+        print("spending hold: " + ("paused" if hold["paused"] else "open")
+              + (f", changed {hold['changed_at']}" if hold["changed_at"] else ""), file=out)
         for table in ("scopes", "providers"):
             for kind in ("day", "month"):
                 for name, row in data[table][kind].items():
@@ -173,6 +183,17 @@ def clear_latch(factory, scope, reason, out):
     return EXIT_OK
 
 
+def set_spending_hold(factory, paused, out):
+    from kalillac_db.repositories import finance_spending_hold
+
+    with factory() as session, session.begin():
+        _bounded(session, assume_owner=True)
+        changed = finance_spending_hold.set_paused(session, paused, _now(session))
+    state = "paused" if paused else "open"
+    print(f"spending_hold {state}" + ("" if changed else " unchanged"), file=out)
+    return EXIT_OK
+
+
 def _parser():
     parser = argparse.ArgumentParser(prog="finance_ledger_admin.py", add_help=True, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -185,6 +206,8 @@ def _parser():
     latch.add_argument("--scope", required=True, choices=("global", "free", "paid"))
     latch.add_argument("--expect-reason", required=True, choices=("overrun", "bound_exceeded", "headroom_exhausted"))
     latch.add_argument("--apply", action="store_true")
+    for name in ("pause-spending", "resume-spending"):
+        commands.add_parser(name, allow_abbrev=False).add_argument("--apply", action="store_true")
     return parser
 
 
@@ -197,8 +220,8 @@ def run(argv, factory=None, out=None):
     try:
         if args.command == "resolve-stale" and not 1 <= args.older_than_hours <= 24 * 366:
             raise Refused("older_than_hours_out_of_range")
-        if args.command == "clear-latch" and not args.apply:
-            raise Refused("clear_latch_requires_apply")
+        if args.command in ("clear-latch", "pause-spending", "resume-spending") and not args.apply:
+            raise Refused(args.command.replace("-", "_") + "_requires_apply")
         if factory is None:
             from kalillac_db.engine import get_session_factory
             factory = get_session_factory()
@@ -208,6 +231,8 @@ def run(argv, factory=None, out=None):
             return report(factory, args.json, out)
         if args.command == "resolve-stale":
             return resolve_stale(factory, args.older_than_hours, args.apply, out)
+        if args.command in ("pause-spending", "resume-spending"):
+            return set_spending_hold(factory, args.command == "pause-spending", out)
         return clear_latch(factory, args.scope, args.expect_reason, out)
     except Refused as refused:
         print("refused " + str(refused), file=out)

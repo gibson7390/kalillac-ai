@@ -24,6 +24,7 @@ from .anonymous_usage import AnonymousUsageDay, AnonymousUsageSlot
 from .provider_usage_pool import ProviderUsagePool
 from .finance_ledger import (FinanceLedgerBucket, FinanceOperatorAction, FinanceProviderBucket,
                              FinanceReservation, FinanceUnsafeLatch)
+from .finance_spending_hold import FinanceSpendingHold
 from .base import Base
 from .stripe_webhook_event import StripeWebhookEvent
 from .user import User
@@ -46,6 +47,7 @@ __all__ = [
     "FinanceOperatorAction",
     "FinanceProviderBucket",
     "FinanceReservation",
+    "FinanceSpendingHold",
     "FinanceUnsafeLatch",
     "Base",
     "Conversation",
