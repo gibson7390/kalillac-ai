@@ -40,6 +40,8 @@ def test_every_control_is_well_formed_and_covers_every_finding():
         assert spec["intended"], name
         for node, (outcome, marker) in spec["intended"].items():
             assert node in nodes and outcome in controls.ci.DECLARABLE and marker, name
+    # Markers are matched against the failure's own crash text only, never the test's source.
+    assert "--tb=line" in controls.PYTEST
     for postgres, nodes in controls.SELECTIONS.values():
         assert len(set(nodes)) == len(nodes) and all("::" in n for n in nodes)
 

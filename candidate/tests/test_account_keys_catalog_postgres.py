@@ -215,9 +215,12 @@ def test_startup_refuses_a_session_that_is_not_the_runtime_login(keyed, tmp_path
     # The service told to expect another login than the one it is connected as.
     from kalillac_keys.service import AccountKeys
     other = AccountKeys(service._keyring, None, service._engine, login=w.names["registration"])
-    with pytest.raises(KeyStartupRefused) as refused_:
+    try:
         other.startup_checks()
-    assert refused_.value.code == "key_session_identity", "S4-SESSION-IDENTITY"
+        code = None                                                  # not refused at all
+    except KeyStartupRefused as refused_:
+        code = refused_.code
+    assert code == "key_session_identity", "S4-SESSION-IDENTITY"
     # Connected as the registration login while expecting the runtime login: refused too.
     from account_keys_support import owned_params
     from kalillac_db.governed import create_owned_engine

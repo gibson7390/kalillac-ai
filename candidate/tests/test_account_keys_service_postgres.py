@@ -373,7 +373,7 @@ def test_the_backfill_never_moves_past_unfinished_work_and_binds_its_checkpoint(
     assert out["checkpoint"]["after"] == str(accounts[-1])
     # The checkpoint is bound to its target: another deployment's run refuses it.
     out = run(w, path, "backfill", {"checkpoint": str(checkpoint), "other_target": True})
-    assert out["refused"] == "checkpoint_target_mismatch", "S4-CHECKPOINT-TARGET"
+    assert out.get("refused") == "checkpoint_target_mismatch", "S4-CHECKPOINT-TARGET"
     with w.admin_engine.connect() as c:
         assert c.scalar(text("SELECT count(*) FROM kalillac.account_data_keys")) == len(eligible)
 

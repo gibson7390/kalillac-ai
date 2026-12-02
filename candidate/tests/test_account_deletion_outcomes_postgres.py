@@ -114,6 +114,14 @@ def test_the_five_answers_through_http(world):
     assert "set-cookie" in accepted.headers
     assert pending(w, user) is True and me(w, token) == 401 and all(row[2] is not None for row in rows(w, user))
     assert outcome_rows(w, user) == [("customer", "required", False, True)]
+    # The durable request's identity is the one derived from the session that made it, so a repeat of that request
+    # is recognisably the same request.
+    from kalillac_accounts.router import deletion_request_id
+    with w.admin_engine.connect() as c:
+        recorded = c.execute(text("SELECT request_id, requested_by_session FROM kalillac.account_deletion_outcomes"
+                                  " WHERE account_id=:u"), {"u": user}).all()
+    assert len(recorded) == 1 and recorded[0][0] == deletion_request_id(recorded[0][1]), \
+        "S4-STABLE-IDENTITY-RECORDED"
     # The same binding asks again: the same request (stable identity), found durable, never applied twice.
     assert answer(request(w, token)) == (200, INTERRUPTED), "S4-STABLE-IDENTITY"
     assert events(w, user) == 1

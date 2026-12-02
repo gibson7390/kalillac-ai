@@ -109,7 +109,7 @@ def test_codex_false_successes_are_rejected(tmp_path):
 
 def test_every_other_way_a_run_can_be_wrong_is_rejected(tmp_path):
     good = [(A, "failed", "S4-MARK"), (B,), (C,)]
-    assert not ci.attribute(report(tmp_path, doc(suite(good))), 0, BASELINE, INTENDED)["detected"]      # exit 0
+    assert not ci.attribute(report(tmp_path, doc(suite(good))), 0, BASELINE, INTENDED)["detected"], "S4-ORACLE-EXIT"
     assert not ci.attribute(report(tmp_path, doc(suite(good))), 2, BASELINE, INTENDED)["detected"]      # interrupted
     for broken in ([(A, "failed", "S4-MARK"), (B, "skipped", "x"), (C,)],
                    [(A, "failed", "S4-MARK"), (B, "teardown_error", "x"), (C,)],

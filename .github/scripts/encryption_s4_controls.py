@@ -43,7 +43,9 @@ _SPEC.loader.exec_module(ci)
 SKIP_DIRS = {"node_modules", ".venv", "__pycache__", ".git", "dist", ".pytest_cache"}
 RUN_TIMEOUT = 1500
 MARKER_FILE = ".kalillac-s4-controls-run"
-PYTEST = ["-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "-o", "junit_logging=no",
+# --tb=line: a failure's report text is only its own crash (message and failing line). With pytest's long traceback the
+# text would hold the test's source up to the failure, so a marker written earlier in the test would wrongly match.
+PYTEST = ["-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--tb=line", "-o", "junit_logging=no",
           "-o", "junit_log_passing_tests=false"]
 
 # --- the selections ---------------------------------------------------------------------------------------------------
@@ -81,6 +83,7 @@ SELECTIONS = {
         KS + "test_every_use_asks_the_database_so_a_cached_key_never_outlives_its_authority",
         KS + "test_every_path_to_an_existing_key_decides_the_lifecycle_and_a_refusal_evicts",
         KS + "test_the_backfill_never_moves_past_unfinished_work_and_binds_its_checkpoint",
+        KS + "test_one_deadline_and_cancellation_govern_every_admission",
     ]),
     "first-key": (True, [
         KP + "test_concurrent_callers_converge_on_one_key",
@@ -145,12 +148,14 @@ ORACLE_COPY = ".github/scripts/encryption_s4_ci.py"
 control("f1-request-identity-random", "F1", "deletion",
         [(ROUTER, '"operation_id": deletion_request_id(identity.session_id) if deleting else uuid.uuid4(),',
           '"operation_id": uuid.uuid4(),', 1)],
-        {DO + "test_the_five_answers_through_http": ("failed", "S4-STABLE-IDENTITY")})
-control("f1-status-admits-revoked-sessions", "F1", "deletion",
-        [(M31, " PERFORM 1 FROM kalillac.account_sessions s WHERE s.token_hash = p_token_hash AND s.user_id = v_account\n"
-               "  AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp();",
-          " PERFORM 1 FROM kalillac.account_sessions s WHERE s.token_hash = p_token_hash AND s.user_id = v_account;", 1)],
-        {DO + "test_who_may_ask_for_the_status": ("failed", "S4-STATUS-UNRELATED-REVOKED")})
+        {DO + "test_the_five_answers_through_http": ("failed", "S4-STABLE-IDENTITY-RECORDED")})
+control("f1-earlier-request-answered-as-this-one", "F1", "deletion",
+        [(ROUTER, 'content = {"ok": True, "deletion": "pending" if status.this_session_requested else "already_pending",',
+          'content = {"ok": True, "deletion": "pending",', 1)],
+        {DO + "test_the_five_answers_through_http": ("failed", "S4-ANSWER-ALREADY-PENDING")})
+# The status authority's session fencing (kalillac.v1_deletion_status) is SQL pinned by digest at three layers (the
+# migration, the V1 classifier, the key catalog): any change to it refuses the authority before a test runs, which the
+# attribution rule rightly does not count as detection. Its behaviour is asserted by test_who_may_ask_for_the_status.
 
 # F2: the shared gate at admission; authoritative outcome classes.
 control("f2-current-session-ungated", "F2", "gate",
@@ -163,14 +168,19 @@ control("f2-current-session-ungated", "F2", "gate",
 control("f2-unknown-commit-reported-as-rollback", "F2", "transactions",
         [(OWNED, '    except UnknownCommit:\n        raise KeyOutcomeUnknown("commit_unknown") from None\n',
           '    except UnknownCommit:\n        raise KeyUnavailable("rolled_back", retryable=True) from None\n', 1)],
-        {KT + "test_committed_rollback_refusal_and_unknown_are_told_apart": ("failed", "KeyOutcomeUnknown")})
+        {KT + "test_committed_rollback_refusal_and_unknown_are_told_apart": ("failed", "S4-OWNED-UNKNOWN-CLASS KeyUnavailable:rolled_back")})
+
+control("f2-provisioning-takes-a-fresh-deadline", "F2", "keys",
+        [(SERVICE, "        outcome, state, row = self._run(provision, deadline=deadline, cancelled=cancelled)",
+          "        outcome, state, row = self._run(provision, deadline=None, cancelled=cancelled)", 1)],
+        {KS + "test_one_deadline_and_cancellation_govern_every_admission": ("failed", "S4-NO-LATE-COMMIT")})
 
 # F3: lifecycle revalidation, authenticated readback, cache invalidation, recoverable checkpoints.
 control("f3-cache-ignores-stored-wrap", "F3", "static",
         [(SERVICE, "            if bound != binding or self._clock() - used > CACHE_IDLE_SECONDS:",
           "            if self._clock() - used > CACHE_IDLE_SECONDS:", 1)],
         {KU + "test_the_cache_is_bounded_bound_to_the_stored_wrap_and_forgets_idle_or_evicted_keys":
-         ("failed", 'b"binding-b") is None')})
+         ("failed", "S4-CACHE-BOUND-TO-WRAP")})
 control("f3-refusal-keeps-cached-key", "F3", "keys",
         [(SERVICE, "        if outcome in POLICY_REFUSALS:\n            self._cache.evict(user_id)\n"
                    "            raise KeyUnavailable(outcome)\n        return outcome, state, row\n",
@@ -189,7 +199,7 @@ control("f4-readiness-ignores-process-and-topology", "F4", "static",
         [(RUNTIME, "    if pid != os.getpid() or topology != LAUNCHER_TOPOLOGY or process is None:",
           "    if process is None:", 1)],
         {KR + "test_readiness_needs_the_launchers_installation_in_this_process_and_an_established_boundary":
-         ("failed", "assert runtime.ready() is False")})
+         ("failed", "S4-READY-NEEDS-LAUNCHER")})
 
 # F5: exact catalog, session identity.
 control("f5-session-identity-unchecked", "F5", "catalog",
@@ -200,7 +210,7 @@ control("f5-session-identity-unchecked", "F5", "catalog",
 # F6: the oracle itself.
 control("f6-oracle-accepts-any-exit-code", "F6", "static",
         [(ORACLE_COPY, '        "exit_code_one": exit_code == 1,', '        "exit_code_one": True,', 1)],
-        {CI + "test_every_other_way_a_run_can_be_wrong_is_rejected": ("failed", "# exit 0")})
+        {CI + "test_every_other_way_a_run_can_be_wrong_is_rejected": ("failed", "S4-ORACLE-EXIT")})
 control("f6-oracle-ignores-missing-identities", "F6", "static",
         [(ORACLE_COPY, '        "identities_exactly_baseline": seen == baseline and not duplicates and len(report["cases"]) '
                        '== len(baseline),',
@@ -213,6 +223,10 @@ control("f7-switch-without-audit", "F7", "generation",
                "  RAISE EXCEPTION USING ERRCODE = 'KL054', MESSAGE = 'KL054';\n END IF;\n",
           "", 1)],
         {KP + "test_a_switch_commits_with_its_audit_record_or_not_at_all": ("failed", "S4-SWITCH-NEEDS-ROTATION")})
+control("f7-audit-generation-not-bound", "F7", "generation",
+        [(M30, "      AND s.write_dek_version = NEW.to_version AND s.key_state_generation = NEW.switched_generation) THEN",
+          "      AND s.write_dek_version = NEW.to_version) THEN", 1)],
+        {KP + "test_a_switch_commits_with_its_audit_record_or_not_at_all": ("failed", "S4-FORGED-GENERATION")})
 
 # --- disposable copies ------------------------------------------------------------------------------------------------
 

@@ -146,7 +146,7 @@ def test_the_cache_is_bounded_bound_to_the_stored_wrap_and_forgets_idle_or_evict
     cache.put((account, 1), b"binding-a", b"k" * 32)
     assert cache.get((account, 1), b"binding-a") == b"k" * 32
     # Another stored wrap for the same version: not served, and forgotten.
-    assert cache.get((account, 1), b"binding-b") is None and len(cache) == 0
+    assert cache.get((account, 1), b"binding-b") is None and len(cache) == 0, "S4-CACHE-BOUND-TO-WRAP"
     cache.put((account, 1), b"binding-a", b"k" * 32)
     now[0] = CACHE_IDLE_SECONDS + 1
     assert cache.get((account, 1), b"binding-a") is None and len(cache) == 0          # idle for too long

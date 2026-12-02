@@ -126,13 +126,13 @@ def test_readiness_needs_the_launchers_installation_in_this_process_and_an_estab
     monkeypatch.setattr(key_process, "lifecycle_established", lambda: established["value"])
     # Installed by a tool (no topology attestation): never ready to serve.
     runtime.install(sentinel, process=object(), topology=None)
-    assert runtime.ready() is False
+    assert runtime.ready() is False, "S4-READY-NEEDS-LAUNCHER"
     monkeypatch.setattr(runtime, "_SERVICE", None)
     runtime.install(sentinel, process=object(), topology=runtime.LAUNCHER_TOPOLOGY)
     assert runtime.ready() is True
     # In another process (a fork) the installation does not count.
     monkeypatch.setattr(runtime.os, "getpid", lambda: -1)
-    assert runtime.ready() is False
+    assert runtime.ready() is False, "S4-READY-THIS-PROCESS"
     monkeypatch.undo()
     monkeypatch.setattr(runtime, "_SERVICE", sentinel)
     monkeypatch.setattr(runtime, "_STARTED", (os.getpid(), runtime.LAUNCHER_TOPOLOGY, object()))

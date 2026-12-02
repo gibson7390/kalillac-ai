@@ -966,9 +966,12 @@ def test_a_switch_commits_with_its_audit_record_or_not_at_all(world):
         c.commit()
         assert audit(w, user) == [(1, 2, "created", None)]
         # Another rotation's identity: the CAS would succeed, the audit cannot be bound: refused as a whole.
-        with pytest.raises(DBAPIError) as raised:
+        try:
             switch(c, user, 1, 1, 2, rotation_id=uuid.uuid4())
-        assert sqlstate(raised.value) == "KL054", "S4-SWITCH-NEEDS-ROTATION"
+            state = None                                             # the switch was accepted
+        except DBAPIError as raised:
+            state = sqlstate(raised)
+        assert state == "KL054", "S4-SWITCH-NEEDS-ROTATION"
         c.rollback()
         assert key_rows(w, user)[0] == [(1, 1)] and audit(w, user) == [(1, 2, "created", None)]
         # A switch rolled back by its caller: neither the transition nor its audit survives.
@@ -1001,6 +1004,19 @@ def test_a_switch_commits_with_its_audit_record_or_not_at_all(world):
     with as_maintenance(w) as c:
         assert switch(c, user, 1, 1, 2) == ("switched", 2)
         c.commit()
+    assert audit(w, user) == [(1, 2, "switched", 2)]
+    # A record can claim only the generation the account has now: where the account's version already matches the
+    # record's target, a forged generation is still refused (and the real one is already recorded, so it is unique).
+    with w.admin_engine.connect() as c:
+        forged = uuid.uuid4()
+        c.execute(text("INSERT INTO kalillac.account_key_rotations(rotation_id,user_id,from_version,to_version,reason,"
+                       "phase,started_at,updated_at) VALUES (:r,:u,1,2,'policy','created',now(),now())"),
+                  {"r": forged, "u": user})
+        assert refused(c, "UPDATE kalillac.account_key_rotations SET phase='switched', switched_generation=7,"
+                          " switched_at=now() WHERE rotation_id=:r", r=forged) == "KL050", "S4-FORGED-GENERATION"
+        assert refused(c, "UPDATE kalillac.account_key_rotations SET phase='switched', switched_generation=2,"
+                          " switched_at=now() WHERE rotation_id=:r", r=forged) == "23505"
+        c.rollback()
     assert audit(w, user) == [(1, 2, "switched", 2)]
     # The audit record moves forward only, and keeps the generation it recorded.
     with w.admin_engine.connect() as c:

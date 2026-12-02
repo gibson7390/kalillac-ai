@@ -91,9 +91,13 @@ def test_committed_rollback_refusal_and_unknown_are_told_apart(world, log):  # n
             return None
         proxy.rules.append(rule)
         offset = log.offset()
-        with pytest.raises(KeyOutcomeUnknown):
+        try:
             run(engine, lambda s: s.execute(text("UPDATE kalillac.service_gate SET changed_at = changed_at"
                                                  f" WHERE '{marker}-unknown' <> ''")), deadline=deadline_after(5.0))
+            told = "committed"
+        except Exception as raised:                                  # classified below, never swallowed
+            told = type(raised).__name__ + ":" + str(getattr(raised, "code", ""))
+        assert told.startswith(KeyOutcomeUnknown.__name__ + ":"), "S4-OWNED-UNKNOWN-CLASS " + told
         assert ending(log.since(offset), f"{marker}-unknown")[:1] == ["COMMIT"], "S4-OWNED-UNKNOWN"
     finally:
         engine.close()
