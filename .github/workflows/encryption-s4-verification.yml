@@ -90,7 +90,7 @@ jobs:
         working-directory: candidate
         run: |
           python -B -m pytest $PYTEST_ARGS tests/test_account_keys_unit.py tests/test_account_keys_isolation.py \
-            tests/test_account_keys_readiness.py tests/test_encryption_s4_ci.py \
+            tests/test_account_keys_readiness.py tests/test_encryption_s4_ci.py tests/test_encryption_s4_controls.py \
             --junitxml="$RUNNER_TEMP/s4-static.xml"
 
       - name: S4 tests on a disposable PostgreSQL 16 cluster
@@ -111,10 +111,18 @@ jobs:
         if: ${{ always() }}
         env:
           STATIC_MODULES: >-
-            tests.test_account_keys_unit,tests.test_account_keys_isolation,tests.test_account_keys_readiness,tests.test_encryption_s4_ci
+            tests.test_account_keys_unit,tests.test_account_keys_isolation,tests.test_account_keys_readiness,tests.test_encryption_s4_ci,tests.test_encryption_s4_controls
           POSTGRES_MODULES: >-
             tests.test_account_keys_postgres,tests.test_account_keys_catalog_postgres,tests.test_account_keys_transactions_postgres,tests.test_account_keys_service_postgres,tests.test_account_keys_tools_postgres,tests.test_account_deletion_outcomes_postgres,tests.test_key_launcher_postgres
         run: |
           python -I -B .github/scripts/encryption_s4_ci.py gate --inventory .github/encryption-s4/expected-tests.txt \
             --report "$RUNNER_TEMP/s4-static.xml" --owns "$STATIC_MODULES" \
             --report "$RUNNER_TEMP/s4-postgres.xml" --owns "$POSTGRES_MODULES"
+
+      # Negative controls (.github/scripts/encryption_s4_controls.py, its integrity rules tested by
+      # tests/test_encryption_s4_controls.py): each weakens one S4 protection (F1-F7) in a disposable copy outside the
+      # checkout and must be DETECTED under the oracle's attribution rule; every selection's unmutated baseline must hold.
+      # Prints control names, checks and inventory identities only.
+      - name: Every S4 negative control is detected
+        run: |
+          python -I -B .github/scripts/encryption_s4_controls.py --work "$RUNNER_TEMP/s4-controls"

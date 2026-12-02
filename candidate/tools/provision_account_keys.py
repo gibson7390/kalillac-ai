@@ -88,7 +88,8 @@ def write_checkpoint(path, target, after) -> None:
     if path is None:
         return
     temporary = path.with_name(path.name + ".tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # Never through a link left at the temporary name; durable before and after the rename.
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
         os.write(fd, json.dumps({"format_version": FORMAT_VERSION, "target": target,
                                  "after": None if after is None else str(after)}).encode())
@@ -96,6 +97,11 @@ def write_checkpoint(path, target, after) -> None:
     finally:
         os.close(fd)
     os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _accounts(engine, after, n):
