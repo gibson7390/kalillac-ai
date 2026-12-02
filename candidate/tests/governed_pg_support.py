@@ -55,6 +55,7 @@ class Cluster:
     def __init__(self, pgbin: str):
         self.pgbin = pgbin
         self.dir = tempfile.mkdtemp(prefix="kalillac-e0x-s2-", dir="/tmp")
+        self._claim()
         self.data = os.path.join(self.dir, "data")
         self.sock = os.path.join(self.dir, "sock")
         os.mkdir(self.sock)
@@ -135,12 +136,84 @@ shared_buffers = 32MB
     def admin_url(self) -> str:
         return f"postgresql+psycopg://postgres:{self.password}@127.0.0.1:{self.port}/postgres"
 
+    # --- disposable identity: only the directory this harness created is ever stopped or removed ---------------
+
+    MARKER = ".kalillac-disposable-cluster"
+    PREFIX = "kalillac-e0x-s2-"
+
+    def _claim(self) -> None:
+        """Record the directory's identity and a disposable marker immediately after mkdtemp created it."""
+        st = os.lstat(self.dir)
+        self._identity = (st.st_dev, st.st_ino, os.getuid())
+        self._token = uuid.uuid4().hex
+        fd = os.open(os.path.join(self.dir, self.MARKER), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(self._token)
+
+    def disposable_problems(self) -> list[str]:
+        """Every reason this directory must not be stopped or removed by this harness (empty when it may)."""
+        import stat as _stat
+        problems = []
+        d = self.dir
+        if not d or not os.path.isabs(d):
+            return ["path is empty or relative"]
+        if os.path.realpath(d) != d or os.path.normpath(d) != d:
+            problems.append("path is not canonical")
+        parent, name = os.path.split(d)
+        if parent != "/tmp" or not name.startswith(self.PREFIX) or len(name) <= len(self.PREFIX):
+            problems.append("path is not a harness directory directly under /tmp")
+        if d in ("/", "/tmp", os.path.expanduser("~")):
+            problems.append("path is a root")
+        try:
+            st = os.lstat(d)
+        except FileNotFoundError:
+            return problems + ["directory is gone"]
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+            problems.append("path is a link or not a directory")
+        if (st.st_dev, st.st_ino, st.st_uid) != getattr(self, "_identity", None):
+            problems.append("directory identity or owner differs from the one created")
+        if os.path.ismount(d) or st.st_dev != os.lstat("/tmp").st_dev:
+            problems.append("directory is a mount point")
+        if _stat.S_IMODE(st.st_mode) & 0o077:
+            problems.append("directory is not private")
+        marker = os.path.join(d, self.MARKER)
+        try:
+            fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd) as f:
+                if f.read() != getattr(self, "_token", None):
+                    problems.append("disposable marker does not match")
+        except OSError:
+            problems.append("disposable marker missing or a link")
+        return problems
+
+    def _assert_disposable(self) -> None:
+        problems = self.disposable_problems()
+        if problems:
+            raise RuntimeError("refusing to touch a cluster directory this harness does not own: " + "; ".join(problems))
+
     def stop(self):
+        if not os.path.lexists(self.dir):
+            return
+        self._assert_disposable()
         if os.path.exists(os.path.join(self.data, "postmaster.pid")):
             self._run("pg_ctl", "-D", self.data, "-m", "fast", "-w", "stop")
 
     def remove(self):
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if not os.path.lexists(self.dir):
+            return
+        self._assert_disposable()
+        dev = os.lstat(self.dir).st_dev
+
+        def _onerror(func, path, exc):
+            raise exc[1] if isinstance(exc, tuple) else exc
+
+        # Refuse mount crossings inside the tree before deleting anything (rmtree never follows symlinks).
+        for root, dirs, _files in os.walk(self.dir, followlinks=False):
+            for name in dirs:
+                p = os.path.join(root, name)
+                if not os.path.islink(p) and os.lstat(p).st_dev != dev:
+                    raise RuntimeError("refusing to remove a cluster directory that contains a mount point")
+        shutil.rmtree(self.dir)
 
 
 class ServerLog:

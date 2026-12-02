@@ -35,7 +35,7 @@ class V1SecurityUnavailable(RuntimeError):
 _GATE_PRESENT = "SELECT pg_catalog.to_regprocedure('kalillac.service_gate_shared()') IS NOT NULL"
 
 
-def _prepare(session, gated):
+def _prepare(session):
     from sqlalchemy import text
     if session.get_bind().dialect.name != "postgresql" or session.new or session.dirty or session.deleted:
         raise V1SecurityUnavailable()
@@ -51,12 +51,17 @@ def _prepare(session, gated):
         raise V1SecurityUnavailable()
     if session.scalar(text("SELECT current_setting('transaction_read_only')")) != "off":
         raise V1SecurityUnavailable()
-    # Stage S4 (admission boundary): the checked current-session read takes the service gate, shared, before it
-    # locks the account or reads the session, so that decision is taken with the gate held. Whether the gate is
-    # required was decided once, from the catalog this process qualified (gated); it is never re-decided from what a
-    # request finds. Required: taken unconditionally (a missing gate fails the statement: 503). Not required (a
-    # supported catalog below migration 0030): the gate must still be absent, so a catalog that changed under a
-    # running process refuses instead of being read ungated.
+
+
+def _admit(session, gated):
+    """Stage S4 (admission boundary), run after _prepare: the checked current-session read takes the service gate,
+    shared, before it locks the account or reads the session, so that decision is taken with the gate held. Whether
+    the gate is required was decided once, from the catalog this process qualified (gated); it is never re-decided
+    from what a request finds. Required: taken unconditionally (a missing gate fails the statement: 503). Not required
+    (a supported catalog below migration 0030): the gate must still be absent, so a catalog that changed under a
+    running process refuses instead of being read ungated. Running after _prepare means the catalog probe and the gate
+    itself run only on a verified PostgreSQL transaction, inside its lock and statement timeouts."""
+    from sqlalchemy import text
     if gated:
         session.execute(text("SELECT kalillac.service_gate_shared()"))
     elif session.scalar(text(_GATE_PRESENT)):
@@ -181,7 +186,8 @@ class V1AccountSecurity:
             if session.in_transaction():
                 raise V1SecurityUnavailable()
             with session.begin(), session.no_autoflush:
-                _prepare(session, self._gate_mode(session))
+                _prepare(session)
+                _admit(session, self._gate_mode(session))
                 _schema(session)
 
     def read(self, token_hash, work, stopped=None, with_identity=False, authorize=True):
@@ -204,7 +210,8 @@ class V1AccountSecurity:
                 if session.in_transaction():
                     raise V1SecurityUnavailable()
                 with session.begin(), session.no_autoflush:
-                    _prepare(session, self._gate_mode(session))
+                    _prepare(session)
+                    _admit(session, self._gate_mode(session))
                     if stopped.is_set():
                         raise V1SecurityUnavailable()
                     identity = resolve_original_identity(session, token_hash)
