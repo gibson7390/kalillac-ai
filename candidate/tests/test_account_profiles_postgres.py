@@ -32,6 +32,7 @@ BEFORE, HEAD = "0027_space_files", "0029_account_preferences"
 RELEASE_HEAD = "0032_commercial_support_admin"
 LATER_TABLES = frozenset({"admin_audit_events", "finance_account_buckets", "finance_spending_holds",
                           "support_request_notes", "support_requests"})
+LATER_BILLING_COLUMNS = ("checkout_reference", "closure_operation_id", "closure_backend_pid", "closure_proof_id")
 OTHER_ROLES = ("registration", "service", "executor", "operator")
 RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -50,13 +51,32 @@ def version(w):
         return c.scalar(text("SELECT version_num FROM kalillac.alembic_version"))
 
 
-def tables(w):
+def tables(w, *, before_commercial_billing=False):
     """Every kalillac table but the profiles and the version: (row count, digest of every row's every column)."""
     with w.admin_engine.connect() as c:
         names = [r[0] for r in c.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='kalillac' ORDER BY 1"))]
-        return {t: tuple(c.execute(text(f"SELECT count(*), md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), ''))"
-                                        f' FROM kalillac."{t}" x')).one())
-                for t in names if t not in ("account_profiles", "alembic_version")}
+        rows = {}
+        for table in names:
+            if table in ("account_profiles", "alembic_version"):
+                continue
+            value = "x::text"
+            if table == "account_billing":
+                value = ("(to_jsonb(x) - CAST(:later_columns AS text[]))::text"
+                         if before_commercial_billing else "to_jsonb(x)::text")
+            rows[table] = tuple(c.execute(text(f"""
+                SELECT count(*), md5(coalesce(string_agg({value}, '|' ORDER BY {value}), ''))
+                FROM kalillac."{table}" x
+            """), {"later_columns": list(LATER_BILLING_COLUMNS)}).one())
+        return rows
+
+
+def billing_confirmation_columns(w):
+    with w.admin_engine.connect() as connection:
+        return set(connection.scalars(text("""
+            SELECT column_name FROM information_schema.columns
+            WHERE table_schema = 'kalillac' AND table_name = 'account_billing'
+              AND column_name = ANY(CAST(:later_columns AS text[]))
+        """), {"later_columns": list(LATER_BILLING_COLUMNS)}))
 
 
 def profiles(w):
@@ -153,8 +173,11 @@ def test_the_rollback_discards_every_name_and_nothing_else(world):
     assert put(w, token, "Chosen By Me").status_code == 200
     before = tables(w)
     assert all(before[name][0] == 0 for name in LATER_TABLES)
-    below = {name: value for name, value in before.items() if name not in LATER_TABLES}
+    assert billing_confirmation_columns(w) == set(LATER_BILLING_COLUMNS)
+    below = {name: value for name, value in tables(w, before_commercial_billing=True).items()
+             if name not in LATER_TABLES}
     migrate(w, BEFORE, "downgrade")
+    assert billing_confirmation_columns(w) == set()
     assert profiles(w) is None and tables(w) == below            # Only the names (and the empty later tables) went.
     assert me(w, token).status_code == 200                       # The account works; it greets without a name.
     assert me(w, token).json()["user"]["display_name"] is None
@@ -162,6 +185,7 @@ def test_the_rollback_discards_every_name_and_nothing_else(world):
     assert (refused.status_code, refused.json()) == (503, {"error": "account_unavailable"})
     assert tables(w) == below
     migrate(w, RELEASE_HEAD)
+    assert billing_confirmation_columns(w) == set(LATER_BILLING_COLUMNS)
     renamed = profiles(w)
     assert set(renamed) == set(users(w)) and renamed[accounts["free"]] != "Chosen By Me"
     assert tables(w) == before
