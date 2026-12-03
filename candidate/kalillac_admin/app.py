@@ -20,6 +20,8 @@ import base64
 from datetime import date, datetime, timezone
 import decimal
 import json
+import hashlib
+import hmac
 import re
 import unicodedata
 import uuid
@@ -255,18 +257,16 @@ def _note_text(value):
 
 
 def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, operator=None,
-                    finance_session_factory=None, clock=None):
+                    clock=None):
     """settings: AdminSettings (the token digest, actor label, allowed hosts). session_factory: the
     administration login's sessionmaker. billing: adapters.BillingActions, or None when billing is not
     configured for this process. operator: adapters.OperatorActions (closure requests), or None.
-    finance_session_factory: the factory the spending hold is changed through (default: session_factory;
-    either way the owner role must be assumable, or the outcome is not_authorized_for_spending_hold)."""
+    Hold mutations and their audit use the administration session in one transaction."""
     if not isinstance(settings, AdminSettings):
         raise TypeError("settings must be AdminSettings")
     verifier = TokenVerifier(settings.token_sha256)
     clock = clock or (lambda: datetime.now(timezone.utc))
     operator = operator if operator is not None else OperatorActions(None)
-    finance_session_factory = finance_session_factory or session_factory
     auditor = Auditor(session_factory, settings.actor, clock)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, title="Kalillac owner administration")
@@ -435,19 +435,6 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                                     completed=CANCEL_COMPLETED, call=call)
         return json_response((await run_in_threadpool(run_action, work)).as_json())
 
-    def refresh_billing(account_id):
-        """Re-read the account's subscription and pending Checkout from Stripe before a closure request, as
-        the customer's deletion route and the support CLI do (kalillac_billing.closure.refresh_before_closure),
-        so the closure guard does not judge stale local state. Never raises: on any failure the stored state
-        stays and the guard judges it, so a refresh failure can only leave a closure refused, never let one
-        through. "not_configured" when this process has no billing configuration."""
-        if billing is None:
-            return "not_configured"
-        try:
-            return billing.reconcile(account_id)
-        except Exception:
-            return "failed"
-
     @app.post(PREFIX + "/accounts/{account_id}/request-closure")
     async def request_closure(account_id: str, request: Request):
         account_id = _uuid(account_id)
@@ -461,22 +448,35 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
             if not account_exists(account_id):
                 raise TargetNotFound()
             authority = operator.open()          # Verified before anything is recorded or called.
-            ran = []
+            def close():
+                return operator.request_deletion(
+                    authority, operation_id=body["operation_id"], account_id=account_id,
+                )
 
             def call():
-                ran.append(True)
-                extra = {"billing_refresh": refresh_billing(account_id)}
-                outcome, replayed = operator.request_deletion(authority, operation_id=body["operation_id"],
-                                                              account_id=account_id)
-                extra["authority_replayed"] = replayed
-                return outcome, extra
+                if billing is None:
+                    code, result = "not_configured", close()
+                else:
+                    try:
+                        code, result = billing.confirmed_closure(account_id, body["operation_id"], close)
+                    except Exception:
+                        code, result = "outcome_unknown", None
+                if result is not None:
+                    outcome, replayed = result
+                elif code in ("billing_resolution_required", "checkout_attempt_unresolved"):
+                    outcome, replayed = "billing_resolution_required", False
+                elif code == "outcome_unknown":
+                    outcome, replayed = "outcome_unknown", False
+                else:
+                    outcome, replayed = "billing_unavailable", False
+                return outcome, {"billing_refresh": code, "authority_replayed": replayed}
             try:
                 return auditor.external(operation_id=body["operation_id"], action="account_closure_request",
                                         target_kind="account", target_id=str(account_id), detail=body["reason"],
                                         completed=CLOSURE_COMPLETED, call=call)
             finally:
                 dispose = getattr(authority, "dispose", None)
-                if dispose is not None and not ran:
+                if dispose is not None:
                     try:
                         dispose()
                     except Exception:
@@ -574,19 +574,23 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
 
         def work(session):
             from kalillac_db.repositories import finance_spending_hold
-            return section(session, lambda: finance_spending_hold.status(session))
+            return section(session, lambda: finance_spending_hold.status(session, include_revision=True))
         return json_response(read(work))
 
     def hold_route(paused):
         async def change(request: Request):
-            body = await _body(request, ())
+            body = await _body(request, ("expected_revision",))
+            revision = body["expected_revision"]
+            if type(revision) is not int or not 0 <= revision < 2 ** 63:
+                raise ApiError(422, "invalid_hold_revision")
             action = "spending_pause" if paused else "spending_resume"
 
             def work():
-                return auditor.external(
+                return auditor.local(
                     operation_id=body["operation_id"], action=action, target_kind="spending_hold", target_id=None,
-                    detail=None, completed=frozenset({"paused", "resumed", "unchanged"}),
-                    call=lambda: (set_spending_hold(finance_session_factory, paused, clock()), {}))
+                    detail=str(revision), completed=frozenset({"paused", "resumed", "unchanged"}),
+                    work=lambda session: set_spending_hold(session, paused, revision, clock()),
+                )
             return json_response((await run_in_threadpool(run_action, work)).as_json())
         return change
 
@@ -689,6 +693,9 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
         request_id = _uuid(request_id)
         body = await _body(request, ("note",))
         note = _note_text(body["note"])
+        fingerprint = base64.urlsafe_b64encode(hmac.digest(
+            settings.token_sha256, body["operation_id"].bytes + note.encode("utf-8"), hashlib.sha256,
+        )).rstrip(b"=").decode("ascii")
 
         def apply(session):
             if support_requests.add_note(session, request_id, settings.actor, note, clock()) == "not_found":
@@ -696,9 +703,9 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
             return "added"
 
         def work():
-            # The note's text is never part of the audit; only that one was added.
+            # The operation-bound keyed digest verifies retries without storing the note.
             return auditor.local(operation_id=body["operation_id"], action="support_note",
-                                 target_kind="support_request", target_id=str(request_id), detail=None,
+                                 target_kind="support_request", target_id=str(request_id), detail=fingerprint,
                                  completed=frozenset({"added"}), work=apply)
         return json_response((await run_in_threadpool(run_action, work)).as_json())
 

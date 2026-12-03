@@ -10,10 +10,25 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from ..models import AccountBilling, BillingCase, StripeWebhookEvent, User
+
+
+# Separate from the users row: closure refresh commits on one connection and
+# invokes the V1 deletion authority on another while retaining this gate.
+BILLING_GATE = 1263295538
+
+
+def lock_billing_operations(session: Session, user_id: uuid.UUID) -> int | None:
+    if session.get_bind().dialect.name != "postgresql":
+        return None
+    session.execute(text("SET LOCAL lock_timeout = '5s'"))
+    return session.scalar(text("""
+        SELECT pg_catalog.pg_backend_pid(),
+               pg_catalog.pg_advisory_xact_lock(:namespace, pg_catalog.hashtext(:account))
+    """), {"namespace": BILLING_GATE, "account": str(user_id)})
 
 
 def account_lock_statement(user_id: uuid.UUID):
@@ -52,6 +67,7 @@ def get_or_create_billing(session: Session, user_id: uuid.UUID) -> AccountBillin
 
 def clear_pending_checkout(billing: AccountBilling) -> None:
     billing.checkout_attempt_id = None
+    billing.checkout_reference = None
     billing.checkout_customer_id = None
     billing.checkout_attempt_created_at = None
     billing.checkout_price_id = None

@@ -1,42 +1,8 @@
-"""Billing must be resolved before an account can close (migration 0030).
+"""Shared billing-closure policy and operation-bound Stripe confirmation."""
 
-The defect this closes: a deletion request revokes every session, so a customer whose paid subscription
-was still live lost the Customer Portal while Stripe kept renewing. Closure is therefore refused, in the
-database, while the account's billing is unresolved.
-
-Policy (one definition, enforced by the trigger body below and mirrored by closure_blockers()):
-
-* a linked subscription blocks unless Stripe has reported it explicitly terminal (canceled,
-  incomplete_expired), or it is active/trialing with cancel_at_period_end set: no further charge, and
-  paid access simply continues until the period ends;
-* so past_due, unpaid, incomplete, paused, and a NULL or unknown status with a subscription id all block;
-* a pending Checkout blocks, since it could still create a subscription: any stored session, whatever its
-  recorded expiry (it may have been completed before it expired, with the completion webhook delayed), until
-  reconciliation clears it (Stripe reports it expired, or its subscription is linked); or an attempt that
-  never stored a session and is younger than CHECKOUT_ATTEMPT_MAX_AGE (no session created for it can still
-  be completed after that). The pre-closure refresh runs that reconciliation, so a dead session never
-  blocks for good.
-
-Mechanism: a BEFORE INSERT trigger on V1's security event table (v1_schema.BILLING_GUARD_TABLE) refuses the
-'account_deletion_request' event with BLOCKED_SQLSTATE. Both closure paths, the customer's
-v1_request_own_deletion and the operator's v1_request_deletion, set users.deletion_requested_at and
-insert that event in one transaction after locking the account's users row FOR UPDATE, so the refusal
-rolls the whole request back (sessions stay live). The trigger is on the event table rather than on users
-because registration startup pins the exact trigger inventory of kalillac.users.
-
-The function is SECURITY DEFINER, owned by the schema owner (the owner of account_billing), with a fixed
-search_path and no EXECUTE grant: it runs with the owner's rights whatever the calling authority's owner
-(E) can read, and nobody can call it directly. guard_verified() compares all of that, and the body's
-SHA-256, from the catalog.
-
-Serialization: every billing write (Checkout, webhooks, reconciliation, cancellation) first takes the
-same users-row lock (kalillac_db.repositories.billing.lock_account), so a racing Checkout completion and
-a closure serialize; the trigger's query runs after the closure holds that lock and sees every billing
-transaction that committed before it.
-"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import hashlib
 from typing import Callable
 import uuid
@@ -49,45 +15,53 @@ BLOCKED_SQLSTATE = "KLB01"
 
 TERMINAL_STATUSES = frozenset({"canceled", "incomplete_expired"})
 ENDING_STATUSES = frozenset({"active", "trialing"})       # Resolved when cancel_at_period_end is set.
-# Stripe Checkout Sessions live at most 24 hours, and a create is retried at most 23 hours after its
-# attempt was persisted (service.CHECKOUT_RETRY_WINDOW); 48 hours covers both with a margin.
-CHECKOUT_ATTEMPT_MAX_AGE = timedelta(hours=48)
+CONFIRMATION_SQLSTATE = "KLB02"
 
-# The reviewed trigger body, installed by migration 0030. Its SHA-256 is pinned below and compared with
-# the catalog's prosrc; tests check the migration installs exactly this text.
+# The V1 classifier checks the exact trigger and pinned source digest.
 GUARD_BODY = """
 DECLARE
- v_subscription text;
- v_status text;
- v_cancel boolean;
- v_attempt uuid;
- v_attempt_at timestamptz;
- v_session text;
+ v_billing kalillac.account_billing%ROWTYPE;
 BEGIN
  IF NEW.event_type IS DISTINCT FROM 'account_deletion_request' THEN
   RETURN NEW;
  END IF;
- SELECT b.stripe_subscription_id, b.subscription_status, b.cancel_at_period_end, b.checkout_attempt_id,
-        b.checkout_attempt_created_at, b.stripe_checkout_session_id
-  INTO v_subscription, v_status, v_cancel, v_attempt, v_attempt_at, v_session
-  FROM kalillac.account_billing b WHERE b.user_id = NEW.user_id;
+ SELECT b.* INTO v_billing FROM kalillac.account_billing b WHERE b.user_id = NEW.user_id;
  IF NOT FOUND THEN
   RETURN NEW;
  END IF;
- IF v_subscription IS NOT NULL
-    AND COALESCE(v_status NOT IN ('canceled', 'incomplete_expired'), true)
-    AND NOT COALESCE(v_status IN ('active', 'trialing') AND v_cancel, false) THEN
+ IF v_billing.stripe_checkout_session_id IS NOT NULL OR v_billing.checkout_attempt_id IS NOT NULL THEN
   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
  END IF;
- IF v_session IS NOT NULL
-    OR (v_attempt IS NOT NULL
-        AND (v_attempt_at IS NULL OR v_attempt_at > pg_catalog.clock_timestamp() - interval '48 hours')) THEN
-  RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
+ IF v_billing.stripe_subscription_id IS NOT NULL THEN
+  IF NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired')
+          OR (v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end), false) THEN
+   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
+  END IF;
+  IF v_billing.closure_operation_id IS DISTINCT FROM NEW.operation_id
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
+                    WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
+                     AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
+                                       WHERE d.datname = pg_catalog.current_database())
+                     AND l.classid = 1263295538 AND l.objsubid = 2
+                     AND l.objid::bigint = (pg_catalog.hashtext(NEW.user_id::text)::bigint & 4294967295)
+                     AND l.mode = 'ExclusiveLock' AND l.granted)
+     OR NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_locks l
+          CROSS JOIN LATERAL (SELECT pg_catalog.hashtextextended(v_billing.closure_proof_id::text, 1263295538) AS key) k
+          WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
+            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
+                              WHERE d.datname = pg_catalog.current_database())
+            AND l.objsubid = 1
+            AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+            AND l.objid::bigint = (k.key & 4294967295)
+            AND l.mode = 'ExclusiveLock' AND l.granted) THEN
+   RAISE EXCEPTION USING ERRCODE = 'KLB02', MESSAGE = 'BILLING_CONFIRMATION_REQUIRED';
+  END IF;
  END IF;
  RETURN NEW;
 END
 """
-GUARD_SOURCE_SHA256 = "1bf8361a1611265f62dff4f3219cfbc84eddf51c86602dde0465b795f604c977"
+GUARD_SOURCE_SHA256 = "724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998"
 GUARD_CONFIG = ["search_path=pg_catalog, pg_temp"]
 
 
@@ -106,11 +80,6 @@ def guard_verified(session) -> bool:
 
 # --- the same policy, read from Python (operator tools, reports and tests) --------------------------------
 
-def _aware(value: datetime | None) -> datetime | None:
-    # SQLite returns naive datetimes; PostgreSQL returns aware ones.
-    return value if value is None or value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
 def subscription_resolved(status: str | None, cancel_at_period_end: bool | None) -> bool:
     """A linked subscription no longer blocks closure: explicitly terminal, or active/trialing and set to
     end at its period end."""
@@ -122,47 +91,63 @@ def closure_blockers(billing, now: datetime | None = None) -> tuple[str, ...]:
     'subscription_unresolved' and 'checkout_pending'. Mirrors the trigger body exactly."""
     if billing is None:
         return ()
-    now = now or datetime.now(timezone.utc)
     found = []
     if billing.stripe_subscription_id is not None and not subscription_resolved(
             billing.subscription_status, billing.cancel_at_period_end):
         found.append("subscription_unresolved")
-    attempted = _aware(billing.checkout_attempt_created_at)
-    if billing.stripe_checkout_session_id is not None or (
-            billing.checkout_attempt_id is not None
-            and (attempted is None or attempted > now - CHECKOUT_ATTEMPT_MAX_AGE)):
+    if billing.stripe_checkout_session_id is not None or billing.checkout_attempt_id is not None:
         found.append("checkout_pending")
     return tuple(found)
 
 
 # --- refreshing billing before a closure attempt ---------------------------------------------------------
 
-PreClosureRefresh = Callable[[uuid.UUID], str]
-_refresh: PreClosureRefresh | None = None
+ClosureRunner = Callable[[uuid.UUID, uuid.UUID, Callable], tuple[str, object]]
+_refresh: ClosureRunner | None = None
 
 
-def set_pre_closure_refresh(refresh: PreClosureRefresh | None) -> None:
-    """Registered by build_billing_router when billing is enabled (None clears it, e.g. in tests). The
-    customer's deletion route calls it after the password proof and before the authority."""
+def set_pre_closure_refresh(refresh: ClosureRunner | None) -> None:
     global _refresh
     _refresh = refresh
 
 
-def pre_closure_refresh() -> PreClosureRefresh | None:
+def pre_closure_refresh() -> ClosureRunner | None:
     return _refresh
 
 
-def refresh_before_closure(user_id: uuid.UUID, *, gateway, session_factory, allowed_price_ids) -> str:
-    """Re-read the account's own subscription or pending Checkout from Stripe (service.reconcile_account:
-    the account lock, fixed lock and statement limits) so stale local state cannot let a live subscription
-    through. Never raises: a failure leaves the stored state, and the guard then judges that state, so a
-    stale nonterminal subscription still blocks. Returns a stable code for logs and tests."""
+def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: Callable, *,
+                           gateway, session_factory, allowed_price_ids, reconcile=None) -> tuple[str, object]:
+    """Hold the account's provider gate until the separate V1 authority finishes.
+
+    Only a successful refresh can create the operation-specific confirmation.
+    The database independently checks that the confirming backend still owns
+    the gate. Neither a failed refresh nor an abandoned confirmation can close
+    a billed account.
+    """
+    from sqlalchemy import text
+    from kalillac_db.repositories.billing import BILLING_GATE, lock_billing_operations
     from .gateway import BillingProviderError
     from .service import (ReconciliationBusy, ReconciliationConflict, ReconciliationRefused,
-                          SubscriptionStateInvalid, reconcile_account)
+                          SubscriptionStateInvalid, _reconcile_account)
+    sent = False
     try:
-        return reconcile_account(user_id, gateway=gateway, session_factory=session_factory,
-                                 allowed_price_ids=allowed_price_ids).result
+        with session_factory() as gate, gate.begin():
+            pid = lock_billing_operations(gate, user_id)
+            proof_id = uuid.uuid4()
+            if pid is not None:
+                # A pool can reuse a backend PID for another operation on
+                # this account. The old proof must still expire with its lock.
+                gate.execute(text("SELECT pg_catalog.pg_advisory_xact_lock("
+                                  "pg_catalog.hashtextextended(:proof, :namespace))"),
+                             {"proof": str(proof_id), "namespace": BILLING_GATE})
+            outcome = (reconcile or _reconcile_account)(
+                user_id, gateway=gateway, session_factory=session_factory,
+                allowed_price_ids=allowed_price_ids, closure_confirmation=(operation_id, pid, proof_id),
+            )
+            if outcome.result in ("checkout_attempt_unresolved", "billing_resolution_required"):
+                return outcome.result, None
+            sent = True
+            return outcome.result, close()
     except BillingProviderError:
         code = "provider_unavailable"
     except ReconciliationBusy:
@@ -170,6 +155,6 @@ def refresh_before_closure(user_id: uuid.UUID, *, gateway, session_factory, allo
     except (ReconciliationConflict, ReconciliationRefused, SubscriptionStateInvalid):
         code = "refused"
     except Exception:
-        code = "failed"
+        code = "outcome_unknown" if sent else "failed"
     print(f"WARN: BILLING_PRE_CLOSURE_REFRESH {code}")
-    return code
+    return code, None

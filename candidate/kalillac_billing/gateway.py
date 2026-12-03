@@ -58,6 +58,7 @@ class CheckoutSessionState:
     url: str | None
     expires_at: datetime | None
     subscription_id: str | None
+    attempt_reference: str | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,7 @@ class WebhookEvent:
     kalillac_user_id: str | None
     livemode: bool | None
     object_id: str | None = None
+    checkout_reference: str | None = None
 
 
 class BillingGateway(Protocol):
@@ -112,6 +114,7 @@ class BillingGateway(Protocol):
         success_url: str,
         cancel_url: str,
         idempotency_key: str,
+        attempt_reference: str | None = None,
     ) -> CheckoutSessionState:
         """Create a hosted subscription Checkout Session. The same
         idempotency key always yields the same session."""

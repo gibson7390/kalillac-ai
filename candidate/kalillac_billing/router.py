@@ -58,6 +58,7 @@ from .service import (
     WebhookModeMismatch,
     cancel_subscription,
     is_paying_status,
+    PAID_ENTITLEMENT_GRACE,
     process_webhook,
     resume_subscription,
     start_checkout,
@@ -141,13 +142,13 @@ def build_billing_router(
 
         return resolved
 
-    def refresh_before_closure(user_id) -> str:
+    def refresh_before_closure(user_id, operation_id, close):
         try:
             resolved = factory()
         except RuntimeError:
-            return "database_disabled"
+            return "database_disabled", None
         return closure.refresh_before_closure(
-            user_id, gateway=gateway, session_factory=resolved,
+            user_id, operation_id, close, gateway=gateway, session_factory=resolved,
             allowed_price_ids=config.allowed_price_ids,
         )
 
@@ -369,6 +370,12 @@ def build_billing_router(
                 and is_paying_status(status)
             )
 
+            def _billing_expiry(row):
+                if row.stripe_price_id not in config.allowed_price_ids or row.current_period_end is None:
+                    return None
+                end = row.current_period_end
+                return end + PAID_ENTITLEMENT_GRACE if status == "past_due" else end
+
             return {
                 "billing": {
                     "subscription_status": status,
@@ -380,7 +387,7 @@ def build_billing_router(
                         billing and billing.stripe_customer_id
                     ),
                     "cancellation_scheduled": ending,
-                    "access_until": _iso(period_end) if ending else None,
+                    "access_until": _iso(_billing_expiry(billing)) if ending else None,
                     # Whether the account could close now as far as the
                     # locally recorded billing shows; the database decides.
                     "closure_blocked": bool(closure.closure_blockers(billing)),

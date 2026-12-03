@@ -114,6 +114,7 @@ def checkout_session_state_from_stripe(session: Any) -> CheckoutSessionState:
         url=_field(session, "url"),
         expires_at=_timestamp(_field(session, "expires_at")),
         subscription_id=_id_of(_field(session, "subscription")),
+        attempt_reference=_field(_field(session, "metadata"), "kalillac_checkout_attempt"),
     )
 
 
@@ -176,7 +177,7 @@ def webhook_event_from_stripe(event: Any) -> WebhookEvent:
     event_type = _field(event, "type")
     obj = _field(_field(event, "data"), "object")
 
-    if event_type == "checkout.session.completed":
+    if event_type in ("checkout.session.completed", "checkout.session.expired"):
         subscription_id = _id_of(_field(obj, "subscription"))
         kalillac_user_id = (
             _field(obj, "client_reference_id") or _metadata_user_id(obj)
@@ -195,7 +196,7 @@ def webhook_event_from_stripe(event: Any) -> WebhookEvent:
     # Refunds and disputes: the charge or dispute the event is about. Its facts are
     # fetched from Stripe when the event is processed, never taken from the payload.
     object_id = None
-    if event_type == "charge.refunded" or (
+    if event_type in ("charge.refunded", "checkout.session.completed", "checkout.session.expired") or (
         isinstance(event_type, str) and event_type.startswith("charge.dispute.")
     ):
         object_id = _field(obj, "id")
@@ -211,6 +212,7 @@ def webhook_event_from_stripe(event: Any) -> WebhookEvent:
         # Only a real boolean counts; anything else fails the mode check.
         livemode=livemode if isinstance(livemode, bool) else None,
         object_id=object_id if isinstance(object_id, str) else None,
+        checkout_reference=_field(_field(obj, "metadata"), "kalillac_checkout_attempt"),
     )
 
 
@@ -259,6 +261,7 @@ class StripeGateway:
         success_url: str,
         cancel_url: str,
         idempotency_key: str,
+        attempt_reference: str | None = None,
     ) -> CheckoutSessionState:
         params: dict[str, Any] = {
             "mode": "subscription",
@@ -271,6 +274,9 @@ class StripeGateway:
                 "metadata": {KALILLAC_USER_METADATA_KEY: kalillac_user_id},
             },
         }
+
+        if attempt_reference is not None:
+            params["metadata"]["kalillac_checkout_attempt"] = attempt_reference
 
         if customer_id:
             params["customer"] = customer_id

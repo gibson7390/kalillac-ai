@@ -76,7 +76,10 @@ def main(argv=None, environ=os.environ, serve=None, verify=None):
               else f"refused: {type(error).__name__}", file=sys.stderr)
         return EXIT_REFUSED
     try:
-        (verify or verify_admin_grants)(engine)
+        if verify is None:
+            verify_admin_grants(engine, environ)
+        else:
+            verify(engine)
     except AdminConfigError as error:
         engine.dispose()
         print(f"refused: {error}", file=sys.stderr)

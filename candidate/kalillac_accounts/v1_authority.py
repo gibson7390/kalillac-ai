@@ -55,7 +55,7 @@ OWN_DELETION_OUTCOMES = frozenset({"requested", "not_authenticated", "account_un
                                    "security_unavailable"})
 # What a closure call reports beyond the database function's own outcomes: the billing guard refused it
 # (nothing changed), or the commit was not confirmed (it may have taken effect).
-CLOSURE_OUTCOMES = frozenset({"billing_resolution_required", "outcome_unknown"})
+CLOSURE_OUTCOMES = frozenset({"billing_resolution_required", "billing_unavailable", "outcome_unknown"})
 OWN_CLOSURE_OUTCOMES = OWN_DELETION_OUTCOMES | CLOSURE_OUTCOMES
 RESET_ISSUE_OUTCOMES = frozenset({"issued", "not_issued", "security_unavailable"})
 MAX_EMAIL_LENGTH = 320
@@ -247,6 +247,10 @@ def verify_service_boundary(session, service, executor, reviewed=None):
             raise V1AuthorityUnavailable()
 
 
+class V1BillingConfirmationUnavailable(V1AuthorityUnavailable):
+    """The database refused a billed closure without its live Stripe confirmation."""
+
+
 class V1BillingClosureBlocked(V1AuthorityUnavailable):
     """The billing closure guard (migration 0030) refused the deletion request under the account lock:
     the transaction rolled back and nothing changed."""
@@ -301,11 +305,13 @@ class V1Authority:
                 except Exception:
                     pass
             if billing_closure:
-                from kalillac_billing.closure import BLOCKED_SQLSTATE
+                from kalillac_billing.closure import BLOCKED_SQLSTATE, CONFIRMATION_SQLSTATE
                 original = exc.orig if isinstance(exc, DBAPIError) else None
                 sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
                 if sqlstate == BLOCKED_SQLSTATE and not finishing:
                     raise V1BillingClosureBlocked() from None
+                if sqlstate == CONFIRMATION_SQLSTATE and not finishing:
+                    raise V1BillingConfirmationUnavailable() from None
                 if finishing:
                     # Only the commit itself failed: it may or may not have been applied.
                     raise V1ClosureOutcomeUnknown() from None
@@ -437,6 +443,8 @@ class V1Authority:
                 if replayed and outcome != "requested":
                     raise V1AuthorityUnavailable()
                 return DeletionRequested(outcome, retry_after, replayed)
+        except V1BillingConfirmationUnavailable:
+            return DeletionRequested("billing_unavailable", None, False)
         except V1BillingClosureBlocked:
             return DeletionRequested("billing_resolution_required", None, False)
         except V1ClosureOutcomeUnknown:
@@ -547,6 +555,8 @@ class V1Operator(V1Authority):
                 if replayed and outcome != success:
                     raise V1AuthorityUnavailable()
                 return OperatorResult(outcome, replayed)
+        except V1BillingConfirmationUnavailable:
+            return OperatorResult("billing_unavailable", False)
         except V1BillingClosureBlocked:
             return OperatorResult("billing_resolution_required", False)
         except V1ClosureOutcomeUnknown:

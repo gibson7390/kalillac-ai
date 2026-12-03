@@ -206,7 +206,7 @@ def test_no_billing_row_or_no_subscription_never_blocks():
     (dict(stripe_checkout_session_id="cs_1", checkout_session_expires_at=NOW - timedelta(days=3)), True),
     (dict(checkout_attempt_id=uuid.uuid4(), checkout_attempt_created_at=NOW - timedelta(hours=47)), True),
     (dict(checkout_attempt_id=uuid.uuid4(), checkout_attempt_created_at=None), True),
-    (dict(checkout_attempt_id=uuid.uuid4(), checkout_attempt_created_at=NOW - timedelta(hours=49)), False),
+    (dict(checkout_attempt_id=uuid.uuid4(), checkout_attempt_created_at=NOW - timedelta(hours=49)), True),
 ])
 def test_a_pending_checkout_blocks_until_it_can_no_longer_create_a_subscription(values, blocked):
     assert closure.closure_blockers(_row(**values), NOW) == (("checkout_pending",) if blocked else ())
@@ -236,10 +236,10 @@ def test_the_migration_installs_exactly_the_reviewed_guard():
     assert "SECURITY DEFINER" in statements[2] and "SET search_path = pg_catalog, pg_temp" in statements[2]
     assert statements[3] == f"REVOKE ALL ON FUNCTION {closure.GUARD_SIGNATURE} FROM PUBLIC"
     assert not any("GRANT " in s and "REVOKE" not in s for s in statements)
-    # The policy's statuses and the checkout bound are the ones the Python mirror uses.
     assert "('canceled', 'incomplete_expired')" in closure.GUARD_BODY
-    assert "('active', 'trialing')" in closure.GUARD_BODY and "interval '48 hours'" in closure.GUARD_BODY
-    assert closure.CHECKOUT_ATTEMPT_MAX_AGE == timedelta(hours=48)
+    assert "('active', 'trialing')" in closure.GUARD_BODY
+    assert "closure_operation_id IS DISTINCT FROM NEW.operation_id" in closure.GUARD_BODY
+    assert "pg_catalog.pg_locks" in closure.GUARD_BODY and "48 hours" not in closure.GUARD_BODY
     assert closure.TERMINAL_STATUSES == service.REPLACEABLE_SUBSCRIPTION_STATUSES
 
 
@@ -344,16 +344,17 @@ def test_out_of_order_delivery_follows_stripe_not_arrival(db, stripe):
     assert tier(db, user) == ("free", None)
 
 
-def test_expiry_after_period_end_plus_grace_even_without_a_cancellation_event(db, stripe):
+def test_scheduled_access_expires_at_period_end_without_a_cancellation_event(db, stripe):
     from kalillac_accounts.entitlements import FREE, PAID, effective_entitlement
     user = account(db)
     subscribed(db, stripe, user, cancel_at_period_end=True)
     _tier, expires = tier(db, user)
-    assert expires == PERIOD_END + service.PAID_ENTITLEMENT_GRACE
+    assert expires == PERIOD_END
     with db() as session:
         row = session.get(AccountEntitlement, user)
         assert effective_entitlement(row, expires + timedelta(seconds=1)) == FREE
-        assert effective_entitlement(row, PERIOD_END) == PAID
+        assert effective_entitlement(row, PERIOD_END - timedelta(seconds=1)) == PAID
+        assert effective_entitlement(row, PERIOD_END) == FREE
 
 
 # --- cancellation and resumption (the service) ---------------------------------------------------------
@@ -375,7 +376,7 @@ def test_cancel_at_period_end_keeps_paid_access_until_then_and_reconciles_stripe
     assert (sub, values) == ("sub_1", {"cancel_at_period_end": True})
     assert key.startswith(f"kalillac-cancel-period-end-{user}-")
     assert billing(db, user).cancel_at_period_end is True
-    assert tier(db, user) == ("paid", PERIOD_END + service.PAID_ENTITLEMENT_GRACE)
+    assert tier(db, user) == ("paid", PERIOD_END)
     # The eventual cancellation makes it free.
     stripe.subscriptions["sub_1"] = subscription(user, "canceled", cancel_at_period_end=True)
     assert webhook(db, stripe, "evt_end", "customer.subscription.deleted", user) == "processed"
@@ -423,7 +424,9 @@ def test_an_unconfirmed_change_is_outcome_unknown_never_success(db, stripe):
     stripe.fail_change = BillingOutcomeUnknown()                 # Not applied, and Stripe says so.
     assert cancel(db, stripe, user).outcome == "outcome_unknown"
     stripe.fail_change, stripe.fail_retrieve = BillingOutcomeUnknown(), True
-    assert cancel(db, stripe, user).outcome == "outcome_unknown"
+    sends = len(stripe.changes)
+    assert cancel(db, stripe, user).outcome == "provider_unavailable"
+    assert len(stripe.changes) == sends
 
 
 def test_an_interruption_after_stripe_changed_is_uncertain_then_repaired(db, stripe, monkeypatch):
@@ -510,20 +513,25 @@ def test_a_lost_answer_to_a_closed_account_cancellation_is_read_back_from_stripe
 
 
 class RacingStripe(Stripe):
-    """The account's closure commits while its resume is on its way to Stripe."""
+    """Simulate a Stripe resume observed after closure at the provider boundary."""
 
-    def __init__(self, db, user):
+    def __init__(self):
         super().__init__()
-        self.db, self.user = db, user
+        self.observe_closed = False
 
     def resume_subscription(self, subscription_id, *, idempotency_key):
-        mark_deleted(self.db, self.user)
+        self.observe_closed = True
         return super().resume_subscription(subscription_id, idempotency_key=idempotency_key)
 
 
-def test_a_resume_racing_a_closure_is_never_reported_resumed_and_the_end_is_scheduled_again(db):
+def test_a_resume_racing_a_closure_is_never_reported_resumed_and_the_end_is_scheduled_again(db, monkeypatch):
     user = account(db)
-    stripe = RacingStripe(db, user)
+    stripe = RacingStripe()
+
+    def deleted(session, account_id):
+        return account_id == user and stripe.observe_closed
+
+    monkeypatch.setattr(service, "deletion_requested", deleted)
     subscribed(db, stripe, user)
     assert cancel(db, stripe, user).outcome == "scheduled"
     assert resume(db, stripe, user).outcome == "account_closed"
@@ -652,12 +660,15 @@ def test_building_the_billing_router_registers_a_refresh_that_reconciles(db, str
         refresh = closure.pre_closure_refresh()
         assert refresh is not None
         user = account(db, "other@example.com")
-        assert refresh(user) == "nothing_to_reconcile"
+        operation = uuid.uuid4()
+        assert refresh(user, operation, lambda: "called") == ("nothing_to_reconcile", "called")
         subscribed(db, stripe, user)
         stripe.subscriptions["sub_1"] = subscription(user, "past_due")
-        assert refresh(user) == "subscription_reconciled" and billing(db, user).subscription_status == "past_due"
+        assert refresh(user, operation, lambda: pytest.fail("closure ran")) == ("billing_resolution_required", None)
+        assert billing(db, user).subscription_status == "past_due"
         stripe.fail_retrieve = True
-        assert refresh(user) == "provider_unavailable"             # Never raises; the guard decides.
+        assert refresh(user, operation, lambda: pytest.fail("closure ran")) == ("provider_unavailable", None)
+
 
 
 # --- the customer's deletion route ---------------------------------------------------------------------
@@ -692,7 +703,11 @@ def test_the_deletion_route_refreshes_billing_after_the_password_proof_and_befor
     authority = routes.Authority(request_own_deletion=[DeletionRequested("requested", None, False)])
     original = authority.request_own_deletion
     authority.request_own_deletion = lambda **a: (order.append("authority"), original(**a))[1]
-    closure.set_pre_closure_refresh(lambda uid: (order.append(("refresh", uid)), "subscription_reconciled")[1])
+    def refresh(uid, operation, close):
+        assert isinstance(operation, uuid.UUID)
+        order.append(("refresh", uid))
+        return "subscription_reconciled", close()
+    closure.set_pre_closure_refresh(refresh)
     with routes.v1_client(db, authority) as c:
         wrong = routes.post(c, "/api/account/deletion-request", token, json={"current_password": "wrong one"})
         assert wrong.status_code == 403 and order == []           # No Stripe call without the proof.
@@ -705,7 +720,7 @@ def test_the_closure_outcomes_extend_but_do_not_change_the_functions_contract():
     assert v1_authority.OWN_DELETION_OUTCOMES == frozenset({"requested", "not_authenticated", "account_unavailable",
                                                             "too_many_operations", "security_unavailable"})
     assert v1_authority.OWN_CLOSURE_OUTCOMES == v1_authority.OWN_DELETION_OUTCOMES | {
-        "billing_resolution_required", "outcome_unknown"}
+        "billing_resolution_required", "billing_unavailable", "outcome_unknown"}
     assert issubclass(v1_authority.V1BillingClosureBlocked, v1_authority.V1AuthorityUnavailable)
     assert issubclass(v1_authority.V1ClosureOutcomeUnknown, v1_authority.V1AuthorityUnavailable)
 
@@ -794,7 +809,10 @@ def test_support_request_deletion_reports_each_outcome_and_refreshes_first(db, t
         def operate(self, action, **arguments):
             order.append(action)
             return OperatorResult(outcome, False)
-    refresh = lambda account_id: (order.append(("refresh", account_id)), "subscription_reconciled")[1]
+    def refresh(account_id, operation_id, close):
+        assert isinstance(operation_id, uuid.UUID)
+        order.append(("refresh", account_id))
+        return "subscription_reconciled", close()
     argv = ["request-deletion", str(user), "--reason", "customer_request"]
     environ = {tool.RECORD_FILE_ENV: str(tmp_path / "record")}
     assert tool.run(argv, reader_factory=db, operator_factory=Operator, environ=environ,
@@ -879,3 +897,91 @@ def test_the_test_mode_runner_refuses_before_touching_anything(monkeypatch, caps
         monkeypatch.setenv(key, value)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     assert tool.main(["--i-am-authorized"]) == 2 and "REFUSED: ci_environment" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("result,status", [("provider_unavailable", 503), ("checkout_attempt_unresolved", 409)])
+def test_customer_closure_preserves_session_when_confirmation_is_unavailable(db, result, status):
+    routes = _routes()
+    _, _, token, _ = routes.signed_in(db)
+    authority = routes.Authority()
+    closure.set_pre_closure_refresh(lambda user, operation, close: (result, None))
+    authority.request_own_deletion = lambda **kw: pytest.fail("closure ran without fresh confirmation")
+    with routes.v1_client(db, authority) as c:
+        response = routes.post(c, "/api/account/deletion-request", token,
+                               json={"current_password": routes.PASSWORD})
+    assert response.status_code == status and "set-cookie" not in response.headers
+
+
+def test_successful_mutation_snapshot_cannot_overwrite_a_newer_provider_state(db, stripe, monkeypatch):
+    user = account(db)
+    subscribed(db, stripe, user)
+    mutation = stripe.cancel_subscription
+
+    def stale_answer(*args, **kwargs):
+        original = mutation(*args, **kwargs)
+        stripe.subscriptions["sub_1"] = subscription(user, "active")
+        return original
+
+    monkeypatch.setattr(stripe, "cancel_subscription", stale_answer)
+    assert cancel(db, stripe, user).outcome == "outcome_unknown"
+    assert billing(db, user).cancel_at_period_end is False
+    webhook(db, stripe, "evt_late_cancel", "customer.subscription.updated", user)
+    assert billing(db, user).cancel_at_period_end is False
+
+
+def test_resume_reads_stripe_before_using_a_stale_local_flag(db, stripe):
+    from dataclasses import replace
+
+    user = account(db)
+    subscribed(db, stripe, user)
+    stripe.subscriptions["sub_1"] = replace(stripe.subscriptions["sub_1"], cancel_at_period_end=True)
+    assert billing(db, user).cancel_at_period_end is False
+    assert resume(db, stripe, user).outcome == "resumed"
+    assert len(stripe.changes) == 1
+
+
+def test_operator_does_not_call_authority_on_failed_confirmation(db, tmp_path):
+    import v1_account_support as tool
+
+    class Operator:
+        def operate(self, *args, **kwargs):
+            pytest.fail("operator bypassed billing confirmation")
+
+    user = account(db)
+    record = tmp_path / "record"
+    assert tool.run(
+        ["request-deletion", str(user), "--reason", "customer_request", "--apply"],
+        reader_factory=db, operator_factory=Operator, environ={tool.RECORD_FILE_ENV: str(record)},
+        billing_refresh=lambda account_id, operation_id, close: ("provider_unavailable", None),
+    ) == 1
+    assert "billing_unavailable" in record.read_text()
+
+
+def test_only_a_matching_provider_checkout_can_clear_an_old_unknown_attempt(db, stripe, monkeypatch):
+    from kalillac_billing.gateway import CheckoutSessionState, WebhookEvent
+
+    user = account(db)
+    subscribed(db, stripe, user)
+    attempt = uuid.uuid4()
+    with db() as session, session.begin():
+        row = session.get(AccountBilling, user)
+        row.checkout_attempt_id = row.checkout_reference = attempt
+        row.checkout_attempt_created_at = NOW - timedelta(days=10)
+
+    def deliver(event, reference):
+        monkeypatch.setattr(stripe, "parse_webhook", lambda *_: WebhookEvent(
+            event, "checkout.session.expired", None, "cus_1", str(user), False,
+            "cs_recovered", str(reference),
+        ))
+        return service.process_webhook(
+            bytes(), "signed", gateway=stripe, session_factory=db, allowed_price_ids=ALLOWED, livemode=False,
+        )
+
+    webhook(db, stripe, "evt_subscription", "customer.subscription.updated", user)
+    assert billing(db, user).checkout_attempt_id == attempt
+    deliver("evt_old", uuid.uuid4())
+    assert billing(db, user).checkout_attempt_id == attempt
+    stripe.sessions["cs_recovered"] = CheckoutSessionState("cs_recovered", "expired", None, None, None, str(attempt))
+    assert deliver("evt_match", attempt).result == "processed"
+    assert billing(db, user).checkout_attempt_id is None
+    assert deliver("evt_match", attempt).result == "duplicate"

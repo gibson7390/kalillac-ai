@@ -47,11 +47,35 @@ ADMIN_ROLE_ENV = "KALILLAC_ADMIN_ROLE"
 RUNTIME_GRANTS = (
     ("support_requests", "SELECT, INSERT"),
 )
-ADMIN_GRANTS = (
-    ("support_requests", "SELECT, UPDATE (status, updated_at)"),
-    ("support_request_notes", "SELECT, INSERT"),
-    ("admin_audit_events", "SELECT, INSERT"),
-)
+from kalillac_db.admin_privileges import ADMIN_TABLE_GRANTS, HOLD_FUNCTION
+
+HOLD_FUNCTION_BODY = """
+CREATE FUNCTION kalillac.commercial_change_spending_hold(p_paused boolean, p_revision bigint, p_now timestamptz)
+RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $spending_hold$
+DECLARE
+    previous_id bigint;
+    previous_paused boolean;
+BEGIN
+    IF p_paused IS NULL OR p_revision IS NULL OR p_revision < 0 OR p_now IS NULL
+       OR pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION USING MESSAGE = 'INVALID_COMMERCIAL_HOLD_CHANGE';
+    END IF;
+    PERFORM pg_catalog.pg_advisory_xact_lock(5422699316726941697);
+    SELECT id, paused INTO previous_id, previous_paused
+      FROM kalillac.finance_spending_holds ORDER BY id DESC LIMIT 1;
+    IF COALESCE(previous_id, 0) <> p_revision THEN
+        RETURN 'hold_revision_changed';
+    END IF;
+    INSERT INTO kalillac.finance_spending_holds (paused, occurred_at) VALUES (p_paused, p_now);
+    IF COALESCE(previous_paused, false) = p_paused THEN
+        RETURN 'unchanged';
+    END IF;
+    RETURN CASE WHEN p_paused THEN 'paused' ELSE 'resumed' END;
+END
+$spending_hold$
+"""
+
 
 
 def admin_role() -> str | None:
@@ -60,7 +84,7 @@ def admin_role() -> str | None:
     if not value:
         return None
     role = validate_role_name(value, ADMIN_ROLE_ENV)
-    if role in (migration_app_role(), migration_owner_role()):
+    if role.startswith("pg_") or role in (migration_app_role(), migration_owner_role()):
         raise InvalidRoleName(f"{ADMIN_ROLE_ENV} must name its own role, not the runtime or owner role.")
     return role
 
@@ -73,7 +97,12 @@ def admin_grant_statements(role: str) -> list[str]:
     """The administration role's grants (run as the owner; also what an operator runs to provision the
     role after this migration)."""
     validate_role_name(role, ADMIN_ROLE_ENV)
-    return [f"GRANT {privileges} ON TABLE {SCHEMA}.{table} TO {role}" for table, privileges in ADMIN_GRANTS]
+    return [
+        f"GRANT USAGE ON SCHEMA {SCHEMA} TO {role}",
+        *(f"GRANT {privileges} ON TABLE {SCHEMA}.{table} TO {role}"
+          for table, privileges in ADMIN_TABLE_GRANTS.items()),
+        f"GRANT EXECUTE ON FUNCTION {HOLD_FUNCTION} TO {role}",
+    ]
 
 
 def _among(column, values):
@@ -157,12 +186,17 @@ def upgrade() -> None:
 
     # Roles exist only on PostgreSQL; SQLite test databases have none.
     if op.get_context().dialect.name == "postgresql":
+        op.execute(HOLD_FUNCTION_BODY)
+        op.execute(f"REVOKE ALL ON FUNCTION {HOLD_FUNCTION} FROM PUBLIC")
         statements = runtime_grant_statements(migration_app_role())
         role = admin_role()
         if role is not None:
-            login = op.get_bind().execute(sa.text("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = :r"),
-                                          {"r": role}).scalar()
-            if login is None or login:
+            isolated = op.get_bind().execute(sa.text("""
+                SELECT NOT (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members WHERE member = r.oid)
+                FROM pg_catalog.pg_roles r WHERE rolname = :r
+            """), {"r": role}).scalar()
+            if isolated is not True:
                 raise InvalidRoleName(f"{ADMIN_ROLE_ENV} must name an existing NOLOGIN role.")
             statements += admin_grant_statements(role)
         for statement in statements:
@@ -170,6 +204,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if op.get_context().dialect.name == "postgresql":
+        op.execute(f"DROP FUNCTION {HOLD_FUNCTION}")
     op.drop_index("ix_admin_audit_events_target", table_name="admin_audit_events", schema=SCHEMA)
     op.drop_index("ix_admin_audit_events_occurred_at", table_name="admin_audit_events", schema=SCHEMA)
     op.drop_table("admin_audit_events", schema=SCHEMA)

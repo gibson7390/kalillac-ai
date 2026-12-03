@@ -6,8 +6,7 @@ record and the idempotency store: (operation_id, attempt, phase) is unique.
 local(...)     one database transaction: the change, its intent row and its outcome row commit together
                or not at all. A repeated operation id returns the recorded outcome (replayed) and changes
                nothing. A local outcome is always final.
-external(...)  an effect outside one local transaction (Stripe, the V1 operator authority, the owner-role
-               spending hold): the attempt's intent row commits first, then the call runs, then its outcome
+external(...)  an effect outside one local transaction (Stripe, the V1 operator authority, or another independent service): the attempt's intent row commits first, then the call runs, then its outcome
                row is appended.
                - A repeated id whose latest outcome is final is replayed.
                - A repeated id whose latest outcome is not final (RETRYABLE: the effect is unknown, or the
@@ -41,7 +40,8 @@ from kalillac_db.repositories import admin_audit
 IN_PROGRESS_SECONDS = 120
 
 # Outcomes that are not a final answer: the same operation id may be attempted again.
-RETRYABLE = frozenset({"outcome_unknown", "provider_unavailable", "reconciliation_busy", "security_unavailable"})
+RETRYABLE = frozenset({"outcome_unknown", "provider_unavailable", "reconciliation_busy", "security_unavailable",
+                       "billing_unavailable"})
 
 
 class OperationConflict(Exception):
@@ -79,7 +79,7 @@ class Result:
 
     def as_json(self):
         return {"operation_id": str(self.operation_id), "action": self.action,
-                "target": {"kind": self.target_kind, "id": self.target_id}, "detail": self.detail,
+                "target": {"kind": self.target_kind, "id": self.target_id}, "detail": None if self.action == "support_note" else self.detail,
                 "outcome": self.outcome, "completed": self.completed, "replayed": self.replayed,
                 "audit_recorded": self.audit_recorded, "attempt": self.attempt, "retry": self.retry,
                 **self.extra}
@@ -142,8 +142,8 @@ class Auditor:
             return self._replay(stored, 1, operation_id, action, target_kind, target_id, detail, completed)
         try:
             with self.factory() as session, session.begin():
-                outcome = work(session)
                 self._append(session, operation_id, "intent", action, target_kind, target_id, detail, None)
+                outcome = work(session)
                 self._append(session, operation_id, "outcome", action, target_kind, target_id, detail, outcome)
         except IntegrityError:
             # The same id committed concurrently: report what it recorded.

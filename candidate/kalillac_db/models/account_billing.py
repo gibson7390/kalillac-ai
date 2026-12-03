@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime
 import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Uuid, false, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Uuid, false, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base
@@ -115,6 +115,14 @@ class AccountBilling(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+
+    # Legacy attempts must replay their original Stripe metadata.
+    checkout_reference: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+
+    # Valid for one V1 deletion operation while its billing gate is held.
+    closure_operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    closure_backend_pid: Mapped[int | None] = mapped_column(Integer)
+    closure_proof_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

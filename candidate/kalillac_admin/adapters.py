@@ -21,7 +21,7 @@ CANCEL_OUTCOMES = frozenset({"scheduled", "canceled", "already_canceled", "no_su
                              "provider_unavailable", "outcome_unknown"})
 CANCEL_COMPLETED = frozenset({"scheduled", "canceled", "already_canceled", "no_subscription"})
 CLOSURE_OUTCOMES = frozenset({"requested", "already_requested", "not_found", "security_unavailable",
-                              "billing_resolution_required"})
+                              "billing_resolution_required", "billing_unavailable"})
 CLOSURE_COMPLETED = frozenset({"requested", "already_requested"})
 
 
@@ -84,7 +84,15 @@ class BillingActions:
             # A failure that may have followed a commit (or a provider write) is not proof of anything.
             return "outcome_unknown"
         result = getattr(outcome, "result", None)
-        return result if result in RECONCILE_COMPLETED | {"account_not_found"} else "outcome_unknown"
+        return result if result in RECONCILE_COMPLETED | {"account_not_found", "checkout_attempt_unresolved"} else "outcome_unknown"
+
+    def confirmed_closure(self, account_id, operation_id, close):
+        from kalillac_billing.closure import refresh_before_closure
+        service = self.service()
+        return refresh_before_closure(
+            account_id, operation_id, close, gateway=self.gateway, session_factory=self.session_factory,
+            allowed_price_ids=self.allowed_price_ids, reconcile=getattr(service, "_reconcile_account", service.reconcile_account),
+        )
 
     def cancel(self, account_id: uuid.UUID, *, at_period_end: bool, operation_id=None) -> CancelResult:
         """The operation id (when the service accepts one) makes Stripe's idempotency key, so a resumed
@@ -152,13 +160,6 @@ class OperatorActions:
             return "outcome_unknown", False
         except Exception:
             return "outcome_unknown", False
-        finally:
-            dispose = getattr(operator, "dispose", None)
-            if dispose is not None:
-                try:
-                    dispose()
-                except Exception:
-                    pass
         outcome = getattr(result, "outcome", None)
         replayed = getattr(result, "replayed", False)
         if outcome not in CLOSURE_OUTCOMES or type(replayed) is not bool:
@@ -176,33 +177,6 @@ def financial_limits():
     return (None, "off") if config is None else (config.limits, "on")
 
 
-def _assume_owner(session):
-    """The owner role, as the ledger tool's hold commands do, with fixed operator limits."""
-    from sqlalchemy import text
-    if session.get_bind().dialect.name != "postgresql":
-        return
-    from kalillac_db.migration_roles import migration_owner_role
-    session.execute(text("SET LOCAL lock_timeout = '5s'"))
-    session.execute(text("SET LOCAL statement_timeout = '30s'"))
-    session.execute(text(f"SET LOCAL ROLE {migration_owner_role()}"))
-
-
-def set_spending_hold(session_factory, paused: bool, now) -> str:
-    """paused | resumed | unchanged | not_authorized_for_spending_hold | not_available | outcome_unknown."""
-    try:
-        from kalillac_db.repositories import finance_spending_hold
-    except Exception:
-        return "not_available"
-    if not hasattr(finance_spending_hold, "set_paused"):
-        return "not_available"
-    try:
-        with session_factory() as session, session.begin():
-            _assume_owner(session)
-            changed = finance_spending_hold.set_paused(session, paused, now)
-    except Exception as error:
-        if sqlstate(error) == INSUFFICIENT_PRIVILEGE:
-            return "not_authorized_for_spending_hold"
-        return "outcome_unknown"
-    if not changed:
-        return "unchanged"
-    return "paused" if paused else "resumed"
+def set_spending_hold(session, paused: bool, revision: int, now) -> str:
+    from kalillac_db.repositories.finance_spending_hold import change_at_revision
+    return change_at_revision(session, paused, revision, now)

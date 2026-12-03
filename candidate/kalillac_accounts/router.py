@@ -276,6 +276,8 @@ def _authority_refusal(outcome: str | None, result: Any) -> JSONResponse:
             response = _error(429, "too_many_operations")
             response.headers["Retry-After"] = str(retry)
             return response
+    if outcome == "billing_unavailable":
+        return _error(503, "billing_unavailable")
     if outcome == "billing_resolution_required":
         # Closure only: the database refused it while billing is unresolved. Nothing changed and the
         # session stays, so the customer can manage billing and retry.
@@ -938,12 +940,11 @@ def build_account_router(
         return response
 
     async def v1_proven(request: Request, fields: set[str], new_password_field: str | None, call, kind, outcomes,
-                        success: str, end_session_cookie: bool, prepare=None) -> JSONResponse:
+                        success: str, end_session_cookie: bool, run_closure=None) -> JSONResponse:
         """A signed-in customer's own operation proven by the current password: the body, the exact
         original session, the login limiter (shared with sign-in, keyed by the account's email), one
         password-work admission for verifying the current password (and hashing a new one), then the
-        authority. Every path after the limiter admits the attempt ends it exactly once. prepare(user_id),
-        when given, runs after the proof and before the authority; it must not raise."""
+        authority. The closure runner holds billing confirmation across the authority call."""
         body = await _read_exact_body(request, fields)
         if isinstance(body, JSONResponse):
             return body
@@ -996,9 +997,10 @@ def build_account_router(
         if new_password_field:
             arguments["new_password_hash"] = proven
         try:
-            if prepare is not None:
-                await prepare(identity.user_id)
-            result = await call_authority(call, **arguments)
+            if run_closure is None:
+                result = await call_authority(call, **arguments)
+            else:
+                result = await run_closure(identity.user_id, arguments)
         except BaseException:
             limiter.release(limit_keys)
             raise
@@ -1043,14 +1045,24 @@ def build_account_router(
                                    "change_password", PasswordChanged, CHANGE_OUTCOMES, "changed",
                                    end_session_cookie=False)
 
-        async def refresh_billing(user_id) -> None:
-            """With billing enabled, re-read the account's subscription or pending Checkout from Stripe
-            first (kalillac_billing.closure.refresh_before_closure), so stale local state cannot let a live
-            subscription through. It never raises; on failure the database judges the stored state."""
+        async def run_confirmed_closure(user_id, arguments):
             from kalillac_billing.closure import pre_closure_refresh
+            from .v1_authority import DeletionRequested
             refresh = pre_closure_refresh()
-            if refresh is not None:
-                await run_in_threadpool(refresh, user_id)
+            if refresh is None or v1_authority is None:
+                return await call_authority("request_own_deletion", **arguments)
+
+            code, result = await run_in_threadpool(
+                refresh, user_id, arguments["operation_id"],
+                lambda: v1_authority.request_own_deletion(**arguments),
+            )
+            if result is not None:
+                return result
+            if code in ("billing_resolution_required", "checkout_attempt_unresolved"):
+                return DeletionRequested("billing_resolution_required", None, False)
+            if code == "outcome_unknown":
+                return DeletionRequested("outcome_unknown", None, False)
+            return DeletionRequested("billing_unavailable", None, False)
 
         @router.post("/deletion-request")
         async def request_deletion(request: Request):
@@ -1060,7 +1072,7 @@ def build_account_router(
             # closure_outcome_unknown when the request was sent but its commit was not confirmed.
             return await v1_proven(request, {"current_password"}, None, "request_own_deletion",
                                    DeletionRequested, OWN_CLOSURE_OUTCOMES, "requested", end_session_cookie=True,
-                                   prepare=refresh_billing)
+                                   run_closure=run_confirmed_closure)
 
     if registration_http is not None:
         from .registration_http import confirmation_router

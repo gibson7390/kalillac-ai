@@ -1,8 +1,7 @@
 """Migration 0032 on real disposable PostgreSQL 16 after the operator transition (V1 active, the runtime
 login R under E1a's final grants): customer support requests through the real V1 session authority, and the
-owner administration API through its own login (a member of R and of the NOLOGIN administration role that
-alone holds the audit and note grants), including the pre-closure Stripe refresh and the real V1 operator
-authority for a closure request, and the owner-role boundary of the spending hold.
+owner administration API through a dedicated NOLOGIN role, including the pre-closure Stripe refresh,
+the real V1 operator authority, and atomic spending-hold mutations.
 
 Reaching `live` at all proves the 0032 catalog leaves the V1 classification (kalillac_accounts/v1_schema.py)
 qualified: the transition refuses any unreviewed trigger, function, rule or bridge."""
@@ -60,7 +59,7 @@ def denied(engine, statement, **params):
     assert getattr(refused.value.orig, "sqlstate", None) == "42501", statement
 
 
-def test_support_and_administration_under_the_final_grants(live):
+def test_support_and_administration_under_the_final_grants(live, monkeypatch):
     w = live
     assert post(w, "/api/account/register", {"email": EMAIL}).status_code == 202
     assert post(w, "/api/account/register/confirm", {"token": w.token(), "password": PASSWORDS[0]}).status_code == 200
@@ -89,25 +88,49 @@ def test_support_and_administration_under_the_final_grants(live):
     denied(w.runtime_engine, "SELECT count(*) FROM kalillac.support_request_notes")
     denied(w.runtime_engine, "UPDATE kalillac.support_requests SET status = 'closed'")
 
-    # The administration login: its own credentials, a member of R and of the NOLOGIN administration role.
+    # The admin login and its parent have only the installed commercial grants.
     database = w.runtime_engine.url.database
     name, password = "kalillac_test_admin_" + uuid.uuid4().hex[:12], secrets.token_urlsafe(24)
     role = "kalillac_test_adminrole_" + uuid.uuid4().hex[:12]
+    env = {"KALILLAC_ADMIN_ROLE": role}
     admin_sql(w, f"CREATE ROLE {name} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '{password}'",
-              f"GRANT {w.names['app']} TO {name}", f"GRANT CONNECT ON DATABASE {database} TO {name}")
+              f"GRANT CONNECT ON DATABASE {database} TO {name}")
     engine = create_engine(w.runtime_engine.url.set(username=name, password=password), hide_parameters=True)
-    with engine.connect() as c:                       # Without the administration role: refused at startup.
-        assert "kalillac.admin_audit_events:INSERT" in missing_admin_grants(c)
+    with engine.connect() as c:
+        assert "admin_audit_events:INSERT" in missing_admin_grants(c)
     with pytest.raises(AdminConfigError):
-        verify_admin_grants(engine)
-    # Provisioning: the operator creates the NOLOGIN role, and the owner runs 0032's administration grants.
+        verify_admin_grants(engine, env)
     admin_sql(w, f"CREATE ROLE {role} NOLOGIN NOINHERIT")
     with w.migration.begin() as c:
         c.exec_driver_sql(f"SET LOCAL ROLE {w.names['owner']}")
         for statement in _migration_0032().admin_grant_statements(role):
             c.exec_driver_sql(statement)
     admin_sql(w, f"GRANT {role} TO {name}")
-    verify_admin_grants(engine)
+    verify_admin_grants(engine, env)
+    for private in ("conversations", "messages", "spaces"):
+        denied(engine, f"SELECT * FROM kalillac.{private}")
+    denied(engine, f"SET ROLE {w.names['owner']}")
+    denied(engine, f"SET ROLE {w.names['app']}")
+    # Include a membership that can be assumed but supplies no inherited grants.
+    admin_sql(w, f"GRANT {w.names['app']} TO {name} WITH INHERIT FALSE, SET TRUE")
+    with pytest.raises(AdminConfigError, match="only its dedicated"):
+        verify_admin_grants(engine, env)
+    admin_sql(w, f"REVOKE {w.names['app']} FROM {name}")
+    with w.migration.begin() as c:
+        c.exec_driver_sql(f"SET LOCAL ROLE {w.names['owner']}")
+        c.exec_driver_sql(f"GRANT SELECT ON kalillac.messages TO {name}")
+    with pytest.raises(AdminConfigError, match="unexpected table privileges"):
+        verify_admin_grants(engine, env)
+    with w.migration.begin() as c:
+        c.exec_driver_sql(f"SET LOCAL ROLE {w.names['owner']}")
+        c.exec_driver_sql(f"REVOKE SELECT ON kalillac.messages FROM {name}")
+        c.exec_driver_sql(f"GRANT SELECT ON kalillac.messages TO {role}")
+    with pytest.raises(AdminConfigError, match="unexpected table privileges"):
+        verify_admin_grants(engine, env)
+    with w.migration.begin() as c:
+        c.exec_driver_sql(f"SET LOCAL ROLE {w.names['owner']}")
+        c.exec_driver_sql(f"REVOKE SELECT ON kalillac.messages FROM {role}")
+    verify_admin_grants(engine, env)
     operator_engines = []
 
     def operator_factory():
@@ -118,16 +141,12 @@ def test_support_and_administration_under_the_final_grants(live):
         return authority
     try:
         factory = sessionmaker(bind=engine, expire_on_commit=False)
-        owner = sessionmaker(bind=w.migration, expire_on_commit=False)     # The migration login (owner SET).
         settings = AdminSettings(token_sha256=hashlib.sha256(TOKEN.encode()).digest(), actor="owner-pg")
         gateway = Gateway(user)
         billing = BillingActions(gateway=gateway, session_factory=factory, allowed_price_ids={PRICE})
         admin = TestClient(build_admin_app(settings=settings, session_factory=factory, billing=billing,
                                            operator=OperatorActions(operator_factory)),
                            base_url="http://127.0.0.1:8070")
-        with_owner = TestClient(build_admin_app(settings=settings, session_factory=factory,
-                                                finance_session_factory=owner), base_url="http://127.0.0.1:8070")
-
         def get(path):
             reply = admin.get(P + path, headers=AUTH)
             assert reply.status_code == 200, (path, reply.text)
@@ -190,13 +209,26 @@ def test_support_and_administration_under_the_final_grants(live):
         assert (reconciled["outcome"], reconciled["completed"]) == ("subscription_reconciled", True)
         assert get(f"/accounts/{user}")["billing"]["subscription_status"] == "active"
 
-        # The spending hold needs the owner role: the administration login cannot assume it.
-        refused = act("/spending-hold/pause")
-        assert (refused["outcome"], refused["completed"]) == ("not_authorized_for_spending_hold", False)
-        assert get("/spending-hold")["paused"] is False
-        assert act("/spending-hold/pause", client=with_owner)["outcome"] == "paused"
+        # The narrow routine can change the hold without ownership or direct writes.
+        denied(engine, "UPDATE kalillac.finance_spending_holds SET paused = false")
+        denied(w.runtime_engine, "SELECT kalillac.commercial_change_spending_hold(false, 0, now())")
+        revision = get("/spending-hold")["revision"]
+        assert act("/spending-hold/pause", expected_revision=revision)["outcome"] == "paused"
         assert get("/spending-hold")["paused"] is True
-        assert act("/spending-hold/resume", client=with_owner)["outcome"] == "resumed"
+        stale_resume = act("/spending-hold/resume", expected_revision=revision)
+        assert (stale_resume["outcome"], stale_resume["completed"]) == ("hold_revision_changed", False)
+        assert get("/spending-hold")["paused"] is True
+
+        from concurrent.futures import ThreadPoolExecutor
+        revision = get("/spending-hold")["revision"]
+        operation = str(uuid.uuid4())
+        payload = {"operation_id": operation, "expected_revision": revision}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(lambda _: admin.post(P + "/spending-hold/resume", json=payload, headers=AUTH),
+                                    range(2)))
+        assert all(reply.status_code == 200 and reply.json()["outcome"] == "resumed" for reply in replies)
+        assert sorted(reply.json()["replayed"] for reply in replies) == [False, True]
+        assert get("/spending-hold")["paused"] is False
 
         # Closure through the real V1 operator authority (P). Stored state still says active (the
         # cancellation's webhook has not arrived): the pre-closure refresh reads Stripe first, so the guard
@@ -229,7 +261,7 @@ def test_support_and_administration_under_the_final_grants(live):
                 authority.dispose()
             except Exception:
                 pass
-        admin_sql(w, f"REVOKE CONNECT ON DATABASE {database} FROM {name}", f"REVOKE {w.names['app']} FROM {name}")
+        admin_sql(w, f"REVOKE CONNECT ON DATABASE {database} FROM {name}")
         with w.admin_engine.connect() as c:
             c.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = :n"), {"n": name})
         admin_sql(w, f"DROP ROLE {name}")

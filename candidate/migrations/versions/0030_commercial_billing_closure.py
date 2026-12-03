@@ -3,31 +3,17 @@
 Revision ID: 0030_commercial_billing_closure
 Revises: 0029_account_preferences
 
-A deletion request revokes every session; with a paid subscription still live the customer then lost the
-Customer Portal while Stripe kept renewing. From this revision the database refuses the request while the
-account's billing is unresolved (policy: kalillac_billing/closure.py):
-
-* PostgreSQL only: one trigger function, kalillac.commercial_billing_closure_guard(), SECURITY DEFINER,
-  owned by the schema owner (who owns account_billing), fixed search_path, EXECUTE revoked from PUBLIC
-  and granted to nobody; and one BEFORE INSERT trigger on kalillac.account_security_events that refuses
-  the 'account_deletion_request' event with SQLSTATE KLB01 while a linked subscription is not resolved or
-  a Checkout is pending. Both deletion authorities (0023) insert that event in the same transaction that
-  marks the account, after locking its users row, so the refusal rolls the whole request back. No grant,
-  role, table, column or data changes; the 0023 functions are unchanged. The V1 classifier, the
-  application's S and P boundaries and startup (with billing enabled) compare the function and trigger
-  exactly (closure.guard_verified).
-* Every dialect: billing_cases.kind gains 'closed_account', the case opened when a subscription is found
-  still live on an account whose deletion was requested (Kalillac schedules its cancellation at period
-  end; the owner decides any refund).
-
-Downgrade removes both, and is refused while any 'closed_account' case exists (billing history is never
-deleted to step down).
+The V1 deletion authorities share a trigger that refuses unresolved billing and
+requires an operation-specific Stripe confirmation for linked subscriptions.
+The migration also caps existing scheduled-cancellation entitlements at the
+period end. It preserves customer and billing history.
 """
 from __future__ import annotations
 
 import hashlib
 
 from alembic import op
+import sqlalchemy as sa
 
 revision = "0030_commercial_billing_closure"
 down_revision = "0029_account_preferences"
@@ -42,32 +28,43 @@ KINDS = KINDS_BEFORE + ("closed_account",)
 # Frozen here; kalillac_billing.closure pins its SHA-256 and tests compare the two.
 BODY = """
 DECLARE
- v_subscription text;
- v_status text;
- v_cancel boolean;
- v_attempt uuid;
- v_attempt_at timestamptz;
- v_session text;
+ v_billing kalillac.account_billing%ROWTYPE;
 BEGIN
  IF NEW.event_type IS DISTINCT FROM 'account_deletion_request' THEN
   RETURN NEW;
  END IF;
- SELECT b.stripe_subscription_id, b.subscription_status, b.cancel_at_period_end, b.checkout_attempt_id,
-        b.checkout_attempt_created_at, b.stripe_checkout_session_id
-  INTO v_subscription, v_status, v_cancel, v_attempt, v_attempt_at, v_session
-  FROM kalillac.account_billing b WHERE b.user_id = NEW.user_id;
+ SELECT b.* INTO v_billing FROM kalillac.account_billing b WHERE b.user_id = NEW.user_id;
  IF NOT FOUND THEN
   RETURN NEW;
  END IF;
- IF v_subscription IS NOT NULL
-    AND COALESCE(v_status NOT IN ('canceled', 'incomplete_expired'), true)
-    AND NOT COALESCE(v_status IN ('active', 'trialing') AND v_cancel, false) THEN
+ IF v_billing.stripe_checkout_session_id IS NOT NULL OR v_billing.checkout_attempt_id IS NOT NULL THEN
   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
  END IF;
- IF v_session IS NOT NULL
-    OR (v_attempt IS NOT NULL
-        AND (v_attempt_at IS NULL OR v_attempt_at > pg_catalog.clock_timestamp() - interval '48 hours')) THEN
-  RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
+ IF v_billing.stripe_subscription_id IS NOT NULL THEN
+  IF NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired')
+          OR (v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end), false) THEN
+   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
+  END IF;
+  IF v_billing.closure_operation_id IS DISTINCT FROM NEW.operation_id
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
+                    WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
+                     AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
+                                       WHERE d.datname = pg_catalog.current_database())
+                     AND l.classid = 1263295538 AND l.objsubid = 2
+                     AND l.objid::bigint = (pg_catalog.hashtext(NEW.user_id::text)::bigint & 4294967295)
+                     AND l.mode = 'ExclusiveLock' AND l.granted)
+     OR NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_locks l
+          CROSS JOIN LATERAL (SELECT pg_catalog.hashtextextended(v_billing.closure_proof_id::text, 1263295538) AS key) k
+          WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
+            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
+                              WHERE d.datname = pg_catalog.current_database())
+            AND l.objsubid = 1
+            AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+            AND l.objid::bigint = (k.key & 4294967295)
+            AND l.mode = 'ExclusiveLock' AND l.granted) THEN
+   RAISE EXCEPTION USING ERRCODE = 'KLB02', MESSAGE = 'BILLING_CONFIRMATION_REQUIRED';
+  END IF;
  END IF;
  RETURN NEW;
 END
@@ -167,6 +164,23 @@ def _case_kinds(values):
 
 
 def upgrade():
+    op.add_column("account_billing", sa.Column("checkout_reference", sa.Uuid()), schema=SCHEMA)
+    op.add_column("account_billing", sa.Column("closure_operation_id", sa.Uuid()), schema=SCHEMA)
+    op.add_column("account_billing", sa.Column("closure_backend_pid", sa.Integer()), schema=SCHEMA)
+    op.add_column("account_billing", sa.Column("closure_proof_id", sa.Uuid()), schema=SCHEMA)
+    op.execute("""
+        UPDATE kalillac.account_entitlements AS e
+        SET expires_at = (
+            SELECT b.current_period_end FROM kalillac.account_billing b WHERE b.user_id = e.user_id
+        )
+        WHERE e.tier = 'paid' AND e.source = 'stripe' AND e.expires_at IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM kalillac.account_billing b
+            WHERE b.user_id = e.user_id AND b.cancel_at_period_end
+              AND b.subscription_status IN ('active', 'trialing')
+              AND b.current_period_end < e.expires_at
+          )
+    """)
     postgresql = op.get_context().dialect.name == "postgresql"
     if postgresql:
         for statement in upgrade_statements():
@@ -186,3 +200,7 @@ def downgrade():
         if op.get_bind().execute(text("SELECT 1 FROM kalillac.billing_cases WHERE kind = 'closed_account'")).first():
             raise RuntimeError("COMMERCIAL_BILLING_CLOSURE_DOWNGRADE_REFUSED")
     _case_kinds(KINDS_BEFORE)
+    op.drop_column("account_billing", "checkout_reference", schema=SCHEMA)
+    op.drop_column("account_billing", "closure_proof_id", schema=SCHEMA)
+    op.drop_column("account_billing", "closure_backend_pid", schema=SCHEMA)
+    op.drop_column("account_billing", "closure_operation_id", schema=SCHEMA)

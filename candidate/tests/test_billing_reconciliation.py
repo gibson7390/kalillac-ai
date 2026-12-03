@@ -483,7 +483,7 @@ def test_linked_cancel_at_period_end_stays_paid_until_the_bounded_expiry(db, gat
 
     assert _reconcile(db, gateway, user_id) == "subscription_reconciled"
     assert _billing(db, user_id).cancel_at_period_end is True
-    assert _entitlement(db, user_id) == ("paid", "stripe", PAID_EXPIRY)
+    assert _entitlement(db, user_id) == ("paid", "stripe", PERIOD_END)
 
 
 def test_provider_returning_another_subscription_is_refused(db, gateway):
@@ -669,7 +669,7 @@ def test_expired_checkout_clears_only_that_pending_attempt(db, gateway):
     _assert_checkout_cleared(_billing(db, user_id))
     checkout_columns = {
         "stripe_checkout_session_id", "checkout_session_expires_at",
-        "checkout_attempt_id", "checkout_attempt_created_at",
+        "checkout_attempt_id", "checkout_reference", "checkout_attempt_created_at",
         "checkout_customer_id", "checkout_price_id",
         "checkout_success_url", "checkout_cancel_url",
     }
@@ -767,7 +767,7 @@ def test_no_billing_row_is_nothing_to_reconcile_without_stripe(db, gateway):
     assert gateway.checkout_calls == gateway.portal_calls == []
 
 
-def test_billing_row_without_subscription_or_session_is_nothing_to_reconcile(db, gateway):
+def test_billing_row_with_only_an_unknown_checkout_attempt_stays_unresolved(db, gateway):
     user_id = _add_user(db)
     with db() as session, session.begin():
         billing = get_or_create_billing(session, user_id)
@@ -777,7 +777,7 @@ def test_billing_row_without_subscription_or_session_is_nothing_to_reconcile(db,
         billing.checkout_attempt_id = uuid.uuid4()
     before = _snapshot(db, user_id)
 
-    assert _reconcile(db, gateway, user_id) == "nothing_to_reconcile"
+    assert _reconcile(db, gateway, user_id) == "checkout_attempt_unresolved"
     assert _snapshot(db, user_id) == before
     assert gateway.retrieve_calls == gateway.checkout_retrievals == []
 

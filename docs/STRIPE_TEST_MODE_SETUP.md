@@ -21,7 +21,7 @@ so the Checkout page looks as customers will see it.
    staging.
 5. **Developers > Webhooks > Add endpoint**: `https://<staging host>/api/billing/stripe/webhook`, with
    exactly these events:
-   `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`,
+   `checkout.session.completed`, `checkout.session.expired`, `customer.subscription.created`, `customer.subscription.updated`,
    `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed`,
    `invoice.paid`, `invoice.payment_succeeded`, `invoice.payment_failed`, `charge.refunded`,
    `charge.dispute.created`,

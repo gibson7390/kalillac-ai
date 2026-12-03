@@ -32,7 +32,7 @@ printf %s "$TOKEN" | sha256sum
 **Database roles.** The administration privileges belong to their own `NOLOGIN` role, never to the public runtime role, so a compromised public application can neither read internal notes nor forge audit and idempotency rows.
 
 1. Before running migration 0032, create a `NOLOGIN` role (for example `CREATE ROLE kalillac_admin NOLOGIN NOINHERIT`) and set `KALILLAC_ADMIN_ROLE` to its name in the migration environment. The migration refuses a name that is not a simple lowercase identifier, names the runtime or owner role, does not exist or can log in.
-2. Create a dedicated `LOGIN INHERIT` role with its own password, grant it `CONNECT`, and make it a member of both the runtime role (`KALILLAC_MIGRATION_APP_ROLE`, for the account and billing reads and the billing writes) and the administration role.
+2. Create a dedicated `LOGIN INHERIT` role with its own password and `CONNECT`. Grant membership only in the administration role. Set `KALILLAC_ADMIN_ROLE` for the admin server as well. Startup verifies both roles' effective privileges and their membership graph. Conversation, message and file tables are outside the grant list.
 
 Migration 0032 grants:
 
@@ -44,7 +44,7 @@ Migration 0032 grants:
 
 If `KALILLAC_ADMIN_ROLE` was unset when 0032 ran, no role holds the administration grants and the server refuses to start. Create the role later and run, as the owner role, the statements that `admin_grant_statements(role)` in `migrations/versions/0032_commercial_support_admin.py` returns.
 
-None of these tables allows `DELETE`, so the audit and the notes are append-only. The emergency spending hold needs the owner role. Without `SET` membership in the owner role, pause and resume report `not_authorized_for_spending_hold`. Granting that membership gives this process owner rights, so treat it as a deliberate choice.
+The audit and notes are append-only. The admin role can execute a scoped, reviewed routine for the emergency hold. The hold change and its audit rows commit together. Supply the latest `revision` from the hold status as `expected_revision`. A superseded request returns `hold_revision_changed` and requires a fresh read and operation ID.
 
 ## Requests
 
@@ -70,7 +70,7 @@ None of these tables allows `DELETE`, so the audit and the notes are append-only
   * A retry after a final outcome is recorded returns that outcome with `replayed: true`. The action does not run again.
   * A retry after an outcome that is not final runs a fresh attempt (at most 10 per operation). Each attempt is claimed by inserting its own intent row, so two concurrent retries never both run; the loser gets `409 operation_in_progress`.
   * A retry within 120 seconds of an unfinished attempt returns `409 operation_in_progress`. A retry after that resumes that attempt once.
-  * Every external action is safe to repeat: reconciliation re-reads Stripe, cancellation and the hold are idempotent (cancellation reuses the operation id as Stripe's idempotency key), and the V1 authority replays its own operation id.
+  * Reconciliation re-reads Stripe. Cancellation reuses the operation ID as Stripe's idempotency key, and the V1 authority replays its own operation ID. Support-note retries must supply the same normalized note. The audit keeps a keyed fingerprint without returning it in the API.
   * Reusing an `operation_id` for another action, target or parameter returns `409 operation_id_reused`.
 * **`audit_recorded: false`** means the action ran but its outcome row could not be written.
 * **Not audited:** a validation error, a missing target (`404 not_found`) and an unconfigured capability (`503 not_configured`, `not_available` or `operator_unavailable`). None of these changes anything.
@@ -90,8 +90,8 @@ None of these tables allows `DELETE`, so the audit and the notes are append-only
 | `GET /closures` | Deletion-requested accounts with `subscription_status`, `cancel_at_period_end`, `current_period_end`, `pending_checkout`, `entitlement_effective`, `billing_resolved` and `unresolved_support_requests`, plus `unresolved_closure_support_requests` |
 | `GET /finance` | `configuration` (`on`, `off` or `invalid`), the ledger `summary`, `account_exposure` and `spending_hold`, each read from one snapshot or reported as `{"unavailable": reason}` |
 | `GET /anomalies?past_due_days=7&case_days=7&support_days=3&checkout_hours=24` | Items with `kind`, `severity` (`critical`, `warning` or `info`), `source` (`billing` or `finance`), `account_id` and `details`, plus `counts` and `sources` |
-| `GET /spending-hold` | `paused`, `changed_at` |
-| `POST /spending-hold/pause` and `POST /spending-hold/resume` `{}` | Outcomes: `paused`, `resumed`, `unchanged`, `not_authorized_for_spending_hold`, `not_available` and `outcome_unknown` |
+| `GET /spending-hold` | `paused`, `changed_at`, `revision` |
+| `POST /spending-hold/pause` and `POST /spending-hold/resume` `{"expected_revision":42}` | Outcomes are `paused`, `resumed`, `unchanged`, and `hold_revision_changed`. |
 | `GET /billing-cases?status=open,acknowledged\|all` | Defaults to cases that are not closed, oldest first |
 | `GET /billing-cases/{id}` | The case, with `charge_id`, `customer_id` and `last_event_id` |
 | `POST /billing-cases/{id}/acknowledge` and `POST /billing-cases/{id}/close` `{}` | The same rules as `tools/billing_cases.py`. Outcomes: `acknowledged`, `closed` and `invalid_transition` |

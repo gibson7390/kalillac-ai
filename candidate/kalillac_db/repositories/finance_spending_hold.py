@@ -34,15 +34,18 @@ def _lock(session, *, operator):
         raise RuntimeError("financial admission requires read committed")
 
 
-def status(session):
+def status(session, *, include_revision=False):
     """{"paused": bool, "changed_at": ISO-8601 text or None}."""
-    row = session.execute(select(FinanceSpendingHold.paused, FinanceSpendingHold.occurred_at)
+    row = session.execute(select(FinanceSpendingHold.paused, FinanceSpendingHold.occurred_at, FinanceSpendingHold.id)
                           .order_by(FinanceSpendingHold.id.desc()).limit(1)).one_or_none()
     if row is None:
-        return {"paused": False, "changed_at": None}
+        return {"paused": False, "changed_at": None, **({"revision": 0} if include_revision else {})}
     if type(row.paused) is not bool:
         raise RuntimeError("unreadable spending hold")
-    return {"paused": row.paused, "changed_at": row.occurred_at.isoformat()}
+    result = {"paused": row.paused, "changed_at": row.occurred_at.isoformat()}
+    if include_revision:
+        result["revision"] = row.id
+    return result
 
 
 def require_spending_open(session):
@@ -65,3 +68,23 @@ def set_paused(session, paused, now):
     session.add(FinanceSpendingHold(paused=paused, occurred_at=now))
     session.flush()
     return True
+
+
+def change_at_revision(session, paused, revision, now):
+    """Apply an audited admin decision on the caller's open transaction."""
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        session.execute(text("SET LOCAL statement_timeout = '30s'"))
+        return session.scalar(text("SELECT kalillac.commercial_change_spending_hold(:paused, :revision, :now)"),
+                              {"paused": paused, "revision": revision, "now": now})
+
+    # SQLite serializes writes. The caller has already inserted the audit
+    # intent in this transaction, acquiring the write lock before this read.
+    latest = status(session, include_revision=True)
+    if latest["revision"] != revision:
+        return "hold_revision_changed"
+    session.add(FinanceSpendingHold(paused=paused, occurred_at=now))
+    session.flush()
+    if latest["paused"] == paused:
+        return "unchanged"
+    return "paused" if paused else "resumed"

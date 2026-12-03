@@ -379,7 +379,7 @@ def make_gateway_class():
                                         expires_at=_ts(session["expires_at"]), subscription_id=session.get("subscription"))
 
         def create_checkout_session(self, *, price_id, customer_id, kalillac_user_id, success_url, cancel_url,
-                                    idempotency_key):
+                                    idempotency_key, attempt_reference=None):
             with self.record.lock:
                 data = self.record.load()
                 for session in data["sessions"].values():

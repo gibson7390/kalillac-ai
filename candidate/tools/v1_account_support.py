@@ -199,6 +199,7 @@ def append_record(path, entry):
 
 
 CLOSURE_MESSAGES = {
+    "billing_unavailable": "fresh billing confirmation could not be obtained. The account remains open.",
     "billing_resolution_required": "refused by the billing closure guard: nothing changed and the customer's"
                                    " sessions stay. Resolve billing (cancel at period end or confirm the"
                                    " subscription ended, settle any pending Checkout), reconcile, then retry.",
@@ -275,12 +276,23 @@ def run(argv, *, reader_factory, operator_factory, environ, billing_refresh=None
         except OSError:
             print("refused: the operator record could not be written; nothing was called")
             return 2
-        if action == "request_deletion" and billing_refresh is not None:
-            # Never raises; on failure the guard judges the stored state.
-            print(json.dumps({"billing_refresh": billing_refresh(account_id)}, sort_keys=True))
+        def operate():
+            return operator.operate(action, operation_id=operation_id, account_id=account_id)
+
         try:
-            result = operator.operate(action, operation_id=operation_id, account_id=account_id)
-            outcome, replayed = result.outcome, result.replayed
+            if action == "request_deletion" and billing_refresh is not None:
+                code, result = billing_refresh(account_id, operation_id, operate)
+                print(json.dumps({"billing_refresh": code}, sort_keys=True))
+            else:
+                code, result = "not_configured", operate()
+            if result is not None:
+                outcome, replayed = result.outcome, result.replayed
+            elif code in ("billing_resolution_required", "checkout_attempt_unresolved"):
+                outcome, replayed = "billing_resolution_required", False
+            elif code == "outcome_unknown":
+                outcome, replayed = "outcome_unknown", False
+            else:
+                outcome, replayed = "billing_unavailable", False
         except V1AuthorityUnavailable:
             outcome, replayed = "unavailable", False
         append_record(record_path, {**entry, "at": _iso(datetime.now(timezone.utc)), "phase": "outcome",
@@ -289,7 +301,7 @@ def run(argv, *, reader_factory, operator_factory, environ, billing_refresh=None
                          sort_keys=True))
         if outcome in CLOSURE_MESSAGES:
             print(f"{outcome}: {CLOSURE_MESSAGES[outcome]}")
-        if outcome in ("unavailable", "outcome_unknown"):
+        if outcome in ("unavailable", "billing_unavailable", "outcome_unknown"):
             return 1
         with reader_factory() as session, session.begin():
             print(json.dumps({"after": account_state(session, account_id)}, sort_keys=True))
@@ -339,8 +351,10 @@ def billing_refresh_from_settings(factory):
     from kalillac_billing.closure import refresh_before_closure
     from kalillac_billing.stripe_gateway import StripeGateway
     gateway = StripeGateway(config)
-    return lambda account_id: refresh_before_closure(account_id, gateway=gateway, session_factory=factory,
-                                                     allowed_price_ids=config.allowed_price_ids)
+    def confirmed(account_id, operation_id, close):
+        return refresh_before_closure(account_id, operation_id, close, gateway=gateway, session_factory=factory,
+                                      allowed_price_ids=config.allowed_price_ids)
+    return confirmed
 
 
 def main(argv=None):

@@ -238,7 +238,18 @@ def test_a_live_subscription_refuses_both_paths_and_changes_nothing(world):
     # Scheduled to end at period end: closure proceeds and ends every session.
     admin_sql(w, "UPDATE kalillac.account_billing SET cancel_at_period_end = true WHERE user_id=:u", u=user)
     operation = uuid.uuid4()
-    assert own(w, operation, k, stored) == ("requested", None, False)
+    with pytest.raises(DBAPIError) as unconfirmed:
+        own(w, operation, k, stored)
+    assert unconfirmed.value.orig.sqlstate == closure.CONFIRMATION_SQLSTATE
+    stripe = Stripe()
+    sub = f"sub_{user.hex[:12]}"
+    stripe.subscriptions[sub] = subscription(
+        user, subscription_id=sub, customer_id=f"cus_{user.hex[:12]}", cancel_at_period_end=True,
+    )
+    assert closure.refresh_before_closure(
+        user, operation, lambda: own(w, operation, k, stored), gateway=stripe,
+        session_factory=w.runtime_factory, allowed_price_ids=ALLOWED,
+    ) == ("subscription_reconciled", ("requested", None, False))
     assert requested_at(w, user) is not None and authorized(w, user, k) == 401
     # A replay is reported even if billing changed since (nothing new is inserted).
     admin_sql(w, "UPDATE kalillac.account_billing SET cancel_at_period_end = false WHERE user_id=:u", u=user)
@@ -290,6 +301,23 @@ def test_the_database_and_the_python_mirror_apply_one_policy(world, values):
     if expected:
         assert blocked(lambda: operate(w, uuid.uuid4(), user))
         assert requested_at(w, user) is None
+    elif resolved.get("stripe_subscription_id"):
+        operation = uuid.uuid4()
+        with pytest.raises(DBAPIError) as refused:
+            operate(w, operation, user)
+        assert refused.value.orig.sqlstate == closure.CONFIRMATION_SQLSTATE
+        assert requested_at(w, user) is None and authorized(w, user, k)
+        stripe = Stripe()
+        sub = f"sub_{user.hex[:12]}"
+        stripe.subscriptions[sub] = subscription(
+            user, status=resolved["subscription_status"], subscription_id=sub,
+            customer_id=f"cus_{user.hex[:12]}", cancel_at_period_end=resolved.get("cancel_at_period_end", False),
+        )
+        code, result = closure.refresh_before_closure(
+            user, operation, lambda: operate(w, operation, user), gateway=stripe,
+            session_factory=w.runtime_factory, allowed_price_ids=ALLOWED,
+        )
+        assert code == "subscription_reconciled" and result == ("requested", False)
     else:
         assert operate(w, uuid.uuid4(), user) == ("requested", False)
 
@@ -327,8 +355,21 @@ def test_the_customers_authority_reports_billing_resolution_and_keeps_the_sessio
     assert (result.outcome, result.retry_after_seconds, result.replayed) == ("billing_resolution_required", None, False)
     assert requested_at(w, user) is None and authorized(w, user, k) is True
     admin_sql(w, "UPDATE kalillac.account_billing SET subscription_status='canceled' WHERE user_id=:u", u=user)
-    result = authority.request_own_deletion(operation_id=uuid.uuid4(), session_id=k[0], token_hash=k[1],
-                                            verified_password_hash=stored)
+    operation = uuid.uuid4()
+
+    def request():
+        return authority.request_own_deletion(operation_id=operation, session_id=k[0], token_hash=k[1],
+                                              verified_password_hash=stored)
+
+    assert request().outcome == "billing_unavailable" and authorized(w, user, k) is True
+    stripe = Stripe()
+    sub = f"sub_{user.hex[:12]}"
+    stripe.subscriptions[sub] = subscription(user, status="canceled", subscription_id=sub,
+                                             customer_id=f"cus_{user.hex[:12]}")
+    code, result = closure.refresh_before_closure(
+        user, operation, request, gateway=stripe, session_factory=w.runtime_factory, allowed_price_ids=ALLOWED,
+    )
+    assert code == "subscription_reconciled"
     assert result.outcome == "requested" and authorized(w, user, k) == 401
 
 
@@ -346,7 +387,7 @@ def test_the_operators_authority_and_tool_report_billing_resolution(world, tmp_p
     environ = {tool.RECORD_FILE_ENV: str(tmp_path / "record")}
     code = tool.run(["request-deletion", str(user), "--reason", "customer_request", "--apply"],
                     reader_factory=w.runtime_factory, operator_factory=lambda: build(w, "operator"), environ=environ,
-                    billing_refresh=lambda account_id: "checkout_open")
+                    billing_refresh=lambda uid, operation, close: ("billing_resolution_required", None))
     out = capsys.readouterr().out
     assert code == 0 and '"outcome": "billing_resolution_required"' in out and "billing_refresh" in out
     assert requested_at(w, user) is None and authorized(w, user, k) is True
@@ -450,3 +491,83 @@ def test_a_closure_completing_first_makes_a_late_purchase_end_and_opens_a_case(w
             ("closed_account", "active", "cancellation_scheduled", "open")]
         assert c.scalar(text("SELECT cancel_at_period_end FROM kalillac.account_billing WHERE user_id=:u"), {"u": user})
     assert "cancellation_scheduled" in capsys.readouterr().out
+
+
+def test_both_direct_authorities_refuse_an_abandoned_confirmation(world):
+    user, stored, k = signed_in(world)
+    operation = uuid.uuid4()
+    sub = f"sub_{user.hex[:12]}"
+    set_billing(world, user, stripe_subscription_id="sub", subscription_status="active", cancel_at_period_end=True)
+    stripe = Stripe()
+    stripe.subscriptions[sub] = subscription(
+        user, subscription_id=sub, customer_id=f"cus_{user.hex[:12]}", cancel_at_period_end=True,
+    )
+    # The refresh succeeds and persists its proof, then the request ends without
+    # sending either authority call. That proof cannot be used on a later connection.
+    assert closure.refresh_before_closure(
+        user, operation, lambda: "abandoned", gateway=stripe,
+        session_factory=world.runtime_factory, allowed_price_ids=ALLOWED,
+    ) == ("subscription_reconciled", "abandoned")
+    for close in (lambda: own(world, operation, k, stored), lambda: operate(world, operation, user)):
+        with pytest.raises(DBAPIError) as refused:
+            close()
+        assert refused.value.orig.sqlstate == closure.CONFIRMATION_SQLSTATE
+    from kalillac_db.repositories.billing import lock_billing_operations
+    with world.runtime_factory() as first, first.begin(), world.runtime_factory() as second, second.begin():
+        with world.admin_engine.connect() as connection:
+            proof_pid = connection.scalar(text("SELECT closure_backend_pid FROM kalillac.account_billing"
+                                               " WHERE user_id=:user"), {"user": user})
+        candidate = next(s for s in (first, second) if s.scalar(text("SELECT pg_backend_pid()")) == proof_pid)
+        assert lock_billing_operations(candidate, user) == proof_pid
+        with pytest.raises(DBAPIError) as stale:
+            operate(world, operation, user)
+        assert stale.value.orig.sqlstate == closure.CONFIRMATION_SQLSTATE
+    stripe.fail_retrieve = True
+    assert closure.refresh_before_closure(
+        user, operation, lambda: pytest.fail("failed Stripe read reached authority"), gateway=stripe,
+        session_factory=world.runtime_factory, allowed_price_ids=ALLOWED,
+    ) == ("provider_unavailable", None)
+    assert requested_at(world, user) is None and authorized(world, user, k)
+
+
+def test_resume_waits_for_confirmed_closure_and_never_revives_it(world):
+    user, stored, k = signed_in(world)
+    sub = f"sub_{user.hex[:12]}"
+    set_billing(world, user, stripe_subscription_id="sub", subscription_status="active", cancel_at_period_end=True)
+    stripe = Stripe()
+    stripe.subscriptions[sub] = subscription(
+        user, subscription_id=sub, customer_id=f"cus_{user.hex[:12]}", cancel_at_period_end=True,
+    )
+    operation, entered, release = uuid.uuid4(), threading.Event(), threading.Event()
+
+    def close():
+        entered.set()
+        assert release.wait(10)
+        return own(world, operation, k, stored)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        closing = pool.submit(closure.refresh_before_closure, user, operation, close, gateway=stripe,
+                              session_factory=world.runtime_factory, allowed_price_ids=ALLOWED)
+        assert entered.wait(10)
+        resuming = pool.submit(service.resume_subscription, user, gateway=stripe,
+                               session_factory=world.runtime_factory, allowed_price_ids=ALLOWED)
+        deadline = time.monotonic() + 3
+        while not waiting_on_lock(world) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        try:
+            assert waiting_on_lock(world) >= 1 and stripe.changes == []
+        finally:
+            release.set()
+        assert closing.result(15) == ("subscription_reconciled", ("requested", None, False))
+        assert resuming.result(15).outcome == "account_closed"
+    assert stripe.changes == [] and requested_at(world, user) is not None
+
+
+def test_unreviewed_spending_hold_routine_is_refused_by_the_v1_classifier(world):
+    from kalillac_db.admin_privileges import HOLD_FUNCTION
+
+    assert classify(world.owner_factory) == v1_schema.PREPARED
+    admin_sql(world, f"ALTER FUNCTION {HOLD_FUNCTION} RESET search_path")
+    with pytest.raises(v1_schema.V1SchemaRefused, match="inconsistent_schema"):
+        classify(world.owner_factory)

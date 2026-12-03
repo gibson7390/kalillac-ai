@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, func, or_, select
 
+from kalillac_billing.closure import closure_blockers
 from kalillac_db.models import (AccountBilling, AccountEntitlement, AccountSession, BillingCase,
                                 StripeWebhookEvent, User)
 from kalillac_db.models.support_request import SupportRequest
@@ -20,18 +21,6 @@ PAYING = ("active", "trialing", "past_due")
 TERMINAL = ("canceled", "incomplete_expired")
 SEVERITIES = ("critical", "warning", "info")
 ANOMALY_LIMIT = 500
-
-
-def closure_blockers(billing, now):
-    """Why the closure guard (migration 0030) would refuse this account's closure: kalillac_billing.closure's
-    one policy, so this view and the database agree. Empty when nothing blocks."""
-    if billing is None:
-        return ()
-    try:
-        from kalillac_billing.closure import closure_blockers as blockers
-    except ImportError:                              # A release without the guard: terminal or absent only.
-        return () if billing.subscription_status in (None, *TERMINAL) else ("subscription_unresolved",)
-    return tuple(blockers(billing, now))
 
 
 def _subscription_resolved(status, cancel_at_period_end):

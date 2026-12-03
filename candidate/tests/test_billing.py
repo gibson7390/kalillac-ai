@@ -175,6 +175,7 @@ class FakeGateway:
                 url=f"https://checkout.stripe.com/c/pay/{session_id}",
                 expires_at=datetime(2026, 10, 5, tzinfo=timezone.utc),
                 subscription_id=None,
+                attempt_reference=self.params_by_key[key].get("attempt_reference"),
             )
             self.sessions_by_key[key] = session_id
             self.sessions_by_id[session_id] = state
@@ -196,6 +197,7 @@ class FakeGateway:
             url=old.url if status == "open" else None,
             expires_at=old.expires_at,
             subscription_id=subscription_id,
+            attempt_reference=old.attempt_reference,
         )
 
     def create_portal_session(self, **kwargs):
@@ -223,6 +225,8 @@ class FakeGateway:
             kalillac_user_id=data.get("user"),
             # Test-mode events unless a test says otherwise.
             livemode=data.get("livemode", False),
+            object_id=data.get("object_id"),
+            checkout_reference=data.get("checkout_reference"),
         )
 
 
@@ -585,6 +589,7 @@ def test_checkout_uses_only_server_controlled_values(client, db, gateway):
             "kalillac_user_id": str(_user_id(db)),
             "success_url": CONFIG.success_url,
             "cancel_url": CONFIG.cancel_url,
+            "attempt_reference": str(billing.checkout_attempt_id),
             "idempotency_key": (
                 f"kalillac-checkout-{_user_id(db)}-{billing.checkout_attempt_id}"
             ),
@@ -1228,6 +1233,10 @@ def test_billing_schema_has_no_payment_fields():
         "checkout_cancel_url",
         "stripe_checkout_session_id",
         "checkout_session_expires_at",
+        "checkout_reference",
+        "closure_operation_id",
+        "closure_backend_pid",
+        "closure_proof_id",
         "created_at",
         "updated_at",
     }
@@ -1715,7 +1724,7 @@ def test_paid_expiry_is_period_end_plus_grace(client, db, gateway, status):
     assert expires_at == PERIOD_END + timedelta(days=7)
 
 
-def test_scheduled_cancellation_is_paid_only_through_period_plus_grace(
+def test_scheduled_cancellation_is_paid_only_through_period_end(
     client, db, gateway
 ):
     _register_and_login(client)
@@ -1724,7 +1733,7 @@ def test_scheduled_cancellation_is_paid_only_through_period_plus_grace(
 
     _deliver(client, "evt_1", "customer.subscription.updated", user=user_id)
 
-    assert _entitlement(db) == ("paid", "stripe", PAID_EXPIRY)
+    assert _entitlement(db) == ("paid", "stripe", PERIOD_END)
     assert _billing(db).cancel_at_period_end is True
 
 

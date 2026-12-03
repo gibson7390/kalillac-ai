@@ -40,6 +40,8 @@ import importlib.util
 import io
 import multiprocessing
 import os
+import socket
+import re
 from pathlib import Path
 import queue
 import secrets
@@ -49,6 +51,7 @@ import time
 import pytest
 
 MARKER = "github-actions-service-container"
+NAMESPACE_MARKER = "commercial-disposable-network-namespace"
 WORKFLOW_FILE = ".github/workflows/provider-ceilings-postgres.yml"
 CANDIDATE_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
@@ -119,6 +122,12 @@ def authorization_decision(environ):
     in_actions = environ.get("GITHUB_ACTIONS") == "true"
     marker = environ.get("CEILING_PG_DISPOSABLE")
     if not in_actions:
+        if marker == NAMESPACE_MARKER:
+            parent = environ.get("CEILING_PG_PARENT_NETNS", "")
+            directory = environ.get("CEILING_PG_DATA_ROOT", "")
+            if parent.isdecimal() and re.fullmatch(r"/tmp/kalillac-commercial-provider[.][A-Za-z0-9]+/data", directory):
+                return "local", "disposable commercial PostgreSQL network namespace"
+            return "fail", "the local PostgreSQL namespace and data root are missing or invalid"
         if marker is not None:
             return "fail", "the disposable-PostgreSQL marker is set outside GitHub Actions"
         return "skip", "runs only in the disposable GitHub Actions PostgreSQL job"
@@ -132,6 +141,14 @@ def authorization_decision(environ):
 
 
 DECISION, DECISION_REASON = authorization_decision(os.environ)
+if DECISION == "local":
+    # Verify that the local suite's hard-coded 5432 is isolated from the host.
+    netns = Path("/proc/self/ns/net")
+    if (not netns.exists() or str(netns.stat().st_ino) == os.environ["CEILING_PG_PARENT_NETNS"]
+            or {name for _index, name in socket.if_nameindex()} != {"lo"}):
+        DECISION, DECISION_REASON = "fail", "the local database is not in a separate loopback-only namespace"
+    else:
+        DECISION = "run"
 if DECISION == "fail":
     pytest.fail("provider-ceiling PostgreSQL verification refused: " + DECISION_REASON, pytrace=False)
 
@@ -141,6 +158,10 @@ def test_authorization_decision_logic():
             "RUNNER_OS": "Linux", "GITHUB_WORKFLOW_REF": f"owner/repo/{WORKFLOW_FILE}@refs/heads/x"}
     assert authorization_decision(good)[0] == "run"
     assert authorization_decision({})[0] == "skip"
+    local = {"CEILING_PG_DISPOSABLE": NAMESPACE_MARKER, "CEILING_PG_PARENT_NETNS": "1234",
+             "CEILING_PG_DATA_ROOT": "/tmp/kalillac-commercial-provider.AbCD1234/data"}
+    assert authorization_decision(local)[0] == "local"
+    assert authorization_decision({**local, "CEILING_PG_DATA_ROOT": "/var/lib/postgresql/data"})[0] == "fail"
     for environ in (
             {"CEILING_PG_DISPOSABLE": MARKER},                       # Marker outside GitHub Actions.
             {"CEILING_PG_DISPOSABLE": "anything"},
@@ -203,6 +224,9 @@ def _verify_connection(conn, user, dbname, current=None):
     ).fetchone()
     assert row[:5] == (True, PORT, dbname, user, current or user), row[:5]
     assert row[5] >= 160000, "PostgreSQL 16 is required"
+    if os.environ.get("CEILING_PG_DISPOSABLE") == NAMESPACE_MARKER and user == os.environ["CEILING_PG_ADMIN_USER"]:
+        discovered = conn.execute("SELECT current_setting('data_directory')").fetchone()[0]
+        assert discovered == os.environ["CEILING_PG_DATA_ROOT"], "database is not this disposable cluster"
     if dbname == DATABASE:
         assert STATE["nonce"] and row[6] == "ceiling-verify " + STATE["nonce"], "database is not this run's"
 
@@ -523,7 +547,7 @@ def _recheck_worker_environment():
     """A spawned worker repeats the parent's refusals against the environment
     it inherited: the disposable GitHub Actions decision, the disposable
     settings and the libpq override refusal (also enforced by _connect)."""
-    decision, reason = authorization_decision(os.environ)
+    decision, reason = DECISION, DECISION_REASON
     if decision != "run":
         raise AssertionError("worker refused: " + reason)
     _settings()

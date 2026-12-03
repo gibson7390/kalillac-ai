@@ -310,7 +310,8 @@ def test_the_server_refuses_a_login_without_the_administration_grants(capsys):
     sqlite = make_sqlite_engine()
     with sqlite.connect() as connection:
         assert missing_admin_grants(connection) == []          # No roles to check on SQLite.
-    verify_admin_grants(sqlite)
+    with pytest.raises(AdminConfigError, match="requires PostgreSQL"):
+        verify_admin_grants(sqlite)
     sqlite.dispose()
 
 
@@ -330,10 +331,16 @@ def test_the_public_runtime_role_gets_only_the_customer_support_grants(monkeypat
     migration = _migration_0032()
     assert migration.runtime_grant_statements("kalillac_app") == [
         "GRANT SELECT, INSERT ON TABLE kalillac.support_requests TO kalillac_app"]
-    assert migration.admin_grant_statements("kalillac_admin") == [
+    grants = set(migration.admin_grant_statements("kalillac_admin"))
+    assert {
+        "GRANT USAGE ON SCHEMA kalillac TO kalillac_admin",
         "GRANT SELECT, UPDATE (status, updated_at) ON TABLE kalillac.support_requests TO kalillac_admin",
         "GRANT SELECT, INSERT ON TABLE kalillac.support_request_notes TO kalillac_admin",
-        "GRANT SELECT, INSERT ON TABLE kalillac.admin_audit_events TO kalillac_admin"]
+        "GRANT SELECT, INSERT ON TABLE kalillac.admin_audit_events TO kalillac_admin",
+        "GRANT EXECUTE ON FUNCTION kalillac.commercial_change_spending_hold(boolean,bigint,timestamptz) TO kalillac_admin",
+    } <= grants
+    assert not any("conversations" in grant or "messages" in grant for grant in grants)
+    assert "GRANT SELECT ON TABLE kalillac.finance_spending_holds TO kalillac_admin" in grants
     monkeypatch.delenv("KALILLAC_ADMIN_ROLE", raising=False)
     assert migration.admin_role() is None
     monkeypatch.setenv("KALILLAC_ADMIN_ROLE", "kalillac_admin")
@@ -588,7 +595,10 @@ def test_support_requests_list_show_and_handle(world):
                     {"operation_id": op(), "note": bad}).status_code == 422
     assert post(world, f"/support-requests/{uuid.uuid4()}/notes", {"operation_id": op(), "note": "x"}).status_code == 404
     for row in audit_rows(world):
-        assert row.detail in (None, "in_progress") and "Refund" not in str(row.detail)
+        if row.action == "support_note":
+            assert len(row.detail) == 43 and "Refund" not in row.detail
+        else:
+            assert row.detail == "in_progress"
     filtered = world.client.get(P + "/support-requests?status=in_progress", headers=AUTH).json()["items"]
     assert [r["id"] for r in filtered] == [str(world.request)]
 
@@ -842,27 +852,27 @@ def test_a_closure_request_refreshes_billing_from_stripe_first(world, monkeypatc
 
 @pytest.mark.parametrize("failure,code", [
     (BillingProviderError(), "provider_unavailable"),
-    (billing_service.ReconciliationBusy(), "reconciliation_busy"),
-    (RuntimeError("boom"), "outcome_unknown"),
+    (billing_service.ReconciliationBusy(), "busy"),
+    (RuntimeError("boom"), "failed"),
 ])
 def test_a_failed_refresh_never_bypasses_the_closure_guard(world, failure, code):
     world.service.reconcile_result = failure
-    world.operator.outcome = "billing_resolution_required"      # The guard judges the stored state.
     body = post(world, f"/accounts/{world.paying}/request-closure",
                 {"operation_id": op(), "reason": "customer_request"}).json()
     assert body["billing_refresh"] == code
-    assert (body["outcome"], body["completed"]) == ("billing_resolution_required", False)
-    assert len(world.operator.calls) == 1 and world.operator.disposed == 1
+    assert (body["outcome"], body["completed"]) == ("billing_unavailable", False)
+    assert world.operator.calls == [] and world.operator.disposed == 1
 
 
-def test_a_refresh_that_raises_still_reaches_the_guard(world, monkeypatch):
-    def explode(self, account_id):
+def test_a_refresh_that_raises_does_not_reach_the_authority(world, monkeypatch):
+    def explode(*args):
         raise RuntimeError("unexpected")
-    monkeypatch.setattr(BillingActions, "reconcile", explode)
+    monkeypatch.setattr(BillingActions, "confirmed_closure", explode)
     body = post(world, f"/accounts/{world.paying}/request-closure",
                 {"operation_id": op(), "reason": "customer_request"}).json()
-    assert (body["billing_refresh"], body["outcome"]) == ("failed", "requested")
-    assert len(world.operator.calls) == 1
+    assert (body["billing_refresh"], body["outcome"], body["completed"]) == (
+        "outcome_unknown", "outcome_unknown", False)
+    assert world.operator.calls == []
 
 
 def test_a_closure_request_without_billing_still_goes_to_the_guard(world):
@@ -888,29 +898,62 @@ def test_an_unverifiable_operator_is_refused_before_anything_is_recorded(world):
 # --- emergency spending ---------------------------------------------------------------------------------
 
 
+def hold_change(world, action, *, revision=None, operation=None):
+    if revision is None:
+        revision = world.client.get(P + "/spending-hold", headers=AUTH).json()["revision"]
+    return post(world, f"/spending-hold/{action}", {"operation_id": operation or op(),
+                                                    "expected_revision": revision})
+
+
 def test_the_spending_hold_pauses_and_resumes_with_an_audit(world):
-    paused = post(world, "/spending-hold/pause", {"operation_id": op()}).json()
+    paused = hold_change(world, "pause").json()
     assert (paused["outcome"], paused["completed"]) == ("paused", True)
     assert world.client.get(P + "/spending-hold", headers=AUTH).json()["paused"] is True
-    assert post(world, "/spending-hold/pause", {"operation_id": op()}).json()["outcome"] == "unchanged"
-    assert post(world, "/spending-hold/resume", {"operation_id": op()}).json()["outcome"] == "resumed"
+    assert hold_change(world, "pause").json()["outcome"] == "unchanged"
+    assert hold_change(world, "resume").json()["outcome"] == "resumed"
     assert world.client.get(P + "/finance", headers=AUTH).json()["spending_hold"]["paused"] is False
     assert [r.outcome for r in audit_rows(world) if r.phase == "outcome"] == ["paused", "unchanged", "resumed"]
 
 
-def test_without_the_owner_role_the_hold_is_reported_not_authorized(world, monkeypatch):
+def test_an_interrupted_hold_transition_rolls_back_with_its_audit(world, monkeypatch):
+    from kalillac_db.repositories import admin_audit
+
+    assert hold_change(world, "pause").json()["outcome"] == "paused"
+    revision = world.client.get(P + "/spending-hold", headers=AUTH).json()["revision"]
+    operation = op()
+    original = admin_audit.append
+
+    def interrupted(session, **row):
+        if row["phase"] == "outcome" and str(row["operation_id"]) == operation:
+            raise RuntimeError("synthetic crash after the hold write")
+        return original(session, **row)
+
+    monkeypatch.setattr(admin_audit, "append", interrupted)
+    assert hold_change(world, "resume", revision=revision, operation=operation).status_code == 503
+    assert world.client.get(P + "/spending-hold", headers=AUTH).json()["paused"] is True
+    assert all(str(row.operation_id) != operation for row in audit_rows(world))
+    assert hold_change(world, "pause").json()["outcome"] == "unchanged"
+    monkeypatch.setattr(admin_audit, "append", original)
+    stale = hold_change(world, "resume", revision=revision, operation=operation).json()
+    assert (stale["outcome"], stale["completed"]) == ("hold_revision_changed", False)
+    replay = hold_change(world, "resume", revision=revision, operation=operation).json()
+    assert replay["outcome"] == "hold_revision_changed" and replay["replayed"] is True
+    assert world.client.get(P + "/spending-hold", headers=AUTH).json()["paused"] is True
+
+
+def test_hold_function_permission_refusal_rolls_back_the_audit(world, monkeypatch):
     from kalillac_db.repositories import finance_spending_hold
 
     class Denied(Exception):
         orig = SimpleNamespace(sqlstate="42501")
 
-    def deny(session, paused, now):
+    def deny(session, paused, revision, now):
         raise Denied()
-    monkeypatch.setattr(finance_spending_hold, "set_paused", deny)
-    body = post(world, "/spending-hold/pause", {"operation_id": op()}).json()
-    assert (body["outcome"], body["completed"]) == ("not_authorized_for_spending_hold", False)
-    monkeypatch.setattr(finance_spending_hold, "set_paused", lambda *a: 1 / 0)
-    assert post(world, "/spending-hold/pause", {"operation_id": op()}).json()["outcome"] == "outcome_unknown"
+
+    monkeypatch.setattr(finance_spending_hold, "change_at_revision", deny)
+    reply = hold_change(world, "pause")
+    assert reply.status_code == 503 and reply.json() == {"error": "not_permitted_for_database_role"}
+    assert audit_rows(world) == []
     assert world.client.get(P + "/spending-hold", headers=AUTH).json()["paused"] is False
 
 
@@ -920,7 +963,7 @@ def test_without_the_owner_role_the_hold_is_reported_not_authorized(world, monke
 def test_the_audit_lists_and_never_holds_text_or_secrets(world):
     post(world, f"/support-requests/{world.request}/notes", {"operation_id": op(), "note": "SECRET NOTE TEXT"})
     post(world, f"/accounts/{world.paying}/reconcile", {"operation_id": op()})
-    post(world, "/spending-hold/pause", {"operation_id": op()})
+    assert hold_change(world, "pause").json()["outcome"] == "paused"
     listing = world.client.get(P + "/audit-events?limit=2", headers=AUTH).json()
     assert len(listing["items"]) == 2 and listing["next_cursor"]
     rest = world.client.get(P + f"/audit-events?limit=50&cursor={listing['next_cursor']}", headers=AUTH).json()
@@ -1007,3 +1050,19 @@ def test_owner_report_still_reports_counts_only_with_support(world):
     assert owner_report.run(["report", "--json"], factory=world.factory, clock=lambda: NOW, out=out) == 0
     text = out.getvalue()
     assert '"support"' in text and "someone@example.test" not in text and "Refund question" not in text
+
+
+def test_support_note_replay_is_bound_to_the_private_payload(world):
+    route = f"/support-requests/{world.request}/notes"
+    operation = op()
+    payload = {"operation_id": operation, "note": "First private note"}
+    first = post(world, route, payload).json()
+    same = post(world, route, payload).json()
+    assert first["outcome"] == "added" and not first["replayed"]
+    assert same["outcome"] == "added" and same["replayed"]
+    changed = post(world, route, {**payload, "note": "Second private note"})
+    assert changed.status_code == 409 and changed.json() == {"error": "operation_id_reused"}
+    detail = world.client.get(P + f"/support-requests/{world.request}", headers=AUTH).json()
+    assert [note["note"] for note in detail["internal_notes"]] == ["First private note"]
+    events = world.client.get(P + "/audit-events", headers=AUTH).json()["items"]
+    assert len(events) == 2 and all(event["detail"] is None for event in events)

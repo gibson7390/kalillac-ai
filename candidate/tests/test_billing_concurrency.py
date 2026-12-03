@@ -344,7 +344,9 @@ def test_paid_reconciliation_clears_the_pending_attempt(memory_db, gateway):
     _checkout(user_id, gateway, memory_db)
     gateway.subscriptions["sub_1"] = _subscription(user_id)
 
-    _deliver(memory_db, gateway, "evt_1", "checkout.session.completed", user=user_id)
+    session_id = _billing(memory_db, user_id).stripe_checkout_session_id
+    gateway.set_checkout_status(session_id, "complete", subscription_id="sub_1")
+    _deliver(memory_db, gateway, "evt_1", "checkout.session.completed", user=user_id, object_id=session_id)
 
     billing = _billing(memory_db, user_id)
     assert billing.subscription_status == "active"
@@ -369,13 +371,14 @@ def test_checkout_never_grants_paid(memory_db, gateway):
 
 
 def _deliver(factory, gateway, event_id, event_type, *, user=None,
-             subscription="sub_1", customer="cus_1"):
+             subscription="sub_1", customer="cus_1", object_id=None):
     payload = json.dumps(
         {
             "id": event_id,
             "type": event_type,
             "subscription": subscription,
             "customer": customer,
+            "object_id": object_id,
             "user": str(user) if user else None,
         }
     ).encode()
@@ -853,7 +856,9 @@ def test_reconciled_attempt_clears_the_snapshot(memory_db, gateway):
     assert _billing(memory_db, user_id).checkout_customer_id == "cus_1"
     gateway.subscriptions["sub_1"] = _subscription(user_id)
 
-    _deliver(memory_db, gateway, "evt_1", "checkout.session.completed", user=user_id)
+    session_id = _billing(memory_db, user_id).stripe_checkout_session_id
+    gateway.set_checkout_status(session_id, "complete", subscription_id="sub_1")
+    _deliver(memory_db, gateway, "evt_1", "checkout.session.completed", user=user_id, object_id=session_id)
 
     billing = _billing(memory_db, user_id)
     assert billing.checkout_attempt_id is None
@@ -1467,8 +1472,9 @@ def test_same_subscription_updates_normally(memory_db, gateway):
         with memory_db() as session:
             assert session.get(AccountEntitlement, user_id).tier == tier
 
-    # Becoming paid cleared the pending Checkout attempt along the way.
-    assert _billing(memory_db, user_id).checkout_attempt_id is None
+    # A subscription event cannot prove that a separate Checkout completed.
+    assert _billing(memory_db, user_id).checkout_attempt_id is not None
+    assert _billing(memory_db, user_id).stripe_checkout_session_id is not None
 
 
 @pytest.mark.parametrize("terminal", ["canceled", "incomplete_expired"])

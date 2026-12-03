@@ -37,7 +37,7 @@ def for_operation(session, operation_id):
 def as_dict(row):
     return {"id": str(row.id), "operation_id": str(row.operation_id), "attempt": row.attempt, "phase": row.phase,
             "actor": row.actor, "action": row.action, "target_kind": row.target_kind, "target_id": row.target_id,
-            "detail": row.detail, "outcome": row.outcome, "occurred_at": row.occurred_at.isoformat()}
+            "detail": None if row.action == "support_note" else row.detail, "outcome": row.outcome, "occurred_at": row.occurred_at.isoformat()}
 
 
 def recent(session, *, target_kind=None, target_id=None, action=None, before=None, limit=50):

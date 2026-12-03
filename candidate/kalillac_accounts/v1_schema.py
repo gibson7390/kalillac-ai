@@ -511,7 +511,10 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
     # one trigger on the event table. Present only with the deletion authorities it guards, and then compared
     # exactly (definition, body digest, owner, ACL, trigger rendering); no other trigger or function is added.
     from kalillac_billing.closure import GUARD_FUNCTION, GUARD_SIGNATURE, GUARD_TRIGGER
+    from kalillac_db.admin_privileges import HOLD_FUNCTION, HOLD_NAME, hold_function_verified
     billing_guard = GUARD_FUNCTION in functions
+    spending_hold = HOLD_NAME in functions
+    _require(not spending_hold or hold_function_verified(session))
     _require(not billing_guard or (deleting and billing_guard_verified(session)))
     _require(changing or not activation_guard)
     _require(triggers == TRIGGERS | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
@@ -525,6 +528,7 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
              | ({DELETION_REQUEST_FUNCTION, OWN_DELETION_FUNCTION} if deleting else set())
              | ({ISSUE_RESET_FUNCTION, CREDENTIAL_FUNCTION} if crediting else set())
              | ({GUARD_FUNCTION} if billing_guard else set())
+             | ({HOLD_NAME} if spending_hold else set())
              and not rules and not events)
     if activation_guard:
         import hashlib
@@ -594,6 +598,7 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
           OR EXISTS (SELECT 1 FROM unnest(CAST(:c AS text[])) c CROSS JOIN unnest(ARRAY['INSERT','UPDATE']) r
                      WHERE has_column_privilege(o.oid,'kalillac.users',c,r)))""",
         g=[*REVIEWED_GUARDS, *([GUARD_SIGNATURE] if billing_guard else []),
+           *([HOLD_FUNCTION] if spending_hold else []),
            *([REVOCATION_SIGNATURE] if revocation else []),
            *([ISSUANCE_SIGNATURE] if issuance else []), *([END_SESSION_SIGNATURE] if ending else []),
            *([RESET_PASSWORD_SIGNATURE] if resetting else []),
