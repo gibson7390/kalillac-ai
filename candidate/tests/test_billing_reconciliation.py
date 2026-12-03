@@ -33,7 +33,7 @@ from sqlalchemy import create_engine, delete, event, func, select
 from sqlalchemy.exc import OperationalError
 
 import kalillac_billing.service as service
-from kalillac_billing.gateway import BillingProviderError
+from kalillac_billing.gateway import BillingProviderError, CheckoutSessionState
 from kalillac_billing.router import build_billing_router
 from kalillac_billing.service import (
     PAID_ENTITLEMENT_GRACE,
@@ -392,9 +392,13 @@ def test_no_http_route_reaches_reconciliation(db, gateway):
 
     paths = {route.path for route in router.routes}
 
+    # Cancel and resume change only the signed-in account's own subscription and record the state Stripe
+    # returns for it; neither calls reconcile_account.
     assert paths == {
         "/api/account/billing/checkout",
         "/api/account/billing/portal",
+        "/api/account/billing/cancel",
+        "/api/account/billing/resume",
         "/api/account/billing",
         "/api/billing/stripe/webhook",
     }
@@ -1007,6 +1011,8 @@ def test_webhook_conflict_still_rolls_back_through_the_shared_policy(db, gateway
 def test_stored_checkout_never_replaces_a_live_linked_subscription(db, gateway):
     # A live linked subscription and a stored session for another one: the
     # operator refreshes the linked subscription and never links the other.
+    # The session is read (a stored session blocks closure, so reconciliation
+    # settles it) but, completed for another subscription, it stays stored.
     user_id = _add_user(db)
     _link(db, user_id, subscription="sub_1", status="unpaid", tier="free")
     with db() as session, session.begin():
@@ -1014,13 +1020,18 @@ def test_stored_checkout_never_replaces_a_live_linked_subscription(db, gateway):
         billing.stripe_checkout_session_id = "cs_test_stray"
     gateway.subscriptions["sub_1"] = _subscription(user_id, "unpaid")
     gateway.subscriptions["sub_2"] = _subscription(user_id, subscription_id="sub_2")
+    gateway.sessions_by_id["cs_test_stray"] = CheckoutSessionState(
+        session_id="cs_test_stray", status="complete", url=None,
+        expires_at=None, subscription_id="sub_2",
+    )
 
     assert _reconcile(db, gateway, user_id) == "subscription_reconciled"
 
     billing = _billing(db, user_id)
     assert billing.stripe_subscription_id == "sub_1"
+    assert billing.stripe_checkout_session_id == "cs_test_stray"
     assert gateway.retrieve_calls == ["sub_1"]
-    assert gateway.checkout_retrievals == []
+    assert gateway.checkout_retrievals == ["cs_test_stray"]
     assert _entitlement(db, user_id) == ("free", "stripe", None)
 
 

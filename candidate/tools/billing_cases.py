@@ -4,6 +4,10 @@ Operator command only; there is no HTTP route for this. Kalillac never issues a 
 changes an entitlement because of a case: the operator decides in Stripe (cancel a subscription,
 respond to a dispute) and records here that the case was seen or settled.
 
+A 'closed_account' case is a subscription found still live on an account whose deletion was requested:
+Kalillac has asked Stripe to cancel it at period end (its reason says cancellation_scheduled,
+cancellation_unconfirmed or cancellation_refused). Confirm in Stripe, decide any refund, then close it.
+
 Usage (from the candidate/ directory, with the application's database environment):
     python tools/billing_cases.py list [--all]
     python tools/billing_cases.py show <case-uuid>
@@ -31,7 +35,7 @@ TARGET = {"acknowledge": "acknowledged", "close": "closed"}
 
 
 def describe(case):
-    return (f"{case.id}  {case.kind:7}  {case.provider_status:22}  {case.review_status:12}  "
+    return (f"{case.id}  {case.kind:14}  {case.provider_status:22}  {case.review_status:12}  "
             f"{'linked' if case.user_id else 'unlinked'}  {case.provider_object_id}  "
             f"{case.opened_at:%Y-%m-%d}")
 
@@ -77,6 +81,8 @@ def run(argv, session_factory):
                 print("refused: no such case")
                 return 2
             print(describe(case))
+            # Stripe's dispute reason, or for closed_account whether Kalillac's cancellation was confirmed.
+            print(f"reason: {case.reason or '-'}")
         return 0
     if not args.apply:
         print("refused: add --apply to change a case")

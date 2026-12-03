@@ -276,6 +276,13 @@ def _authority_refusal(outcome: str | None, result: Any) -> JSONResponse:
             response = _error(429, "too_many_operations")
             response.headers["Retry-After"] = str(retry)
             return response
+    if outcome == "billing_resolution_required":
+        # Closure only: the database refused it while billing is unresolved. Nothing changed and the
+        # session stays, so the customer can manage billing and retry.
+        return _error(409, "billing_resolution_required")
+    if outcome == "outcome_unknown":
+        # Closure only: the request was sent but its commit was not confirmed. It may have taken effect.
+        return _error(503, "closure_outcome_unknown")
     return _error(503, "security_unavailable")
 
 
@@ -931,11 +938,12 @@ def build_account_router(
         return response
 
     async def v1_proven(request: Request, fields: set[str], new_password_field: str | None, call, kind, outcomes,
-                        success: str, end_session_cookie: bool) -> JSONResponse:
+                        success: str, end_session_cookie: bool, prepare=None) -> JSONResponse:
         """A signed-in customer's own operation proven by the current password: the body, the exact
         original session, the login limiter (shared with sign-in, keyed by the account's email), one
         password-work admission for verifying the current password (and hashing a new one), then the
-        authority. Every path after the limiter admits the attempt ends it exactly once."""
+        authority. Every path after the limiter admits the attempt ends it exactly once. prepare(user_id),
+        when given, runs after the proof and before the authority; it must not raise."""
         body = await _read_exact_body(request, fields)
         if isinstance(body, JSONResponse):
             return body
@@ -988,6 +996,8 @@ def build_account_router(
         if new_password_field:
             arguments["new_password_hash"] = proven
         try:
+            if prepare is not None:
+                await prepare(identity.user_id)
             result = await call_authority(call, **arguments)
         except BaseException:
             limiter.release(limit_keys)
@@ -1033,12 +1043,24 @@ def build_account_router(
                                    "change_password", PasswordChanged, CHANGE_OUTCOMES, "changed",
                                    end_session_cookie=False)
 
+        async def refresh_billing(user_id) -> None:
+            """With billing enabled, re-read the account's subscription or pending Checkout from Stripe
+            first (kalillac_billing.closure.refresh_before_closure), so stale local state cannot let a live
+            subscription through. It never raises; on failure the database judges the stored state."""
+            from kalillac_billing.closure import pre_closure_refresh
+            refresh = pre_closure_refresh()
+            if refresh is not None:
+                await run_in_threadpool(refresh, user_id)
+
         @router.post("/deletion-request")
         async def request_deletion(request: Request):
-            from .v1_authority import DeletionRequested, OWN_DELETION_OUTCOMES
-            # Marks the account and ends every session, this one too. Nothing is erased here.
+            from .v1_authority import DeletionRequested, OWN_CLOSURE_OUTCOMES
+            # Marks the account and ends every session, this one too. Nothing is erased here. Refused with
+            # 409 billing_resolution_required (session kept) while billing is unresolved; 503
+            # closure_outcome_unknown when the request was sent but its commit was not confirmed.
             return await v1_proven(request, {"current_password"}, None, "request_own_deletion",
-                                   DeletionRequested, OWN_DELETION_OUTCOMES, "requested", end_session_cookie=True)
+                                   DeletionRequested, OWN_CLOSURE_OUTCOMES, "requested", end_session_cookie=True,
+                                   prepare=refresh_billing)
 
     if registration_http is not None:
         from .registration_http import confirmation_router

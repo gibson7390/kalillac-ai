@@ -7,6 +7,16 @@ Usage (from candidate/, with the application's database environment plus the ope
     python tools/v1_account_support.py reinstate <account-uuid> --reason <code> [--operation-id <uuid>] [--apply]
     python tools/v1_account_support.py request-deletion <account-uuid> --reason <code> [--operation-id <uuid>] [--apply]
     python tools/v1_account_support.py export <account-uuid>
+    python tools/v1_account_support.py billing <account-uuid>
+
+* billing shows the locally recorded billing snapshot (subscription status, scheduled cancellation, period
+  end, pending Checkout, entitlement, open billing cases) and whether closure is blocked by billing, with
+  the Stripe ids to look up in the dashboard. Never an email, an amount or a card detail.
+* request-deletion is refused by the database while billing is unresolved (migration 0030): the outcome
+  is billing_resolution_required and nothing changed. With billing enabled (KALILLAC_BILLING_ENABLED), an
+  --apply first re-reads the account's subscription or pending Checkout from Stripe. outcome_unknown means
+  the request was sent but its commit was not confirmed: retry with the same --operation-id, which the
+  database reports as replayed if it took effect.
 
 * suspend, reinstate and request-deletion call v1_quarantine, v1_reinstate and v1_request_deletion as P.
   Without --apply they are a dry run: P's connection and boundary are verified and the account's state
@@ -26,8 +36,9 @@ this database instance and deployment; never the application's), KALILLAC_V1_OPE
 append-only record; required for --apply). Writing this tool is not permission to run it against
 production: P has no login until the operator transition (E2) gives it one.
 
-Exit codes: 0 done (including a refusal the database itself reported, e.g. already_quarantined);
-1 unexpected error; 2 refused before any change (arguments, missing --apply, settings, P's boundary,
+Exit codes: 0 done (including a refusal the database itself reported, e.g. already_quarantined or
+billing_resolution_required); 1 unexpected error, unavailable or outcome_unknown (not confirmed: inspect
+before retrying); 2 refused before any change (arguments, missing --apply, settings, P's boundary,
 the record file, or database support disabled).
 """
 from __future__ import annotations
@@ -146,6 +157,35 @@ def export_account(session, account_id):
     return document
 
 
+def billing_snapshot(session, account_id):
+    """The account's locally recorded billing, entitlement and open cases, for support; None if absent."""
+    from sqlalchemy import func, select
+    from kalillac_billing.closure import closure_blockers
+    from kalillac_db.models import AccountBilling, AccountEntitlement, BillingCase, User
+    if session.scalar(select(User.id).where(User.id == account_id)) is None:
+        return None
+    billing = session.get(AccountBilling, account_id)
+    entitlement = session.execute(select(AccountEntitlement.tier, AccountEntitlement.source,
+                                         AccountEntitlement.expires_at)
+                                  .where(AccountEntitlement.user_id == account_id)).one_or_none()
+    cases = session.execute(select(BillingCase.kind, func.count()).where(
+        BillingCase.user_id == account_id, BillingCase.review_status != "closed").group_by(BillingCase.kind)).all()
+    return {
+        "account_id": str(account_id),
+        "subscription": None if billing is None else {
+            "stripe_customer_id": billing.stripe_customer_id,
+            "stripe_subscription_id": billing.stripe_subscription_id,
+            "status": billing.subscription_status, "cancel_at_period_end": billing.cancel_at_period_end,
+            "current_period_end": _iso(billing.current_period_end),
+            "checkout_pending": billing.checkout_attempt_id is not None or billing.stripe_checkout_session_id is not None,
+            "checkout_session_expires_at": _iso(billing.checkout_session_expires_at)},
+        "entitlement": None if entitlement is None else {
+            "tier": entitlement.tier, "source": entitlement.source, "expires_at": _iso(entitlement.expires_at)},
+        "open_cases": {kind: count for kind, count in cases},
+        "closure_blocked_by": list(closure_blockers(billing)),
+    }
+
+
 def append_record(path, entry):
     """Append one JSON line; the file is created owner-only and opened append-only."""
     line = (json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
@@ -158,11 +198,22 @@ def append_record(path, entry):
         os.close(fd)
 
 
-def run(argv, *, reader_factory, operator_factory, environ):
-    """reader_factory: the runtime login's sessionmaker; operator_factory(): a verified V1Operator."""
+CLOSURE_MESSAGES = {
+    "billing_resolution_required": "refused by the billing closure guard: nothing changed and the customer's"
+                                   " sessions stay. Resolve billing (cancel at period end or confirm the"
+                                   " subscription ended, settle any pending Checkout), reconcile, then retry.",
+    "outcome_unknown": "sent, but its commit was not confirmed: it may have taken effect. Inspect the account,"
+                       " then retry with the same --operation-id (reported as replayed if it was applied).",
+}
+
+
+def run(argv, *, reader_factory, operator_factory, environ, billing_refresh=None):
+    """reader_factory: the runtime login's sessionmaker; operator_factory(): a verified V1Operator;
+    billing_refresh(account_id) -> code, when billing is enabled: re-read the account's billing from
+    Stripe before an applied deletion request."""
     parser = argparse.ArgumentParser(prog="v1_account_support.py", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("show", "export"):
+    for name in ("show", "export", "billing"):
         commands.add_parser(name).add_argument("account_id")
     for name in ACTIONS:
         command = commands.add_parser(name)
@@ -180,12 +231,13 @@ def run(argv, *, reader_factory, operator_factory, environ):
         print("refused: not an account id")
         return 2
 
-    if args.command in ("show", "export"):
+    if args.command in ("show", "export", "billing"):
         from sqlalchemy import text
         with reader_factory() as session, session.begin():
             if session.get_bind().dialect.name == "postgresql":
                 session.execute(text("SET TRANSACTION READ ONLY"))
-            found = (account_state if args.command == "show" else export_account)(session, account_id)
+            found = {"show": account_state, "export": export_account,
+                     "billing": billing_snapshot}[args.command](session, account_id)
         if found is None:
             print("refused: no such account")
             return 2
@@ -223,6 +275,9 @@ def run(argv, *, reader_factory, operator_factory, environ):
         except OSError:
             print("refused: the operator record could not be written; nothing was called")
             return 2
+        if action == "request_deletion" and billing_refresh is not None:
+            # Never raises; on failure the guard judges the stored state.
+            print(json.dumps({"billing_refresh": billing_refresh(account_id)}, sort_keys=True))
         try:
             result = operator.operate(action, operation_id=operation_id, account_id=account_id)
             outcome, replayed = result.outcome, result.replayed
@@ -232,7 +287,9 @@ def run(argv, *, reader_factory, operator_factory, environ):
                                     "outcome": outcome, "replayed": replayed})
         print(json.dumps({"operation_id": str(operation_id), "outcome": outcome, "replayed": replayed},
                          sort_keys=True))
-        if outcome == "unavailable":
+        if outcome in CLOSURE_MESSAGES:
+            print(f"{outcome}: {CLOSURE_MESSAGES[outcome]}")
+        if outcome in ("unavailable", "outcome_unknown"):
             return 1
         with reader_factory() as session, session.begin():
             print(json.dumps({"after": account_state(session, account_id)}, sort_keys=True))
@@ -268,6 +325,24 @@ def operator_from_settings(reader_factory, environ, *, read_file=None, productio
         raise V1AuthorityUnavailable() from None
 
 
+def billing_refresh_from_settings(factory):
+    """The pre-closure refresh when billing is enabled (configuration from the application's loader), else
+    None. A configuration error is printed by name only and leaves the guard to judge the stored state."""
+    from kalillac_billing.config import BillingConfigError, billing_enabled, load_billing_config
+    if not billing_enabled():
+        return None
+    try:
+        config = load_billing_config()
+    except BillingConfigError:
+        print("warning: billing configuration invalid; no pre-closure refresh")
+        return None
+    from kalillac_billing.closure import refresh_before_closure
+    from kalillac_billing.stripe_gateway import StripeGateway
+    gateway = StripeGateway(config)
+    return lambda account_id: refresh_before_closure(account_id, gateway=gateway, session_factory=factory,
+                                                     allowed_price_ids=config.allowed_price_ids)
+
+
 def main(argv=None):
     from kalillac_db.engine import get_session_factory
     factory = get_session_factory()
@@ -276,7 +351,8 @@ def main(argv=None):
         return 2
     try:
         return run(sys.argv[1:] if argv is None else argv, reader_factory=factory,
-                   operator_factory=lambda: operator_from_settings(factory, os.environ), environ=os.environ)
+                   operator_factory=lambda: operator_from_settings(factory, os.environ), environ=os.environ,
+                   billing_refresh=billing_refresh_from_settings(factory))
     except Exception as error:  # A class name only: never a row, an id or a URL.
         print(f"unexpected_error {type(error).__name__}")
         return 1

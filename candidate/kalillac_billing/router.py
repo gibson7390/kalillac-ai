@@ -3,7 +3,17 @@
 Account routes (cookie-authenticated, same rules as every account endpoint):
 - POST /api/account/billing/checkout: hosted subscription Checkout URL
 - POST /api/account/billing/portal:   Customer Portal URL
+- POST /api/account/billing/cancel:   cancel the subscription at period end
+- POST /api/account/billing/resume:   undo a scheduled cancellation
 - GET  /api/account/billing:          read-only Kalillac-facing state
+
+Cancel and resume change only the account's own linked subscription in
+Stripe and then reconcile Stripe's answer (service.cancel_subscription);
+like Checkout they repeat V1 authorization under the account lock.
+
+Building the router registers the pre-closure refresh
+(closure.set_pre_closure_refresh), so a customer's deletion request first
+re-reads the account's billing from Stripe.
 
 Stripe route (authenticated only by the Stripe signature):
 - POST /api/billing/stripe/webhook
@@ -13,8 +23,10 @@ unverified account with 403 email_verification_required before any Stripe
 call or billing write.
 
 Request bodies on the account routes are ignored entirely: the Price,
-customer, URLs, and tier are all server-controlled. No route here writes
-billing state or entitlement; only verified webhook reconciliation does.
+customer, URLs, subscription and tier are all server-controlled. No route
+writes billing state or entitlement from the request: only Stripe's own
+answers (verified webhooks, and the subscription Stripe returns after a
+cancel or resume) are reconciled.
 """
 
 from __future__ import annotations
@@ -37,13 +49,17 @@ from kalillac_db.engine import get_session_factory
 from kalillac_db.repositories.accounts import AccountAuthorizationUnavailable, get_signed_in_user
 from kalillac_db.repositories.billing import get_billing
 
+from . import closure
 from .config import BillingConfig
 from .gateway import BillingGateway, BillingProviderError, InvalidWebhookSignature
 from .service import (
     ReconciliationConflict,
     SubscriptionStateInvalid,
     WebhookModeMismatch,
+    cancel_subscription,
+    is_paying_status,
     process_webhook,
+    resume_subscription,
     start_checkout,
 )
 
@@ -64,6 +80,13 @@ def _json(content: dict[str, Any], status: int = 200) -> JSONResponse:
 
 def _error(status: int, code: str) -> JSONResponse:
     return _json({"error": code}, status)
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    # SQLite returns naive datetimes; PostgreSQL returns aware ones.
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
 
 
 async def _read_limited_body(request: Request) -> bytes | None:
@@ -117,6 +140,18 @@ def build_billing_router(
             raise RuntimeError("Kalillac database support is disabled.")
 
         return resolved
+
+    def refresh_before_closure(user_id) -> str:
+        try:
+            resolved = factory()
+        except RuntimeError:
+            return "database_disabled"
+        return closure.refresh_before_closure(
+            user_id, gateway=gateway, session_factory=resolved,
+            allowed_price_ids=config.allowed_price_ids,
+        )
+
+    closure.set_pre_closure_refresh(refresh_before_closure)
 
     async def signed_in(request: Request, work: Callable[[Session, Any], Any]):
         """("ok", work(session, user)) for the signed-in account, else the
@@ -261,29 +296,94 @@ def build_billing_router(
 
         return _json({"portal_url": url})
 
+    async def change(request: Request, operation):
+        """Cancel or resume for the signed-in account. The body is ignored."""
+        found = await signed_in(request, lambda session, user: user.id)
+
+        if isinstance(found, JSONResponse):
+            return found
+
+        user_id, token_hash = found[1], found[2]
+
+        try:
+            result = await run_in_threadpool(
+                lambda: operation(
+                    user_id,
+                    gateway=gateway,
+                    session_factory=factory(),
+                    allowed_price_ids=config.allowed_price_ids,
+                    **({} if v1_security is None
+                       else {"authorize": v1_recheck(token_hash, user_id)}),
+                )
+            )
+        except LookupError:
+            return _error(401, "not_authenticated")
+        except RequestRejected as refused:
+            return _error(refused.status, refused.code)
+        except AccountAuthorizationUnavailable:
+            return _error(503, "account_unavailable")
+
+        outcome = result.outcome
+
+        if outcome in ("no_subscription", "already_canceled", "account_closed"):
+            return _error(409, outcome)
+
+        if outcome == "provider_unavailable":
+            # Stripe refused or was not reached: nothing changed.
+            print("WARN: STRIPE_SUBSCRIPTION_CHANGE_FAILED")
+            return _error(502, "billing_unavailable")
+
+        if outcome == "outcome_unknown":
+            # Stripe may have applied it; retrying is safe. Not a success.
+            print("WARN: STRIPE_SUBSCRIPTION_CHANGE_UNCONFIRMED")
+            return _error(503, "billing_outcome_unknown")
+
+        return _json({
+            "cancellation": {
+                "outcome": outcome,
+                "access_until": _iso(result.access_until),
+            }
+        })
+
+    @router.post("/api/account/billing/cancel")
+    async def cancel(request: Request):
+        # Always at period end for the customer: paid time already bought is
+        # kept, and nothing further is charged.
+        return await change(request, cancel_subscription)
+
+    @router.post("/api/account/billing/resume")
+    async def resume(request: Request):
+        return await change(request, resume_subscription)
+
     @router.get("/api/account/billing")
     async def billing_status(request: Request):
         def describe(session: Session, user) -> dict[str, Any]:
             billing = get_billing(session, user.id)
             period_end = billing.current_period_end if billing else None
-
-            if period_end is not None and period_end.tzinfo is None:
-                period_end = period_end.replace(tzinfo=timezone.utc)
+            status = billing.subscription_status if billing else None
+            # Scheduled to end: Stripe will not renew it, and paid access
+            # lasts until the current period ends.
+            ending = bool(
+                billing and billing.cancel_at_period_end
+                and billing.stripe_subscription_id
+                and is_paying_status(status)
+            )
 
             return {
                 "billing": {
-                    "subscription_status": (
-                        billing.subscription_status if billing else None
-                    ),
+                    "subscription_status": status,
                     "cancel_at_period_end": (
                         billing.cancel_at_period_end if billing else False
                     ),
-                    "current_period_end": (
-                        period_end.isoformat() if period_end else None
-                    ),
+                    "current_period_end": _iso(period_end),
                     "portal_available": bool(
                         billing and billing.stripe_customer_id
                     ),
+                    "cancellation_scheduled": ending,
+                    "access_until": _iso(period_end) if ending else None,
+                    # Whether the account could close now as far as the
+                    # locally recorded billing shows; the database decides.
+                    "closure_blocked": bool(closure.closure_blockers(billing)),
                 }
             }
 

@@ -1,0 +1,251 @@
+"""List, and optionally reconcile, every account whose billing needs attention.
+
+Operator command only; there is no HTTP route for this. A dry run (the default) reads the database
+only and makes no Stripe call. With --apply each listed account is reconciled exactly as
+tools/reconcile_billing_account.py does (kalillac_billing.service.reconcile_account: the account's own
+stored ids, the account lock, the webhook policy, the fixed operator limits), one account per
+transaction, so one failure never affects another. On an account whose deletion was requested,
+reconciliation also schedules a still-live subscription's cancellation at period end and opens a
+'closed_account' billing case (service._closure_cancellation).
+
+Attention categories (an account may have several):
+  subscription_unresolved      a linked subscription neither paying nor explicitly terminal
+                               (incomplete, unpaid, paused, missing or unknown status)
+  past_due                     paying in dunning
+  checkout_pending             a Checkout attempt or session is stored
+  period_lapsed                paying, but its recorded period plus the paid grace has passed
+                               (a missed renewal or cancellation event)
+  paid_without_subscription    paid entitlement in effect without a paying subscription of an allowed
+                               Price (dry run: any paying subscription)
+  subscription_without_paid    a paying subscription of an allowed Price without paid entitlement in
+                               effect (dry run: any Price)
+  closed_account_live          deletion requested, and a subscription not terminal and not set to end
+--include-active adds every other linked subscription that is not terminal (a periodic full refresh).
+
+Output: one line per account, its UUID and categories (dry run) or its outcome (--apply): reconciled,
+unchanged, busy, refused, provider_unavailable or outcome_unknown. Never an email, a Stripe id, an amount
+or a secret.
+
+Usage (from candidate/, with the application's environment):
+    python tools/billing_reconcile_all.py [--include-active] [--limit N]
+    python tools/billing_reconcile_all.py --apply --expect-stripe-mode test [--include-active] [--limit N]
+
+Exit codes: 0 listed, or every account reconciled or unchanged; 1 unexpected error; 2 refused
+(arguments, missing --expect-stripe-mode with --apply, mode mismatch, billing disabled or misconfigured,
+database disabled); 3 some provider_unavailable; 4 some busy; 5 some refused; 6 some outcome_unknown
+(the highest applicable code).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+OUTCOME_EXIT = {"reconciled": 0, "unchanged": 0, "provider_unavailable": 3, "busy": 4, "refused": 5,
+                "outcome_unknown": 6}
+DEFAULT_LIMIT = 1000
+
+TERMINAL = frozenset({"canceled", "incomplete_expired"})
+PAYING = frozenset({"active", "trialing", "past_due"})
+
+
+class Refused(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Refused("invalid_arguments")      # argparse's own message can echo input.
+
+
+def _aware(value):
+    return value if value is None or value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def attention(session, *, allowed_price_ids=None, include_active=False, limit=DEFAULT_LIMIT, now=None):
+    """[(account id, categories)] in account-id order, at most `limit` accounts. Database reads only."""
+    from sqlalchemy import select
+    from kalillac_billing.service import PAID_ENTITLEMENT_GRACE
+    from kalillac_db.models import AccountBilling, AccountEntitlement, User
+    now = now or datetime.now(timezone.utc)
+    rows = session.execute(
+        select(User.id, User.deletion_requested_at, AccountBilling, AccountEntitlement.tier,
+               AccountEntitlement.expires_at)
+        .outerjoin(AccountBilling, AccountBilling.user_id == User.id)
+        .outerjoin(AccountEntitlement, AccountEntitlement.user_id == User.id)
+        .order_by(User.id)).all()
+    found = []
+    for user_id, deletion_requested_at, billing, tier, expires_at in rows:
+        expires_at = _aware(expires_at)
+        paid = tier == "paid" and (expires_at is None or expires_at > now)
+        status = billing.subscription_status if billing else None
+        linked = billing is not None and billing.stripe_subscription_id is not None
+        allowed = allowed_price_ids is None or (billing is not None and billing.stripe_price_id in allowed_price_ids)
+        paying = linked and status in PAYING and allowed
+        categories = []
+        if linked and status not in PAYING and status not in TERMINAL:
+            categories.append("subscription_unresolved")
+        if linked and status == "past_due":
+            categories.append("past_due")
+        if billing is not None and (billing.checkout_attempt_id is not None
+                                    or billing.stripe_checkout_session_id is not None):
+            categories.append("checkout_pending")
+        period_end = _aware(billing.current_period_end) if billing else None
+        if linked and status in PAYING and (period_end is None or period_end + PAID_ENTITLEMENT_GRACE < now):
+            categories.append("period_lapsed")
+        if paid and not paying:
+            categories.append("paid_without_subscription")
+        if paying and not paid and deletion_requested_at is None:
+            categories.append("subscription_without_paid")
+        if (deletion_requested_at is not None and linked and status not in TERMINAL
+                and not billing.cancel_at_period_end):
+            categories.append("closed_account_live")
+        if include_active and linked and status not in TERMINAL and not categories:
+            categories.append("active")
+        if categories:
+            found.append((user_id, tuple(categories)))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def _snapshot(session_factory, user_id):
+    """What reconciliation can change, to tell reconciled from unchanged."""
+    from kalillac_db.models import AccountBilling, AccountEntitlement, BillingCase
+    from sqlalchemy import select
+    with session_factory() as session:
+        billing = session.get(AccountBilling, user_id)
+        entitlement = session.get(AccountEntitlement, user_id)
+        cases = session.execute(select(BillingCase.kind, BillingCase.provider_object_id, BillingCase.provider_status,
+                                       BillingCase.reason, BillingCase.review_status)
+                                .where(BillingCase.user_id == user_id).order_by(BillingCase.id)).all()
+        return (None if billing is None else (
+                    billing.stripe_subscription_id, billing.subscription_status, billing.cancel_at_period_end,
+                    _aware(billing.current_period_end), billing.stripe_price_id, billing.checkout_attempt_id,
+                    billing.stripe_checkout_session_id),
+                None if entitlement is None else (entitlement.tier, _aware(entitlement.expires_at)),
+                tuple(tuple(c) for c in cases))
+
+
+def reconcile_one(user_id, *, gateway, session_factory, allowed_price_ids) -> str:
+    """One account's outcome; never raises."""
+    from kalillac_billing.gateway import BillingProviderError
+    from kalillac_billing.service import (ReconciliationBusy, ReconciliationConflict, ReconciliationRefused,
+                                          SubscriptionStateInvalid, reconcile_account)
+    try:
+        before = _snapshot(session_factory, user_id)
+        outcome = reconcile_account(user_id, gateway=gateway, session_factory=session_factory,
+                                    allowed_price_ids=allowed_price_ids)
+    except BillingProviderError:
+        return "provider_unavailable"
+    except ReconciliationBusy:
+        return "busy"
+    except (ReconciliationRefused, ReconciliationConflict, SubscriptionStateInvalid):
+        return "refused"
+    except Exception:
+        # Rolled back, or a commit whose result is not known: never reported as success.
+        return "outcome_unknown"
+    if outcome.result == "account_not_found":
+        return "refused"
+    if outcome.closure == "cancellation_unconfirmed":
+        return "outcome_unknown"
+    if outcome.closure == "cancellation_refused":
+        return "provider_unavailable"
+    try:
+        after = _snapshot(session_factory, user_id)
+    except Exception:
+        return "outcome_unknown"
+    return "unchanged" if after == before else "reconciled"
+
+
+def open_database():
+    from kalillac_db.config import DatabaseConfigError
+    from kalillac_db.engine import get_engine, get_session_factory
+    try:
+        engine = get_engine()
+    except DatabaseConfigError:
+        raise Refused("database_config_invalid") from None
+    if engine is None:
+        raise Refused("database_disabled")
+    return get_session_factory(), engine.dispose
+
+
+def billing_config(expected_mode):
+    from kalillac_billing.config import BillingConfigError, billing_enabled, load_billing_config
+    if not billing_enabled():
+        raise Refused("billing_disabled")
+    try:
+        config = load_billing_config()
+    except BillingConfigError:
+        raise Refused("billing_config_invalid") from None
+    if config.mode != expected_mode:
+        raise Refused("stripe_mode_mismatch")
+    return config
+
+
+def make_gateway(config):
+    from kalillac_billing.stripe_gateway import StripeGateway
+    return StripeGateway(config)
+
+
+def main(argv=None, *, open_database: Callable = open_database, billing_config: Callable = billing_config,
+         make_gateway: Callable = make_gateway) -> int:
+    from kalillac_billing.config import STRIPE_MODES
+    parser = _Parser(prog="billing_reconcile_all.py", allow_abbrev=False)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--expect-stripe-mode", choices=STRIPE_MODES)
+    parser.add_argument("--include-active", action="store_true")
+    parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
+    try:
+        args = parser.parse_args(argv)
+        if args.limit < 1:
+            raise Refused("invalid_arguments")
+        config = None
+        if args.apply:
+            if not args.expect_stripe_mode:
+                raise Refused("expect_stripe_mode_required")
+            config = billing_config(args.expect_stripe_mode)
+        session_factory, dispose = open_database()
+    except Refused as refused:
+        print(f"REFUSED: {refused.code}")
+        return EXIT_REFUSED
+
+    try:
+        with session_factory() as session:
+            listed = attention(session, allowed_price_ids=config.allowed_price_ids if config else None,
+                               include_active=args.include_active, limit=args.limit)
+        if not args.apply:
+            for user_id, categories in listed:
+                print(f"{user_id} {','.join(categories)}")
+            print(f"dry run: {len(listed)} account{'s' if len(listed) != 1 else ''} need attention;"
+                  " add --apply --expect-stripe-mode <mode> to reconcile")
+            return EXIT_OK
+        gateway = make_gateway(config)
+        worst, counts = EXIT_OK, {}
+        for user_id, categories in listed:
+            outcome = reconcile_one(user_id, gateway=gateway, session_factory=session_factory,
+                                    allowed_price_ids=config.allowed_price_ids)
+            counts[outcome] = counts.get(outcome, 0) + 1
+            worst = max(worst, OUTCOME_EXIT[outcome])
+            print(f"{user_id} {outcome} ({','.join(categories)})")
+        print("summary: " + (", ".join(f"{name} {counts[name]}" for name in sorted(counts)) or "nothing to do"))
+        return worst
+    except Exception as error:
+        print(f"FAILED: unexpected_error {type(error).__name__}")
+        return EXIT_FAILED
+    finally:
+        try:
+            dispose()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

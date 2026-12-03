@@ -22,7 +22,9 @@ so the Checkout page looks as customers will see it.
 5. **Developers > Webhooks > Add endpoint**: `https://<staging host>/api/billing/stripe/webhook`, with
    exactly these events:
    `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`,
-   `customer.subscription.deleted`, `charge.refunded`, `charge.dispute.created`,
+   `customer.subscription.deleted`, `customer.subscription.paused`, `customer.subscription.resumed`,
+   `invoice.paid`, `invoice.payment_succeeded`, `invoice.payment_failed`, `charge.refunded`,
+   `charge.dispute.created`,
    `charge.dispute.updated`, `charge.dispute.closed`, `charge.dispute.funds_withdrawn`,
    `charge.dispute.funds_reinstated`. Copy its signing secret (`whsec_...`).
 
@@ -49,7 +51,8 @@ KALILLAC_BILLING_PORTAL_RETURN_URL=https://<staging host>/account
 ```
 
 Billing also requires accounts and the database (`KALILLAC_ACCOUNTS_ENABLED`, `KALILLAC_DB_ENABLED`)
-and staging's own database with migrations through `0017_billing_cases`. Start-up names any missing or
+and staging's own database migrated to the release's head (at least `0030_commercial_billing_closure`,
+whose closure guard startup verifies). Start-up names any missing or
 invalid setting and refuses.
 
 ## 3. Exercising the flows (test cards only)
@@ -58,11 +61,23 @@ invalid setting and refuses.
 |---|---|
 | Subscribe | Sign in on staging, start Checkout, pay with `4242 4242 4242 4242`, any future date, any CVC. Premium appears after the `checkout.session.completed` and subscription webhooks. |
 | Payment needing authentication | Card `4000 0025 0000 3155`. |
-| Failed renewal | Card `4000 0000 0000 0341` (attaches, then fails), or advance a test clock in the Dashboard. The account stays Premium while Stripe reports `past_due`, then follows Stripe's final status. |
-| Cancel | Customer portal, "Cancel plan". Access lasts to the period end plus the 7-day grace, then returns to Free. |
+| Renewal | Advance a test clock past the period end. `invoice.paid` reconciles and the recorded period moves forward. |
+| Failed renewal | Card `4000 0000 0000 0341` (attaches, then fails), or advance a test clock in the Dashboard. `invoice.payment_failed` reconciles; the account stays Premium while Stripe reports `past_due`, then follows Stripe's final status. |
+| Cancel | Account page Cancel (`POST /api/account/billing/cancel`) or the Customer portal. `GET /api/account/billing` shows `cancellation_scheduled: true` and `access_until`; Resume (`POST /api/account/billing/resume`) undoes it. After the period end Stripe sends `customer.subscription.deleted` and the account returns to Free. |
+| Closure with billing unresolved | With a live subscription not set to end, request account deletion: `409 billing_resolution_required`, still signed in. Cancel at period end, then retry: the request succeeds. `python tools/v1_account_support.py billing <account-uuid>` shows the blockers. |
 | Refund | Dashboard > the payment > Refund. A billing case appears (`python tools/billing_cases.py list`). Access is unchanged; the operator decides. |
 | Dispute | Pay with `4000 0000 0000 0259`; Stripe opens a dispute. A billing case appears and follows the dispute to its outcome. |
-| Missed webhook | Disable the endpoint, change a subscription, re-enable, then `python tools/reconcile_billing_account.py <account-uuid> --expect-stripe-mode test --apply`. |
+| Missed webhook | Disable the endpoint, change a subscription, re-enable, then `python tools/reconcile_billing_account.py <account-uuid> --expect-stripe-mode test --apply`, or for every account needing attention `python tools/billing_reconcile_all.py` (dry run) then `--apply --expect-stripe-mode test`. |
+
+### Scripted checks
+
+`python tools/stripe_test_mode_verify.py --i-am-authorized [--exercise-account <synthetic-account-uuid>]`
+(from `candidate/`, in the staging environment) checks the Price, Customer Portal and webhook endpoint
+configuration read-only and, with `--exercise-account`, schedules and resumes the cancellation of that
+synthetic account's test subscription, comparing Kalillac's record with Stripe's after each step. It
+then prints the manual exercises above. It refuses unless the flag is given, `KALILLAC_STRIPE_MODE=test`,
+the key starts with `sk_test_`, and no CI marker is set; it is never run in CI. Its output names checks and
+outcomes only.
 
 The Stripe CLI (`stripe listen --forward-to https://<staging host>/api/billing/stripe/webhook` and
 `stripe trigger <event>`) can drive the same events without the Dashboard.

@@ -6,6 +6,10 @@ no entitlement because of a case: an operator reviews it (tools/billing_cases.py
 following the subscription's own status. Like every Kalillac table, it holds no amount, currency,
 card or payment data: Stripe is billing truth, and the operator reads those in Stripe. The account
 link is cleared, not the case, if the account is deleted.
+
+Kind 'closed_account' (migration 0030): a subscription found still live on an account whose deletion was
+requested. Kalillac schedules its cancellation at period end (reason records whether that was confirmed);
+the owner decides any refund. Its provider object is the subscription.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from .base import Base
 from .user import utc_now
 
-CASE_KINDS = ("refund", "dispute")
+CASE_KINDS = ("refund", "dispute", "closed_account")
 REVIEW_STATUSES = ("open", "acknowledged", "closed")
 
 
@@ -27,7 +31,7 @@ class BillingCase(Base):
     __tablename__ = "billing_cases"
     __table_args__ = (
         UniqueConstraint("kind", "provider_object_id", name="uq_billing_cases_kind_object"),
-        CheckConstraint("kind IN ('refund', 'dispute')", name="ck_billing_cases_kind"),
+        CheckConstraint("kind IN ('refund', 'dispute', 'closed_account')", name="ck_billing_cases_kind"),
         CheckConstraint("review_status IN ('open', 'acknowledged', 'closed')", name="ck_billing_cases_review"),
         Index("ix_kalillac_billing_cases_user_id", "user_id"),
         {"schema": "kalillac"},

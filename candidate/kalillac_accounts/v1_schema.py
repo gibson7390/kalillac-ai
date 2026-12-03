@@ -237,6 +237,13 @@ ACTIVATION_GUARD_TRIGGER_DEFINITION = "BEFORE UPDATE ON kalillac.account_registr
 ACTIVATION_GUARD_SOURCE_SHA256 = "615353e86bb5b3ade30de5a9f1f488e3ada398ea832ead0a50cb54f3d4903fd4"
 EVENT_TYPES_V2 = EVENT_TYPES + ("password_change",)
 
+# 0030: the billing closure guard (policy and reviewed body: kalillac_billing.closure). Its trigger fires on
+# the V1 event table, so its catalog comparison lives here, with the other V1 table names.
+BILLING_GUARD_TABLE = "account_security_events"
+# PostgreSQL's rendering of the trigger from its timing on (the name is compared separately).
+BILLING_GUARD_TRIGGER_DEFINITION = ("BEFORE INSERT ON kalillac.account_security_events FOR EACH ROW EXECUTE FUNCTION"
+                                    " kalillac.commercial_billing_closure_guard()")
+
 # 0022: quarantine and reinstatement, executable only by the operator role P (never S). Identity guard v3.
 QUARANTINE_FUNCTION, REINSTATE_FUNCTION = "v1_quarantine", "v1_reinstate"
 QUARANTINE_SIGNATURE, REINSTATE_SIGNATURE = "kalillac.v1_quarantine(uuid,uuid)", "kalillac.v1_reinstate(uuid,uuid)"
@@ -500,9 +507,12 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='kalillac' AND r.rulename<>'_RETURN'""")
     events = _rows(session, "SELECT evtname FROM pg_event_trigger WHERE evtenabled<>'D'")
     activation_guard = ACTIVATION_GUARD_FUNCTION in functions
-    from kalillac_billing.closure import GUARD_FUNCTION, GUARD_TRIGGER, guard_verified
+    # 0030: the billing closure guard, a reviewed SECURITY DEFINER trigger function owned by the owner and its
+    # one trigger on the event table. Present only with the deletion authorities it guards, and then compared
+    # exactly (definition, body digest, owner, ACL, trigger rendering); no other trigger or function is added.
+    from kalillac_billing.closure import GUARD_FUNCTION, GUARD_SIGNATURE, GUARD_TRIGGER
     billing_guard = GUARD_FUNCTION in functions
-    _require(not billing_guard or (deleting and guard_verified(session)))
+    _require(not billing_guard or (deleting and billing_guard_verified(session)))
     _require(changing or not activation_guard)
     _require(triggers == TRIGGERS | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
              | ({GUARD_TRIGGER} if billing_guard else set())
@@ -583,7 +593,7 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
                      OR (r IN ('INSERT','UPDATE') AND has_any_column_privilege(o.oid,'kalillac.'||t,r)))
           OR EXISTS (SELECT 1 FROM unnest(CAST(:c AS text[])) c CROSS JOIN unnest(ARRAY['INSERT','UPDATE']) r
                      WHERE has_column_privilege(o.oid,'kalillac.users',c,r)))""",
-        g=[*REVIEWED_GUARDS, *(["kalillac.commercial_billing_closure_guard()"] if billing_guard else []),
+        g=[*REVIEWED_GUARDS, *([GUARD_SIGNATURE] if billing_guard else []),
            *([REVOCATION_SIGNATURE] if revocation else []),
            *([ISSUANCE_SIGNATURE] if issuance else []), *([END_SESSION_SIGNATURE] if ending else []),
            *([RESET_PASSWORD_SIGNATURE] if resetting else []),
@@ -818,8 +828,7 @@ def require_qualified_authority(session_factory, environ=None) -> None:
             session.execute(text("SET LOCAL statement_timeout = '3s'"))
             state = classify(session)
             if env.get("KALILLAC_BILLING_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
-                from kalillac_billing.closure import guard_verified
-                if not guard_verified(session):
+                if not billing_guard_verified(session):
                     raise V1SchemaRefused("billing_closure_unqualified")
             binding = None
             if state == ACTIVE:
@@ -839,3 +848,50 @@ def require_qualified_authority(session_factory, environ=None) -> None:
     if (binding is None or binding[0] != AUTHORITY_VERSION or not deployment or binding[1] != deployment
             or not _RELEASE_SHA.fullmatch(release) or binding[2] != release):
         raise V1SchemaRefused("authority_binding_mismatch")
+
+
+def billing_guard_verified(session) -> bool:
+    """True only when exactly the reviewed guard is installed: one function of this name in the kalillac
+    schema, a trigger function with no arguments, plpgsql, VOLATILE, not STRICT or LEAKPROOF, PARALLEL
+    UNSAFE, SECURITY DEFINER with exactly the fixed search_path, owned by the owner of account_billing,
+    users and the event table, an ACL naming nobody but that owner, and the reviewed body; and exactly one
+    trigger using it, enabled, with the reviewed rendering on the event table. Catalog reads only, so any
+    role (S, P, the runtime login, the owner) can run it inside its own transaction."""
+    import hashlib
+    from sqlalchemy import text
+    from kalillac_billing.closure import GUARD_CONFIG, GUARD_FUNCTION, GUARD_SOURCE_SHA256, GUARD_TRIGGER
+    if session.get_bind().dialect.name != "postgresql":
+        return False
+    functions = session.execute(text("""
+        SELECT p.oid, pg_catalog.pg_get_function_identity_arguments(p.oid), pg_catalog.pg_get_function_result(p.oid),
+               l.lanname, p.provolatile::text, p.proisstrict, p.proleakproof, p.proparallel::text, p.prokind::text,
+               p.prosecdef, p.proconfig, p.prosrc,
+               (SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c
+                  JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace
+                 WHERE cn.nspname = 'kalillac' AND c.relkind = 'r' AND c.relname IN ('account_billing', 'users', :table)
+                   AND c.relowner = p.proowner),
+               p.proacl IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) x WHERE x.grantee <> p.proowner)
+          FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+          JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+         WHERE n.nspname = 'kalillac' AND p.proname = :name"""), {"name": GUARD_FUNCTION, "table": BILLING_GUARD_TABLE}).all()
+    if len(functions) != 1:
+        return False
+    oid, arguments, result, language, volatility, strict, leakproof, parallel, kind, definer, config, source, \
+        owned, private = functions[0]
+    if (arguments != "" or result != "trigger" or language != "plpgsql" or volatility != "v" or strict
+            or leakproof or parallel != "u" or kind != "f" or definer is not True
+            or list(config or []) != GUARD_CONFIG or owned != 3 or private is not True
+            or hashlib.sha256(source.encode()).hexdigest() != GUARD_SOURCE_SHA256):
+        return False
+    triggers = session.execute(text("""
+        SELECT t.tgname, n.nspname, c.relname, t.tgenabled::text,
+               pg_catalog.substr(pg_catalog.pg_get_triggerdef(t.oid, false),
+                                 pg_catalog.strpos(pg_catalog.pg_get_triggerdef(t.oid, false), ' BEFORE ') + 1),
+               t.tgfoid = :oid
+          FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE NOT t.tgisinternal AND (t.tgfoid = :oid OR t.tgname = :trigger)"""),
+        {"oid": oid, "trigger": GUARD_TRIGGER}).all()
+    return [tuple(row) for row in triggers] == [(GUARD_TRIGGER, "kalillac", BILLING_GUARD_TABLE, "O",
+                                                 BILLING_GUARD_TRIGGER_DEFINITION, True)]

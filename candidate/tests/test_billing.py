@@ -792,6 +792,9 @@ def test_billing_status_without_billing(client):
             "cancel_at_period_end": False,
             "current_period_end": None,
             "portal_available": False,
+            "cancellation_scheduled": False,
+            "access_until": None,
+            "closure_blocked": False,
         }
     }
 
@@ -813,6 +816,10 @@ def test_billing_status_after_subscription_exposes_no_stripe_ids(
             "cancel_at_period_end": True,
             "current_period_end": PERIOD_END.isoformat(),
             "portal_available": True,
+            # Scheduled to end: paid access until the period end, and closure is not blocked by it.
+            "cancellation_scheduled": True,
+            "access_until": PERIOD_END.isoformat(),
+            "closure_blocked": False,
         }
     }
     for leaked in ("cus_", "sub_", "price_", "secret"):
@@ -887,7 +894,8 @@ def test_webhook_body_size_limit(client):
 
 
 def test_irrelevant_events_are_acknowledged_and_not_stored(client, db, gateway):
-    response = _deliver(client, "evt_x", "invoice.paid")
+    # invoice.* events are handled now (renewal and dunning); a product change is not.
+    response = _deliver(client, "evt_x", "product.updated")
 
     assert response.status_code == 200
     assert response.json()["result"] == "ignored"

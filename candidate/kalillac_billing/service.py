@@ -64,7 +64,25 @@ Access policy: paid while Stripe reports active, trialing, or past_due
 same paid entitlement); free for every other status, including unknown
 future ones, and for any Price outside the set. cancel_at_period_end stays
 paid while the status is still paying; the eventual cancellation makes it
-free.
+free. An account whose deletion was requested is always free.
+
+Closed accounts (kalillac_billing.closure): the database refuses a deletion
+request while billing is unresolved. If a webhook or reconciliation still
+finds a nonterminal subscription not set to end on a deletion-requested
+account (a race the guard could not see, or a subscription created later),
+_closure_cancellation schedules its cancellation at period end in Stripe
+(deterministic idempotency key) under the same account lock and opens a
+'closed_account' billing case, so the owner decides any refund. No session
+is restored.
+
+Customer cancellation (cancel_subscription, resume_subscription): the linked
+subscription is changed in Stripe outside the lock, then Stripe's returned
+state is reconciled under the lock through _reconcile_subscription. A
+refused request reports provider_unavailable; a request that may have taken
+effect is confirmed by reading Stripe, and anything not confirmed, including
+a failure of the local commit after Stripe changed, reports outcome_unknown,
+never success. Retrying is safe: both calls are idempotent in effect, and
+webhooks or reconcile_account repair the local state.
 
 A paid entitlement always expires: at the subscription's current period end
 plus PAID_ENTITLEMENT_GRACE. Each reconciliation (renewal included) rewrites
@@ -106,6 +124,7 @@ from kalillac_db.repositories.entitlements import set_entitlement_tier
 from .gateway import (
     BillingGateway,
     BillingProviderError,
+    BillingRequestRefused,
     CheckoutSessionState,
     SubscriptionState,
     WebhookEvent,
@@ -118,6 +137,14 @@ SUBSCRIPTION_EVENT_TYPES = frozenset(
         "customer.subscription.created",
         "customer.subscription.updated",
         "customer.subscription.deleted",
+        "customer.subscription.paused",
+        "customer.subscription.resumed",
+        # Renewals and failed payments: the invoice names its subscription (either API shape, see
+        # stripe_gateway.invoice_subscription), which is then re-read and reconciled like any other
+        # subscription event. Nothing is taken from the invoice itself.
+        "invoice.paid",
+        "invoice.payment_succeeded",
+        "invoice.payment_failed",
     }
 )
 
@@ -627,7 +654,11 @@ def _reconcile_subscription(
     if decision == "ignore":
         return "ignored_historical"
 
-    tier = tier_for_subscription(state, allowed_price_ids)
+    # A deletion-requested account is never granted paid access, whatever
+    # Stripe reports (its live subscription is handled by
+    # _closure_cancellation).
+    tier = (TIER_FREE if deletion_requested(session, user_id)
+            else tier_for_subscription(state, allowed_price_ids))
 
     # Validated before any write: an invalid paid state raises here and the
     # transaction leaves everything as it was.
@@ -658,6 +689,103 @@ def _reconcile_subscription(
     )
 
     return "applied"
+
+
+def deletion_requested(session: Session, user_id: uuid.UUID) -> bool:
+    """Whether the account's deletion has been requested (read inside the
+    caller's transaction, after lock_account)."""
+
+    return session.scalar(
+        select(User.deletion_requested_at).where(User.id == user_id)
+    ) is not None
+
+
+CLOSED_ACCOUNT_CASE = "closed_account"
+# The marker recorded as a case's last event when reconciliation, not a
+# webhook, opened or updated it.
+RECONCILIATION_MARKER = "kalillac-reconciliation"
+
+
+def closure_cancel_idempotency_key(
+    subscription_id: str, attempt_id: uuid.UUID | None = None
+) -> str:
+    """One key per attempt, never per subscription: Stripe replays a key's
+    first response (a 5xx included) for 24 hours, so a shared key would turn
+    every retry into a no-op and could replay a stale success after the
+    subscription was changed again. Setting cancel_at_period_end is itself
+    idempotent, so a fresh key per attempt is safe."""
+
+    return f"kalillac-closure-cancel-{subscription_id}-{attempt_id or uuid.uuid4()}"
+
+
+def _needs_closure_cancellation(state: SubscriptionState) -> bool:
+    return not _is_terminal(state.status) and not state.cancel_at_period_end
+
+
+def _closure_cancellation(
+    session: Session,
+    user_id: uuid.UUID,
+    state: SubscriptionState,
+    *,
+    gateway: BillingGateway,
+    allowed_price_ids: frozenset[str],
+    event_id: str,
+) -> str | None:
+    """The closed-account safety net. Runs inside the caller's locked
+    transaction after `state` was applied. On a deletion-requested account
+    with a nonterminal subscription not already set to end, schedule its
+    cancellation at period end in Stripe, reconcile what Stripe returns, and
+    open (or update) a 'closed_account' case for the owner. Returns the
+    case's reason, or None when nothing was needed. A Stripe failure is
+    recorded in the case, never raised: the case is the owner's prompt, and
+    reconciliation (billing_reconcile_all) retries."""
+
+    if not deletion_requested(session, user_id) or not _needs_closure_cancellation(state):
+        return None
+
+    status = state.status
+    key = closure_cancel_idempotency_key(state.subscription_id)
+    # A refusal changed nothing; any other failure is read back from Stripe,
+    # and only a state showing the cancellation counts.
+    changed = _change_subscription(
+        gateway,
+        state.subscription_id,
+        lambda: gateway.cancel_subscription(
+            state.subscription_id, at_period_end=True, idempotency_key=key
+        ),
+        lambda after: after.cancel_at_period_end or _is_terminal(after.status),
+    )
+
+    if changed == "provider_unavailable":
+        reason = "cancellation_refused"
+    elif isinstance(changed, str):
+        reason = "cancellation_unconfirmed"
+    else:
+        after, confirmed = changed
+        status = after.status
+        applied = _reconcile_subscription(
+            session, user_id, after, allowed_price_ids=allowed_price_ids
+        )
+        reason = (
+            "cancellation_scheduled"
+            if confirmed and applied == "applied"
+            else "cancellation_unconfirmed"
+        )
+
+    upsert_billing_case(
+        session,
+        user_id=user_id,
+        kind=CLOSED_ACCOUNT_CASE,
+        provider_object_id=state.subscription_id,
+        charge_id=None,
+        customer_id=state.customer_id,
+        provider_status=(status if isinstance(status, str) and status else "unknown")[:40],
+        reason=reason,
+        event_id=event_id,
+    )
+    # Kind and reason only: never an id, an email or an amount.
+    print(f"WARN: STRIPE_BILLING_CASE {CLOSED_ACCOUNT_CASE} {reason}")
+    return reason
 
 
 def _unmatched(session: Session, event: WebhookEvent) -> WebhookOutcome:
@@ -735,6 +863,15 @@ def process_webhook(
                 # the current linkage, entitlement, and pending Checkout.
                 record_webhook_event(session, event.event_id, event.event_type)
                 return WebhookOutcome("ignored_historical")
+
+            _closure_cancellation(
+                session,
+                user_id,
+                state,
+                gateway=gateway,
+                allowed_price_ids=allowed_price_ids,
+                event_id=event.event_id,
+            )
 
             # Recorded only after reconciliation, in the same transaction.
             record_webhook_event(session, event.event_id, event.event_type)
@@ -832,9 +969,14 @@ def _process_case(event: WebhookEvent, *, gateway: BillingGateway,
 @dataclass(frozen=True)
 class ReconcileOutcome:
     """subscription_reconciled | checkout_recovered | checkout_open |
-    checkout_expired | nothing_to_reconcile | account_not_found"""
+    checkout_expired | nothing_to_reconcile | account_not_found
+
+    closure: the closed-account safety net's case reason when it acted
+    (cancellation_scheduled | cancellation_unconfirmed |
+    cancellation_refused), else None."""
 
     result: str
+    closure: str | None = None
 
 
 class ReconciliationRefused(Exception):
@@ -942,7 +1084,37 @@ def _refresh_linked_subscription(
         # is not proven and is not reported as success.
         raise ReconciliationRefused("subscription_state_unrecognized")
 
-    return ReconcileOutcome("subscription_reconciled")
+    _settle_stored_session(billing, gateway)
+
+    closure = _closure_cancellation(
+        session, user_id, state, gateway=gateway,
+        allowed_price_ids=allowed_price_ids, event_id=RECONCILIATION_MARKER,
+    )
+    return ReconcileOutcome("subscription_reconciled", closure)
+
+
+def _settle_stored_session(billing: AccountBilling, gateway: BillingGateway) -> None:
+    """A Checkout Session still stored beside a refreshed, linked, live
+    subscription (one not paid yet keeps it). It blocks closure while stored,
+    so resolve it from Stripe: expired, or complete for this same
+    subscription -> cleared; open, or complete for another subscription ->
+    kept (still pending, still blocking)."""
+
+    session_id = billing.stripe_checkout_session_id
+
+    if not session_id:
+        return
+
+    checkout = gateway.retrieve_checkout_session(session_id)
+
+    if checkout.session_id != session_id:
+        raise ReconciliationRefused("checkout_state_unrecognized")
+
+    if checkout.status == "expired" or (
+        checkout.status == "complete"
+        and checkout.subscription_id == billing.stripe_subscription_id
+    ):
+        _discard_session(session_id)(billing)
 
 
 def _recover_from_checkout(
@@ -996,7 +1168,11 @@ def _recover_from_checkout(
     if result != "applied":
         raise ReconciliationRefused("subscription_state_unrecognized")
 
-    return ReconcileOutcome("checkout_recovered")
+    closure = _closure_cancellation(
+        session, user_id, state, gateway=gateway,
+        allowed_price_ids=allowed_price_ids, event_id=RECONCILIATION_MARKER,
+    )
+    return ReconcileOutcome("checkout_recovered", closure)
 
 
 def reconcile_account(
@@ -1072,3 +1248,259 @@ def reconcile_account(
         if _is_operator_timeout(exc):
             raise ReconciliationBusy() from None
         raise
+
+
+# --- customer cancellation --------------------------------------------------------------
+
+
+CANCELLATION_OUTCOMES = frozenset(
+    {
+        "scheduled",            # ends at period end; no further charge, access until then
+        "canceled",             # ended now
+        "already_canceled",     # Stripe had already reported it explicitly terminal
+        "no_subscription",      # nothing linked to cancel
+        "provider_unavailable", # Stripe refused, or was not reached: nothing changed
+        "outcome_unknown",      # may have changed in Stripe; not confirmed here
+    }
+)
+RESUME_OUTCOMES = frozenset(
+    {
+        "resumed",              # renews again at period end
+        "not_scheduled",        # no cancellation was scheduled; nothing changed
+        "already_canceled",
+        "no_subscription",
+        "account_closed",       # deletion requested: never resumed
+        "provider_unavailable",
+        "outcome_unknown",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CancellationOutcome:
+    """outcome: one of CANCELLATION_OUTCOMES (or RESUME_OUTCOMES for a
+    resume). access_until: when paid access ends for a scheduled
+    cancellation (the current period end), else None."""
+
+    outcome: str
+    access_until: datetime | None = None
+
+
+def cancellation_idempotency_key(
+    user_id: uuid.UUID, operation_id: uuid.UUID, action: str
+) -> str:
+    return f"kalillac-{action}-{user_id}-{operation_id}"
+
+
+def _linked_subscription(
+    session_factory: sessionmaker[Session],
+    user_id: uuid.UUID,
+    authorize: Callable[[Session], None] | None,
+):
+    """(subscription id, status, cancel_at_period_end, deletion requested)
+    under the account lock; LookupError if the account is gone."""
+
+    with session_factory() as session, session.begin():
+        if authorize is not None:
+            authorize(session)
+        if not lock_account(session, user_id):
+            raise LookupError("account no longer exists")
+        billing = get_billing(session, user_id)
+        closed = deletion_requested(session, user_id)
+        if billing is None:
+            return None, None, False, closed
+        return (
+            billing.stripe_subscription_id,
+            billing.subscription_status,
+            billing.cancel_at_period_end,
+            closed,
+        )
+
+
+def _apply_changed(
+    session_factory: sessionmaker[Session],
+    user_id: uuid.UUID,
+    state: SubscriptionState,
+    allowed_price_ids: frozenset[str],
+    gateway: BillingGateway,
+) -> str:
+    """Reconcile Stripe's state after a change, under the lock: "applied";
+    "account_closed" when the account's deletion was requested meanwhile (a
+    closure can pass the guard between the first read and the Stripe call):
+    the closed-account safety net then runs on what Stripe returned,
+    scheduling the cancellation again if the change undid it; or "failed"
+    (nothing written): the change in Stripe stands and a webhook or
+    reconcile_account brings the local state up to date."""
+
+    try:
+        with session_factory() as session, session.begin():
+            if not lock_account(session, user_id):
+                return "failed"
+            if _reconcile_subscription(
+                session, user_id, state, allowed_price_ids=allowed_price_ids
+            ) != "applied":
+                raise ReconciliationRefused("subscription_state_unrecognized")
+            if deletion_requested(session, user_id):
+                _closure_cancellation(
+                    session, user_id, state, gateway=gateway,
+                    allowed_price_ids=allowed_price_ids,
+                    event_id=RECONCILIATION_MARKER,
+                )
+                return "account_closed"
+        return "applied"
+    except Exception:
+        print("WARN: BILLING_CANCELLATION_LOCAL_UPDATE_FAILED")
+        return "failed"
+
+
+def _change_subscription(gateway, subscription_id, change, achieved):
+    """Run a subscription change. Returns (state, confirmed) or a final
+    outcome string. A refusal changed nothing; any other failure may have,
+    so Stripe is read back and only a state showing the change counts."""
+
+    try:
+        state = change()
+    except BillingRequestRefused:
+        return "provider_unavailable"
+    except BillingProviderError:
+        try:
+            state = gateway.retrieve_subscription(subscription_id)
+        except BillingProviderError:
+            return "outcome_unknown"
+    if state.subscription_id != subscription_id or not state.status:
+        return "outcome_unknown"
+    return state, achieved(state)
+
+
+def cancel_subscription(
+    user_id: uuid.UUID,
+    *,
+    gateway: BillingGateway,
+    session_factory: sessionmaker[Session],
+    allowed_price_ids: frozenset[str],
+    at_period_end: bool = True,
+    authorize: Callable[[Session], None] | None = None,
+    operation_id: uuid.UUID | None = None,
+) -> CancellationOutcome:
+    """Cancel the account's linked subscription: at its period end (default;
+    paid access continues until then and nothing more is charged) or now.
+
+    Only the account's own linked subscription is ever touched. The Stripe
+    call carries an idempotency key from the account and operation id
+    (generated when not given; pass the same one to retry one operation).
+    Raises LookupError if the account is gone, and whatever authorize
+    raises; every other result is a CancellationOutcome."""
+
+    if not isinstance(user_id, uuid.UUID):
+        raise TypeError("user_id must be a UUID.")
+
+    subscription_id, status, _scheduled, _closed = _linked_subscription(
+        session_factory, user_id, authorize
+    )
+
+    if subscription_id is None:
+        return CancellationOutcome("no_subscription")
+
+    if _is_terminal(status):
+        return CancellationOutcome("already_canceled")
+
+    key = cancellation_idempotency_key(
+        user_id,
+        operation_id or uuid.uuid4(),
+        "cancel-period-end" if at_period_end else "cancel-now",
+    )
+
+    def achieved(state: SubscriptionState) -> bool:
+        return _is_terminal(state.status) or (
+            at_period_end and state.cancel_at_period_end
+        )
+
+    changed = _change_subscription(
+        gateway,
+        subscription_id,
+        lambda: gateway.cancel_subscription(
+            subscription_id, at_period_end=at_period_end, idempotency_key=key
+        ),
+        achieved,
+    )
+
+    if isinstance(changed, str):
+        return CancellationOutcome(changed)
+
+    state, confirmed = changed
+    # A cancellation on an account closed meanwhile is still a cancellation.
+    applied = _apply_changed(
+        session_factory, user_id, state, allowed_price_ids, gateway
+    ) != "failed"
+
+    if not confirmed or not applied:
+        # Never reported as success: Stripe may or may not show the change,
+        # or it does and the local record does not yet.
+        return CancellationOutcome("outcome_unknown")
+
+    if _is_terminal(state.status):
+        return CancellationOutcome("canceled")
+
+    return CancellationOutcome("scheduled", state.current_period_end)
+
+
+def resume_subscription(
+    user_id: uuid.UUID,
+    *,
+    gateway: BillingGateway,
+    session_factory: sessionmaker[Session],
+    allowed_price_ids: frozenset[str],
+    authorize: Callable[[Session], None] | None = None,
+    operation_id: uuid.UUID | None = None,
+) -> CancellationOutcome:
+    """Undo a scheduled cancellation of the linked subscription. Refused
+    for an account whose deletion was requested (account_closed). Same
+    error contract as cancel_subscription."""
+
+    if not isinstance(user_id, uuid.UUID):
+        raise TypeError("user_id must be a UUID.")
+
+    subscription_id, status, scheduled, closed = _linked_subscription(
+        session_factory, user_id, authorize
+    )
+
+    if closed:
+        return CancellationOutcome("account_closed")
+
+    if subscription_id is None:
+        return CancellationOutcome("no_subscription")
+
+    if _is_terminal(status):
+        return CancellationOutcome("already_canceled")
+
+    if not scheduled:
+        return CancellationOutcome("not_scheduled")
+
+    key = cancellation_idempotency_key(user_id, operation_id or uuid.uuid4(), "resume")
+    changed = _change_subscription(
+        gateway,
+        subscription_id,
+        lambda: gateway.resume_subscription(subscription_id, idempotency_key=key),
+        lambda state: not _is_terminal(state.status) and not state.cancel_at_period_end,
+    )
+
+    if isinstance(changed, str):
+        return CancellationOutcome(changed)
+
+    state, confirmed = changed
+    local = _apply_changed(session_factory, user_id, state, allowed_price_ids, gateway)
+
+    if local == "account_closed":
+        # Closure won the race: the safety net has scheduled the end again
+        # (or recorded a case); never reported as resumed.
+        return CancellationOutcome("account_closed")
+
+    applied = local == "applied"
+
+    if _is_terminal(state.status) and applied:
+        return CancellationOutcome("already_canceled")
+
+    if not confirmed or not applied:
+        return CancellationOutcome("outcome_unknown")
+
+    return CancellationOutcome("resumed")

@@ -22,6 +22,16 @@ class BillingProviderError(Exception):
     """
 
 
+class BillingRequestRefused(BillingProviderError):
+    """Stripe answered and refused the request (invalid, unauthorized, rate limited): the request itself
+    changed nothing. Raised only by calls that change a subscription."""
+
+
+class BillingOutcomeUnknown(BillingProviderError):
+    """The request may have reached Stripe (connection lost, timeout, server error, a concurrent request
+    under the same idempotency key): whether it took effect is unknown until Stripe is read again."""
+
+
 class InvalidWebhookSignature(Exception):
     """A webhook payload failed signature verification."""
 
@@ -120,6 +130,20 @@ class BillingGateway(Protocol):
 
     def retrieve_dispute(self, dispute_id: str) -> DisputeState:
         """Fetch a dispute's current state from the provider."""
+
+    def cancel_subscription(
+        self,
+        subscription_id: str,
+        *,
+        at_period_end: bool,
+        idempotency_key: str,
+    ) -> SubscriptionState:
+        """End the subscription: at_period_end schedules it (no further renewal; access until the period
+        ends), otherwise cancel it now. Returns the subscription as Stripe reports it after the request.
+        Raises BillingRequestRefused (nothing changed) or BillingOutcomeUnknown (maybe changed)."""
+
+    def resume_subscription(self, subscription_id: str, *, idempotency_key: str) -> SubscriptionState:
+        """Undo a scheduled cancellation. Same contract as cancel_subscription."""
 
     def parse_webhook(self, payload: bytes, signature: str) -> WebhookEvent:
         """Verify the signature, then return the event's minimal fields.

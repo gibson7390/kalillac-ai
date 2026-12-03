@@ -53,6 +53,10 @@ CHANGE_OUTCOMES = frozenset({"changed", "not_authenticated", "account_unavailabl
                              "security_unavailable"})
 OWN_DELETION_OUTCOMES = frozenset({"requested", "not_authenticated", "account_unavailable", "too_many_operations",
                                    "security_unavailable"})
+# What a closure call reports beyond the database function's own outcomes: the billing guard refused it
+# (nothing changed), or the commit was not confirmed (it may have taken effect).
+CLOSURE_OUTCOMES = frozenset({"billing_resolution_required", "outcome_unknown"})
+OWN_CLOSURE_OUTCOMES = OWN_DELETION_OUTCOMES | CLOSURE_OUTCOMES
 RESET_ISSUE_OUTCOMES = frozenset({"issued", "not_issued", "security_unavailable"})
 MAX_EMAIL_LENGTH = 320
 
@@ -244,11 +248,13 @@ def verify_service_boundary(session, service, executor, reviewed=None):
 
 
 class V1BillingClosureBlocked(V1AuthorityUnavailable):
-    """The account lock protected a known refusal before closure could commit."""
+    """The billing closure guard (migration 0030) refused the deletion request under the account lock:
+    the transaction rolled back and nothing changed."""
 
 
 class V1ClosureOutcomeUnknown(V1AuthorityUnavailable):
-    """Completion of a closure transaction was not verified."""
+    """The deletion request's statements succeeded but its commit was not confirmed: it may have taken
+    effect. Retrying with the same operation id reports it as replayed if it did."""
 
 
 class V1Authority:
@@ -296,10 +302,12 @@ class V1Authority:
                     pass
             if billing_closure:
                 from kalillac_billing.closure import BLOCKED_SQLSTATE
-                sqlstate = getattr(exc.orig, "sqlstate", None) if isinstance(exc, DBAPIError) else None
-                if sqlstate == BLOCKED_SQLSTATE:
+                original = exc.orig if isinstance(exc, DBAPIError) else None
+                sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
+                if sqlstate == BLOCKED_SQLSTATE and not finishing:
                     raise V1BillingClosureBlocked() from None
                 if finishing:
+                    # Only the commit itself failed: it may or may not have been applied.
                     raise V1ClosureOutcomeUnknown() from None
             raise V1AuthorityUnavailable() from None
         finally:
@@ -403,7 +411,9 @@ class V1Authority:
     def request_own_deletion(self, *, operation_id, session_id, token_hash, verified_password_hash):
         """A signed-in customer's own deletion request, proven by the exact original session and the stored
         hash the caller has just verified the current password against. Marks the account, ends every
-        session (this one too) and advances the epoch, once per operation id. Nothing is erased here."""
+        session (this one too) and advances the epoch, once per operation id. Nothing is erased here.
+        The billing closure guard is verified first; 'billing_resolution_required' when it refused (nothing
+        changed), 'outcome_unknown' when the commit was not confirmed."""
         from sqlalchemy import text
         if (type(operation_id) is not uuid.UUID or type(session_id) is not uuid.UUID
                 or type(token_hash) is not str or not _TOKEN_HASH.fullmatch(token_hash)
@@ -429,6 +439,8 @@ class V1Authority:
                 return DeletionRequested(outcome, retry_after, replayed)
         except V1BillingClosureBlocked:
             return DeletionRequested("billing_resolution_required", None, False)
+        except V1ClosureOutcomeUnknown:
+            return DeletionRequested("outcome_unknown", None, False)
 
     def issue_reset_token(self, *, token_id, email, token_hash):
         """A reset token (its digest, never the token) for exactly this normalized email, only when the
@@ -518,7 +530,8 @@ class V1Operator(V1Authority):
             verify_service_boundary(session, self.role, self.executor, _operator_functions())
 
     def operate(self, action, *, operation_id, account_id):
-        """One operator function; its contract outcome, or V1AuthorityUnavailable."""
+        """One operator function; its contract outcome, or V1AuthorityUnavailable. request_deletion is
+        guarded like the customer's own: also 'billing_resolution_required' or 'outcome_unknown'."""
         from sqlalchemy import text
         if action not in _OPERATOR_CALLS or type(operation_id) is not uuid.UUID or type(account_id) is not uuid.UUID:
             raise V1AuthorityUnavailable()
@@ -536,6 +549,8 @@ class V1Operator(V1Authority):
                 return OperatorResult(outcome, replayed)
         except V1BillingClosureBlocked:
             return OperatorResult("billing_resolution_required", False)
+        except V1ClosureOutcomeUnknown:
+            return OperatorResult("outcome_unknown", False)
 
     # The application's calls are not P's.
     def issue_session(self, **arguments):
