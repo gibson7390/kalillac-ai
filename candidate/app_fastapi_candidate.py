@@ -15165,6 +15165,7 @@ if os.getenv("KALILLAC_BILLING_ENABLED", "").strip().lower() in {
             config=load_billing_config(),
             settings=_account_settings,
             v1_security=_v1_account_security,
+            closure_state=api.state,
         )
     )
 

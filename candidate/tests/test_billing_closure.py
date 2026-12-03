@@ -119,13 +119,6 @@ def stripe():
     return Stripe()
 
 
-@pytest.fixture(autouse=True)
-def no_registered_refresh():
-    closure.set_pre_closure_refresh(None)
-    yield
-    closure.set_pre_closure_refresh(None)
-
-
 def account(db, email="person@example.com"):
     from kalillac_accounts.passwords import hash_password
     with db() as session, session.begin():
@@ -603,7 +596,7 @@ def client(db, stripe):
     api = FastAPI()
     api.include_router(build_account_router(session_factory=lambda: db, settings=SETTINGS))
     api.include_router(build_billing_router(config=CONFIG, settings=SETTINGS, gateway=stripe,
-                                            session_factory=lambda: db))
+                                            session_factory=lambda: db, closure_state=api.state))
     return TestClient(api, base_url="https://testserver")
 
 
@@ -656,9 +649,10 @@ def test_the_new_billing_routes_are_request_guarded():
 
 
 def test_building_the_billing_router_registers_a_refresh_that_reconciles(db, stripe):
-    with client(db, stripe):
-        refresh = closure.pre_closure_refresh()
+    with client(db, stripe) as billed, client(db, Stripe()) as other:
+        refresh = billed.app.state.billing_closure_refresh
         assert refresh is not None
+        assert other.app.state.billing_closure_refresh is not refresh
         user = account(db, "other@example.com")
         operation = uuid.uuid4()
         assert refresh(user, operation, lambda: "called") == ("nothing_to_reconcile", "called")
@@ -707,8 +701,8 @@ def test_the_deletion_route_refreshes_billing_after_the_password_proof_and_befor
         assert isinstance(operation, uuid.UUID)
         order.append(("refresh", uid))
         return "subscription_reconciled", close()
-    closure.set_pre_closure_refresh(refresh)
     with routes.v1_client(db, authority) as c:
+        c.app.state.billing_closure_refresh = refresh
         wrong = routes.post(c, "/api/account/deletion-request", token, json={"current_password": "wrong one"})
         assert wrong.status_code == 403 and order == []           # No Stripe call without the proof.
         response = routes.post(c, "/api/account/deletion-request", token, json={"current_password": routes.PASSWORD})
@@ -904,12 +898,28 @@ def test_customer_closure_preserves_session_when_confirmation_is_unavailable(db,
     routes = _routes()
     _, _, token, _ = routes.signed_in(db)
     authority = routes.Authority()
-    closure.set_pre_closure_refresh(lambda user, operation, close: (result, None))
     authority.request_own_deletion = lambda **kw: pytest.fail("closure ran without fresh confirmation")
     with routes.v1_client(db, authority) as c:
+        c.app.state.billing_closure_refresh = lambda user, operation, close: (result, None)
         response = routes.post(c, "/api/account/deletion-request", token,
                                json={"current_password": routes.PASSWORD})
     assert response.status_code == status and "set-cookie" not in response.headers
+
+
+def test_billing_refresh_does_not_escape_to_an_unconfigured_application(db, stripe):
+    from kalillac_accounts.v1_authority import DeletionRequested
+
+    routes = _routes()
+    _, _, token, _ = routes.signed_in(db)
+    billed = FastAPI()
+    billed.include_router(build_billing_router(config=CONFIG, gateway=stripe,
+                                               session_factory=lambda: None, closure_state=billed.state))
+    authority = routes.Authority(request_own_deletion=[DeletionRequested("requested", None, False)])
+    with routes.v1_client(db, authority) as standalone:
+        response = routes.post(standalone, "/api/account/deletion-request", token,
+                               json={"current_password": routes.PASSWORD})
+    assert (response.status_code, response.json()) == (200, {"ok": True})
+    assert [name for name, _ in authority.calls] == ["request_own_deletion"]
 
 
 def test_successful_mutation_snapshot_cannot_overwrite_a_newer_provider_state(db, stripe, monkeypatch):

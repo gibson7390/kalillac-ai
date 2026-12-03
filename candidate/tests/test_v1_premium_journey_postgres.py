@@ -58,8 +58,10 @@ def journey(live, monkeypatch):
     app.api.include_router(build_recovery_router(session_factory=lambda: w.runtime_factory, gateway=recovery.FakeEmail(),
                                                  settings=SETTINGS, environ=recovery.ENV, v1_security=w.security,
                                                  v1_authority=w.service))
+    monkeypatch.setattr(app.api.state, "billing_closure_refresh", None, raising=False)
     app.api.include_router(build_billing_router(config=CONFIG, settings=SETTINGS, gateway=w.stripe,
-                                                session_factory=lambda: w.runtime_factory, v1_security=w.security))
+                                                session_factory=lambda: w.runtime_factory, v1_security=w.security,
+                                                closure_state=app.api.state))
     app.api.include_router(build_usage_router(session_factory=lambda: w.runtime_factory, settings=SETTINGS,
                                               v1_security=w.security))
     # The application's chat in V1 mode, metering for the signed-in account and enforcing its daily quota

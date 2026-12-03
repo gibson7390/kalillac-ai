@@ -11,9 +11,8 @@ Cancel and resume change only the account's own linked subscription in
 Stripe and then reconcile Stripe's answer (service.cancel_subscription);
 like Checkout they repeat V1 authorization under the account lock.
 
-Building the router registers the pre-closure refresh
-(closure.set_pre_closure_refresh), so a customer's deletion request first
-re-reads the account's billing from Stripe.
+When mounted with application state, the router registers that application's
+pre-closure refresh so a customer's deletion request re-reads billing from Stripe.
 
 Stripe route (authenticated only by the Stripe signature):
 - POST /api/billing/stripe/webhook
@@ -38,6 +37,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import State
 
 from kalillac_accounts.auth import (
     RequestRejected, authorize_original_identity, resolve_original_identity,
@@ -120,6 +120,7 @@ def build_billing_router(
     gateway: BillingGateway | None = None,
     session_factory: SessionFactoryProvider = get_session_factory,
     v1_security: Any = None,
+    closure_state: State | None = None,
 ) -> APIRouter:
     """v1_security (V1 account security on): every account route authorizes through V1-01's read of the
     cookie's original session, never the legacy lookup, and returns its refusals as they are (401, 403;
@@ -152,7 +153,8 @@ def build_billing_router(
             allowed_price_ids=config.allowed_price_ids,
         )
 
-    closure.set_pre_closure_refresh(refresh_before_closure)
+    if closure_state is not None:
+        closure_state.billing_closure_refresh = refresh_before_closure
 
     async def signed_in(request: Request, work: Callable[[Session, Any], Any]):
         """("ok", work(session, user)) for the signed-in account, else the

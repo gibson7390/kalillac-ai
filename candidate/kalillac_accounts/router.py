@@ -1000,7 +1000,7 @@ def build_account_router(
             if run_closure is None:
                 result = await call_authority(call, **arguments)
             else:
-                result = await run_closure(identity.user_id, arguments)
+                result = await run_closure(request, identity.user_id, arguments)
         except BaseException:
             limiter.release(limit_keys)
             raise
@@ -1045,10 +1045,9 @@ def build_account_router(
                                    "change_password", PasswordChanged, CHANGE_OUTCOMES, "changed",
                                    end_session_cookie=False)
 
-        async def run_confirmed_closure(user_id, arguments):
-            from kalillac_billing.closure import pre_closure_refresh
+        async def run_confirmed_closure(request, user_id, arguments):
             from .v1_authority import DeletionRequested
-            refresh = pre_closure_refresh()
+            refresh = getattr(request.app.state, "billing_closure_refresh", None)
             if refresh is None or v1_authority is None:
                 return await call_authority("request_own_deletion", **arguments)
 

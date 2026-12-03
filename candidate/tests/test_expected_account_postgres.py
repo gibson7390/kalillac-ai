@@ -43,7 +43,8 @@ def pair(writes, tmp_path):  # noqa: F811 (the imported fixture)
     api.include_router(build_account_router(lambda: w.runtime_factory, SETTINGS, v1_security=w.security,
                                             v1_authority=w.authority))
     api.include_router(build_billing_router(config=CONFIG, settings=SETTINGS, gateway=w.stripe,
-                                            session_factory=lambda: w.runtime_factory, v1_security=w.security))
+                                            session_factory=lambda: w.runtime_factory, v1_security=w.security,
+                                            closure_state=api.state))
     api.include_router(build_files_router(store=w.store, call_model=lambda items: {"output": ""},
                                           authenticate=build_authenticator(settings=SETTINGS,
                                                                            v1_security=w.security)))

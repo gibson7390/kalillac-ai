@@ -102,19 +102,6 @@ def closure_blockers(billing, now: datetime | None = None) -> tuple[str, ...]:
 
 # --- refreshing billing before a closure attempt ---------------------------------------------------------
 
-ClosureRunner = Callable[[uuid.UUID, uuid.UUID, Callable], tuple[str, object]]
-_refresh: ClosureRunner | None = None
-
-
-def set_pre_closure_refresh(refresh: ClosureRunner | None) -> None:
-    global _refresh
-    _refresh = refresh
-
-
-def pre_closure_refresh() -> ClosureRunner | None:
-    return _refresh
-
-
 def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: Callable, *,
                            gateway, session_factory, allowed_price_ids, reconcile=None) -> tuple[str, object]:
     """Hold the account's provider gate until the separate V1 authority finishes.
