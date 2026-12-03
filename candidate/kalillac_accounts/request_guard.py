@@ -77,6 +77,8 @@ INVENTORY: tuple[GuardedRoute, ...] = (
     _route("PUT", "/api/account/preferences", "account"),       # Phase 4C.3: the account's preferences.
     _route("POST", "/api/account/billing/checkout", "billing"),
     _route("POST", "/api/account/billing/portal", "billing"),
+    _route("POST", "/api/account/billing/cancel", "billing"),
+    _route("POST", "/api/account/billing/resume", "billing"),
     _route("POST", "/api/spaces", "spaces"),
     _route("PATCH", "/api/spaces/{space_id}", "spaces"),
     _route("PUT", "/api/spaces/{space_id}/instructions", "spaces"),
@@ -88,6 +90,7 @@ INVENTORY: tuple[GuardedRoute, ...] = (
     _route("POST", "/api/files", "files"),
     _route("POST", "/api/files/assist", "files"),
     _route("DELETE", "/api/files/{file_id}", "files"),
+    _route("POST", "/api/support/requests", "support"),       # Customer support requests (KALILLAC_SUPPORT_ENABLED).
 )
 
 REGISTRATION_INVENTORY = (

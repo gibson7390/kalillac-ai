@@ -11,7 +11,8 @@ finance_ledger_admin.py), which this report names but never runs.
 Sections: accounts (total, verified, quarantined, deletion requested, new in 7 and 30 days, live
 sessions), plan (accounts on the paid entitlement now), subscriptions by Stripe status (and how many
 end at the period's end), billing cases by kind and review status, usage today and over the last 7 UTC
-days, anonymous visitors today, and saved work (Spaces, conversations, messages). A section the
+days, anonymous visitors today, support requests (by status, unresolved by category, open for more than
+3 days; migration 0032) and saved work (Spaces, conversations, messages). A section the
 database role may not read, or that this database does not have, is reported as unavailable with a
 fixed reason; the others are still reported. Account security events are not here: they belong to the
 V1 authorities, the runtime login may not read them, and no runtime module names their tables
@@ -140,6 +141,13 @@ def _anonymous(today):
     return read
 
 
+def _support(now):
+    def read(session):
+        from kalillac_db.repositories import support_requests
+        return support_requests.counts(session, stale_before=now - timedelta(days=3))
+    return read
+
+
 def _saved_work(session):
     from sqlalchemy import func, select
     from kalillac_db.models import Conversation, Message, Space
@@ -147,16 +155,17 @@ def _saved_work(session):
             for name, model in (("spaces", Space), ("conversations", Conversation), ("messages", Message))}
 
 
-SECTIONS = ("accounts", "plan", "subscriptions", "billing_cases", "usage", "anonymous", "saved_work")
+SECTIONS = ("accounts", "plan", "subscriptions", "billing_cases", "usage", "anonymous", "support", "saved_work")
 
 
-def collect(session, now):
-    """Every section from the session's current snapshot."""
+def collect(session, now, sections=SECTIONS):
+    """The named sections (default: every section) from the session's current snapshot. The owner
+    administration API (kalillac_admin) asks for every section but saved work."""
     today = now.date()
     readers = {"accounts": _accounts(now), "plan": _plan(now), "subscriptions": _subscriptions,
                "billing_cases": _billing_cases, "usage": _usage(today), "anonymous": _anonymous(today),
-               "saved_work": _saved_work}
-    return {name: _section(session, readers[name]) for name in SECTIONS}
+               "support": _support(now), "saved_work": _saved_work}
+    return {name: _section(session, readers[name]) for name in sections}
 
 
 def as_json(report, now):
@@ -166,12 +175,14 @@ def as_json(report, now):
 
 
 TITLES = {"accounts": "Accounts", "plan": "Plan", "subscriptions": "Subscriptions", "billing_cases": "Billing cases",
-          "usage": "Usage (signed-in accounts, UTC days)", "anonymous": "Anonymous use", "saved_work": "Saved work"}
+          "usage": "Usage (signed-in accounts, UTC days)", "anonymous": "Anonymous use",
+          "support": "Support requests", "saved_work": "Saved work"}
 LABELS = {"total": "Accounts", "verified": "Verified", "quarantined": "Quarantined",
           "deletion_requested": "Deletion requested", "new_7_days": "New in 7 days", "new_30_days": "New in 30 days",
           "live_sessions": "Live sessions", "paid_now": "On the paid plan now",
           "ending_at_period_end": "Ending at period end", "visitors_today": "Visitors today",
-          "spaces": "Spaces", "conversations": "Conversations", "messages": "Messages"}
+          "spaces": "Spaces", "conversations": "Conversations", "messages": "Messages",
+          "open_older_than_threshold": "Open for more than 3 days"}
 
 
 def _rows(name, value):
@@ -179,6 +190,10 @@ def _rows(name, value):
     if name == "subscriptions":
         return [*[(f"Status: {status}", count) for status, count in value["by_status"].items()],
                 (LABELS["ending_at_period_end"], value["ending_at_period_end"])]
+    if name == "support":
+        return [*[(f"Status: {status}", count) for status, count in value["by_status"].items()],
+                *[(f"Unresolved: {category}", count) for category, count in value["unresolved_by_category"].items()],
+                (LABELS["open_older_than_threshold"], value["open_older_than_threshold"])]
     if name == "usage":
         return [(f"{day['date']}", f"{day['chats']} chats, {day['accounts']} accounts") for day in value["last_7_days"]]
     return [(LABELS.get(key, key), count) for key, count in value.items()]

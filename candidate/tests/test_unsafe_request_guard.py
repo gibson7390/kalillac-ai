@@ -306,10 +306,13 @@ def test_inventory_is_exactly_the_unsafe_account_billing_and_spaces_routes(stack
     }
     assert ("GET", "/api/spaces") not in registered and len(registered) > 10
     guarded = {(r.method, r.path) for r in INVENTORY}
-    # The files router is not part of this stack; test_files_router.py covers its routes.
-    assert registered == {route for route in guarded if not route[1].startswith("/api/files")} | set(EXEMPT)
+    # The files and support routers are not part of this stack; test_files_router.py and
+    # test_support_requests.py cover their routes.
+    assert registered == {route for route in guarded
+                          if not route[1].startswith(("/api/files", "/api/support"))} | set(EXEMPT)
     assert not guarded & set(EXEMPT)
-    assert len(INVENTORY) == 22                 # 9 account (Phase 4C.3: preferences), 2 billing, 8 Spaces, 3 files
+    assert len(INVENTORY) == 25                 # 9 account, 4 billing, 8 Spaces, 3 files, 1 support
+    assert sum(r.family == "support" for r in INVENTORY) == 1
     assert sum(r.family == "spaces" for r in INVENTORY) == 8
     assert sum(r.family == "files" for r in INVENTORY) == 3
 
@@ -1024,12 +1027,12 @@ registered = {(m.upper(), p) for p, ops in a.api.openapi()["paths"].items() for 
               and p.startswith(("/api/account", "/api/billing", "/api/spaces", "/api/files"))}
 # Files are off here (their dependencies are not installed in this workflow); test_files_chat_handoff.py
 # checks the same with files on.
-assert registered == {(r.method, r.path) for r in INVENTORY if r.family != "files"} | set(EXEMPT)
+assert registered == {(r.method, r.path) for r in INVENTORY if r.family not in ("files", "support")} | set(EXEMPT)
 assert sum(m.cls is UnsafeRequestGuard for m in a.api.user_middleware) == 1
 print("inventory", len(registered), "attempts", len(attempts))
 """)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip().splitlines()[-1] == "inventory 20 attempts 0"   # Phase 4C.3: + PUT /api/account/preferences
+    assert result.stdout.strip().splitlines()[-1] == "inventory 22 attempts 0"   # + POST /api/account/billing/{cancel,resume}
 
 
 @pytest.mark.parametrize("fields,query", [

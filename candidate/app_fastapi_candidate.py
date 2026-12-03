@@ -17324,6 +17324,14 @@ if os.getenv("KALILLAC_SPACES_ENABLED", "").strip().lower() in {
         _space_file_service = (_file_service, _with_menu_format)
 
 
+# Optional customer support requests (POST/GET /api/support/requests). Off unless explicitly enabled.
+if os.getenv("KALILLAC_SUPPORT_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:
+    if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        raise RuntimeError("KALILLAC_SUPPORT_ENABLED requires KALILLAC_ACCOUNTS_ENABLED and KALILLAC_DB_ENABLED.")
+    from kalillac_support.router import build_support_router
+    api.include_router(build_support_router(settings=_account_settings, v1_security=_v1_account_security))
+
+
 # Query and raw Origin validation precede authentication and body reads on
 # the explicit unsafe account/billing/Spaces inventory. Accounts remain
 # default-off; when enabled they require a configured canonical Origin.
