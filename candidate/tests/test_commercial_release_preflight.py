@@ -53,6 +53,8 @@ def test_commercial_preflight_validates_the_real_migration_and_financial_config(
 
 @pytest.mark.parametrize("setting,value", [
     ("KALILLAC_COMMERCIAL_PORT", "8060"),
+    ("KALILLAC_COMMERCIAL_PORT", "8061"),
+    ("KALILLAC_DB_PORT", "55440"),
     ("KALILLAC_DB_HOST", "prod.example.test"),
     ("KALILLAC_DB_NAME", "kalillac"),
     ("KALILLAC_FILES_ROOT", "/var/lib/kalillac-local-staging-acceptance/state/files"),

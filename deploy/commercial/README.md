@@ -7,10 +7,16 @@ its own database, listener, and file root. The required migration head is
 Export that environment's settings and run
     python deploy/commercial/preflight.py --state-root <isolated-state-root>
 
-The preflight evaluates the release migration graph and configuration offline. It checks the
-provider attempt controls, provider pricing, daily and monthly account limits, priced model,
-and isolation settings. Retain its finance-configuration digest with verification results and
-compare the digest across workers.
+The preflight checks the release migration graph and the installed revision on the validated
+loopback database. Provision a distinct login for `KALILLAC_COMMERCIAL_DB_VERSION_USER` with
+`CONNECT` on the isolated database, `USAGE` on schema `kalillac`, and `SELECT` on
+`kalillac.alembic_version`. Supply `KALILLAC_COMMERCIAL_DB_VERSION_PASSWORD` separately. The
+release check uses a read-only transaction. Use `--offline` for build and configuration
+checks before provisioning. The release output must include `database_migration_head`.
+
+The preflight also checks provider attempt controls, provider pricing, daily and monthly
+account limits, the priced model, and isolation settings. Retain its finance-configuration
+digest with verification results and compare the digest across workers.
 
 Use synthetic billing fixtures with this profile. Stripe test-mode account operations require
 separate authorization. Provision the dedicated owner role using the owner API runbook. Rehearse

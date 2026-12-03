@@ -15,6 +15,7 @@ from sqlalchemy.engine import make_url
 
 from kalillac_db.migration_roles import InvalidRoleName
 from test_billing_closure_postgres import BEFORE, HEAD, account, set_billing, world
+from test_commercial_release_preflight import preflight
 from test_v1_revocation_postgres import admin_sql
 from test_v1_schema_postgres import migrate, version
 
@@ -52,9 +53,24 @@ def test_role_set_upgrade_is_atomic_and_a_matched_backup_restores(world, monkeyp
     shutil.copytree(files, copied_files)
 
     name = "commercial_admin_" + uuid.uuid4().hex[:12]
+    reader = "kalillac_commercial_dev_version_" + uuid.uuid4().hex[:12]
+    reader_password = uuid.uuid4().hex
     admin_sql(world, f"CREATE ROLE {name} LOGIN")
+    admin_sql(world, f"CREATE ROLE {reader} LOGIN PASSWORD '{reader_password}'",
+              f"GRANT CONNECT ON DATABASE {database} TO {reader}",
+              f"GRANT USAGE ON SCHEMA kalillac TO {reader}",
+              f"GRANT SELECT ON kalillac.alembic_version TO {reader}")
+    version_settings = {
+        "KALILLAC_DB_PORT": str(url.port),
+        "KALILLAC_DB_NAME": database,
+        "KALILLAC_DB_USER": world.runtime_engine.url.username,
+        "KALILLAC_COMMERCIAL_DB_VERSION_USER": reader,
+        "KALILLAC_COMMERCIAL_DB_VERSION_PASSWORD": reader_password,
+    }
     monkeypatch.setenv("KALILLAC_ADMIN_ROLE", name)
     try:
+        with pytest.raises(preflight.PreflightError, match="installed database migration head"):
+            preflight.check_database_head(version_settings)
         with pytest.raises(InvalidRoleName):
             migrate(world, HEAD)
         assert version(world) == BEFORE
@@ -64,6 +80,7 @@ def test_role_set_upgrade_is_atomic_and_a_matched_backup_restores(world, monkeyp
         admin_sql(world, f"ALTER ROLE {name} NOLOGIN")
         migrate(world, HEAD)
         assert version(world) == HEAD
+        assert preflight.check_database_head(version_settings) == HEAD
         with world.admin_engine.connect() as connection:
             assert connection.scalar(text("SELECT expires_at FROM kalillac.account_entitlements WHERE user_id=:user"),
                                      {"user": user}) == end
@@ -100,4 +117,5 @@ def test_role_set_upgrade_is_atomic_and_a_matched_backup_restores(world, monkeyp
                 connection.exec_driver_sql(f"DROP DATABASE {restored}")
     finally:
         # Remove only the per-test role on the disposable cluster.
-        admin_sql(world, f"DROP OWNED BY {name}", f"DROP ROLE {name}")
+        admin_sql(world, f"DROP OWNED BY {name}", f"DROP ROLE {name}",
+                  f"DROP OWNED BY {reader}", f"DROP ROLE {reader}")

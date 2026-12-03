@@ -1,4 +1,4 @@
-"""Offline preflight for an isolated commercial release candidate."""
+"""Preflight for an isolated commercial release candidate."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def check(environ, state_root, heads, load_financial_config):
     for name in ("KALILLAC_DB_NAME", "KALILLAC_DB_USER"):
         if not ISOLATED_DB.fullmatch(environ.get(name, "")):
             raise PreflightError(f"{name} must identify an isolated commercial development principal")
-    reserved_ports = {5432, 8001, 8002, 8003, 8040, 8041, 8060, 8070, 55433, 55437}
+    reserved_ports = {5432, 8001, 8002, 8003, 8040, 8041, 8060, 8061, 8070, 55433, 55437, 55440}
     ports = set()
     for name in ("KALILLAC_DB_PORT", "KALILLAC_COMMERCIAL_PORT"):
         try:
@@ -96,9 +96,30 @@ def check(environ, state_root, heads, load_financial_config):
     return {"development_deployment": deployment, "migration_head": HEAD, "finance_configuration_sha256": digest}
 
 
+def check_database_head(environ):
+    """Use the validated loopback endpoint and a separate, read-only version login."""
+    import psycopg
+
+    reader = environ.get("KALILLAC_COMMERCIAL_DB_VERSION_USER", "")
+    password = environ.get("KALILLAC_COMMERCIAL_DB_VERSION_PASSWORD", "")
+    admin = environ.get("KALILLAC_ADMIN_DATABASE_URL", "")
+    if (not ISOLATED_DB.fullmatch(reader) or not password.strip()
+            or reader == environ["KALILLAC_DB_USER"] or (admin and reader == urlsplit(admin).username)):
+        raise PreflightError("a separate isolated database version login is required")
+    with psycopg.connect(host="127.0.0.1", hostaddr="127.0.0.1", port=int(environ["KALILLAC_DB_PORT"]),
+                         dbname=environ["KALILLAC_DB_NAME"], user=reader, password=password,
+                         connect_timeout=3, options="-c default_transaction_read_only=on -c statement_timeout=3000",
+                         application_name="kalillac-commercial-preflight", sslmode="disable", gssencmode="disable") as db:
+        revisions = db.execute("SELECT version_num FROM kalillac.alembic_version").fetchall()
+    if revisions != [(HEAD,)]:
+        raise PreflightError("unexpected installed database migration head")
+    return HEAD
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-root", required=True, type=Path)
+    parser.add_argument("--offline", action="store_true", help="validate the build and settings before database provisioning")
     args = parser.parse_args()
     sys.path.insert(0, str(CANDIDATE))
     from alembic.script import ScriptDirectory
@@ -109,6 +130,8 @@ def main():
         result = check(os.environ, args.state_root, heads, load_financial_config)
         if load_controls() is None:
             raise PreflightError("provider attempt controls must be configured")
+        if not args.offline:
+            result["database_migration_head"] = check_database_head(os.environ)
     except PreflightError as error:
         print(f"COMMERCIAL_PREFLIGHT_REFUSED {error}", file=sys.stderr)
         return 2
