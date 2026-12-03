@@ -27,6 +27,11 @@ from test_v1_session_end_postgres import head_world
 # The head is 0029 since Phase 4C.3 (preference columns on this same table): upgrading from 0027 to it still names
 # every account, and rolling back below 0028 still discards every name.
 BEFORE, HEAD = "0027_space_files", "0029_account_preferences"
+# The release head the shared worlds migrate to, and the (empty) tables its commercial revisions 0030-0032 add:
+# rolling back below 0028 from it also removes those, and nothing else besides the names.
+RELEASE_HEAD = "0032_commercial_support_admin"
+LATER_TABLES = frozenset({"admin_audit_events", "finance_account_buckets", "finance_spending_holds",
+                          "support_request_notes", "support_requests"})
 OTHER_ROLES = ("registration", "service", "executor", "operator")
 RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -147,14 +152,16 @@ def test_the_rollback_discards_every_name_and_nothing_else(world):
     token = signed_in(w, email)
     assert put(w, token, "Chosen By Me").status_code == 200
     before = tables(w)
+    assert all(before[name][0] == 0 for name in LATER_TABLES)
+    below = {name: value for name, value in before.items() if name not in LATER_TABLES}
     migrate(w, BEFORE, "downgrade")
-    assert profiles(w) is None and tables(w) == before           # Only the names went.
+    assert profiles(w) is None and tables(w) == below            # Only the names (and the empty later tables) went.
     assert me(w, token).status_code == 200                       # The account works; it greets without a name.
     assert me(w, token).json()["user"]["display_name"] is None
     refused = put(w, token, "While Rolled Back")                 # And a save is refused, changing nothing.
     assert (refused.status_code, refused.json()) == (503, {"error": "account_unavailable"})
-    assert tables(w) == before
-    migrate(w, HEAD)
+    assert tables(w) == below
+    migrate(w, RELEASE_HEAD)
     renamed = profiles(w)
     assert set(renamed) == set(users(w)) and renamed[accounts["free"]] != "Chosen By Me"
     assert tables(w) == before
@@ -184,7 +191,7 @@ def test_the_v1_catalog_and_the_registration_roles_exact_privileges_still_accept
     exact grants) and the registration role's exact privileges accept 0028."""
     from kalillac_accounts.registration_startup import effective_privileges
     with head_world(monkeypatch) as w:
-        assert version(w) == HEAD
+        assert version(w) == RELEASE_HEAD
         with w.owner_factory() as session, session.begin():
             assert v1_schema.classify(session) == v1_schema.PREPARED
         with w.owner_factory() as session, session.begin():

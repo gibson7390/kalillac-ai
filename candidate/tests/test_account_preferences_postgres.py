@@ -24,6 +24,7 @@ from test_v1_revocation_postgres import admin_sql
 from test_v1_session_end_postgres import head_world
 
 BEFORE, HEAD = "0028_account_profiles", "0029_account_preferences"
+RELEASE_HEAD = "0032_commercial_support_admin"   # What the shared head worlds migrate to.
 
 
 def preferences(w):
@@ -109,7 +110,7 @@ def test_the_database_refuses_any_other_value(world):
 
 def test_grants_triggers_and_the_v1_catalog_are_unchanged(monkeypatch):
     with head_world(monkeypatch) as w:
-        assert version(w) == HEAD
+        assert version(w) == RELEASE_HEAD
         with w.admin_engine.connect() as c:
             def held(role):
                 return {r for r in RIGHTS if c.scalar(text("SELECT has_table_privilege(:r, 'kalillac.account_profiles', :p)"),
