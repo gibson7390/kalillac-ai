@@ -32,13 +32,17 @@ function PlanComparison({ offer, viewer }: { offer: Offer; viewer: Viewer }) {
   const yours = plan === 'free' ? 'free' : plan === 'paid' ? 'premium' : null;
   const pending = viewer.kind === 'pending' || plan === 'checking';
   type Card = { key: 'none' | 'free' | 'premium'; icon: ReactNode; name: string; line: string; items: ReactNode[];
-    action: ReactNode };
+    action: ReactNode; linePending?: boolean };
+  /* The free card speaks to who is reading (the same session answer as "Your plan"); until the server has answered it
+     says nothing. */
+  const freeLine = plan === 'free' ? 'You’re on the Free plan.' : plan === 'paid' ? 'Included with your Premium plan.'
+    : customer ? 'Included with your account.' : 'Create a free account.';
   const cards: Card[] = [
     { key: 'none', icon: <MessageSquare size={26} strokeWidth={1.9} />, name: 'Start immediately', line: 'No account required.',
       items: ['Temporary chat session', 'Research, writing, code and learning', 'Current web search with sources'],
       action: <a href={offer.chatHref} className="m-plan-action m-plan-action-outline" data-testid="link-plans-chat">
         <MessageSquare size={19} aria-hidden="true" />Start chatting</a> },
-    { key: 'free', icon: <UserPlus size={26} strokeWidth={1.9} />, name: 'Make it yours', line: 'Create a free account.',
+    { key: 'free', icon: <UserPlus size={26} strokeWidth={1.9} />, name: 'Make it yours', line: freeLine, linePending: pending,
       items: ['Everything in a temporary chat', 'Spaces to save conversations by project', 'Access your Spaces from any device'],
       action: customer
         ? <a href={offer.spacesHref} className="m-plan-action m-plan-action-blue" data-testid="link-plans-spaces">
@@ -66,7 +70,7 @@ function PlanComparison({ offer, viewer }: { offer: Offer; viewer: Viewer }) {
               <span className="m-plan-icon" aria-hidden="true">{card.icon}</span>
               <div className="m-plan-heading">
                 <p className="m-plan-name">{card.name}{yours === card.key && <span className="m-plan-yours" data-testid="plan-yours">Your plan</span>}</p>
-                <p className="m-plan-line">{card.line}</p>
+                <p className="m-plan-line" data-account-pending={card.linePending || undefined}>{card.line}</p>
               </div>
             </div>
             <Ticks items={card.items} />

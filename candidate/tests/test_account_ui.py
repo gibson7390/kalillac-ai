@@ -780,7 +780,7 @@ def home_state(page):
         heroSpaces: seen('link-spaces-hero') ? q('[data-testid="link-spaces-hero"]').getAttribute('href') : null,
         heroCreate: !!q('[data-testid="link-create-account-hero"]'), start: seen('button-start-session'),
         closingSpaces: seen('link-spaces-closing'), closingCreate: !!q('[data-testid="link-create-account-closing"]'),
-        closingChat: seen('link-closing-chat'),
+        closingChat: seen('link-closing-chat'), freeLine: t('[data-testid="plan-free"] .m-plan-line'),
         downloads: [...document.querySelectorAll('[data-testid^="sample-download-"]')].map(a => a.getAttribute('href')),
         pageText: document.body.innerText.replace(/\s+/g, ' ') };""")
 
@@ -815,8 +815,11 @@ def test_a_signed_in_customer_is_shown_their_own_way_around_the_homepage(page, t
         assert state["premiumHeading"] == "You’re on Kalillac Premium" and state["yours"] == "plan-premium"
         assert state["manage"] == "/account/billing" and state["upgrade"] is None
         assert "Upgrade" not in state["pageText"], state["pageText"]
+        assert state["freeLine"] == "Included with your Premium plan."
     else:
         assert state["premiumHeading"] == "Upgrade to Kalillac Premium" and state["yours"] == "plan-free"
+        assert state["freeLine"] == "You’re on the Free plan."             # Owner correction 2026-12-03.
+    assert "Create a free account" not in state["pageText"] and "Create free account" not in state["pageText"]
         assert state["upgrade"] == "Upgrade to Premium" and state["manage"] is None
     # The same two questions the account pages and the chat ask, once each; nothing else about the account.
     assert [(c["method"], c["path"]) for c in api_calls(page)] == [("GET", "/api/account/me"),
