@@ -506,9 +506,10 @@ def test_the_three_ways_to_use_kalillac_are_accurate(structure):
     plans = dict(structure["plans"])
     assert list(plans) == ["plan-none", "plan-free", "plan-premium"]
     # Owner-approved reference 1 (2026-12-03): Start immediately, Make it yours, Kalillac Premium.
-    assert plans["plan-none"].startswith("Start immediately No account required.") and "Temporary chat" in plans["plan-none"]
+    # (words() joins the card's text without separators.)
+    assert plans["plan-none"].startswith("Start immediatelyNo account required.") and "Temporary chat" in plans["plan-none"]
     # Spaces belong to every signed-in account (no paid gate): never presented as Premium-only.
-    assert plans["plan-free"].startswith("Make it yours Create a free account.")
+    assert plans["plan-free"].startswith("Make it yoursCreate a free account.")
     assert "Spaces to save conversations by project" in plans["plan-free"]
     assert "Everything in a temporary chat" in plans["plan-free"]
     assert ("Create Word, Excel, PowerPoint and PDF files" in plans["plan-premium"]) == structure["files"]
@@ -1185,7 +1186,7 @@ def contrast(a: str, b: str) -> float:
 DARK_SURFACES = ("#050d2c", "#040a20", "#071538", "#0a2263", "#0e45b1", "#050d2c", "#0a1c52", "#0e2a78", "#0844b1",
                  "#073589", "#0a2a8f", "#0b46d6", "#0069ff",
                  # Owner-approved references 2026-12-03: the Premium and privacy panels and the navy Premium card.
-                 "#040b26", "#08184a", "#0b2266", "#081a4e", "#061133", "#0a1a4a", "#1e6eff")
+                 "#040b26", "#08184a", "#0b2266", "#081a4e", "#061133", "#0a1a4a")
 LIGHT_SURFACES = ("#ffffff", "#f4f7fc", "#f8fafd", "#f1f5fb", "#e6edf7", "#eef2f9", "#e4ebf6", "#f3f6fb", "#eef4ff",
                   "#f2f7ff",
                   # The free card, the example cards and the How it works band (2026-12-03).

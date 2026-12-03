@@ -343,7 +343,7 @@ h1,h2,h3,p { overflow-wrap: break-word; }
 .hc-form { margin: 0; }
 .hc-shell { display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 12px 16px; border: 1.5px solid #8fb5f7; border-radius: 18px; background: #fff; cursor: text; box-shadow: 0 0 0 4px rgba(0, 105, 255, .05), 0 16px 32px -20px rgba(0, 80, 220, .5); transition: border-color var(--k-dur) var(--k-ease), box-shadow var(--k-dur) var(--k-ease); }
 .hc-shell:hover { border-color: #5d94f3; }
-.hc-shell:focus-within { border-color: var(--k-blue); box-shadow: 0 0 0 4px rgba(0, 105, 255, .16), 0 16px 32px -20px rgba(0, 80, 220, .55); }
+.hc-shell:focus-within { border-color: var(--k-blue); box-shadow: var(--k-focus-halo), 0 16px 32px -20px rgba(0, 80, 220, .55); }
 /* The box itself shows the message field's focus (blue border and ring), so the
    field draws no second outline inside it. */
 .hc-shell .hc-input:focus-visible { outline: none; }

@@ -211,8 +211,10 @@ def test_built_legal_pages_describe_current_service(path, tmp_path_factory):
 
 CONTACT = "contact@arogetech.com"
 ACCURACY_NOTICE = "Kalillac can make mistakes. Verify important information."
-FOOTER_LINKS = [["Open chat", "/app/"], ["Features", "/#product"], ["Privacy", "/privacy"],
-                ["How it works", "/#how-it-works"], ["FAQ", "/faq"], ["Terms", "/terms"]]
+# Owner direction 2026-12-03: Open chat, Features, How it works, (Premium where accounts are offered,) Privacy, Terms.
+# The release's FAQ, which that branch predated, keeps its place after How it works.
+FOOTER_LINKS = [["Open chat", "/app/"], ["Features", "/#product"], ["How it works", "/#how-it-works"],
+                ["FAQ", "/faq"], ["Privacy", "/privacy"], ["Terms", "/terms"]]
 CONTACT_SENTENCE = {
     "/privacy": f"Questions and corrections can be sent to Kalillac AI at {CONTACT}.",
     "/terms": f"Questions about these Terms can be sent to Kalillac AI at {CONTACT}.",
