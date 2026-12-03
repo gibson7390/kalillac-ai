@@ -338,6 +338,12 @@ def test_account_schema_holds_identity_only():
         "kalillac.finance_unsafe_latches",
         "kalillac.finance_provider_buckets",
         "kalillac.finance_operator_actions",
+        "kalillac.finance_account_buckets",
+        "kalillac.finance_spending_holds",
+        # Explicit commercial support and operator records (0032).
+        "kalillac.support_requests",
+        "kalillac.support_request_notes",
+        "kalillac.admin_audit_events",
         *billing_tables,
     }
 
@@ -430,6 +436,11 @@ def test_account_creation_creates_no_conversation_state(client, db):
         "finance_unsafe_latches",
         "finance_provider_buckets",
         "finance_operator_actions",
+        "finance_account_buckets",
+        "finance_spending_holds",
+        "support_requests",
+        "support_request_notes",
+        "admin_audit_events",
         "account_billing",
         "stripe_webhook_events",
         "billing_cases",
@@ -450,6 +461,9 @@ def test_account_creation_creates_no_conversation_state(client, db):
         assert _count(db, model) == 0, model.__tablename__
     from kalillac_db.models import BillingCase
     assert _count(db, BillingCase) == 0                     # Accounts never create billing cases.
+    from kalillac_db.models import AdminAuditEvent, FinanceAccountBucket, FinanceSpendingHold, SupportRequest, SupportRequestNote
+    for model in (AdminAuditEvent, FinanceAccountBucket, FinanceSpendingHold, SupportRequest, SupportRequestNote):
+        assert _count(db, model) == 0, model.__tablename__
     from kalillac_db.models import AccountUsageSlot, AnonymousUsageDay, AnonymousUsageSlot
     assert _count(db, AccountUsageSlot) == 0
     # Registering and signing in never creates anonymous allowance rows.
