@@ -128,10 +128,11 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
     from kalillac_db.repositories.billing import BILLING_GATE, lock_billing_operations
     from .gateway import BillingProviderError
     from .service import (ReconciliationBusy, ReconciliationConflict, ReconciliationRefused,
-                          SubscriptionStateInvalid, _reconcile_account)
+                          SubscriptionStateInvalid, _apply_operator_limits, _reconcile_account)
     sent = False
     try:
         with session_factory() as gate, gate.begin():
+            _apply_operator_limits(gate)
             pid = lock_billing_operations(gate, user_id)
             proof_id = uuid.uuid4()
             if pid is not None:

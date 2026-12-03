@@ -694,7 +694,7 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
         body = await _body(request, ("note",))
         note = _note_text(body["note"])
         fingerprint = base64.urlsafe_b64encode(hmac.digest(
-            settings.token_sha256, body["operation_id"].bytes + note.encode("utf-8"), hashlib.sha256,
+            settings.token_sha256, body["operation_id"].bytes + body["note"].encode("utf-8"), hashlib.sha256,
         )).rstrip(b"=").decode("ascii")
 
         def apply(session):

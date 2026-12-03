@@ -24,7 +24,6 @@ BILLING_GATE = 1263295538
 def lock_billing_operations(session: Session, user_id: uuid.UUID) -> int | None:
     if session.get_bind().dialect.name != "postgresql":
         return None
-    session.execute(text("SET LOCAL lock_timeout = '5s'"))
     return session.scalar(text("""
         SELECT pg_catalog.pg_backend_pid(),
                pg_catalog.pg_advisory_xact_lock(:namespace, pg_catalog.hashtext(:account))

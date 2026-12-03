@@ -1074,6 +1074,8 @@ def test_support_note_replay_is_bound_to_the_private_payload(world):
     assert same["outcome"] == "added" and same["replayed"]
     changed = post(world, route, {**payload, "note": "Second private note"})
     assert changed.status_code == 409 and changed.json() == {"error": "operation_id_reused"}
+    different_payload = post(world, route, {**payload, "note": " First private note "})
+    assert different_payload.status_code == 409 and different_payload.json() == {"error": "operation_id_reused"}
     detail = world.client.get(P + f"/support-requests/{world.request}", headers=AUTH).json()
     assert [note["note"] for note in detail["internal_notes"]] == ["First private note"]
     events = world.client.get(P + "/audit-events", headers=AUTH).json()["items"]

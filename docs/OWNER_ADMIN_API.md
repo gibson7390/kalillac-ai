@@ -70,7 +70,7 @@ The audit and notes are append-only. The admin role can execute a scoped, review
   * A retry after a final outcome is recorded returns that outcome with `replayed: true`. The action does not run again.
   * A retry after an outcome that is not final runs a fresh attempt (at most 10 per operation). Each attempt is claimed by inserting its own intent row, so two concurrent retries never both run; the loser gets `409 operation_in_progress`.
   * A retry within 120 seconds of an unfinished attempt returns `409 operation_in_progress`. A retry after that resumes that attempt once.
-  * Reconciliation re-reads Stripe. Cancellation reuses the operation ID as Stripe's idempotency key, and the V1 authority replays its own operation ID. Support-note retries must supply the same normalized note. The audit keeps a keyed fingerprint without returning it in the API.
+  * Reconciliation re-reads Stripe. Cancellation reuses the operation ID as Stripe's idempotency key, and the V1 authority replays its own operation ID. Support-note retries must supply the original note text. The audit keeps a keyed fingerprint without returning it in the API.
   * Reusing an `operation_id` for another action, target or parameter returns `409 operation_id_reused`.
 * **`audit_recorded: false`** means the action ran but its outcome row could not be written.
 * **Not audited:** a validation error, a missing target (`404 not_found`) and an unconfigured capability (`503 not_configured`, `not_available` or `operator_unavailable`). None of these changes anything.
