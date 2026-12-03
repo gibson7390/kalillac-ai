@@ -136,11 +136,12 @@ def chat(w, cookie, mode=None):
     return response.status_code, response.json().get("error"), classified[-1] if classified else None
 
 
-def webhook(w, event_id, event_type, user):
+def webhook(w, event_id, event_type, user, *, object_id=None):
     import json
     w.client.cookies.clear()
     return w.client.post("/api/billing/stripe/webhook", content=json.dumps(
-        {"id": event_id, "type": event_type, "subscription": "sub_1", "customer": "cus_1", "user": str(user)}).encode(),
+        {"id": event_id, "type": event_type, "subscription": "sub_1", "customer": "cus_1", "user": str(user),
+         "object_id": object_id}).encode(),
         headers={"Stripe-Signature": "valid", "Content-Type": "application/json"})
 
 
@@ -180,8 +181,11 @@ def test_the_premium_journey_from_registration_to_the_deletion_request(journey):
     assert checkout.status_code == 200 and checkout.json()["checkout_url"].startswith("https://checkout.stripe.com/")
     assert tier(w, cookie) == "free"
     w.stripe.subscriptions["sub_1"] = _subscription(user)
-    delivered = webhook(w, "evt_paid", "checkout.session.completed", user)
+    session_id, = w.stripe.sessions_by_id
+    w.stripe.set_checkout_status(session_id, "complete", subscription_id="sub_1")
+    delivered = webhook(w, "evt_paid", "checkout.session.completed", user, object_id=session_id)
     assert delivered.status_code == 200 and delivered.json()["result"] == "processed"
+    assert session_id in w.stripe.checkout_retrievals
 
     # Premium, on the very next request: paid entitlement, the PAID scope, DEEP selected.
     assert tier(w, cookie) == "paid"
