@@ -28,7 +28,7 @@ from kalillac_admin.auth import AdminConfigError
 from kalillac_admin.config import AdminSettings, missing_admin_grants, verify_admin_grants
 from kalillac_billing.gateway import SubscriptionState
 from kalillac_support.router import build_support_router
-from test_v1_lifecycle_postgres import EMAIL, ORIGIN, PASSWORDS, SETTINGS, account_row, live, post, sign_in  # noqa: F401
+from test_v1_lifecycle_postgres import EMAIL, ORIGIN, PASSWORDS, SETTINGS, TABLES, account_row, live, post, sign_in  # noqa: F401
 from test_v1_revocation_postgres import admin_sql
 from test_v1_transition_postgres import DEPLOYMENT, credential, world  # noqa: F401
 
@@ -106,6 +106,13 @@ def test_support_and_administration_under_the_final_grants(live, monkeypatch):
         for statement in _migration_0032().admin_grant_statements(role):
             c.exec_driver_sql(statement)
     admin_sql(w, f"GRANT {role} TO {name}")
+    # The shared lifecycle fixture deliberately grants PUBLIC INSERT on its
+    # statement recorder. Startup must reject that inherited excess grant.
+    with pytest.raises(AdminConfigError, match="unexpected table privileges"):
+        verify_admin_grants(engine, env)
+    admin_sql(w, "REVOKE INSERT ON public.e3_writes FROM PUBLIC",
+              "REVOKE EXECUTE ON FUNCTION public.e3_record() FROM PUBLIC",
+              *[f"ALTER TABLE kalillac.{table} DISABLE TRIGGER e3_record" for table in TABLES])
     verify_admin_grants(engine, env)
     for private in ("conversations", "messages", "spaces"):
         denied(engine, f"SELECT * FROM kalillac.{private}")

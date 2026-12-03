@@ -324,6 +324,8 @@ def test_admin_grant_manifest_separates_table_and_column_permissions():
     assert ("users", "UPDATE") not in tables
     assert ("users", "row_lock_anchor", "UPDATE") in columns
     assert ("users", "password_hash", "SELECT") not in columns
+    assert ("anonymous_usage_days", "SELECT") not in tables
+    assert ("anonymous_usage_days", "usage_date", "SELECT") in columns
     assert not any(grant[0] in ("spaces", "conversations", "messages") for grant in tables | columns)
 
 

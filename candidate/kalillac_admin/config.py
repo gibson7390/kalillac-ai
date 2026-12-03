@@ -150,6 +150,14 @@ def missing_admin_grants(connection) -> list[str]:
     if connection.dialect.name != "postgresql":
         return []
     tables, columns = _expected_grants()
+    if not connection.scalar(text("SELECT has_schema_privilege('kalillac', 'USAGE')")):
+        # Object names in has_*_privilege require schema access. A login
+        # without that access cannot exercise any of the commercial grants.
+        return [
+            *(f"{table}:{privilege}" for table, privilege in sorted(tables)),
+            *(f"{table}.{column}:{privilege}" for table, column, privilege in sorted(columns)),
+            "spending_hold:EXECUTE",
+        ]
     missing = [
         f"{table}:{privilege}" for table, privilege in sorted(tables)
         if not connection.scalar(text("SELECT has_table_privilege(:t, :privilege)"),
@@ -202,7 +210,8 @@ def _verify_role_boundary(connection, role):
                                     'SELECT WITH GRANT OPTION','INSERT WITH GRANT OPTION','UPDATE WITH GRANT OPTION'])
                 AS p(privilege)
             WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
-              AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege(:role, c.oid, p.privilege)
+              AND CASE WHEN c.relkind IN ('r','p','v','m','f')
+                      THEN has_table_privilege(:role, c.oid, p.privilege) ELSE false END
         """), {"role": effective_role}).all()
         if any(schema != "kalillac" or (table, privilege) not in tables for schema, table, privilege in grants):
             raise AdminConfigError("The admin role has unexpected table privileges.")
@@ -215,7 +224,8 @@ def _verify_role_boundary(connection, role):
                                     'SELECT WITH GRANT OPTION','INSERT WITH GRANT OPTION','UPDATE WITH GRANT OPTION'])
                 AS p(privilege)
             WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND a.attnum > 0 AND NOT a.attisdropped
-              AND c.relkind IN ('r','p','v','m','f') AND has_column_privilege(:role, c.oid, a.attnum, p.privilege)
+              AND CASE WHEN c.relkind IN ('r','p','v','m','f')
+                      THEN has_column_privilege(:role, c.oid, a.attnum, p.privilege) ELSE false END
         """), {"role": effective_role}).all()
         if any(schema != "kalillac" or ((table, privilege) not in tables and (table, col, privilege) not in columns)
                for schema, table, col, privilege in column_grants):
@@ -234,8 +244,9 @@ def _verify_role_boundary(connection, role):
                            OR has_function_privilege(:role, p.oid, 'EXECUTE WITH GRANT OPTION'))
                 ) OR EXISTS (
                     SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname !~ '^pg_' AND c.relkind = 'S'
-                      AND has_sequence_privilege(:role, c.oid, 'SELECT,USAGE,UPDATE')
+                    WHERE n.nspname !~ '^pg_'
+                      AND CASE WHEN c.relkind = 'S'
+                               THEN has_sequence_privilege(:role, c.oid, 'SELECT,USAGE,UPDATE') ELSE false END
                 )
         """), {"role": effective_role, "hold": HOLD_FUNCTION})
         if excessive:

@@ -136,7 +136,7 @@ def report(factory, as_json, out):
         now = _now(session)
         data = finance_admin.summary(session, now, limits)
         data["spending_hold"] = finance_spending_hold.status(session)
-        data["anomalies"] = finance_admin.anomalies(session, now, limits)
+        data["anomalies"] = finance_admin.anomalies(session, now, limits, violations=data["violations"])
     data["configuration"] = state
     if as_json:
         print(json.dumps(data, indent=2, sort_keys=True), file=out)

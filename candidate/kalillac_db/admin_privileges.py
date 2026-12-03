@@ -10,6 +10,8 @@ ADMIN_TABLE_GRANTS = {
         "UPDATE (row_lock_anchor)"
     ),
     "account_sessions": "SELECT (user_id, revoked_at, expires_at)",
+    "account_usage_daily": "SELECT (usage_date, successful_chats)",
+    "anonymous_usage_days": "SELECT (usage_date)",
     "account_registration_activation": "SELECT (singleton_id, database_instance_id)",
     "account_billing": (
         "SELECT, UPDATE (stripe_customer_id, stripe_subscription_id, stripe_price_id, subscription_status, "

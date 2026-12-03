@@ -243,7 +243,7 @@ def _ceiling_severity(exposure, ceiling):
     return None
 
 
-def anomalies(session, now, limits=None):
+def anomalies(session, now, limits=None, *, violations=None):
     """What needs an operator's attention now, most severe first: a list of
     {"kind", "severity", **details}, JSON-safe, with no email, key or content.
 
@@ -251,7 +251,8 @@ def anomalies(session, now, limits=None):
     scope_near_ceiling, provider_near_ceiling, account_near_ceiling, and
     configuration (ceilings unavailable: limits is None). severity: critical,
     warning or info. On PostgreSQL it requires read_snapshot() first, like
-    summary (SnapshotRequired otherwise)."""
+    summary (SnapshotRequired otherwise). A caller that already computed ledger
+    violations in this snapshot can pass them to avoid repeating the scan."""
     _require_snapshot(session)
     found = []
 
@@ -264,7 +265,9 @@ def anomalies(session, now, limits=None):
     L = FinanceUnsafeLatch
     for scope, reason, latched_at in session.execute(select(L.scope, L.reason, L.latched_at).order_by(L.scope)):
         add("latch", "critical", scope=scope, reason=reason, latched_at=_iso(latched_at))
-    for table, kind, start, name, bucket, reservations in verify(session):
+    if violations is None:
+        violations = verify(session)
+    for table, kind, start, name, bucket, reservations in violations:
         add("ledger_drift", "critical", table=table, period=kind, period_start=start, name=name,
             bucket=list(bucket), reservations=list(reservations))
     R = FinanceReservation
