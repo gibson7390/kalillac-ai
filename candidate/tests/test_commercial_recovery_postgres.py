@@ -89,6 +89,18 @@ def test_role_set_upgrade_is_atomic_and_a_matched_backup_restores(world, monkeyp
             assert not connection.scalar(text("SELECT has_table_privilege(:r,'kalillac.messages','SELECT')"),
                                          {"r": name})
 
+        with monkeypatch.context() as rollback_env:
+            rollback_env.delenv("KALILLAC_ADMIN_ROLE")
+            migrate(world, "0031_finance_spending_controls", down=True)
+        with world.admin_engine.connect() as connection:
+            assert not connection.scalar(text("SELECT has_schema_privilege(:r, 'kalillac', 'USAGE')"), {"r": name})
+            assert not connection.scalar(text("SELECT has_table_privilege(:r, 'kalillac.account_billing', 'SELECT')"),
+                                         {"r": name})
+            assert not connection.scalar(text("SELECT has_column_privilege(:r, 'kalillac.users', 'email', 'SELECT')"),
+                                         {"r": name})
+        migrate(world, HEAD)
+        assert preflight.check_database_head(version_settings) == HEAD
+
         restored = "commercial_restore_" + uuid.uuid4().hex[:12]
         with world.admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             connection.exec_driver_sql(f"CREATE DATABASE {restored} OWNER {world.names['owner']}")

@@ -205,6 +205,21 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     if op.get_context().dialect.name == "postgresql":
+        # Discover the installed grant role even when the upgrade environment
+        # is unavailable. Dropping the new tables alone would leave its grants
+        # active on tables that existed before this revision.
+        roles = op.get_bind().execute(sa.text("""
+            SELECT r.rolname
+            FROM pg_catalog.pg_proc p
+            CROSS JOIN LATERAL pg_catalog.aclexplode(p.proacl) acl
+            JOIN pg_catalog.pg_roles r ON r.oid = acl.grantee
+            WHERE p.oid = pg_catalog.to_regprocedure(:signature) AND acl.grantee <> p.proowner
+        """), {"signature": HOLD_FUNCTION}).scalars().all()
+        for role in roles:
+            validate_role_name(role, ADMIN_ROLE_ENV)
+            for table, privileges in ADMIN_TABLE_GRANTS.items():
+                op.execute(f"REVOKE {privileges} ON TABLE {SCHEMA}.{table} FROM {role}")
+            op.execute(f"REVOKE USAGE ON SCHEMA {SCHEMA} FROM {role}")
         op.execute(f"DROP FUNCTION {HOLD_FUNCTION}")
     op.drop_index("ix_admin_audit_events_target", table_name="admin_audit_events", schema=SCHEMA)
     op.drop_index("ix_admin_audit_events_occurred_at", table_name="admin_audit_events", schema=SCHEMA)
