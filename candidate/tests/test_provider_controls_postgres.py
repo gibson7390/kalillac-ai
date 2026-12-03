@@ -1194,7 +1194,10 @@ FINANCE_TABLES = {
                                "overrun_microusd"},
     "finance_reservations": {"id", "provider", "scope", "day", "month", "reserved_microusd", "state",
                              "charged_microusd", "overrun_microusd", "bound_exceeded", "basis", "created_at",
-                             "resolved_at"},
+                             "resolved_at", "account_id"},
+    "finance_account_buckets": {"account_id", "period_kind", "period_start", "scope", "reserved_microusd",
+                                "settled_microusd", "overrun_microusd"},
+    "finance_spending_holds": {"id", "paused", "occurred_at"},
     "finance_unsafe_latches": {"scope", "reason", "latched_at", "reservation_id"},
     "finance_provider_buckets": {"period_kind", "period_start", "provider", "reserved_microusd",
                                  "settled_microusd", "overrun_microusd"},
@@ -1287,7 +1290,11 @@ def test_finance_tables_columns_and_narrow_grants(database):
             assert {r[0] for r in conn.execute(
                 "SELECT column_name FROM information_schema.columns WHERE table_schema = 'kalillac' "
                 "AND table_name = %s", [table]).fetchall()} == columns, table
-            allowed = {"SELECT", "INSERT"} | ({"UPDATE"} if table not in FINANCE_APPEND_ONLY else set())
+            allowed = {"SELECT"}
+            if table != "finance_spending_holds":
+                allowed.add("INSERT")
+                if table not in FINANCE_APPEND_ONLY:
+                    allowed.add("UPDATE")
             for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
                 assert conn.execute("SELECT has_table_privilege(%s::name, %s::text, %s::text)",
                                     [APP, "kalillac." + table, privilege]).fetchone() == (privilege in allowed,), \
@@ -1299,6 +1306,9 @@ def test_finance_tables_columns_and_narrow_grants(database):
         for statement in ("DELETE FROM kalillac.finance_unsafe_latches",
                           "UPDATE kalillac.finance_unsafe_latches SET reason = 'overrun'",
                           "DELETE FROM kalillac.finance_reservations",
+                          "DELETE FROM kalillac.finance_account_buckets",
+                          "UPDATE kalillac.finance_spending_holds SET paused = false",
+                          "INSERT INTO kalillac.finance_spending_holds(paused,occurred_at) VALUES (true, now())",
                           "DELETE FROM kalillac.finance_ledger_buckets",
                           "TRUNCATE kalillac.finance_ledger_buckets",
                           "DELETE FROM kalillac.finance_provider_buckets",

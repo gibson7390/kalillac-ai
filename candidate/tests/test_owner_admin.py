@@ -315,6 +315,18 @@ def test_the_server_refuses_a_login_without_the_administration_grants(capsys):
     sqlite.dispose()
 
 
+def test_admin_grant_manifest_separates_table_and_column_permissions():
+    from kalillac_admin.config import _expected_grants
+
+    tables, columns = _expected_grants()
+    assert ("finance_spending_holds", "SELECT") in tables
+    assert ("finance_spending_holds", "INSERT") not in tables
+    assert ("users", "UPDATE") not in tables
+    assert ("users", "row_lock_anchor", "UPDATE") in columns
+    assert ("users", "password_hash", "SELECT") not in columns
+    assert not any(grant[0] in ("spaces", "conversations", "messages") for grant in tables | columns)
+
+
 def _migration_0032():
     import importlib.util
     path = CANDIDATE / "migrations" / "versions" / "0032_commercial_support_admin.py"

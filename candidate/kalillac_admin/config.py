@@ -135,7 +135,7 @@ def _expected_grants():
 
     tables, columns = set(), set()
     for table, grants in ADMIN_TABLE_GRANTS.items():
-        for privilege, names in re.findall(r"([A-Z]+)(?: \\(([^)]+)\\))?", grants):
+        for privilege, names in re.findall(r"([A-Z]+)(?: [(]([^)]*)[)])?", grants):
             if names:
                 columns.update((table, name.strip(), privilege) for name in names.split(","))
             else:
