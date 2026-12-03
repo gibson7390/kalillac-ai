@@ -13,6 +13,7 @@ are synthetic; prices are the owner-approved values. No network or provider.
 """
 from __future__ import annotations
 
+import contextlib
 from datetime import date, datetime, timedelta, timezone
 import importlib.util
 import io
@@ -105,8 +106,12 @@ def attempt(service, account=None, paid=False, provider="openai", behavior="ok",
             raise f.ProviderFailure()
         return value
 
+    # Install the service for this call only when the caller has not: concurrent callers install it once
+    # around all their threads (installed()), since swapping a process global per thread races.
+    swap = pc.SERVICE is not service
     previous = pc.SERVICE
-    pc.SERVICE = service
+    if swap:
+        pc.SERVICE = service
     state, token = pc.begin_request()
     budget = RequestBudget(duration_seconds=30, max_model_attempts=8, max_search_attempts=8)
     try:
@@ -140,8 +145,21 @@ def attempt(service, account=None, paid=False, provider="openai", behavior="ok",
                 outcome = "provider_failure"
     finally:
         pc.end_request(state, token)
-        pc.SERVICE = previous
+        if swap:
+            pc.SERVICE = previous
     return outcome, calls
+
+
+@contextlib.contextmanager
+def installed(service):
+    """Install `service` as the process's provider controls for a block of concurrent attempts."""
+    from kalillac_routing import provider_controls as pc
+    previous = pc.SERVICE
+    pc.SERVICE = service
+    try:
+        yield
+    finally:
+        pc.SERVICE = previous
 
 
 def account_buckets(factory):
@@ -634,10 +652,11 @@ def test_concurrent_requests_of_one_account_never_pass_its_ceiling(tmp_path):
             barrier.wait(10)
             outcomes.append(attempt(data.service, user, value=MISSING)[0])
         threads = [threading.Thread(target=race) for _ in range(10)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(60)
+        with installed(data.service):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
         assert len(outcomes) == 10 and outcomes.count("ok") <= 5
         assert set(outcomes) <= {"ok", "account_limit", "unavailable"}
         reserved, settled, _ = account_buckets(data.factory)[(user, "day", DAY, "free")]
