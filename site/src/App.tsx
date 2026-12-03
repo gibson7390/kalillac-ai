@@ -1,6 +1,6 @@
 import { type ReactNode, type RefObject, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { ArrowRight, ArrowUp, Clock, Layers, Menu, ShieldCheck, UserRound, X, Zap } from 'lucide-react';
+import { ArrowRight, Clock, Info, Layers, Menu, Send, ShieldCheck, UserRound, X, Zap } from 'lucide-react';
 import { type AroundNavHandler, Link, Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
 import { ErrorBoundary } from '@/components/error-boundary';
 import NotFound from '@/pages/not-found';
@@ -152,9 +152,11 @@ function SiteFooter({ appearance = true }: { appearance?: boolean }) {
         <nav className="footer-links" aria-label="Footer navigation">
           <a href={CHAT_PATH} data-testid="link-footer-chat">Open chat</a>
           <a href="/#product" data-testid="link-footer-product">Features</a>
-          <Link href="/privacy" data-testid="link-footer-privacy">Privacy</Link>
           <a href="/#how-it-works" data-testid="link-footer-how">How it works</a>
           <Link href="/faq" data-testid="link-footer-faq">FAQ</Link>
+          {/* The Premium page exists only where accounts are offered. */}
+          {ACCOUNTS_OFFERED && <Link href={ACCOUNT_PATHS.premium} data-testid="link-footer-premium">Premium</Link>}
+          <Link href="/privacy" data-testid="link-footer-privacy">Privacy</Link>
           <Link href="/terms" data-testid="link-footer-terms">Terms</Link>
         </nav>
         <SocialLinks />
@@ -747,10 +749,10 @@ function HomeComposer({ slotRef, inputRef }: { slotRef: RefObject<HTMLDivElement
                 <span className={`hc-count${tooLong ? ' is-over' : ''}`} data-testid="home-composer-count">
                   {length.toLocaleString('en-US')} / {MESSAGE_MAX_CHARS.toLocaleString('en-US')}</span>}
               <button type="submit" className="hc-send" aria-label="Send message" title="Send" disabled={!canSend}
-                data-testid="button-home-send"><ArrowUp size={19} strokeWidth={2.2} aria-hidden="true"/></button>
+                data-testid="button-home-send"><Send size={22} strokeWidth={2} aria-hidden="true"/></button>
             </div>
           </div>
-          <p id="home-composer-hint" className="hc-hint">Nothing is sent until you press Send. Sending opens the chat.</p>
+          <p id="home-composer-hint" className="hc-hint"><Info size={18} strokeWidth={2} aria-hidden="true"/>Nothing is sent until you press Send. Sending opens the chat.</p>
           <p className="hc-notice" role="status" aria-live="polite" data-testid="home-composer-status">
             {notice?.kind === 'status' ? notice.text : tooLong ? COPY_TOO_LONG : ''}</p>
           <p className="hc-notice hc-notice-alert" role="alert" data-testid="home-composer-alert">

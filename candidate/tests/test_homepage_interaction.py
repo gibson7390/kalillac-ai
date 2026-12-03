@@ -325,6 +325,7 @@ return {
   privacyLink: (q('[data-testid="link-full-privacy"]') || {getAttribute: () => null}).getAttribute('href'),
   closing: qa('[data-testid="section-closing"] a').map(a => [words(a), a.getAttribute('href')]),
   footer: words(q('[data-testid="footer-copyright"]')), company: words(q('[data-testid="footer-company"]')),
+  footerLinks: qa('.footer-links a').map(a => [words(a), a.getAttribute('href')]),
   imagesWithoutSize: qa('main img').filter(img => !img.getAttribute('width') || !img.getAttribute('height')).length,
   pageText: document.body.innerText.replace(/\s+/g, ' '),
   animations: document.getAnimations().filter(a => a.playState === 'running').length,
@@ -388,14 +389,16 @@ def test_structure_has_one_h1_and_one_primary_action_in_the_hero(structure):
                                 else "Research. Write. Code. Learn. All in One Place."]
     assert structure["heroEyebrow"] == ["SPAN", "A private AI assistant"]
     filled = [[label.replace(" ", " "), where] for label, where in structure["filled"]]
-    # The hero has exactly one filled action. Beyond it, only the owner-approved reference's own filled actions:
-    # Create account in the navy header and See what Premium includes in the Premium showcase (launch only).
+    # The hero has exactly one filled action. Beyond it, only the owner-approved references' own filled actions:
+    # Create account in the navy header, See what Premium includes in the Premium showcase, the free and Premium cards'
+    # actions (reference 1, 2026-12-03) and Read the Privacy Policy in the privacy panel (reference 3) -- launch only.
     assert [label for label, where in filled if where == "section-hero"] == ["Start a private session"], filled
     allowed = {("Start a private session", "section-hero"), ("Create account", "header"),
-               ("See what Premium includes", "section-premium")}
+               ("See what Premium includes", "section-premium"), ("Create free account", "section-premium"),
+               ("Explore Premium", "section-premium"), ("Read the Privacy Policy", "section-trust")}
     assert all(tuple(item) in allowed for item in filled), filled
     if not accounts:
-        assert filled == [["Start a private session", "section-hero"]], filled
+        assert filled == [["Start a private session", "section-hero"], ["Read the Privacy Policy", "section-trust"]], filled
     width = structure["innerWidth"]
     if not structure["mobile"] and width >= 1121 and accounts:
         assert structure["navLinks"] == [["Features", "/#product"], ["Privacy", "/privacy"],
@@ -502,12 +505,18 @@ def test_the_three_ways_to_use_kalillac_are_accurate(structure):
         return
     plans = dict(structure["plans"])
     assert list(plans) == ["plan-none", "plan-free", "plan-premium"]
-    assert plans["plan-none"].startswith("Without an account") and "Temporary chat" in plans["plan-none"]
+    # Owner-approved reference 1 (2026-12-03): Start immediately, Make it yours, Kalillac Premium.
+    assert plans["plan-none"].startswith("Start immediately No account required.") and "Temporary chat" in plans["plan-none"]
     # Spaces belong to every signed-in account (no paid gate): never presented as Premium-only.
-    assert "Spaces that save conversations by project" in plans["plan-free"]
-    assert "Temporary chat whenever you want it" in plans["plan-free"]
+    assert plans["plan-free"].startswith("Make it yours Create a free account.")
+    assert "Spaces to save conversations by project" in plans["plan-free"]
+    assert "Everything in a temporary chat" in plans["plan-free"]
     assert ("Create Word, Excel, PowerPoint and PDF files" in plans["plan-premium"]) == structure["files"]
+    # Deep is reserved for Premium by the plan facts (/api/plan reasoning.premium_only).
+    assert "Access advanced reasoning (Deep)" in plans["plan-premium"] and "Deep" not in plans["plan-free"]
     assert "Create Word" not in plans["plan-free"] and "Upload" not in plans["plan-free"]
+    # No unbuilt benefit is advertised.
+    assert "Priority" not in structure["pageText"] and "priority" not in structure["pageText"]
 
 
 def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
@@ -515,7 +524,8 @@ def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
     assert list(trust) == (["trust-temporary"] + (["trust-spaces"] if structure["accounts"] else [])
                            + (["trust-files"] if structure["files"] else []) + ["trust-providers"])
     title, text = trust["trust-temporary"]
-    assert title == ("Temporary chat, with or without an account" if structure["accounts"] else "Temporary chat, no account needed")
+    assert title == "Temporary chat sessions"
+    assert text.startswith("Use Kalillac with or without an account." if structure["accounts"] else "No account needed.")
     assert "isn’t saved to an account" in text and "not immediate deletion" in text and MEMORY_SENTENCE in text
     if structure["accounts"]:
         assert trust["trust-spaces"][1] == "Conversations you start in a Space are saved to your account until you delete them."
@@ -533,7 +543,7 @@ def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
 
 
 def test_how_it_works_and_the_closing_action(structure):
-    assert structure["steps"] == ["Ask anything", "Kalillac works on it", "Use the result"]
+    assert structure["steps"] == ["Ask anything", "Kalillac gets to work", "Use your results"]
     closing = structure["closing"]
     assert closing[0] == ["Open chat", "/app/"]
     assert closing[1:] == ([["Create an account", "/account/create"]] if structure["accounts"] else [])
@@ -559,12 +569,17 @@ def test_no_capability_the_deployment_lacks_is_advertised(structure):
     for claim in SPACE_TRANSFER:
         assert claim not in page, claim
     steps = structure["steps"]
-    assert steps == ["Ask anything", "Kalillac works on it", "Use the result"]
+    assert steps == ["Ask anything", "Kalillac gets to work", "Use your results"]
 
 
 def test_the_footer_names_the_company(structure):
     assert structure["footer"] == "© 2026 Aroge Tech LLC. All rights reserved. · Adults 18+"
     assert structure["company"].startswith("Aroge Tech LLC")
+    # Owner direction 2026-12-03: Open chat, Features, Premium (accounts only), Privacy and Terms. No Help Center link
+    # while /faq is not part of the release (it would be a broken destination).
+    assert structure["footerLinks"] == ([["Open chat", "/app/"], ["Features", "/#product"], ["How it works", "/#how-it-works"]]
+                                        + ([["Premium", "/account/premium"]] if structure["accounts"] else [])
+                                        + [["Privacy", "/privacy"], ["Terms", "/terms"]]), structure["footerLinks"]
 
 
 def test_every_image_reserves_its_space(structure):
@@ -1071,7 +1086,7 @@ def test_app_frontend_and_site_dependencies_are_untouched():
 # is on, nothing that clips it, and each ring colour's contrast against every colour of the surfaces it is used on.
 
 FOCUS_RECORDER = r"""
-const DARK = '.site-header-inner, .hero, .m-premium-copy, .m-trust-panel, .m-closing-panel';
+const DARK = '.site-header-inner, .hero, .m-premium-copy, .m-trust-panel, .m-closing-panel, .m-plan-premium';
 const LIGHT_INSIDE_DARK = '.m-gallery, .m-dialog, .mobile-site-menu';
 const surface = el => (el.closest(LIGHT_INSIDE_DARK) ? 'light' : el.closest(DARK) ? 'dark' : 'light');
 const clippedBy = el => { const s = getComputedStyle(el), b = el.getBoundingClientRect();
@@ -1168,9 +1183,13 @@ def contrast(a: str, b: str) -> float:
 # The colours each ring can sit next to: the surfaces' flat colours and gradient stops, and for the navy panels the
 # lightest point under their blue light (the colours of site/src/index.css's marketing layer).
 DARK_SURFACES = ("#050d2c", "#040a20", "#071538", "#0a2263", "#0e45b1", "#050d2c", "#0a1c52", "#0e2a78", "#0844b1",
-                 "#073589", "#0a2a8f", "#0b46d6", "#0069ff")
+                 "#073589", "#0a2a8f", "#0b46d6", "#0069ff",
+                 # Owner-approved references 2026-12-03: the Premium and privacy panels and the navy Premium card.
+                 "#040b26", "#08184a", "#0b2266", "#081a4e", "#061133", "#0a1a4a", "#1e6eff")
 LIGHT_SURFACES = ("#ffffff", "#f4f7fc", "#f8fafd", "#f1f5fb", "#e6edf7", "#eef2f9", "#e4ebf6", "#f3f6fb", "#eef4ff",
-                  "#f2f7ff")
+                  "#f2f7ff",
+                  # The free card, the example cards and the How it works band (2026-12-03).
+                  "#f5f9ff", "#edf3ff", "#f2f5fa", "#edf2fa", "#e7eff9")
 
 
 def test_ring_colours_have_at_least_3_to_1_against_every_surface_they_are_used_on():
