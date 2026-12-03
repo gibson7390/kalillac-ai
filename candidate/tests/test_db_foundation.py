@@ -66,6 +66,13 @@ def test_only_approved_account_tables_exist():
         # Provider budgets and operator actions (0016): the same kind of metadata.
         "kalillac.finance_provider_buckets",
         "kalillac.finance_operator_actions",
+        # Per-account exposure and the global spending hold (0031).
+        "kalillac.finance_account_buckets",
+        "kalillac.finance_spending_holds",
+        # Customer support submissions, private notes, and action metadata (0032).
+        "kalillac.support_requests",
+        "kalillac.support_request_notes",
+        "kalillac.admin_audit_events",
         "kalillac.account_billing",
         "kalillac.stripe_webhook_events",
         # Refunds and disputes for operator review (0017): Stripe ids, amounts, statuses; no card data.
