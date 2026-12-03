@@ -100,6 +100,13 @@ def test_role_set_upgrade_is_atomic_and_a_matched_backup_restores(world, monkeyp
                                          {"r": name})
         migrate(world, HEAD)
         assert preflight.check_database_head(version_settings) == HEAD
+        admin_sql(world, """
+            CREATE OR REPLACE FUNCTION kalillac.commercial_change_spending_hold(
+                p_paused boolean, p_revision bigint, p_now timestamptz
+            ) RETURNS text LANGUAGE sql AS $$ SELECT 'refused'::text $$
+        """)
+        with pytest.raises(preflight.PreflightError, match="installed commercial migration differs"):
+            preflight.check_database_head(version_settings)
 
         restored = "commercial_restore_" + uuid.uuid4().hex[:12]
         with world.admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:

@@ -11,7 +11,9 @@ The preflight checks the release migration graph and the installed revision on t
 loopback database. Provision a distinct login for `KALILLAC_COMMERCIAL_DB_VERSION_USER` with
 `CONNECT` on the isolated database, `USAGE` on schema `kalillac`, and `SELECT` on
 `kalillac.alembic_version`. Supply `KALILLAC_COMMERCIAL_DB_VERSION_PASSWORD` separately. The
-release check uses a read-only transaction. Use `--offline` for build and configuration
+release check uses a read-only transaction and verifies the installed closure and spending-hold
+routines, which distinguish this release from earlier development builds with revision `0032`.
+Use `--offline` for build and configuration
 checks before provisioning. The release output must include `database_migration_head`.
 
 The preflight also checks provider attempt controls, provider pricing, daily and monthly

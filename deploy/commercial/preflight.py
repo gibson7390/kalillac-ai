@@ -99,6 +99,8 @@ def check(environ, state_root, heads, load_financial_config):
 def check_database_head(environ):
     """Use the validated loopback endpoint and a separate, read-only version login."""
     import psycopg
+    from kalillac_billing.closure import GUARD_SIGNATURE, GUARD_SOURCE_SHA256
+    from kalillac_db.admin_privileges import HOLD_FUNCTION, HOLD_SOURCE_SHA256
 
     reader = environ.get("KALILLAC_COMMERCIAL_DB_VERSION_USER", "")
     password = environ.get("KALILLAC_COMMERCIAL_DB_VERSION_PASSWORD", "")
@@ -110,9 +112,16 @@ def check_database_head(environ):
                          dbname=environ["KALILLAC_DB_NAME"], user=reader, password=password,
                          connect_timeout=3, options="-c default_transaction_read_only=on -c statement_timeout=3000",
                          application_name="kalillac-commercial-preflight", sslmode="disable", gssencmode="disable") as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         revisions = db.execute("SELECT version_num FROM kalillac.alembic_version").fetchall()
-    if revisions != [(HEAD,)]:
-        raise PreflightError("unexpected installed database migration head")
+        if revisions != [(HEAD,)]:
+            raise PreflightError("unexpected installed database migration head")
+        for signature, digest in ((GUARD_SIGNATURE, GUARD_SOURCE_SHA256), (HOLD_FUNCTION, HOLD_SOURCE_SHA256)):
+            routine = db.execute("""
+                SELECT prosrc FROM pg_catalog.pg_proc WHERE oid = pg_catalog.to_regprocedure(%s)
+            """, (signature,)).fetchone()
+            if routine is None or hashlib.sha256(routine[0].encode()).hexdigest() != digest:
+                raise PreflightError("the installed commercial migration differs from this release")
     return HEAD
 
 
