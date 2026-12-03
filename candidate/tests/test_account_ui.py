@@ -819,8 +819,8 @@ def test_a_signed_in_customer_is_shown_their_own_way_around_the_homepage(page, t
     else:
         assert state["premiumHeading"] == "Upgrade to Kalillac Premium" and state["yours"] == "plan-free"
         assert state["freeLine"] == "You’re on the Free plan."             # Owner correction 2026-12-03.
-    assert "Create a free account" not in state["pageText"] and "Create free account" not in state["pageText"]
         assert state["upgrade"] == "Upgrade to Premium" and state["manage"] is None
+    assert "Create a free account" not in state["pageText"] and "Create free account" not in state["pageText"]
     # The same two questions the account pages and the chat ask, once each; nothing else about the account.
     assert [(c["method"], c["path"]) for c in api_calls(page)] == [("GET", "/api/account/me"),
                                                                    ("GET", "/api/account/entitlements")]
