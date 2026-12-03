@@ -61,6 +61,26 @@ def normalize_openai_usage(response):
     return USABLE, usage
 
 
+def _too_large(value, maximum):
+    return type(value) is int and value > maximum
+
+
+def openai_usage_oversized(response):
+    """True when the response reports a token count above MAX_TOKENS: unpriceable like any invalid
+    usage, but evidence of a bill no reservation assumed, so settlement flags it (bound_exceeded)."""
+    usage = response.get("usage") if type(response) is dict else None
+    if type(usage) is not dict:
+        return False
+    details = [usage, usage.get("input_tokens_details"), usage.get("output_tokens_details")]
+    return any(_too_large(value, MAX_TOKENS) for part in details if type(part) is dict for value in part.values())
+
+
+def tavily_usage_oversized(response):
+    """True when a Tavily response reports more credits than any one operation is configured to bill."""
+    usage = response.get("usage") if type(response) is dict else None
+    return type(usage) is dict and _too_large(usage.get("credits"), MAX_CREDITS_PER_OPERATION)
+
+
 def normalize_tavily_credits(response):
     """(status, credits | None) from a Tavily response's usage.credits.
 

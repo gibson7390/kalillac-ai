@@ -50,6 +50,22 @@ is refused before dispatch. The same overrun flag applies.
 
 Output tokens are bounded by the request's max_output_tokens, which the
 Responses API applies to visible and reasoning tokens together.
+
+Anything the provider bills that is NOT in the body is refused before
+dispatch, because no body-derived bound covers it: server-side state
+(previous_response_id, conversation, a stored prompt, background runs, item
+references), files and audio, hosted tools billed per call (web or file
+search, code interpreter, image generation: only "function" tools are
+priced), and any service tier other than the priced Standard ("default")
+tier. A response reporting another tier is charged at least its full
+reservation and flagged (bound_exceeded), which latches its scope.
+
+Tavily (reserve_tavily_request) is priced from the exact arguments the seam
+sends: an unknown argument is refused (it could change billing, as
+auto_parameters choosing a deeper search would); an absent depth, which the
+provider defaults, is priced at the dearer configured depth; extraction is
+billed per batch of URLs, so each URL is reserved at the configured
+per-operation maximum (conservative: Tavily bills extraction per 5 URLs).
 """
 from dataclasses import dataclass
 
@@ -58,7 +74,8 @@ from kalillac_routing.bounded_transport import _encode_payload
 from .money import MoneyError, TOKENS_PER_MTOK, amount, ceil_div, is_count
 from .pricing import (MAX_CREDITS_PER_OPERATION, MAX_INPUT_BOUND_TOKENS, MAX_OUTPUT_TOKENS,
                       BravePricing, OpenAIPricing, TavilyPricing)
-from .usage import USABLE, OpenAIUsage, normalize_openai_usage, normalize_tavily_credits
+from .usage import (USABLE, OpenAIUsage, normalize_openai_usage, normalize_tavily_credits, openai_usage_oversized,
+                    tavily_usage_oversized)
 
 
 class ReservationError(MoneyError):
@@ -122,9 +139,18 @@ class OpenAIReservation:
     output_token_bound: int
 
 
+# Top-level Responses API fields that make the provider bill input that is not in the body.
+UNBOUNDED_OPENAI_FIELDS = frozenset({"previous_response_id", "conversation", "prompt", "background"})
+# Input parts billed outside the body bound (no configured bound exists for them).
+UNBOUNDED_OPENAI_PARTS = frozenset({"input_file", "input_audio", "item_reference"})
+PRICED_SERVICE_TIER = "default"
+
+
 def _without_image_data(value, found):
     """A copy of value with every input_image's data URL emptied; found counts the images."""
     if type(value) is dict:
+        if value.get("type") in UNBOUNDED_OPENAI_PARTS:
+            raise ReservationError("Input billed outside the request body cannot be reserved.")
         if value.get("type") == "input_image":
             url = value.get("image_url")
             inline = type(url) is str and url.startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))
@@ -165,6 +191,13 @@ def reserve_openai(pricing, payload):
     _check(pricing, OpenAIPricing)
     if type(payload) is not dict or payload.get("model") != pricing.model:
         raise ReservationError("Payload model is not the priced model.")
+    if any(payload.get(name) not in (None, False) for name in UNBOUNDED_OPENAI_FIELDS):
+        raise ReservationError("Server-side state cannot be reserved.")
+    if payload.get("service_tier", PRICED_SERVICE_TIER) != PRICED_SERVICE_TIER:
+        raise ReservationError("Only the priced service tier can be reserved.")
+    tools = payload.get("tools", [])
+    if type(tools) is not list or not all(type(tool) is dict and tool.get("type") == "function" for tool in tools):
+        raise ReservationError("Only function tools can be reserved.")
     output_bound = payload.get("max_output_tokens")
     if type(output_bound) is not int or not 1 <= output_bound <= MAX_OUTPUT_TOKENS:
         raise ReservationError("Payload has no bounded max_output_tokens.")
@@ -182,6 +215,50 @@ def reserve_tavily(pricing, operation, depth):
     """Worst-case µUSD for one Tavily operation at the given depth."""
     _check(pricing, TavilyPricing)
     return tavily_cost(pricing, pricing.max_credits_for(operation, depth))
+
+
+# The arguments each Tavily operation may carry (kalillac_routing.tavily_transport sends no other);
+# anything else is refused rather than priced. "timeout" is a client-side setting for search.
+TAVILY_PRICED_ARGUMENTS = {
+    "search": frozenset({"query", "search_depth", "topic", "time_range", "max_results", "include_domains",
+                         "chunks_per_source", "timeout"}),
+    "extract": frozenset({"urls", "extract_depth", "format", "query", "chunks_per_source"}),
+}
+TAVILY_DEPTHS = ("basic", "advanced")
+MAX_TAVILY_EXTRACT_URLS = 20
+
+
+def tavily_reserved_credits(pricing, operation, arguments):
+    """The most credits one Tavily operation with exactly these arguments can bill."""
+    _check(pricing, TavilyPricing)
+    if type(operation) is not str or operation not in TAVILY_PRICED_ARGUMENTS or type(arguments) is not dict:
+        raise ReservationError("Unpriced Tavily operation.")
+    if not set(arguments) <= TAVILY_PRICED_ARGUMENTS[operation]:
+        raise ReservationError("Unpriced Tavily argument.")
+    depth = arguments.get("search_depth" if operation == "search" else "extract_depth")
+    if depth is None:    # The provider applies its default depth: price the dearer one.
+        per_operation = max(pricing.max_credits_for(operation, choice) for choice in TAVILY_DEPTHS)
+    elif type(depth) is str and depth in TAVILY_DEPTHS:
+        per_operation = pricing.max_credits_for(operation, depth)
+    else:
+        raise ReservationError("Unpriced Tavily depth.")
+    if operation == "search":
+        return per_operation
+    urls = arguments.get("urls")
+    if type(urls) is str and urls:
+        count = 1
+    elif type(urls) is list and urls and all(type(url) is str and url for url in urls):
+        count = len(urls)
+    else:
+        raise ReservationError("Unpriced Tavily extraction.")
+    if count > MAX_TAVILY_EXTRACT_URLS:
+        raise ReservationError("Too many URLs to reserve.")
+    return per_operation * count
+
+
+def reserve_tavily_request(pricing, operation, arguments):
+    """Worst-case µUSD for one Tavily operation with exactly these arguments."""
+    return amount(tavily_reserved_credits(pricing, operation, arguments) * pricing.per_credit)
 
 
 # --- settlement -----------------------------------------------------------------------
@@ -216,13 +293,28 @@ def settle(reserved, actual, basis=USABLE, bound_exceeded=False):
     return Settlement(actual, reserved, "usage", overrun, bound_exceeded or overrun > 0)
 
 
+def _flagged_unknown(reserved, status):
+    """Usage too large to price: the full reservation stays charged AND the settlement is flagged
+    (bound_exceeded), so the scope latches. Silently charging only the reservation would hide a
+    provider bill above it."""
+    amount(reserved)
+    return Settlement(reserved, reserved, status, 0, True)
+
+
 def settle_openai(pricing, reservation, response):
     _check(reservation, OpenAIReservation)
     status, usage = normalize_openai_usage(response)
     if usage is None:
+        if openai_usage_oversized(response):
+            return _flagged_unknown(reservation.microusd, status)
         return settle(reservation.microusd, None, status)
     exceeded = usage.input_tokens > reservation.input_token_bound or usage.output_tokens > reservation.output_token_bound
-    return settle(reservation.microusd, openai_cost(pricing, usage), USABLE, exceeded)
+    actual = openai_cost(pricing, usage)
+    tier = response.get("service_tier") if type(response) is dict else None
+    if tier is not None and tier != PRICED_SERVICE_TIER:
+        # Billed at a tier the prices are not for: never below the reservation, and flagged (latches).
+        return settle(reservation.microusd, max(actual, reservation.microusd), USABLE, True)
+    return settle(reservation.microusd, actual, USABLE, exceeded)
 
 
 def settle_brave(pricing, reserved):
@@ -233,5 +325,7 @@ def settle_brave(pricing, reserved):
 def settle_tavily(pricing, reserved, response):
     status, credits = normalize_tavily_credits(response)
     if credits is None:
+        if tavily_usage_oversized(response):
+            return _flagged_unknown(reserved, status)
         return settle(reserved, None, status)
     return settle(reserved, tavily_cost(pricing, credits), USABLE)

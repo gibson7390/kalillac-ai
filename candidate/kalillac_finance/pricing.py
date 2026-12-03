@@ -36,7 +36,7 @@ import re
 
 from kalillac_routing.provider_usage import MAX_TOKENS as MAX_OUTPUT_TOKENS
 
-from .limits import REQUIRED as LIMIT_VARIABLES
+from .limits import OPTIONAL as OPTIONAL_LIMIT_VARIABLES, REQUIRED as LIMIT_VARIABLES
 from .money import MICROUSD_PER_USD, MoneyError, is_count, parse_usd
 
 # µUSD per 1,000,000 tokens: at most $100,000 per million tokens.
@@ -82,7 +82,7 @@ REQUIRED = (OPENAI_MODEL, *OPENAI_RATES.values(), LONG_CONTEXT_ABOVE, OPENAI_OVE
             BRAVE_REQUEST, TAVILY_CREDIT, *TAVILY_MAX_CREDITS.values())
 # Ceilings (limits.py) share the KALILLAC_FINANCE_ family, so they are known names here.
 KNOWN = (frozenset(REQUIRED) | frozenset(LONG_CONTEXT_RATES.values()) | frozenset(LIMIT_VARIABLES)
-         | {OPENAI_IMAGE_TOKENS})
+         | frozenset(OPTIONAL_LIMIT_VARIABLES) | {OPENAI_IMAGE_TOKENS})
 _FAMILIES = ("KALILLAC_PRICE_", "KALILLAC_FINANCE_")
 
 

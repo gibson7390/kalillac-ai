@@ -1,4 +1,8 @@
-"""Append-only operator hold history, readable by the provider admission role."""
+"""The operator's database-wide spending hold: append-only history (0031).
+
+The latest row decides; no row means open. The application role may only
+read it; the operator command inserts as the owner role.
+"""
 from datetime import datetime
 
 from sqlalchemy import BigInteger, Boolean, DateTime, Integer

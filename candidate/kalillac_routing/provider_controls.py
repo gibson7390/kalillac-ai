@@ -54,6 +54,10 @@ class AccountAttemptLimitReached(CeilingStop):
     status_code = 429
     code = "account_processing_limit_reached"
 
+class AccountCostLimitReached(AccountAttemptLimitReached):
+    """This account reached its own financial exposure ceiling for the UTC day or month
+    (KALILLAC_FINANCE_ACCOUNT_*): the same customer-facing limit as its attempt limit."""
+
 @dataclass
 class Lease:
     provider: str
@@ -116,18 +120,22 @@ class ProviderControls:
 
     def reserve(self, provider, anonymous, charge=None, account=None):
         """Admit one attempt. account: (account id, paid) for a signed-in account's request; with
-        account limits configured it is required for every request that is not anonymous, and the
-        attempt is counted on that account's UTC day in the same transaction as the pool."""
+        account limits configured (attempt limits, or account financial ceilings) it is required for
+        every request that is not anonymous, and the attempt is counted on that account's UTC day and,
+        with Financial Safeguards on, in its financial exposure, in the same transaction as the pool."""
         from kalillac_db.repositories.provider_usage import reserve, reserve_account_attempt
         if provider not in PROVIDERS or type(anonymous) is not bool:
             raise CeilingUnavailable()
         if (self.finance is None) != (charge is None):
             raise CeilingUnavailable()  # Never one ledger without the other.
         accounts = getattr(self.config, "accounts", None)
-        if accounts is not None and not anonymous:
-            if (type(account) is not tuple or len(account) != 2 or not isinstance(account[0], uuid.UUID)
-                    or type(account[1]) is not bool):
+        exposure = self.finance is not None and self.finance.limits.account_exposure is not None
+        if account is not None or ((accounts is not None or exposure) and not anonymous):
+            if (anonymous or type(account) is not tuple or len(account) != 2
+                    or not isinstance(account[0], uuid.UUID) or type(account[1]) is not bool):
                 raise CeilingUnavailable()  # A signed-in request with no account: never unbounded.
+            if charge is not None and account[1] != (charge.scope.value == "paid"):
+                raise CeilingUnavailable()  # The account's tier and the charged scope must agree.
         limit = self.config.providers[provider]
         def operation(session):
             checkpoint = {}
@@ -145,7 +153,8 @@ class ProviderControls:
                 from kalillac_db.repositories import finance_ledger
                 if charge.provider != provider:
                     raise CeilingUnavailable()
-                finance = finance_ledger.reserve(session, charge, now, self.finance.limits)
+                finance = finance_ledger.reserve(session, charge, now, self.finance.limits,
+                                                 account[0] if account is not None else None)
             end = checkpoint["monotonic"] + start + limit.period_seconds - now.timestamp()
             return Lease(provider, start, anonymous, end, finance, counted)
         return self._transaction(operation)

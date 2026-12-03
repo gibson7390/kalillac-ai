@@ -12,6 +12,13 @@ Invariants (every bucket, every period, every scope):
   * a provider bucket equals the sum of that provider's reservations in the
     period, whatever their scope; the three provider buckets of a period
     therefore add up to its GLOBAL bucket;
+  * a signed-in account's reservation is also counted in that account's day
+    and month bucket for its scope (finance_account_buckets); with account
+    ceilings configured (limits.account_exposure) admission also requires
+    the account's exposure + amount <= its scope's account ceiling.
+    Anonymous traffic has no account bucket. Release and settlement use the
+    account recorded on the reservation row (None once the account was
+    deleted, which also deleted its buckets);
   * a reservation leaves `reserved` only by release (never dispatched: the
     whole amount returns) or settlement (dispatched: the actual cost, or the
     full reservation when the cost is unknown, moves to `settled`). An
@@ -20,16 +27,22 @@ Invariants (every bucket, every period, every scope):
   * an actual cost above its reservation is charged in full (never capped),
     accumulated as overrun on every charged bucket, and latches the scope
     unsafe; a GLOBAL overrun reaching the configured headroom, or GLOBAL
-    exposure reaching the global ceiling, latches GLOBAL, which stops all.
+    exposure reaching the global ceiling, latches GLOBAL, which stops all;
+  * while the operator's spending hold is paused nothing is admitted, and a
+    hold that cannot be read admits nothing. Reservations admitted before
+    the pause still settle or release normally.
 
 Lock order, the same in every transaction (no deadlock):
   provider_usage_pools row (attempt ceiling, when present)
+  -> account_usage_daily row (account attempt limit, when present)
   -> operator hold advisory gate (admission only)
   -> this attempt's finance_reservations row (release/settle only)
   -> finance_ledger_buckets in (period kind: day < month, period start,
      scope: global < free < paid) order
   -> finance_provider_buckets in (period kind: day < month) order; a
      transaction locks only its own provider's two rows
+  -> finance_account_buckets in (period kind: day < month) order; a
+     transaction locks only its own account's two rows for its scope
   -> finance_unsafe_latches (read after the bucket locks; inserted last).
 A latch is inserted while holding GLOBAL bucket locks that every admission
 also takes, so any admission ordered after it reads it.
@@ -41,7 +54,8 @@ import uuid
 
 from sqlalchemy import select
 
-from ..models import FinanceLedgerBucket, FinanceProviderBucket, FinanceReservation, FinanceUnsafeLatch
+from ..models import (FinanceAccountBucket, FinanceLedgerBucket, FinanceProviderBucket, FinanceReservation,
+                      FinanceUnsafeLatch)
 
 _KIND_ORDER = {"day": 0, "month": 1}
 _SCOPE_ORDER = {"global": 0, "free": 1, "paid": 2}
@@ -59,6 +73,7 @@ class FinanceLease:
     charge: object = field(repr=False)
     resolved: bool = False
     lock: object = field(default_factory=threading.Lock, repr=False)
+    account_id: object = None
 
 
 def _insert(session):
@@ -100,6 +115,22 @@ def lock_provider_buckets(session, day, month, provider):
     return rows
 
 
+def lock_account_buckets(session, account_id, day, month, scope):
+    """Create-if-absent then lock the account's day and month bucket for its scope, in that order."""
+    insert = _insert(session)
+    rows = {}
+    for kind, start in (("day", day), ("month", month)):
+        session.execute(insert(FinanceAccountBucket).values(
+            account_id=account_id, period_kind=kind, period_start=start, scope=scope, reserved_microusd=0,
+            settled_microusd=0, overrun_microusd=0).on_conflict_do_nothing(
+            index_elements=["account_id", "period_kind", "period_start", "scope"]))
+        rows[kind] = session.scalar(select(FinanceAccountBucket).where(
+            FinanceAccountBucket.account_id == account_id, FinanceAccountBucket.period_kind == kind,
+            FinanceAccountBucket.period_start == start, FinanceAccountBucket.scope == scope,
+        ).with_for_update().execution_options(populate_existing=True))
+    return rows
+
+
 def latched_scopes(session):
     return {row[0]: row[1] for row in session.execute(select(FinanceUnsafeLatch.scope, FinanceUnsafeLatch.reason))}
 
@@ -111,9 +142,14 @@ def latch(session, scope, reason, now, reservation_id=None):
     print("WARN: FINANCE_UNSAFE_LATCHED", "scope=" + scope, "reason=" + reason)
 
 
-def reserve(session, charge, now, limits):
-    """Admit and durably reserve `charge` (runtime.Charge) at database time now."""
-    from kalillac_routing.provider_controls import CeilingBusy, CeilingUnavailable
+def reserve(session, charge, now, limits, account_id=None):
+    """Admit and durably reserve `charge` (runtime.Charge) at database time now.
+
+    account_id: the signed-in account the request runs for (uuid.UUID), or
+    None (anonymous traffic, or no account known). provider_controls refuses
+    a signed-in request without one whenever account ceilings are configured.
+    """
+    from kalillac_routing.provider_controls import AccountCostLimitReached, CeilingBusy, CeilingUnavailable
     from .finance_spending_hold import require_spending_open
 
     day = now.date()
@@ -123,9 +159,12 @@ def reserve(session, charge, now, limits):
         raise CeilingUnavailable()
     if charge.provider not in ("openai", "brave", "tavily"):
         raise CeilingUnavailable()
+    if account_id is not None and not isinstance(account_id, uuid.UUID):
+        raise CeilingUnavailable()
     require_spending_open(session)
     rows = lock_buckets(session, bucket_keys(day, month, scope))
     provider_rows = lock_provider_buckets(session, day, month, charge.provider)
+    account_rows = lock_account_buckets(session, account_id, day, month, scope) if account_id is not None else {}
     latched = latched_scopes(session)
     if "global" in latched or scope in latched:
         print("WARN: FINANCE_ADMISSION_REFUSED", "scope=" + scope, "reason=latched")
@@ -137,15 +176,20 @@ def reserve(session, charge, now, limits):
         if row.reserved_microusd + row.settled_microusd + charge.reserved > limits.provider_limit(
                 kind, charge.provider):
             raise CeilingBusy()
-    for row in (*rows.values(), *provider_rows.values()):
+    if getattr(limits, "account_exposure", None) is not None:
+        for kind, row in account_rows.items():
+            if row.reserved_microusd + row.settled_microusd + charge.reserved > limits.account_limit(kind, scope):
+                print("WARN: FINANCE_ACCOUNT_CEILING_REFUSED", "scope=" + scope, "period=" + kind)
+                raise AccountCostLimitReached()
+    for row in (*rows.values(), *provider_rows.values(), *account_rows.values()):
         row.reserved_microusd += charge.reserved
     reservation_id = uuid.uuid4()
     session.add(FinanceReservation(
         id=reservation_id, provider=charge.provider, scope=scope, day=day, month=month,
         reserved_microusd=charge.reserved, state="reserved", charged_microusd=None, overrun_microusd=0,
-        bound_exceeded=False, basis=None, created_at=now, resolved_at=None))
+        bound_exceeded=False, basis=None, created_at=now, resolved_at=None, account_id=account_id))
     session.flush()
-    return FinanceLease(reservation_id, scope, day, month, charge.reserved, charge)
+    return FinanceLease(reservation_id, scope, day, month, charge.reserved, charge, account_id=account_id)
 
 
 def _outstanding(session, lease):
@@ -157,14 +201,22 @@ def _outstanding(session, lease):
     ).with_for_update().execution_options(populate_existing=True))
 
 
+def _resolution_buckets(session, reservation):
+    """(scope bucket rows by key, every bucket the reservation is in), locked in the documented order."""
+    rows = lock_buckets(session, bucket_keys(reservation.day, reservation.month, reservation.scope))
+    provider_rows = lock_provider_buckets(session, reservation.day, reservation.month, reservation.provider)
+    account_rows = (lock_account_buckets(session, reservation.account_id, reservation.day, reservation.month,
+                                         reservation.scope) if reservation.account_id is not None else {})
+    return rows, (*rows.values(), *provider_rows.values(), *account_rows.values())
+
+
 def release(session, lease, now):
     """A never-dispatched attempt: its whole reservation returns."""
     reservation = _outstanding(session, lease)
     if reservation is None:
         return False
-    rows = lock_buckets(session, bucket_keys(reservation.day, reservation.month, reservation.scope))
-    provider_rows = lock_provider_buckets(session, reservation.day, reservation.month, reservation.provider)
-    for row in (*rows.values(), *provider_rows.values()):
+    _rows, every = _resolution_buckets(session, reservation)
+    for row in every:
         row.reserved_microusd -= reservation.reserved_microusd
     reservation.state, reservation.resolved_at = "released", now
     session.flush()
@@ -178,9 +230,8 @@ def settle(session, lease, settlement, now, limits):
         return False
     if settlement.reserved != reservation.reserved_microusd:
         raise ValueError("settlement does not match the reservation")
-    rows = lock_buckets(session, bucket_keys(reservation.day, reservation.month, reservation.scope))
-    provider_rows = lock_provider_buckets(session, reservation.day, reservation.month, reservation.provider)
-    for row in (*rows.values(), *provider_rows.values()):
+    rows, every = _resolution_buckets(session, reservation)
+    for row in every:
         row.reserved_microusd -= reservation.reserved_microusd
         row.settled_microusd += settlement.charged
         row.overrun_microusd += settlement.overrun

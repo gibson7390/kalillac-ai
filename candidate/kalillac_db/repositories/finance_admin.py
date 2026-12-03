@@ -1,15 +1,23 @@
 """Operator audit and reconciliation of the Financial Safeguards ledger.
 
-Used only by tools/finance_ledger_admin.py; no HTTP route reaches this module
-and the application never calls it. Every function runs inside the caller's
-transaction and handles financial and control metadata only.
+Used by tools/finance_ledger_admin.py and, read-only (summary, anomalies,
+account_exposure), by the operator administration API; the chat path never
+calls it. Every function runs inside the caller's transaction and handles
+financial and control metadata only: amounts, dates, scope and provider
+names and opaque account ids, never an email, key or content.
 
     read_snapshot   make the caller's transaction one REPEATABLE READ, READ
                     ONLY snapshot (its first statement);
-    verify          recompute every scope and provider bucket from the
-                    reservation rows and report each difference;
+    verify          recompute every scope, provider and account bucket from
+                    the reservation rows and report each difference;
     summary         exposure, outstanding reservations, latches and
                     violations for a report;
+    anomalies       what needs an operator's attention, each with a kind and
+                    a severity (needs read_snapshot, like summary);
+    account_exposure  the accounts with the highest exposure this UTC day and
+                    month;
+    provider_period the ledger's exposure for one provider and UTC day or
+                    month (reconciliation against the provider's own figure);
     stale_ids       outstanding reservations older than a cutoff;
     resolve_stale   finalise ONE of them at its full reserved amount, with an
                     operator-action record (call once per transaction, so the
@@ -35,9 +43,9 @@ import uuid
 
 from sqlalchemy import case, delete, func, select, text
 
-from ..models import (FinanceLedgerBucket, FinanceOperatorAction, FinanceProviderBucket, FinanceReservation,
-                      FinanceUnsafeLatch)
-from . import finance_ledger
+from ..models import (FinanceAccountBucket, FinanceLedgerBucket, FinanceOperatorAction, FinanceProviderBucket,
+                      FinanceReservation, FinanceUnsafeLatch)
+from . import finance_ledger, finance_spending_hold
 
 # No request can still be in flight after this long, so an older outstanding
 # reservation belongs to a process that died or lost its database.
@@ -68,19 +76,28 @@ def _require_snapshot(session):
         raise SnapshotRequired("ledger comparisons need one REPEATABLE READ, READ ONLY snapshot")
 
 
+def _account_name(scope, account_id):
+    """The bucket name of an account bucket in verify(): "<scope>:<account id>"."""
+    return f"{scope}:{account_id}"
+
+
 def _expected(session):
-    """{(table, period kind, period start, scope or provider): amounts} from reservations."""
+    """{(table, period kind, period start, name): amounts} from reservations, for the scope, provider
+    and account tables (an account bucket's name is "<scope>:<account id>")."""
     R = FinanceReservation
     reserved = func.coalesce(func.sum(case((R.state == "reserved", R.reserved_microusd), else_=0)), 0)
     settled = func.coalesce(func.sum(case((R.state == "settled", R.charged_microusd), else_=0)), 0)
     overrun = func.coalesce(func.sum(case((R.state == "settled", R.overrun_microusd), else_=0)), 0)
     expected = {}
     for kind, column in (("day", R.day), ("month", R.month)):
-        rows = session.execute(select(column, R.scope, R.provider, reserved, settled, overrun)
-                               .group_by(column, R.scope, R.provider))
-        for start, scope, provider, *amounts in rows:
-            for key in (("scope", kind, start, "global"), ("scope", kind, start, scope),
-                        ("provider", kind, start, provider)):
+        rows = session.execute(select(column, R.scope, R.provider, R.account_id, reserved, settled, overrun)
+                               .group_by(column, R.scope, R.provider, R.account_id))
+        for start, scope, provider, account_id, *amounts in rows:
+            keys = [("scope", kind, start, "global"), ("scope", kind, start, scope),
+                    ("provider", kind, start, provider)]
+            if account_id is not None:
+                keys.append(("account", kind, start, _account_name(scope, account_id)))
+            for key in keys:
                 current = expected.get(key, ZERO)
                 expected[key] = tuple(current[i] + int(amounts[i]) for i in range(3))
     return expected
@@ -94,6 +111,11 @@ def _actual(session):
                 model.period_kind, model.period_start, column, model.reserved_microusd, model.settled_microusd,
                 model.overrun_microusd)):
             actual[(table, kind, start, name)] = tuple(int(v) for v in amounts)
+    A = FinanceAccountBucket
+    for kind, start, scope, account_id, *amounts in session.execute(select(
+            A.period_kind, A.period_start, A.scope, A.account_id, A.reserved_microusd, A.settled_microusd,
+            A.overrun_microusd)):
+        actual[("account", kind, start, _account_name(scope, account_id))] = tuple(int(v) for v in amounts)
     return actual
 
 
@@ -192,3 +214,138 @@ def clear_latch(session, scope, expected_reason, now):
                                       reservation_id=found[1], charged_microusd=0, performed_at=now))
     session.flush()
     return True
+
+
+# --- operator attention, per-account exposure and provider reconciliation -------------------------
+
+# A bucket at or above this share of its ceiling is reported as near its ceiling.
+NEAR_CEILING_PERCENT = 80
+MAX_ACCOUNT_ANOMALIES = 50
+_SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+
+
+def _periods(now):
+    day = now.date()
+    return (("day", day), ("month", day.replace(day=1)))
+
+
+def _iso(value):
+    return value.isoformat() if value is not None else None
+
+
+def _ceiling_severity(exposure, ceiling):
+    """critical at or above the ceiling, warning at or above NEAR_CEILING_PERCENT of it, else None. A
+    zero ceiling (a closed provider or scope) is only reported once something is charged to it."""
+    if exposure >= ceiling:
+        return "critical" if exposure > 0 else None
+    if exposure * 100 >= ceiling * NEAR_CEILING_PERCENT:
+        return "warning"
+    return None
+
+
+def anomalies(session, now, limits=None):
+    """What needs an operator's attention now, most severe first: a list of
+    {"kind", "severity", **details}, JSON-safe, with no email, key or content.
+
+    kind: latch, ledger_drift, stale_reservation, spending_hold, overrun,
+    scope_near_ceiling, provider_near_ceiling, account_near_ceiling, and
+    configuration (ceilings unavailable: limits is None). severity: critical,
+    warning or info. On PostgreSQL it requires read_snapshot() first, like
+    summary (SnapshotRequired otherwise)."""
+    _require_snapshot(session)
+    found = []
+
+    def add(kind, severity, **details):
+        found.append({"kind": kind, "severity": severity, **details})
+
+    hold = finance_spending_hold.status(session)
+    if hold["paused"]:
+        add("spending_hold", "warning", paused=True, changed_at=hold["changed_at"])
+    L = FinanceUnsafeLatch
+    for scope, reason, latched_at in session.execute(select(L.scope, L.reason, L.latched_at).order_by(L.scope)):
+        add("latch", "critical", scope=scope, reason=reason, latched_at=_iso(latched_at))
+    for table, kind, start, name, bucket, reservations in verify(session):
+        add("ledger_drift", "critical", table=table, period=kind, period_start=start, name=name,
+            bucket=list(bucket), reservations=list(reservations))
+    R = FinanceReservation
+    cutoff = now - timedelta(seconds=MIN_STALE_SECONDS)
+    count, held, oldest = session.execute(select(
+        func.count(), func.coalesce(func.sum(R.reserved_microusd), 0), func.min(R.created_at)
+    ).where(R.state == "reserved", R.created_at < cutoff)).one()
+    if count:
+        add("stale_reservation", "warning", count=int(count), microusd=int(held), oldest=_iso(oldest))
+    actual = _actual(session)
+    for kind, start in _periods(now):
+        for scope in SCOPES:
+            reserved, settled, overrun = actual.get(("scope", kind, start, scope), ZERO)
+            if overrun > 0:
+                add("overrun", "critical", period=kind, period_start=start.isoformat(), scope=scope,
+                    overrun_microusd=overrun)
+    if limits is None:
+        add("configuration", "info", detail="ceilings_unavailable")
+    else:
+        for kind, start in _periods(now):
+            for table, names, ceiling in (("scope", SCOPES, limits.limit), ("provider", PROVIDERS, limits.provider_limit)):
+                for name in names:
+                    reserved, settled, _overrun = actual.get((table, kind, start, name), ZERO)
+                    limit = ceiling(kind, name)
+                    severity = _ceiling_severity(reserved + settled, limit)
+                    if severity is not None:
+                        add(table + "_near_ceiling", severity, period=kind, period_start=start.isoformat(),
+                            **{table: name}, exposure_microusd=reserved + settled, limit_microusd=limit)
+        if getattr(limits, "account_exposure", None) is not None:
+            near = []
+            for row in _account_rows(session, now, None):
+                limit = limits.account_limit(row["period"], row["scope"])
+                severity = _ceiling_severity(row["exposure_microusd"], limit)
+                if severity is not None:
+                    near.append({"kind": "account_near_ceiling", "severity": severity, **row,
+                                 "limit_microusd": limit})
+            near.sort(key=lambda a: (_SEVERITY_ORDER[a["severity"]], -a["exposure_microusd"], a["account_id"]))
+            found.extend(near[:MAX_ACCOUNT_ANOMALIES])
+    found.sort(key=lambda a: _SEVERITY_ORDER[a["severity"]])  # Stable: kinds keep their order.
+    return found
+
+
+def _account_rows(session, now, limit):
+    A = FinanceAccountBucket
+    exposure = A.reserved_microusd + A.settled_microusd
+    rows = []
+    for kind, start in _periods(now):
+        query = (select(A.account_id, A.scope, A.reserved_microusd, A.settled_microusd, A.overrun_microusd)
+                 .where(A.period_kind == kind, A.period_start == start)
+                 .order_by(exposure.desc(), A.account_id, A.scope))
+        if limit is not None:
+            query = query.limit(limit)
+        for account_id, scope, reserved, settled, overrun in session.execute(query):
+            rows.append({"account_id": str(account_id), "period": kind, "period_start": start.isoformat(),
+                         "scope": scope, "reserved_microusd": int(reserved), "settled_microusd": int(settled),
+                         "overrun_microusd": int(overrun), "exposure_microusd": int(reserved) + int(settled)})
+    return rows
+
+
+def account_exposure(session, now, limit=20):
+    """The `limit` accounts with the highest exposure (reserved + settled) in the current UTC day, then
+    the `limit` highest in the current UTC month: dicts with account_id (text), period, period_start,
+    scope and the µUSD amounts. Anonymous traffic has no account bucket and never appears."""
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("Invalid account limit.")
+    return _account_rows(session, now, limit)
+
+
+def provider_period(session, provider, kind, start):
+    """The ledger's figures for one provider in one UTC day or month (start: its first day):
+    {"reserved", "settled", "overrun", "exposure", "outstanding"} in µUSD (outstanding: a count)."""
+    if provider not in PROVIDERS or kind not in ("day", "month"):
+        raise ValueError("Unknown provider or period.")
+    if kind == "month" and start.day != 1:
+        raise ValueError("A month starts on its first day.")
+    P, R = FinanceProviderBucket, FinanceReservation
+    row = session.execute(select(P.reserved_microusd, P.settled_microusd, P.overrun_microusd).where(
+        P.period_kind == kind, P.period_start == start, P.provider == provider)).one_or_none()
+    reserved, settled, overrun = (int(v) for v in row) if row is not None else ZERO
+    column = R.day if kind == "day" else R.month
+    outstanding = session.scalar(select(func.count()).where(
+        R.provider == provider, column == start, R.state == "reserved"))
+    return {"reserved": reserved, "settled": settled, "overrun": overrun, "exposure": reserved + settled,
+            "outstanding": int(outstanding)}

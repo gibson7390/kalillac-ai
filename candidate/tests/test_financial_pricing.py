@@ -652,20 +652,31 @@ def test_only_the_provider_control_seam_and_startup_use_the_financial_package():
     # Batch 2 wires the ledger in at exactly these two places (see test_finance_ledger.py). The
     # operator command reads the configured ceilings for its report; it is not application code
     # and no route or routing module reaches it (see test_finance_budgets.py).
+    imports = re.compile(r"^\s*(?:from\s+kalillac_finance[\s.]|import\s+kalillac_finance\b)", re.MULTILINE)
     users = []
     for path in CANDIDATE.rglob("*.py"):
         relative = path.relative_to(CANDIDATE).parts
         if relative[0] in ("tests", "kalillac_finance") or "__pycache__" in relative:
             continue
-        if "kalillac_finance" in path.read_text(encoding="utf-8", errors="replace"):
+        if imports.search(path.read_text(encoding="utf-8", errors="replace")):
             users.append("/".join(relative))
     # B2 adds exactly one more: the paid seam, which issues the request-bound paid evidence
-    # (kalillac_finance.traffic) from a V1-verified entitlement. The staging preflight is a second
-    # operator command: read-only, it runs the configuration loader (load_financial_config) against a
-    # filled-in staging settings file before the first start; no route or routing module reaches it.
-    assert sorted(users) == ["app_fastapi_candidate.py", "kalillac_accounts/paid_access.py",
-                             "kalillac_routing/provider_controls.py", "tools/finance_ledger_admin.py",
-                             "tools/staging_preflight.py"]
+    # (kalillac_finance.traffic) from a V1-verified entitlement. The other entries are operator
+    # commands (tools/): the staging preflight and the acceptance preview run the configuration loader
+    # (load_financial_config) read-only before a start; no route or routing module reaches them.
+    # kalillac_admin is the private owner administration API, its own process (tools/owner_admin_server.py),
+    # which reads the configured ceilings the same way; the application never imports it.
+    operator = ("tools/", "kalillac_admin/")
+    application = [name for name in users if not name.startswith(operator)]
+    assert sorted(application) == ["app_fastapi_candidate.py", "kalillac_accounts/paid_access.py",
+                                   "kalillac_routing/provider_controls.py"]
+    assert {"tools/finance_ledger_admin.py", "tools/staging_preflight.py"} <= set(users)
+    admin = re.compile(r"^\s*(?:from\s+kalillac_admin[\s.]|import\s+kalillac_admin\b)", re.MULTILINE)
+    for path in CANDIDATE.rglob("*.py"):
+        relative = path.relative_to(CANDIDATE).parts
+        if relative[0] in ("tests", "tools", "kalillac_admin") or "__pycache__" in relative:
+            continue
+        assert not admin.search(path.read_text(encoding="utf-8", errors="replace")), "/".join(relative)
 
 
 def test_application_starts_unchanged_when_the_flag_is_unset():

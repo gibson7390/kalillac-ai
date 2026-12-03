@@ -1,4 +1,21 @@
-"""The database-wide financial admission hold, independent of automatic safety latches."""
+"""The database-wide financial admission hold, independent of automatic safety latches.
+
+The operator pauses or resumes all new financial admissions (every provider,
+every scope) with tools/finance_ledger_admin.py pause-spending/resume-spending.
+The latest finance_spending_holds row decides; no row means open.
+
+Boundary (PostgreSQL): every admission takes a SHARED transaction advisory lock
+on _ADMISSION_GATE before reading the hold, and keeps it until it commits; the
+operator takes the same lock EXCLUSIVELY before appending a row. A pause
+therefore waits for admissions already reading the hold to commit, and every
+admission ordered after the pause commits reads it and is refused. Admissions
+committed before the pause keep their leases and still settle or release.
+A hold that cannot be read (missing table, no privilege, timeout) refuses the
+admission: the caller's transaction fails and nothing is dispatched.
+
+The application role may read finance_spending_holds but never write it
+(migration 0031); set_paused runs as the owner role.
+"""
 from sqlalchemy import select, text
 
 from ..models.finance_spending_hold import FinanceSpendingHold
@@ -18,10 +35,13 @@ def _lock(session, *, operator):
 
 
 def status(session):
+    """{"paused": bool, "changed_at": ISO-8601 text or None}."""
     row = session.execute(select(FinanceSpendingHold.paused, FinanceSpendingHold.occurred_at)
                           .order_by(FinanceSpendingHold.id.desc()).limit(1)).one_or_none()
     if row is None:
         return {"paused": False, "changed_at": None}
+    if type(row.paused) is not bool:
+        raise RuntimeError("unreadable spending hold")
     return {"paused": row.paused, "changed_at": row.occurred_at.isoformat()}
 
 
@@ -31,11 +51,14 @@ def require_spending_open(session):
 
     _lock(session, operator=False)
     if status(session)["paused"]:
+        print("WARN: FINANCE_ADMISSION_REFUSED", "reason=spending_hold")
         raise CeilingUnavailable()
 
 
 def set_paused(session, paused, now):
-    """Append one audited transition as the owner. Concurrent repeats are no-ops."""
+    """Append one audited transition as the owner. A repeat (also a concurrent one) is a no-op: False."""
+    if type(paused) is not bool:
+        raise ValueError("paused must be a bool")
     _lock(session, operator=True)
     if status(session)["paused"] == paused:
         return False

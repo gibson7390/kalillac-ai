@@ -6,8 +6,8 @@ from the attempt's outcome. No environment, database or network access.
 """
 from dataclasses import dataclass
 
-from .cost import (OpenAIReservation, ReservationError, reserve_brave, reserve_openai, reserve_tavily, settle,
-                   settle_brave, settle_openai, settle_tavily)
+from .cost import (OpenAIReservation, ReservationError, reserve_brave, reserve_openai, reserve_tavily_request,
+                   settle, settle_brave, settle_openai, settle_tavily)
 from .money import MoneyError
 from .scopes import FinancialScope, TrafficClass, charged_scopes
 
@@ -28,7 +28,8 @@ def charge_for(prices, provider, args, traffic_class):
 
     openai: args = (payload,); brave: args = ("brave", arguments);
     tavily: args = (budget, operation, arguments).
-    Raises ReservationError when the attempt cannot be bounded.
+    Raises ReservationError when the attempt cannot be bounded. Only
+    positional arguments are seen: a payload passed by keyword is refused.
     """
     scope = charged_scopes(traffic_class)[1]
     if provider == "openai" and len(args) >= 1:
@@ -36,10 +37,8 @@ def charge_for(prices, provider, args, traffic_class):
         return Charge(provider, traffic_class, scope, reservation.microusd, reservation)
     if provider == "brave":
         return Charge(provider, traffic_class, scope, reserve_brave(prices.brave))
-    if provider == "tavily" and len(args) == 3 and type(args[2]) is dict:
-        operation = args[1]
-        depth = args[2].get("search_depth" if operation == "search" else "extract_depth")
-        return Charge(provider, traffic_class, scope, reserve_tavily(prices.tavily, operation, depth))
+    if provider == "tavily" and len(args) == 3:
+        return Charge(provider, traffic_class, scope, reserve_tavily_request(prices.tavily, args[1], args[2]))
     raise ReservationError("Unpriced provider operation.")
 
 

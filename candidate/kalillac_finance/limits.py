@@ -42,6 +42,8 @@ ACCOUNT_LIMIT_NAMES = {(period, scope): f"KALILLAC_FINANCE_ACCOUNT_{period.upper
                        for period in PERIODS for scope in REQUEST_SCOPES}
 REQUIRED = (*LIMIT_NAMES.values(), MIN_HEADROOM_PERCENT, *PROVIDER_LIMIT_NAMES.values(),
             *MAX_REQUEST_NAMES.values())
+# Optional as a group: all four account ceilings, or none (see load_limits).
+OPTIONAL = (ACCOUNT_EXPOSURE_REQUIRED, *ACCOUNT_LIMIT_NAMES.values())
 
 
 @dataclass(frozen=True)
