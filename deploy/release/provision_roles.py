@@ -13,6 +13,7 @@ and executor (E) roles. Two later migrations need roles nothing on that cluster 
 Usage (as root on the database host; peer authentication as the database OS user, no password):
     python3 -I -B provision_roles.py plan  --db-os-user postgres --database kalillac --operator-role P [--admin-role D]
     python3 -I -B provision_roles.py apply --db-os-user postgres --database kalillac --operator-role P [--admin-role D]
+(a rehearsal cluster, as its own OS user: --socket <dir> --port <port> instead of --db-os-user)
 
 `plan` reads the catalog and reports, per role, absent / ready / WRONG (with the reason); it changes
 nothing. `apply` creates each absent role with exactly the required shape, in one transaction, and then
@@ -111,17 +112,21 @@ def assess(rows, wanted):
 
 
 class Psql:
-    def __init__(self, os_user, database):
-        self.os_user = role_name(os_user, "--db-os-user")
-        self.database = role_name(database, "--database")
-        self.runuser = shutil.which("runuser", path="/usr/sbin:/usr/bin:/sbin:/bin")
-        self.psql = shutil.which("psql", path="/usr/bin:/bin:/usr/local/bin")
-        if not self.runuser or not self.psql:
-            raise Refused("runuser and psql are required")
+    def __init__(self, args):
+        psql = shutil.which("psql", path="/usr/lib/postgresql/16/bin:/usr/bin:/bin:/usr/local/bin")
+        if not psql:
+            raise Refused("psql is required")
+        self.prefix = [psql, "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-d", role_name(args.database, "--database")]
+        if args.socket:
+            self.prefix += ["-h", args.socket, "-p", str(args.port)]
+        if args.db_os_user:
+            runuser = shutil.which("runuser", path="/usr/sbin:/usr/bin:/sbin:/bin")
+            if not runuser:
+                raise Refused("runuser is required")
+            self.prefix = [runuser, "-u", role_name(args.db_os_user, "--db-os-user"), "--"] + self.prefix
 
     def run(self, sql, *, read_only):
-        argv = [self.runuser, "-u", self.os_user, "--", self.psql, "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1",
-                "-d", self.database, "-1"]
+        argv = self.prefix + ["-1"]
         if read_only:
             argv += ["-c", "SET TRANSACTION READ ONLY"]
         argv += ["-c", sql]
@@ -152,7 +157,10 @@ def run(action, wanted, psql):
 def main(argv=None, psql_factory=Psql):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("action", choices=("plan", "apply"))
-    parser.add_argument("--db-os-user", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--db-os-user")
+    target.add_argument("--socket")   # a rehearsal cluster's private socket directory, as its own OS user
+    parser.add_argument("--port", type=int, default=5432)
     parser.add_argument("--database", required=True)
     parser.add_argument("--operator-role", required=True)
     parser.add_argument("--admin-role")
@@ -163,7 +171,9 @@ def main(argv=None, psql_factory=Psql):
             wanted.append((role_name(args.admin_role, "--admin-role"), "admin"))
             if wanted[0][0] == wanted[1][0]:
                 raise Refused("the operator and administration roles must differ")
-        report, status = run(args.action, wanted, psql_factory(args.db_os_user, args.database))
+        if args.socket is not None and not args.socket.startswith("/"):
+            raise Refused("--socket must be an absolute path")
+        report, status = run(args.action, wanted, psql_factory(args))
     except Refused as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
         return 2

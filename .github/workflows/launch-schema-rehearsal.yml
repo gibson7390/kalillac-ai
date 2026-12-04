@@ -1,0 +1,55 @@
+name: launch-schema-rehearsal
+
+# The launch database path on the real schema with synthetic data: production-like roles at 0015, role P,
+# the migration's lock timeout, 0015 -> 0034, the login fence, a matched DR backup and restore at 0034, and
+# qualification of the restored database before any service (deploy/release/tests/launch-schema-rehearsal.sh).
+# Needs deploy/recovery in the tree (the DR tool, merged by separate authorization); it stops at once otherwise.
+# Manual or verify-branch push only: every run spends hosted minutes (about 8 expected, 20 at most).
+on:
+  workflow_dispatch:
+  push:
+    branches: ["verify/launch-schema/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: launch-schema-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the exact commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the release's pinned dependencies and the DR tools
+        run: >
+          python -m pip install --quiet
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          && (command -v age >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends age))
+      - name: Require PostgreSQL 16 and no ambient libpq variables
+        run: |
+          set -euo pipefail
+          test -x /usr/lib/postgresql/16/bin/initdb
+          test -x /usr/lib/postgresql/16/bin/pg_restore
+          ! env | grep -q '^PG'
+      - name: Window helper unit tests
+        run: python -m pip install --quiet pytest && python -m pytest deploy/release/tests/test_window_helpers.py -q -p no:cacheprovider
+      - name: Rehearse the launch database path
+        run: bash deploy/release/tests/launch-schema-rehearsal.sh
+      - name: Upload sanitized evidence (counts, statuses and receipts only)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: launch-schema-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/kalillac-launch-evidence/
+          if-no-files-found: error
+          retention-days: 14

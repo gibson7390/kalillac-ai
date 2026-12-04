@@ -21,6 +21,7 @@ web root, and never deletes a release or rollback directory.
 | `window.sh` | Activates a release that migrates the database: fence, recovery point, migration, activation. |
 | `recoverycheck.py` | Checks the DR tool's inspection of the window's recovery point. |
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
+| `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
 | `lib.sh` | Shared checks (sourced). |
 | `preflight.py` | Imports the staged application with the live environment, in a separate process, and checks the resulting objects. |
 | `envcheck.py` | Composes the environment systemd will give the **next** start and checks it against the running process, an approved snapshot and the flag/ceiling policy. |
@@ -225,6 +226,23 @@ migration creates a role. `provision_roles.py plan|apply --db-os-user postgres -
 attribute, no membership), in one transaction, and refuses any existing role of the wrong shape without
 altering it. Run `plan` in the inventory and `apply` before the window; `KALILLAC_V1_SECURITY_OPERATOR_ROLE`
 (and `KALILLAC_ADMIN_ROLE`) in the migration environment file must name them.
+
+### Qualifying a restored database (`restorecheck.py`)
+
+The DR tool restores into a fresh cluster and stops (`restored_isolated_review_required`). Before anything may
+serve from a restored database, `restorecheck.py` proves, read-only: the expected revision; no prepared
+transaction; the application's login roles (and every member login) still `NOLOGIN` and no non-superuser session
+open, so no service has started; the V1 latch still `prepared`; no live authentication material (unrevoked,
+unexpired session; unconsumed, unexpired password-reset or email-verification token; open registration intent),
+because a historical point must not bring back credentials revoked or used after it; and the Financial
+Safeguards tables empty. It prints `RESTORE_QUALIFIED` and the statements that would lift the fence, which it
+never runs, or `RESTORE_REFUSED <checks>`. Invalidating live authentication material in place needs the V1
+authority (N2 and later): until then a restore that holds any is refused.
+
+`tests/launch-schema-rehearsal.sh` (hosted, `.github/workflows/launch-schema-rehearsal.yml`) runs the launch
+database path on the real schema: production-like roles at 0015, `provision_roles.py`, a migration stopped by
+its lock timeout and left at 0015, 0015 → 0034, the login fence, a DR backup and restore at 0034, and
+`restorecheck.py` qualified with the fence and refused without it. It needs the DR tool in the tree.
 
 ### Launch release N1
 

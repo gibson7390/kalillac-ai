@@ -1,9 +1,10 @@
-"""Unit tests for the migration window's helpers: recoverycheck.py and provision_roles.py.
+"""Unit tests for the migration window's and recovery helpers: recoverycheck.py, provision_roles.py and
+restorecheck.py.
 
     python -m pytest deploy/release/tests/test_window_helpers.py -v
 
-The window itself (window.sh: fence, recovery point, migration, activation) needs real systemd and
-PostgreSQL; it is exercised by the hosted rehearsal, never here.
+The window itself (window.sh: fence, recovery point, migration, activation) and a real restore need systemd
+and PostgreSQL; they are exercised by hosted rehearsals, never here.
 """
 import importlib.util
 import io
@@ -204,3 +205,78 @@ def test_the_state_query_names_only_validated_roles():
     sql = provision_roles.state_query(["kalillac_operator", "kalillac_admin"])
     assert "('kalillac_operator'), ('kalillac_admin')" in sql
     assert "pg_shdepend" in sql and "pg_auth_members" in sql
+
+
+# ---------------------------------------------------------------- restorecheck
+restorecheck = load("restorecheck")
+QUALIFY = ["--socket", "/run/dr/socket", "--port", "55482", "--database", "kalillac_dr_0123456789abcdef",
+           "--revision", "0034_commercial_checkout_fence", "--fenced-role", "kalillac_app",
+           "--empty-table", "finance_reservations"]
+
+
+class FakeCatalog:
+    """Answers each qualification query with a value chosen by the check it belongs to."""
+
+    def __init__(self, **values):
+        self.values = {"revision": "0034_commercial_checkout_fence", "fenced_roles_present": "1"}
+        self.values.update(values)
+        self.sql = []
+
+    def __call__(self, args):
+        self.checks = {sql: check for check, sql, _ in restorecheck.queries(args)}
+        return self
+
+    def value(self, sql):
+        self.sql.append(sql)
+        return self.values.get(self.checks[sql], "0")
+
+
+def test_a_clean_restore_with_the_fence_in_place_is_qualified(capsys):
+    catalog = FakeCatalog()
+    assert restorecheck.main(QUALIFY, psql_factory=catalog) == 0
+    out = capsys.readouterr().out
+    assert "RESTORE_QUALIFIED" in out and "ALTER ROLE kalillac_app LOGIN;" in out
+    assert len(catalog.sql) == 11
+
+
+@pytest.mark.parametrize("check, value", [
+    ("revision", "0033_commercial_closure_terminal"),
+    ("prepared_transactions", "1"),
+    ("fenced_roles_present", "0"),
+    ("fenced_roles_that_can_log_in", "1"),
+    ("application_sessions_open", "2"),
+    ("v1_latch_not_active", "1"),
+    ("live_sessions", "3"),
+    ("live_password_reset_tokens", "1"),
+    ("live_email_verification_tokens", "1"),
+    ("open_registration_intents", "1"),
+    ("empty:finance_reservations", "4"),
+    ("empty:finance_reservations", "absent"),
+])
+def test_any_unqualified_fact_refuses_and_prints_no_fence_lift(check, value, capsys):
+    assert restorecheck.main(QUALIFY, psql_factory=FakeCatalog(**{check: value})) == 2
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "RESTORE_REFUSED " + check and "ALTER ROLE" not in out
+
+
+def test_every_query_is_read_only_and_names_only_validated_identifiers():
+    catalog = FakeCatalog()
+    restorecheck.main(QUALIFY, psql_factory=catalog)
+    for sql in catalog.sql:
+        assert sql.lstrip().upper().startswith("SELECT")
+        assert not any(word in sql.upper() for word in ("INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP "))
+
+
+@pytest.mark.parametrize("change", [
+    lambda a: a[:a.index("--fenced-role")] + a[a.index("--fenced-role") + 2:],
+    lambda a: [x if x != "kalillac_app" else "Kalillac" for x in a],
+    lambda a: [x if x != "kalillac_app" else "pg_monitor" for x in a],
+    lambda a: [x if x != "finance_reservations" else "x; drop" for x in a],
+    lambda a: [x if x != "/run/dr/socket" else "relative/socket" for x in a],
+    lambda a: [x if x != "0034_commercial_checkout_fence" else "bad revision" for x in a],
+])
+def test_unsafe_arguments_are_refused_before_any_query(change, capsys):
+    def no_psql(_):
+        raise AssertionError("connected")
+    assert restorecheck.main(change(list(QUALIFY)), psql_factory=no_psql) == 2
+    assert capsys.readouterr().out.splitlines()[-1] == "RESTORE_REFUSED"
