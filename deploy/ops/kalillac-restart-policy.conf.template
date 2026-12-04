@@ -1,0 +1,55 @@
+# Kalillac AI restart policy: a systemd drop-in TEMPLATE for the commercial/staging application unit.
+#
+# Nothing installs this file. It is documented policy for an operator to review and place by hand as
+#   /etc/systemd/system/<UNIT_NAME>.service.d/restart-policy.conf
+# after replacing <STATE_DIR> (the unit's StateDirectory, normally /var/lib/<UNIT_NAME>), then
+# `systemctl daemon-reload`. It is NOT for production's current unit: production runs uvicorn directly through
+# the reviewed release tooling (deploy/release), which this file does not change.
+#
+# The unit's ExecStart must be the controlled launcher (candidate/kalillac_server.py). Its exit statuses:
+#   0  clean stop (SIGTERM from `systemctl stop`, ordinary drain)       -> not restarted (it is not a failure)
+#   1  failure: crash, lost singleton (SINGLETON_LOCK_LOST), startup     -> restarted, bounded by the start limit
+#      failure (SINGLETON_START_FAILED), a database that was briefly
+#      unreachable at startup, the fatal-shutdown watchdog
+#   2  invalid launcher configuration (LAUNCHER_CONFIG_INVALID)          -> never restarted automatically
+#   3  another process holds this deployment's singleton                 -> never restarted automatically
+#      (SINGLETON_LOCK_HELD; 3 only with KALILLAC_LAUNCHER_DISTINCT_EXITS=1, otherwise 1)
+#   4  maintenance marker present (MAINTENANCE_ACTIVE)                  -> never restarted automatically
+# Killed by a signal other than a clean stop, or timed out: a failure, restarted like 1.
+#
+# Recoverable failures (crash, transient database trouble at startup, lost singleton) get a bounded number of
+# restarts. Failures that cannot repair themselves are never retried: a wrong configuration stays wrong, a second
+# instance must not be forced while the first holds the singleton, and maintenance must keep the writer stopped.
+#
+# Startup safety checks are NEVER bypassed to restore availability. The V1 classifier, the migration head check,
+# the financial configuration digest and the guard verification run on every start; a failing check makes the
+# process exit non-zero (1). Each such start consumes the start limit below, and once it is spent systemd stops
+# trying and leaves the unit failed until an operator fixes the cause and runs `systemctl reset-failed`. Nothing
+# in this policy disables, skips or retries around a check.
+
+[Unit]
+# At most 5 starts in 15 minutes. With RestartSec=10 a crash loop spends its 5 starts in about a minute, then the
+# unit stays failed (an operator must look, then `systemctl reset-failed <UNIT_NAME>`). These two settings belong
+# to [Unit]; in [Service] systemd ignores them.
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+# Restart only after a failure (non-zero exit, unclean signal, timeout, watchdog); a clean stop stays stopped.
+Restart=on-failure
+# Wait 10 seconds between a failure and the next start: time for a briefly unavailable database to return,
+# and for the old process's database session (and with it the advisory-lock singleton) to be released.
+RestartSec=10
+# Never restart automatically after: 2 invalid configuration, 3 singleton held by another instance,
+# 4 maintenance. These must match kalillac_server.py's EXIT_CONFIG, EXIT_HELD and EXIT_MAINTENANCE.
+RestartPreventExitStatus=2 3 4
+# Opt the launcher into exit status 3 for a held singleton (without it, held exits 1 and would be restarted).
+# The preview supervisor never sets this, so its view of the exit statuses is unchanged.
+Environment=KALILLAC_LAUNCHER_DISTINCT_EXITS=1
+# While this file exists the launcher refuses to start (exit 4, MAINTENANCE_ACTIVE): no singleton, no database,
+# no application import. A symlink counts as present. The path must be absolute, or the launcher exits 2.
+# It does not stop a process that is already running: deploy/ops/maintenance.md is the procedure.
+Environment=KALILLAC_MAINTENANCE_FILE=<STATE_DIR>/MAINTENANCE
+# SIGTERM starts the launcher's graceful drain; after 30 seconds systemd sends SIGKILL. A killed launcher's
+# singleton is released by the operating system (flock) or by PostgreSQL ending the session (advisory lock).
+TimeoutStopSec=30

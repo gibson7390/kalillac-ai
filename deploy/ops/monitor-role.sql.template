@@ -1,0 +1,39 @@
+-- Kalillac monitoring login (docs/OPERATIONS_MONITORING.md, "Database access"). TEMPLATE: not a migration,
+-- never applied by any tool. The owner reviews it, substitutes the placeholders and applies it as the database
+-- owner in a maintenance window. Then, AS THE MONITORING LOGIN, run:
+--     python tools/ops_check.py --verify-role-only
+-- which runs kalillac_ops.monitor_role.verify and must report no problem before monitoring is scheduled.
+--
+-- Placeholders: <MONITOR_LOGIN> (for example kalillac_monitor), <DATABASE>.
+-- The password is set out of band (\password in psql) and delivered to ops_check as a systemd credential;
+-- it never appears in this file, a command line or a log.
+--
+-- The login can read: the schema revision, the finance ledger (reduced to counts by ops_check), and four
+-- columns of the administrative audit (action, phase, outcome, time). It cannot write anything, cannot
+-- read accounts, conversations, files, spaces, support requests, billing customers or sessions, and is not
+-- a member of the owner, runtime, migration or administration roles.
+
+CREATE ROLE <MONITOR_LOGIN> LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    CONNECTION LIMIT 2;
+ALTER ROLE <MONITOR_LOGIN> SET default_transaction_read_only = on;
+ALTER ROLE <MONITOR_LOGIN> SET statement_timeout = '2s';
+ALTER ROLE <MONITOR_LOGIN> SET lock_timeout = '1s';
+ALTER ROLE <MONITOR_LOGIN> SET idle_in_transaction_session_timeout = '5s';
+
+GRANT CONNECT ON DATABASE <DATABASE> TO <MONITOR_LOGIN>;
+GRANT USAGE ON SCHEMA kalillac TO <MONITOR_LOGIN>;
+
+GRANT SELECT ON TABLE kalillac.alembic_version TO <MONITOR_LOGIN>;
+GRANT SELECT ON TABLE
+    kalillac.finance_ledger_buckets,
+    kalillac.finance_provider_buckets,
+    kalillac.finance_reservations,
+    kalillac.finance_account_buckets,
+    kalillac.finance_unsafe_latches,
+    kalillac.finance_spending_holds
+TO <MONITOR_LOGIN>;
+GRANT SELECT (action, phase, outcome, occurred_at) ON TABLE kalillac.admin_audit_events TO <MONITOR_LOGIN>;
+
+-- Removal: REVOKE ALL ON ALL TABLES IN SCHEMA kalillac FROM <MONITOR_LOGIN>;
+--          REVOKE USAGE ON SCHEMA kalillac FROM <MONITOR_LOGIN>; REVOKE CONNECT ON DATABASE <DATABASE> FROM <MONITOR_LOGIN>;
+--          DROP ROLE <MONITOR_LOGIN>;

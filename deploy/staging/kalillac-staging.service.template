@@ -8,6 +8,10 @@
 Description=Kalillac AI staging (<DEPLOYMENT_ID>)
 After=network-online.target postgresql.service
 Wants=network-online.target
+# Restart policy (deploy/ops/kalillac-restart-policy.conf.template explains every line): at most 5 starts in
+# 15 minutes, then the unit stays failed until an operator runs `systemctl reset-failed <UNIT_NAME>`.
+StartLimitIntervalSec=900
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -36,6 +40,14 @@ ExecStart=<VENV>/bin/python3 -B kalillac_server.py --host 127.0.0.1 --port <PORT
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
+# Never restart automatically after 2 (invalid configuration), 3 (another instance holds the singleton) or
+# 4 (maintenance marker present). Startup safety checks are never bypassed: a failing check exits 1 and
+# consumes the start limit above.
+RestartPreventExitStatus=2 3 4
+# Opt-in launcher behaviour: a held singleton exits 3 (otherwise 1), and while the maintenance marker exists
+# the launcher refuses to start (exit 4). Procedure: deploy/ops/maintenance.md.
+Environment=KALILLAC_LAUNCHER_DISTINCT_EXITS=1
+Environment=KALILLAC_MAINTENANCE_FILE=/var/lib/<UNIT_NAME>/MAINTENANCE
 
 # Staging can never starve production on a shared host.
 MemoryMax=<MEMORY_MAX>

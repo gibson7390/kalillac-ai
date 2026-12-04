@@ -1,0 +1,16 @@
+# Kalillac monitoring timer. TEMPLATE: see kalillac-ops-check.service.template.
+# Interval: a proposal (owner decision OPS-3). Alert sustain counts are in runs, so the interval sets how
+# quickly an alert can open: with 1 minute, error_rate_elevated needs 3 minutes of sustained errors.
+
+[Unit]
+Description=Kalillac monitoring run timer (<DEPLOYMENT_ID>)
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+# No catch-up burst after downtime: one run, then the normal cadence.
+Persistent=false
+
+[Install]
+WantedBy=timers.target
