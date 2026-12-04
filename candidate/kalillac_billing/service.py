@@ -132,6 +132,7 @@ from .deadlines import (
     WEBHOOK_DEADLINE_SECONDS,
     BillingDeadlineExceeded,
     DeadlineGateway,
+    apply_deadline_limits,
     bounded,
     is_timeout,
     with_deadline,
@@ -1141,6 +1142,7 @@ def process_webhook(
         return _process_case(event, gateway=gateway, session_factory=session_factory)
 
     with session_factory() as session:
+        apply_billing_limits(session)
         if webhook_event_processed(session, event.event_id):
             return WebhookOutcome("duplicate")
 
@@ -1233,6 +1235,7 @@ def process_webhook(
         # Two deliveries of an event with no lockable account both inserted;
         # the unique event id rejected the second.
         with session_factory() as session:
+            apply_billing_limits(session)
             if webhook_event_processed(session, event.event_id):
                 return WebhookOutcome("duplicate")
 
@@ -1276,17 +1279,20 @@ def _process_case(event: WebhookEvent, *, gateway: BillingGateway,
     fetch = gateway.retrieve_charge if kind == "refund" else gateway.retrieve_dispute
 
     with session_factory() as session:
+        apply_billing_limits(session)
         if webhook_event_processed(session, event.event_id):
             return WebhookOutcome("duplicate")
 
     if event.object_id is None:
         with session_factory() as session, session.begin():
+            apply_billing_limits(session)
             if webhook_event_processed(session, event.event_id):
                 return WebhookOutcome("duplicate")
             return _unmatched(session, event)
 
     facts = _case_facts(kind, event.object_id, fetch(event.object_id))
     with session_factory() as session:
+        apply_billing_limits(session)
         located = _locate_user(session, WebhookEvent(
             event_id=event.event_id, event_type=event.event_type, subscription_id=None,
             customer_id=facts["customer_id"] or event.customer_id, kalillac_user_id=None, livemode=event.livemode))
@@ -1312,6 +1318,7 @@ def _process_case(event: WebhookEvent, *, gateway: BillingGateway,
     except IntegrityError:
         # A concurrent delivery of this event, or of another event for the same object, won the insert.
         with session_factory() as session:
+            apply_billing_limits(session)
             if webhook_event_processed(session, event.event_id):
                 return WebhookOutcome("duplicate")
         raise
@@ -1370,11 +1377,15 @@ _OPERATOR_TIMEOUT_SQLSTATES = TIMEOUT_SQLSTATES
 
 
 def apply_billing_limits(session: Session) -> None:
+    """The limits of one billing transaction, set explicitly at its start: the fixed lock, statement and idle
+    limits, then (inside a billing operation) the statement and lock limits shortened to the operation's
+    remaining time, set again after each provider call (kalillac_billing.deadlines.apply_deadline_limits)."""
     dialect = session.get_bind().dialect.name
 
     if dialect == "postgresql":
         for statement in BILLING_TIMEOUT_STATEMENTS:
             session.execute(text(statement))
+        apply_deadline_limits(session)
         return
 
     if dialect == "sqlite":

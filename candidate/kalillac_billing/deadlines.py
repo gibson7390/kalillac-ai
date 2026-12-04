@@ -17,12 +17,23 @@ retry". A call that was started and then failed keeps its own meaning (refused, 
 deadline never turns an unknown outcome into a known one and never writes a provider answer that did not
 arrive.
 
-Database. Every billing transaction that takes the per-account billing gate or the account row first sets
-BILLING_TIMEOUT_STATEMENTS (kalillac_billing.service.apply_billing_limits) (SET LOCAL, so they end with the transaction and never leak into a pooled
-connection): waiting for a lock fails after BILLING_LOCK_TIMEOUT, any one statement after
-BILLING_STATEMENT_TIMEOUT, and a transaction left idle (for example a worker that stopped while holding the
-gate) is ended by PostgreSQL after BILLING_IDLE_TIMEOUT, which is longer than any operation deadline. A
-timeout rolls the transaction back; nothing partial is written.
+Database. Every billing transaction first sets its limits explicitly (kalillac_billing.service.apply_billing_limits;
+transaction-local, so they end with the transaction and never leak into a pooled connection):
+BILLING_TIMEOUT_STATEMENTS, then apply_deadline_limits, which shortens statement_timeout and lock_timeout to the
+operation's remaining time. Waiting for a lock fails after BILLING_LOCK_TIMEOUT (or the remaining time, if
+shorter), any one statement after BILLING_STATEMENT_TIMEOUT (or the remaining time), and a transaction left idle
+(for example a worker that stopped while holding the gate) is ended by PostgreSQL after BILLING_IDLE_TIMEOUT,
+which is longer than any operation deadline. A timeout rolls the transaction back; nothing partial is written.
+
+The limits are transaction-level and explicit: no SQLAlchemy event listener and no execution hook is involved
+(the governed driver-access boundary, tools/check_governed_boundary.py). Time inside a billing transaction passes
+in two ways: in its own statements, each bounded by the limits set at the transaction's start, and in provider
+calls. After every provider call (DeadlineGateway) the limits of every transaction of the operation that is still
+open are set again to the time that is left, so a statement after a slow Stripe call cannot outlive the
+operation. Between two provider calls, the limit of a statement is the time that was left at the transaction's
+start or at the last provider call: a run of slow statements in one transaction can end later than the deadline by
+at most the time those statements themselves took, each still bounded by BILLING_STATEMENT_TIMEOUT and
+BILLING_LOCK_TIMEOUT.
 """
 from __future__ import annotations
 
@@ -126,7 +137,11 @@ class DeadlineGateway:
 
         def bounded(*args, **kwargs):
             self.deadline.require_call()
-            return attribute(*args, **kwargs)
+            try:
+                return attribute(*args, **kwargs)
+            finally:
+                # The call took time: the operation's open transactions get the time that is now left.
+                refresh_after_provider_call()
 
         return bounded
 
@@ -182,8 +197,10 @@ def call_within(fn: Callable, seconds: float = PROVIDER_CALL_BUDGET_SECONDS):
 
 
 # The deadline of the billing operation running in this context (a request's thread, a tool's process), read
-# by the billing engine before every statement (install_statement_deadlines).
+# when a billing transaction sets its limits (apply_deadline_limits) and after every provider call.
 _CURRENT_DEADLINE: contextvars.ContextVar = contextvars.ContextVar("kalillac_billing_deadline", default=None)
+# The sessions and connections whose limits this operation set, so a provider call can set them again.
+_LIMITED: contextvars.ContextVar = contextvars.ContextVar("kalillac_billing_limited", default=None)
 # A statement never gets less than this (PostgreSQL treats 0 as "no limit"): past the deadline every statement
 # is cancelled at once.
 _MINIMUM_STATEMENT_MS = 1
@@ -199,16 +216,23 @@ def deadline_scope(gateway):
         yield
         return
     token = _CURRENT_DEADLINE.set(deadline)
+    # A nested operation with an earlier deadline shares the outer operation's open transactions: they are held to
+    # the earlier deadline while it runs, and get the outer operation's own remaining time back when it ends.
+    shared = _LIMITED.get()
+    limited = _LIMITED.set(shared if shared is not None else [])
     try:
         yield
     finally:
+        _LIMITED.reset(limited)
         _CURRENT_DEADLINE.reset(token)
+        if outer is not None:
+            refresh_after_provider_call()
 
 
 def with_deadline(seconds: float):
     """Decorate a billing operation that takes a keyword `gateway`: it receives the gateway bounded by a
-    deadline of `seconds` (or the caller's, earlier one) and every database statement it runs is limited to that
-    deadline's remaining time."""
+    deadline of `seconds` (or the caller's, earlier one) and every billing transaction it opens is limited to
+    that deadline's remaining time (apply_deadline_limits)."""
 
     def decorate(fn):
         @functools.wraps(fn)
@@ -241,24 +265,52 @@ def _seconds(value: str) -> float:
     return float(value[:-1])
 
 
-def install_statement_deadlines(engine) -> None:
-    """On a PostgreSQL billing engine: before every statement run inside a deadline_scope, set this
-    transaction's statement_timeout and lock_timeout to what the operation has left, so no statement (and no
-    lock wait) can run past the operation's deadline. Outside a scope nothing is added."""
-    from sqlalchemy import event
+def _dialect_name(target) -> str:
+    bind = target.get_bind() if hasattr(target, "get_bind") else target
+    return bind.dialect.name
 
-    if engine.dialect.name != "postgresql":
+
+def _set_limits(target, deadline) -> None:
+    from sqlalchemy import text
+
+    statement_ms, lock_ms = statement_limits(deadline)
+    target.execute(text("SELECT pg_catalog.set_config('statement_timeout', :statement, true),"
+                        " pg_catalog.set_config('lock_timeout', :lock, true)"),
+                   {"statement": f"{statement_ms}ms", "lock": f"{lock_ms}ms"})
+
+
+def apply_deadline_limits(target) -> None:
+    """In the open transaction of `target` (a Session or a Connection) on PostgreSQL, inside a billing operation:
+    set statement_timeout and lock_timeout for the rest of this transaction to the operation's remaining time
+    (statement_limits; transaction-local, so nothing stays on a pooled connection), and remember `target` so that
+    every later provider call of the operation sets them again. Outside an operation, or on another database,
+    nothing is done. Called by kalillac_billing.service.apply_billing_limits at the start of every billing
+    transaction, after the fixed limits."""
+    deadline = _CURRENT_DEADLINE.get()
+    if deadline is None or _dialect_name(target) != "postgresql":
         return
+    _set_limits(target, deadline)
+    registered = _LIMITED.get()
+    if registered is not None and not any(entry is target for entry in registered):
+        registered.append(target)
 
-    @event.listens_for(engine, "before_cursor_execute")
-    def _bound(conn, cursor, statement, parameters, context, executemany):
-        deadline = _CURRENT_DEADLINE.get()
-        if deadline is None or conn.in_transaction() is False:
-            return
-        statement_ms, lock_ms = statement_limits(deadline)
-        cursor.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true),"
-                       " pg_catalog.set_config('lock_timeout', %s, true)",
-                       (f"{statement_ms}ms", f"{lock_ms}ms"))
+
+def refresh_after_provider_call() -> None:
+    """After a provider call (and when a nested, earlier deadline ends): every transaction of the current operation whose limits were set and that is still
+    open gets statement and lock limits for the time that is now left. A transaction that already ended is
+    skipped (the next one sets its own limits when it starts). This never raises: a failure leaves that
+    transaction unusable (its next statement fails and everything rolls back), so it fails closed, and the
+    provider call's own result or error reaches the caller unchanged."""
+    deadline = _CURRENT_DEADLINE.get()
+    registered = _LIMITED.get()
+    if deadline is None or not registered:
+        return
+    for target in list(registered):
+        try:
+            if target.in_transaction():
+                _set_limits(target, deadline)
+        except Exception:
+            print("WARN: BILLING_DEADLINE_REFRESH_FAILED")
 
 
 def is_timeout(error) -> bool:

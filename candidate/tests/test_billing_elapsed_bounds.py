@@ -215,12 +215,148 @@ def test_every_billing_operation_carries_its_deadline():
         assert hasattr(getattr(service, name), "__wrapped__"), name
 
 
-def test_the_statement_listener_is_added_only_to_postgresql():
-    class Engine:
-        def __init__(self, name):
-            self.dialect = type("D", (), {"name": name})()
+class Target:
+    """A Session or Connection stand-in: records what billing runs in its transaction."""
 
-    deadlines.install_statement_deadlines(Engine("sqlite"))    # Nothing to install, nothing raised.
+    def __init__(self, dialect="postgresql"):
+        self.dialect = type("D", (), {"name": dialect})()
+        self.executed = []
+        self.open = True
+        self.fail = False
+
+    def get_bind(self):
+        return self
+
+    def in_transaction(self):
+        return self.open
+
+    def execute(self, statement, params=None):
+        if self.fail:
+            raise RuntimeError("the transaction is aborted")
+        self.executed.append((str(statement), dict(params or {})))
+
+
+def _limits(target):
+    statement, params = target.executed[-1]
+    assert "set_config('statement_timeout', :statement, true)" in statement
+    assert "set_config('lock_timeout', :lock, true)" in statement
+    return params["statement"], params["lock"]
+
+
+def _operation(clock, seconds=60, provider=None):
+    gateway = deadlines.DeadlineGateway(provider or object(), deadlines.BillingDeadline(seconds, clock=clock))
+    return gateway, deadlines.deadline_scope(gateway)
+
+
+def test_deadline_limits_are_set_only_inside_an_operation_and_only_on_postgresql():
+    clock = Clock()
+    outside = Target()
+    deadlines.apply_deadline_limits(outside)
+    assert outside.executed == []                               # No operation: the fixed limits alone.
+    _, scope = _operation(clock)
+    with scope:
+        lite = Target("sqlite")
+        deadlines.apply_deadline_limits(lite)
+        assert lite.executed == []
+        target = Target()
+        deadlines.apply_deadline_limits(target)
+        assert _limits(target) == ("30000ms", "5000ms")
+        clock.now += 57
+        deadlines.apply_deadline_limits(target)                 # A transaction started later gets what is left.
+        assert _limits(target) == ("3000ms", "3000ms")
+        clock.now += 10
+        deadlines.apply_deadline_limits(target)                 # Past the deadline: every statement cancelled.
+        assert _limits(target) == ("1ms", "1ms")
+    assert deadlines._LIMITED.get() is None                     # Nothing is remembered after the operation.
+
+
+def test_a_provider_call_sets_the_remaining_time_again_on_every_open_transaction():
+    clock = Clock()
+
+    class Provider:
+        def read(self):
+            clock.now += 45                                     # A slow provider answer.
+            return "answer"
+
+    gateway, scope = _operation(clock, provider=Provider())
+    with scope:
+        open_, ended = Target(), Target()
+        deadlines.apply_deadline_limits(open_)
+        deadlines.apply_deadline_limits(ended)
+        ended.open = False
+        assert gateway.read() == "answer"
+        assert _limits(open_) == ("15000ms", "5000ms")
+        assert len(ended.executed) == 1                         # Its transaction ended: not touched again.
+
+
+def test_a_failed_provider_call_still_sets_the_remaining_time_and_keeps_its_error():
+    clock = Clock()
+
+    class Provider:
+        def read(self):
+            clock.now += 50
+            raise BillingProviderError()
+
+    gateway, scope = _operation(clock, provider=Provider())
+    with scope:
+        target = Target()
+        deadlines.apply_deadline_limits(target)
+        with pytest.raises(BillingProviderError):
+            gateway.read()
+        assert _limits(target) == ("10000ms", "5000ms")
+
+
+def test_a_failed_refresh_never_hides_the_provider_answer(capsys):
+    clock = Clock()
+
+    class Provider:
+        def read(self):
+            clock.now += 1
+            return "answer"
+
+    gateway, scope = _operation(clock, provider=Provider())
+    with scope:
+        target = Target()
+        deadlines.apply_deadline_limits(target)
+        target.fail = True                                      # Its next statement fails: it rolls back.
+        assert gateway.read() == "answer"
+    assert "WARN: BILLING_DEADLINE_REFRESH_FAILED" in capsys.readouterr().out
+
+
+def test_a_call_that_does_not_fit_sends_nothing_and_changes_no_limit():
+    clock = Clock()
+    sent = []
+
+    class Provider:
+        def read(self):
+            sent.append(1)
+
+    gateway, scope = _operation(clock, provider=Provider())
+    with scope:
+        target = Target()
+        deadlines.apply_deadline_limits(target)
+        clock.now += 45                                         # 15 s left; one call needs 20 s.
+        with pytest.raises(deadlines.BillingDeadlineExceeded):
+            gateway.read()
+        assert sent == [] and len(target.executed) == 1
+
+
+def test_a_nested_earlier_deadline_holds_the_open_transactions_and_then_returns_the_outer_time():
+    clock = Clock()
+
+    class Provider:
+        def read(self):
+            clock.now += 1
+
+    _, outer = _operation(clock, seconds=60)
+    inner_gateway, inner = _operation(clock, seconds=25, provider=Provider())
+    with outer:
+        target = Target()
+        deadlines.apply_deadline_limits(target)
+        with inner:
+            inner_gateway.read()
+            assert _limits(target) == ("24000ms", "5000ms")     # Held to the earlier deadline.
+        assert _limits(target) == ("30000ms", "5000ms")         # The outer operation's own time again.
 
 
 def test_an_exhausted_billing_pool_is_a_busy_timeout():

@@ -126,8 +126,9 @@ def get_billing_session_factory() -> sessionmaker[Session] | None:
     The database and credentials of get_session_factory(), on a separate small pool: a billing operation keeps
     its connection while it waits for Stripe, so billing alone can exhaust only these connections, never the
     ones sign-in and every other account route use. A request that finds them all taken fails within
-    BILLING_POOL_TIMEOUT_SECONDS (billing's 503 "busy" answer). Every statement run inside a billing operation
-    is limited to the operation's remaining time (kalillac_billing.deadlines.install_statement_deadlines).
+    BILLING_POOL_TIMEOUT_SECONDS (billing's 503 "busy" answer). Every billing transaction sets its own limits
+    explicitly, shortened to the operation's remaining time (kalillac_billing.service.apply_billing_limits and
+    kalillac_billing.deadlines.apply_deadline_limits); nothing is registered on this engine.
     A non-PostgreSQL factory (test databases) is returned as it is. Nothing billing-specific is imported unless
     billing asks for this factory."""
 
@@ -161,7 +162,6 @@ def get_billing_session_factory() -> sessionmaker[Session] | None:
                     "application_name": "kalillac-v31-billing",
                 },
             )
-            deadlines.install_statement_deadlines(engine)
             _BILLING = (bind, sessionmaker(bind=engine, expire_on_commit=False))
 
     return _BILLING[1]

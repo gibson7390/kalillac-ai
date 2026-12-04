@@ -240,12 +240,17 @@ sign-in and the other account routes use. Unknown provider outcomes stay unknown
 - **Elapsed bound for database work.** Each billing operation (`start_checkout`, `process_webhook`,
   `_reconcile_account`, `resolve_checkout_attempt`, `_mutate_subscription`) runs under
   `deadlines.with_deadline`, which publishes its deadline in a context variable; a nested operation keeps
-  the outer, earlier one. On the billing engine (and the owner administration server's engine) a
-  `before_cursor_execute` listener sets, before every statement in a transaction,
-  `set_config('statement_timeout' / 'lock_timeout', …, true)` to the smaller of the fixed limit and the
-  remaining time (at least 1 ms, so once the deadline has passed every statement is cancelled at once).
-  The settings are transaction-local and nothing is added outside an operation. The fixed `SET LOCAL`
-  limits (5 s lock, 30 s statement, 180 s idle) stay as the outer bound.
+  the outer, earlier one. Every billing transaction sets its limits explicitly at its start
+  (`service.apply_billing_limits`): the fixed `SET LOCAL` limits (5 s lock, 30 s statement, 180 s idle),
+  then `deadlines.apply_deadline_limits`, which sets `set_config('statement_timeout' / 'lock_timeout', …,
+  true)` to the smaller of the fixed limit and the remaining time (at least 1 ms, so once the deadline has
+  passed every statement is cancelled at once). After every provider call, the limits of the operation's
+  still-open transactions are set again to the time that is left (`deadlines.refresh_after_provider_call`).
+  The settings are transaction-local and nothing is added outside an operation. No SQLAlchemy event
+  listener is used: the governed driver-access boundary (`tools/check_governed_boundary.py`) admits none
+  in billing. Between two provider calls a statement's limit is the time left at the transaction's start
+  or at the last provider call, so a run of slow statements can end after the deadline by at most their
+  own duration, each still under the fixed limits.
 - **Coordination is kept.** The per-account gate and the account row lock are still held across the
   provider calls that need them (the closure confirmation, where KLB02 proves the gate is held; webhook
   reconciliation; cancel/resume). They are now bounded by the genuine deadline, held on the isolated pool,
