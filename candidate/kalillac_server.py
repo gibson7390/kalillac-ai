@@ -21,6 +21,19 @@ HEALTH_TIMEOUT_SECONDS = 3.0
 # Operator-approved maximum grace after a fatal singleton/monitor failure.
 FATAL_SHUTDOWN_SECONDS = 2.0
 
+# Exit statuses. 0, 1 and 2 are what supervisors have always seen (tools/preview_supervisor.py matches them and
+# the markers exactly). 3 and 4 exist only when opted into: EXIT_HELD needs KALILLAC_LAUNCHER_DISTINCT_EXITS=1
+# (without it a held singleton still exits 1), EXIT_MAINTENANCE needs KALILLAC_MAINTENANCE_FILE. A systemd unit
+# lists 2 3 4 in RestartPreventExitStatus= (deploy/ops/kalillac-restart-policy.conf.template).
+EXIT_OK = 0
+EXIT_FAILED = 1
+EXIT_CONFIG = 2
+EXIT_HELD = 3
+EXIT_MAINTENANCE = 4
+
+MAINTENANCE_FILE_VARIABLE = "KALILLAC_MAINTENANCE_FILE"
+DISTINCT_EXITS_VARIABLE = "KALILLAC_LAUNCHER_DISTINCT_EXITS"
+
 
 class LauncherConfigError(Exception):
     pass
@@ -28,6 +41,10 @@ class LauncherConfigError(Exception):
 
 class SingletonHeld(Exception):
     pass
+
+
+class MaintenanceActive(Exception):
+    """The operator's maintenance marker exists: no singleton, no database, no application."""
 
 
 class SingletonLost(Exception):
@@ -49,6 +66,9 @@ class Settings:
     host: str
     port: int
     lock_directory: Path
+    # Opt-in only (unset or empty: off, the launcher behaves exactly as before).
+    maintenance_file: Path | None = None
+    distinct_exits: bool = False
 
 
 def settings(argv=None, environ=None):
@@ -66,6 +86,16 @@ def settings(argv=None, environ=None):
         raise LauncherConfigError()
     if env.get("UVICORN_RELOAD", "").lower() in {"1", "true", "yes", "on"}:
         raise LauncherConfigError()
+    # Exactly "1" turns distinct exit statuses on; anything but unset, "" or "1" is a configuration error, so a
+    # mistyped value can never silently fall back to the restartable status 1 for a held singleton.
+    distinct = env.get(DISTINCT_EXITS_VARIABLE, "")
+    if distinct not in {"", "1"}:
+        raise LauncherConfigError()
+    # The marker path must be absolute: a relative one would depend on the working directory, and an unreplaced
+    # template placeholder ("<STATE_DIR>/MAINTENANCE") is refused here rather than never matching.
+    maintenance = env.get(MAINTENANCE_FILE_VARIABLE, "")
+    if maintenance and not Path(maintenance).is_absolute():
+        raise LauncherConfigError()
     parser = _Parser(description="Kalillac controlled single-worker launcher")
     parser.add_argument("--deployment-id", default=env.get("KALILLAC_DEPLOYMENT_ID"))
     parser.add_argument("--host", default="127.0.0.1")
@@ -78,7 +108,23 @@ def settings(argv=None, environ=None):
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.deployment_id) is None
             or not 1 <= args.port <= 65535):
         raise LauncherConfigError()
-    return Settings(args.deployment_id, args.host, args.port, args.lock_directory)
+    return Settings(args.deployment_id, args.host, args.port, args.lock_directory,
+                    Path(maintenance) if maintenance else None, distinct == "1")
+
+
+def maintenance_marker(path):
+    """None when the marker is absent; otherwise why the launcher must not start.
+
+    lstat, not stat: a symlink (even a dangling one) is a present marker. Only a definite FileNotFoundError
+    means absent; any other failure to look (permissions, I/O) fails closed as present.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return "unverifiable_" + type(error).__name__
+    return "present"
 
 
 def lock_key(deployment_id):
@@ -419,10 +465,18 @@ class SingletonMonitor:
 
 
 def main(argv=None):
-    lease = monitor = fatal = None
-    result = 1
+    lease = monitor = fatal = config = None
+    result = EXIT_FAILED
     try:
         config = settings(argv)
+        # Maintenance is decided before anything else: no singleton, no database import, no application import.
+        # A process that is already running is not affected; the operator stops it (deploy/ops/maintenance.md).
+        if config.maintenance_file is not None:
+            reason = maintenance_marker(config.maintenance_file)
+            if reason is not None:
+                if reason != "present":
+                    print(f"MAINTENANCE_MARKER_UNVERIFIABLE error={reason[len('unverifiable_'):]}", flush=True)
+                raise MaintenanceActive()
         # These imports remain lazy: disabled database/account mode does not
         # acquire a database dependency or connection merely to parse settings.
         from kalillac_db.config import database_enabled
@@ -450,21 +504,25 @@ def main(argv=None):
         monitor.start()
         print("SINGLETON_LOCK_ACQUIRED", flush=True)
         server.run()
-        result = 1 if monitor.lost or not server.started else 0
+        result = EXIT_FAILED if monitor.lost or not server.started else EXIT_OK
     except LauncherConfigError:
         print("LAUNCHER_CONFIG_INVALID", flush=True)
-        result = 2
+        result = EXIT_CONFIG
+    except MaintenanceActive:
+        print("MAINTENANCE_ACTIVE", flush=True)
+        result = EXIT_MAINTENANCE
     except SingletonHeld:
         print("SINGLETON_LOCK_HELD", flush=True)
-        result = 1
+        # Unchanged (1) unless opted into: the preview supervisor reads the marker, systemd reads the status.
+        result = EXIT_HELD if config is not None and config.distinct_exits else EXIT_FAILED
     except Exception:
         print("SINGLETON_START_FAILED", flush=True)
-        result = 1
+        result = EXIT_FAILED
     finally:
         try:
             if monitor is not None:
                 if not monitor.close() or monitor.lost:
-                    result = 1
+                    result = EXIT_FAILED
             elif lease is not None:
                 # Only acquisition/monitor-construction failure reaches this
                 # fallback; a constructed monitor owns final cleanup.
