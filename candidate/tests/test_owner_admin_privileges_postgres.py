@@ -8,7 +8,15 @@ An isolated admin login with its dedicated NOLOGIN role must start next to what 
 for any grant naming it outside kalillac, PUBLIC write rights, PUBLIC SECURITY DEFINER routines, PUBLIC
 reads that reach kalillac, any kalillac right beyond the reviewed set however granted (conversation
 content included), and any further membership. Each test has its own world; the roles it creates are
-dropped before the world is."""
+dropped before the world is.
+
+The later tests cover the rest of the database privilege boundary (docs/OWNER_ADMIN_API.md, "Database
+privilege boundary"): the exact kalillac read and write set and the denial of every content table,
+effective memberships (predefined roles, implicit database ownership) and roles that could assume the
+admin, foreign data and further connections (wrappers, servers, user mappings, dblink), and every other
+object class (large objects, lo_compat_privileges, parameters, languages, types and domains, tablespaces,
+other databases, policies, publications, PUBLIC default privileges on kalillac, SECURITY DEFINER routines
+created in a system schema). Each rule is exercised as grant, refuse, revoke, pass."""
 # ruff: noqa: F811  (fixtures imported from other test modules are used as parameters)
 from __future__ import annotations
 
@@ -21,8 +29,8 @@ import pytest
 from sqlalchemy import create_engine, text
 
 from kalillac_admin.auth import AdminConfigError
-from kalillac_admin.config import verify_admin_grants
-from kalillac_db.admin_privileges import HOLD_FUNCTION
+from kalillac_admin.config import _expected_grants, verify_admin_grants
+from kalillac_db.admin_privileges import ADMIN_TABLE_GRANTS, HOLD_FUNCTION
 from test_owner_admin_postgres import denied
 from test_v1_revocation_postgres import admin_sql
 from test_v1_transition_postgres import world  # noqa: F401
@@ -33,7 +41,19 @@ TABLE = "unexpected table privileges"
 COLUMN = "unexpected column privileges"
 OTHER = "unexpected database, schema, routine, or sequence privileges"
 MEMBERSHIP = "only its dedicated"
-PRIVATE = ("conversations", "messages", "spaces")
+# The reviewed hold routine's ACL admits only a grantee without memberships, so a membership given to
+# the dedicated role is refused by that check, which runs first.
+HOLD = "spending-hold routine"
+ASSUMED = "can be assumed by another role"
+CONNECTIONS = "foreign data or open further database connections"
+OBJECTS = "privileges or ownership on other database objects"
+# Private customer content in the database: conversations, their messages, Spaces (with their
+# instructions), the file references of Space messages and the pending Space file operations (reply text
+# and file list). Uploaded file content itself is on disk in the file store, never in the database.
+CONTENT = ("conversations", "messages", "spaces", "space_message_files", "space_file_operations")
+PRIVATE = CONTENT
+PREDEFINED = ("pg_read_all_data", "pg_write_all_data", "pg_read_server_files", "pg_write_server_files",
+              "pg_execute_server_program", "pg_signal_backend", "pg_monitor")
 
 
 def owner_sql(w, *statements):
@@ -81,6 +101,22 @@ def passes(p):
 def refused(p, match):
     with pytest.raises(AdminConfigError, match=match):
         verify_admin_grants(p.engine, p.env)
+
+
+def cycle(w, p, match, cases):
+    """Each (grant, revoke): the grant refuses start-up with `match`, and after the revoke it passes."""
+    for grant, revoke in cases:
+        admin_sql(w, grant)
+        try:
+            refused(p, match)
+        finally:
+            admin_sql(w, revoke)
+        passes(p)
+
+
+def server_version(w):
+    with w.admin_engine.connect() as c:
+        return int(c.scalar(text("SELECT current_setting('server_version_num')")))
 
 
 def test_an_isolated_admin_passes_beside_public_objects_every_role_already_has(world):
@@ -216,7 +252,7 @@ def test_kalillac_rights_stay_exact_however_granted(world):
                                    " AND attnum > 0 AND NOT attisdropped ORDER BY attnum LIMIT 1"))
         # Conversation content stays denied whichever route a grant takes, PUBLIC included.
         for grantee in ("PUBLIC", p.role, p.login):
-            for table in ("messages", "conversations"):
+            for table in CONTENT:
                 owner_sql(w, f"GRANT SELECT ON kalillac.{table} TO {grantee}")
                 refused(p, TABLE)
                 owner_sql(w, f"REVOKE SELECT ON kalillac.{table} FROM {grantee}")
@@ -251,10 +287,276 @@ def test_kalillac_rights_stay_exact_however_granted(world):
         refused(p, MEMBERSHIP)
         admin_sql(w, f"REVOKE {w.names['app']} FROM {p.login}")
         admin_sql(w, f"GRANT {w.names['owner']} TO {p.role}")
-        refused(p, MEMBERSHIP)
+        refused(p, HOLD)                            # A membership of the role: the hold check refuses first.
         admin_sql(w, f"REVOKE {w.names['owner']} FROM {p.role}")
         passes(p)
         denied(p.engine, f"SET ROLE {w.names['app']}")
         denied(p.engine, f"SET ROLE {w.names['owner']}")
         for private in PRIVATE:
             denied(p.engine, f"SELECT * FROM kalillac.{private}")
+
+
+def test_routine_administration_grants_name_no_content_table():
+    """Static: the reviewed grant list itself names no content table, and every content table named here
+    exists in the model (so a rename cannot silently empty this guard)."""
+    from kalillac_db.models import Base
+    modelled = {table.name for table in Base.metadata.tables.values()}
+    assert set(CONTENT) <= modelled
+    assert not set(CONTENT) & set(ADMIN_TABLE_GRANTS)
+    # Neither are the account's personal profile, its tokens or registration intents.
+    assert not {"account_profiles", "account_recovery_tokens", "account_email_verification_tokens",
+                "account_registration_intents"} & set(ADMIN_TABLE_GRANTS)
+
+
+def test_the_admin_reads_and_writes_exactly_the_reviewed_kalillac_tables(world):
+    w = world
+    tables, columns = _expected_grants()
+
+    def expected(privilege):
+        return ({table for table, granted in tables if granted == privilege}
+                | {table for table, _, granted in columns if granted == privilege})
+
+    # The documented mutation authority: no DELETE or TRUNCATE anywhere, INSERT and UPDATE only here.
+    assert expected("INSERT") == {"account_entitlements", "billing_cases", "support_request_notes",
+                                  "admin_audit_events"}
+    assert expected("UPDATE") == {"users", "account_billing", "account_entitlements", "billing_cases",
+                                  "support_requests"}
+    assert expected("DELETE") == expected("TRUNCATE") == set()
+    with provisioned(w) as p:
+        with w.admin_engine.connect() as c:
+            for grantee in (p.login, p.role):
+                effective = {
+                    privilege: set(c.scalars(text(
+                        "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+                        " WHERE n.nspname = 'kalillac' AND c.relkind IN ('r','p','v','m','f')"
+                        " AND (has_table_privilege(:r, c.oid, :p)"
+                        "      OR CASE WHEN :p IN ('SELECT','INSERT','UPDATE')"
+                        "              THEN has_any_column_privilege(:r, c.oid, :p) ELSE false END)"),
+                        {"r": grantee, "p": privilege}))
+                    for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE")}
+                assert effective["SELECT"] == set(ADMIN_TABLE_GRANTS)
+                for privilege in ("INSERT", "UPDATE", "DELETE", "TRUNCATE"):
+                    assert effective[privilege] == expected(privilege), privilege
+        for table in CONTENT:
+            for statement in (f"SELECT * FROM kalillac.{table}", f"INSERT INTO kalillac.{table} DEFAULT VALUES",
+                              f"UPDATE kalillac.{table} SET id = id", f"DELETE FROM kalillac.{table}",
+                              f"TRUNCATE kalillac.{table}"):
+                denied(p.engine, statement)
+
+
+def test_effective_and_assumable_memberships_are_refused(world):
+    w = world
+    database = w.runtime_engine.url.database
+    with provisioned(w) as p:
+        # Every predefined role, granted to the login (the membership walk refuses) or to its role (the
+        # hold routine's ACL check refuses first), whatever the grant's options.
+        for predefined in PREDEFINED:
+            cycle(w, p, MEMBERSHIP, [(f"GRANT {predefined} TO {p.login}", f"REVOKE {predefined} FROM {p.login}")])
+            cycle(w, p, HOLD, [(f"GRANT {predefined} TO {p.role}", f"REVOKE {predefined} FROM {p.role}")])
+        cycle(w, p, MEMBERSHIP, [
+            (f"GRANT pg_read_all_data TO {p.login} WITH INHERIT FALSE, SET TRUE",
+             f"REVOKE pg_read_all_data FROM {p.login}"),
+            (f"GRANT pg_write_all_data TO {p.login} WITH INHERIT FALSE, SET FALSE",
+             f"REVOKE pg_write_all_data FROM {p.login}"),
+        ])
+
+        # pg_database_owner cannot be granted; owning the database confers it implicitly, without any
+        # pg_auth_members row. Only the effective (pg_has_role) check sees it.
+        with w.admin_engine.connect() as c:
+            original = c.scalar(text("SELECT pg_get_userbyid(datdba) FROM pg_database"
+                                     " WHERE datname = current_database()"))
+        for grantee in (p.login, p.role):
+            cycle(w, p, MEMBERSHIP, [(f'ALTER DATABASE "{database}" OWNER TO {grantee}',
+                                      f'ALTER DATABASE "{database}" OWNER TO "{original}"')])
+
+        # The other direction: no other role may become the dedicated role or the login.
+        cycle(w, p, ASSUMED, [
+            (f"GRANT {p.role} TO {p.other}", f"REVOKE {p.role} FROM {p.other}"),
+            (f"GRANT {p.role} TO {p.other} WITH INHERIT TRUE, SET FALSE", f"REVOKE {p.role} FROM {p.other}"),
+            (f"GRANT {p.login} TO {p.other}", f"REVOKE {p.login} FROM {p.other}"),
+            # ADMIN alone, held by a role that is not a role administrator, still lets it grant itself SET.
+            (f"GRANT {p.role} TO {p.other} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+             f"REVOKE {p.role} FROM {p.other}"),
+        ])
+        # ADMIN alone held by a CREATEROLE role administrator (what PostgreSQL 16 gives the role that
+        # created a role) is tolerated.
+        admin_sql(w, f"ALTER ROLE {p.other} CREATEROLE",
+                  f"GRANT {p.role} TO {p.other} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE")
+        passes(p)
+        admin_sql(w, f"REVOKE {p.role} FROM {p.other}", f"ALTER ROLE {p.other} NOCREATEROLE")
+        passes(p)
+        for private in CONTENT:
+            denied(p.engine, f"SELECT * FROM kalillac.{private}")
+
+
+def test_foreign_data_and_further_connections_are_refused(world):
+    w = world
+    with provisioned(w) as p:
+        admin_sql(w, "CREATE FOREIGN DATA WRAPPER probe_wrapper",
+                  "CREATE SERVER probe_server FOREIGN DATA WRAPPER probe_wrapper")
+        passes(p)                                   # Owner-only wrapper and server: nothing reachable.
+        try:
+            cycle(w, p, CONNECTIONS, [
+                ("GRANT USAGE ON FOREIGN DATA WRAPPER probe_wrapper TO PUBLIC",
+                 "REVOKE USAGE ON FOREIGN DATA WRAPPER probe_wrapper FROM PUBLIC"),
+                (f"GRANT USAGE ON FOREIGN DATA WRAPPER probe_wrapper TO {p.role}",
+                 f"REVOKE USAGE ON FOREIGN DATA WRAPPER probe_wrapper FROM {p.role}"),
+                ("GRANT USAGE ON FOREIGN SERVER probe_server TO PUBLIC",
+                 "REVOKE USAGE ON FOREIGN SERVER probe_server FROM PUBLIC"),
+                (f"GRANT USAGE ON FOREIGN SERVER probe_server TO {p.login}",
+                 f"REVOKE USAGE ON FOREIGN SERVER probe_server FROM {p.login}"),
+                (f"ALTER SERVER probe_server OWNER TO {p.role}", "ALTER SERVER probe_server OWNER TO CURRENT_USER"),
+                ("CREATE USER MAPPING FOR PUBLIC SERVER probe_server",
+                 "DROP USER MAPPING FOR PUBLIC SERVER probe_server"),
+                (f"CREATE USER MAPPING FOR {p.login} SERVER probe_server",
+                 f"DROP USER MAPPING FOR {p.login} SERVER probe_server"),
+                (f"CREATE USER MAPPING FOR {p.role} SERVER probe_server",
+                 f"DROP USER MAPPING FOR {p.role} SERVER probe_server"),
+            ])
+        finally:
+            admin_sql(w, "DROP SERVER probe_server CASCADE", "DROP FOREIGN DATA WRAPPER probe_wrapper")
+        passes(p)
+
+
+def test_an_executable_dblink_is_refused(world):
+    w = world
+    with w.admin_engine.connect() as c:
+        if not c.scalar(text("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'dblink')")):
+            pytest.skip("dblink (PostgreSQL contrib) is not installed on the disposable server")
+    with provisioned(w) as p:
+        admin_sql(w, "CREATE SCHEMA probe_links", "CREATE EXTENSION dblink SCHEMA probe_links")
+        try:
+            refused(p, CONNECTIONS)                 # Its routines are PUBLIC-executable SECURITY INVOKER.
+            admin_sql(w, "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA probe_links FROM PUBLIC")
+            passes(p)
+            admin_sql(w, "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA probe_links TO PUBLIC")
+            refused(p, CONNECTIONS)
+        finally:
+            admin_sql(w, "DROP EXTENSION dblink", "DROP SCHEMA probe_links")
+        passes(p)
+
+
+def test_large_objects_languages_types_and_other_objects_are_refused(world):
+    w = world
+    database = w.runtime_engine.url.database
+    with provisioned(w) as p:
+        with w.admin_engine.begin() as c:
+            blob = int(c.scalar(text("SELECT lo_create(0)")))
+        passes(p)                                   # An owner-only large object is not the admin's concern.
+        try:
+            cycle(w, p, OBJECTS, [
+                (f"GRANT SELECT ON LARGE OBJECT {blob} TO PUBLIC", f"REVOKE SELECT ON LARGE OBJECT {blob} FROM PUBLIC"),
+                (f"GRANT SELECT, UPDATE ON LARGE OBJECT {blob} TO {p.role}",
+                 f"REVOKE SELECT, UPDATE ON LARGE OBJECT {blob} FROM {p.role}"),
+                (f"ALTER LARGE OBJECT {blob} OWNER TO {p.login}", f"ALTER LARGE OBJECT {blob} OWNER TO CURRENT_USER"),
+            ])
+        finally:
+            admin_sql(w, f"SELECT lo_unlink({blob})")
+
+        # lo_compat_privileges on lets every role read and write every large object. A role setting
+        # applies to new sessions only, so the pool is emptied around it.
+        admin_sql(w, f"ALTER ROLE {p.login} SET lo_compat_privileges = on")
+        p.engine.dispose()
+        try:
+            refused(p, OBJECTS)
+        finally:
+            admin_sql(w, f"ALTER ROLE {p.login} RESET lo_compat_privileges")
+            p.engine.dispose()
+        passes(p)
+
+        # Languages (plpgsql keeps its PUBLIC USAGE), types, domains, a tablespace, another database, a
+        # row security policy: any named grant, ownership or policy refuses.
+        admin_sql(w, "CREATE TYPE public.probe_mood AS ENUM ('calm')",
+                  "CREATE DOMAIN public.probe_amount AS integer",
+                  "CREATE TABLE public.probe_guarded (id integer)")
+        owner_sql(w, "CREATE TYPE kalillac.probe_kind AS ENUM ('x')")
+        passes(p)
+        cycle(w, p, OBJECTS, [
+            (f"GRANT USAGE ON LANGUAGE plpgsql TO {p.role}", f"REVOKE USAGE ON LANGUAGE plpgsql FROM {p.role}"),
+            (f"GRANT USAGE ON TYPE public.probe_mood TO {p.login}",
+             f"REVOKE USAGE ON TYPE public.probe_mood FROM {p.login}"),
+            (f"ALTER TYPE public.probe_mood OWNER TO {p.role}", "ALTER TYPE public.probe_mood OWNER TO CURRENT_USER"),
+            (f"GRANT USAGE ON DOMAIN public.probe_amount TO {p.role}",
+             f"REVOKE USAGE ON DOMAIN public.probe_amount FROM {p.role}"),
+            (f"GRANT CREATE ON TABLESPACE pg_default TO {p.role}",
+             f"REVOKE CREATE ON TABLESPACE pg_default FROM {p.role}"),
+            (f"GRANT CONNECT ON DATABASE template1 TO {p.login}", f"REVOKE CONNECT ON DATABASE template1 FROM {p.login}"),
+            (f"CREATE POLICY probe_policy ON public.probe_guarded TO {p.role} USING (true)",
+             "DROP POLICY probe_policy ON public.probe_guarded"),
+        ])
+        # A named grant on a kalillac type is not among the reviewed kalillac grants either.
+        owner_sql(w, f"GRANT USAGE ON TYPE kalillac.probe_kind TO {p.role}")
+        refused(p, OBJECTS)
+        owner_sql(w, "DROP TYPE kalillac.probe_kind")
+        passes(p)
+        # CONNECT and TEMPORARY on the current database are part of the provisioning.
+        admin_sql(w, f'GRANT TEMPORARY ON DATABASE "{database}" TO {p.login}')
+        passes(p)
+        admin_sql(w, f'REVOKE TEMPORARY ON DATABASE "{database}" FROM {p.login}')
+
+        # A publication the role owns.
+        admin_sql(w, "CREATE PUBLICATION probe_publication")
+        try:
+            cycle(w, p, OBJECTS, [(f"ALTER PUBLICATION probe_publication OWNER TO {p.role}",
+                                   "ALTER PUBLICATION probe_publication OWNER TO CURRENT_USER")])
+        finally:
+            admin_sql(w, "DROP PUBLICATION probe_publication")
+
+        # Default privileges that would make future kalillac tables or sequences PUBLIC-readable, in the
+        # schema or globally for its owner.
+        for grant, revoke in (
+            ("ALTER DEFAULT PRIVILEGES IN SCHEMA kalillac GRANT SELECT ON TABLES TO PUBLIC",
+             "ALTER DEFAULT PRIVILEGES IN SCHEMA kalillac REVOKE SELECT ON TABLES FROM PUBLIC"),
+            ("ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO PUBLIC",
+             "ALTER DEFAULT PRIVILEGES REVOKE USAGE ON SEQUENCES FROM PUBLIC"),
+        ):
+            owner_sql(w, grant)
+            try:
+                refused(p, OBJECTS)
+            finally:
+                owner_sql(w, revoke)
+            passes(p)
+
+        # A SECURITY DEFINER routine created in a system schema after initdb is judged like one in
+        # `public`: executable by PUBLIC, it refuses.
+        admin_sql(w, "CREATE FUNCTION pg_catalog.probe_definer() RETURNS integer LANGUAGE sql SECURITY DEFINER"
+                     " AS 'SELECT 1'")
+        try:
+            refused(p, OTHER)
+            admin_sql(w, "ALTER FUNCTION pg_catalog.probe_definer() SECURITY INVOKER")
+            passes(p)
+        finally:
+            admin_sql(w, "DROP FUNCTION pg_catalog.probe_definer()")
+        passes(p)
+        for private in CONTENT:
+            denied(p.engine, f"SELECT * FROM kalillac.{private}")
+
+
+def test_parameter_privileges_are_refused(world):
+    w = world
+    if server_version(w) < 150000:
+        pytest.skip("GRANT ... ON PARAMETER (pg_parameter_acl) exists from PostgreSQL 15")
+    with provisioned(w) as p:
+        cycle(w, p, OBJECTS, [
+            # session_replication_role = replica would stop ordinary triggers from firing.
+            (f"GRANT SET ON PARAMETER session_replication_role TO {p.role}",
+             f"REVOKE SET ON PARAMETER session_replication_role FROM {p.role}"),
+            (f"GRANT ALTER SYSTEM ON PARAMETER work_mem TO {p.login}",
+             f"REVOKE ALTER SYSTEM ON PARAMETER work_mem FROM {p.login}"),
+            ("GRANT SET ON PARAMETER lo_compat_privileges TO PUBLIC",
+             "REVOKE SET ON PARAMETER lo_compat_privileges FROM PUBLIC"),
+        ])
+
+
+def test_maintain_on_a_kalillac_table_is_refused(world):
+    w = world
+    if server_version(w) < 170000:
+        pytest.skip("the MAINTAIN table privilege exists from PostgreSQL 17")
+    with provisioned(w) as p:
+        for grantee in ("PUBLIC", p.role):
+            owner_sql(w, f"GRANT MAINTAIN ON kalillac.finance_spending_holds TO {grantee}")
+            try:
+                refused(p, TABLE)
+            finally:
+                owner_sql(w, f"REVOKE MAINTAIN ON kalillac.finance_spending_holds FROM {grantee}")
+            passes(p)

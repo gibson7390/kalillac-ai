@@ -48,6 +48,83 @@ If `KALILLAC_ADMIN_ROLE` was unset when 0032 ran, no role holds the administrati
 
 The audit and notes are append-only. The admin role can execute a scoped, reviewed routine for the emergency hold. The hold change and its audit rows commit together. Supply the latest `revision` from the hold status as `expected_revision`. A superseded request returns `hold_revision_changed` and requires a fresh read and operation ID.
 
+## Database privilege boundary
+
+The administration process connects as its own login. That login is a member of one dedicated `NOLOGIN` role, which holds the reviewed grants in `kalillac_db/admin_privileges.py` (`ADMIN_TABLE_GRANTS` and `HOLD_FUNCTION`). Before serving, `kalillac_admin.config.verify_admin_grants` checks both roles. Any deviation refuses start-up with exit code 2 and a generic message that never names an object. The check runs once, at start-up. A grant made while the process is running takes effect at once and is caught only at the next start. Restart the process after any change to roles or grants.
+
+### What the administration role can read and change
+
+Readable in `kalillac` (the exact effective set, whether it is granted directly, through the role or through PUBLIC):
+
+| Table | Readable |
+| --- | --- |
+| `users` | `id`, `email`, `created_at`, `is_active`, `email_verified_at`, `quarantined_at`, `deletion_requested_at` (no password hash, no security columns) |
+| `account_sessions` | `user_id`, `revoked_at`, `expires_at` (no token material) |
+| `account_usage_daily` | `usage_date`, `successful_chats` |
+| `anonymous_usage_days` | `usage_date` |
+| `account_registration_activation` | `singleton_id`, `database_instance_id` |
+| `stripe_webhook_events` | `processed_at` |
+| `account_billing`, `account_entitlements`, `billing_cases`, the six `finance_*` tables in the grant list (all but `finance_operator_actions`), `support_requests`, `support_request_notes`, `admin_audit_events` | every column |
+
+`support_requests` holds what a customer wrote to support (`subject`, `body`, `contact_email`). It is readable on purpose. Nothing else in `kalillac` is readable. This includes all private content: `conversations`, `messages`, `spaces` (with their instructions), `space_message_files` (file references and names) and `space_file_operations` (pending reply text and file lists). It also includes `account_profiles`, the recovery and verification tokens, registration intents, usage slots, `provider_usage_pools`, `finance_operator_actions` and the V1 security tables. Uploaded and generated file content is never stored in the database. It lives in the file store on disk (`kalillac_files`), so keeping it private also depends on the administration host having no access to the file store directory.
+
+Direct mutation authority (no `DELETE` and no `TRUNCATE` on any table):
+
+| Table | `INSERT` | `UPDATE` |
+| --- | --- | --- |
+| `users` | no | `row_lock_anchor` only. This column lets the process take `SELECT … FOR UPDATE` account locks. |
+| `account_billing` | no | the Stripe linkage, subscription, Checkout attempt and closure-confirmation columns, and `updated_at` |
+| `account_entitlements` | yes | every column |
+| `billing_cases` | yes | `review_status`, `updated_at`, `charge_id`, `customer_id`, `provider_status`, `reason`, `user_id`, `last_event_id` |
+| `support_requests` | no | `status`, `updated_at` |
+| `support_request_notes` | yes | no |
+| `admin_audit_events` | yes | no |
+
+The role may also execute `kalillac.commercial_change_spending_hold`, the reviewed `SECURITY DEFINER` hold routine, but cannot grant it to others. It may execute no other routine in `kalillac`.
+
+### Start-up rules
+
+Each rule applies to the login and to its dedicated role. The rules marked *new* were added with this section. The others were already enforced.
+
+* **Role attributes.** Neither role has `SUPERUSER`, `CREATEDB`, `CREATEROLE`, `REPLICATION`, `BYPASSRLS` or `ADMIN OPTION` on any membership. The dedicated role cannot log in.
+* **Memberships, as recorded.** Following `pg_auth_members` from the login, regardless of INHERIT or SET options, reaches exactly the login and its dedicated role. The dedicated role is therefore a member of nothing, including predefined roles (`pg_read_all_data`, `pg_write_all_data`, `pg_read_server_files`, `pg_write_server_files`, `pg_execute_server_program`, `pg_signal_backend`, `pg_monitor`, …), the runtime role and the schema owner. The hold routine's reviewed ACL check also refuses a grantee that has any membership.
+* **Memberships, as PostgreSQL judges them** (*new*). `pg_has_role(…, 'MEMBER')` holds for no role other than the login's own dedicated role. This also catches the implicit `pg_database_owner` membership that comes with owning the database, which `pg_auth_members` does not record. The only possible `SET ROLE` target is the dedicated role.
+* **No one else can become the administrator** (*new*). No role other than the login holds the dedicated role, and no role holds the login, with INHERIT or SET. On PostgreSQL 16 or later, an ADMIN-only grant is tolerated when its holder has `CREATEROLE`. PostgreSQL gives exactly such a grant to the role administrator that created a role. On older servers, any other member refuses. Superusers are not judged, because they can act as any role.
+* **Inside `kalillac`.** The effective table, column, sequence and routine privileges are exactly the reviewed set above, from any grantor and PUBLIC included (`MAINTAIN` is also checked on PostgreSQL 17 or later; *new*). The process cannot create objects in the database or in any schema.
+* **Outside `kalillac`: relations, columns, routines, schemas, default privileges.** Any grant naming either role refuses, and so does any object either role owns (a session's own temporary objects excepted) and any default privilege that either role defines or receives. A PUBLIC privilege is tolerated only when every role already has it and it confers nothing more: `SELECT` on an ordinary relation that does not reach `kalillac` data through views, rules or inheritance, and is not a foreign table; and `EXECUTE` on a `SECURITY INVOKER` routine. A PUBLIC-executable `SECURITY DEFINER` routine refuses in any non-system schema. It also refuses in `pg_catalog` or `information_schema` if it was created after initdb (*new*), as by an extension installed there or by a superuser. The built-in routines are exempt, and none of them is `SECURITY DEFINER`.
+* **Foreign data and further connections** (*new*). The process may have no `USAGE` on any foreign-data wrapper or foreign server, from any grantor or through PUBLIC. No user mapping may exist for either role or for PUBLIC. No `dblink` routine may be executable. Together with the membership rules, this means the login cannot connect or act as any other login.
+* **Large objects** (*new*). `lo_compat_privileges` must be `off`. No large object may be owned by either role or granted to either role or to PUBLIC.
+* **Parameters** (*new*, PostgreSQL 15 or later). No `SET` or `ALTER SYSTEM` privilege may be granted to either role or to PUBLIC on any parameter in `pg_parameter_acl`. For example, `session_replication_role = replica` would stop ordinary triggers from firing.
+* **Languages** (*new*). Neither role may own a language or be named in its ACL, and no untrusted language may carry an explicit PUBLIC grant. PostgreSQL never lets a non-superuser create a routine in an untrusted language, whatever its ACL. The default PUBLIC `USAGE` on trusted languages such as `plpgsql` and `sql` is tolerated, because creating any routine needs `CREATE` on a schema, which is refused.
+* **Event triggers, publications** (*new*). Neither role may own one. Event triggers can only be owned by superusers in any case. Subscriptions are covered by the next rule.
+* **Every other object class** (*new*). There may be no shared dependency (`pg_shdepend`: ownership, ACL entry or policy) on either role, in this database, in another database or in a shared catalog. This covers types and domains, `kalillac` types included; tablespaces; other databases (`CONNECT` on another database granted to either role); row security policies naming them; subscriptions; collations; statistics objects; extensions; and other classes. Only the following are tolerated: the memberships themselves, `CONNECT`/`TEMPORARY` on the current database, the reviewed `kalillac` relation, column, schema and routine grants (which are judged exactly above) and a session's temporary objects.
+* **Future objects** (*new*). No default privilege may grant PUBLIC access to future `kalillac` tables or sequences, whether set in the schema or globally for the schema owner.
+
+These remain allowed on purpose and do not refuse start-up:
+
+* PUBLIC `CONNECT` on other databases (by default `postgres` and `template1`), where the login holds only what PUBLIC holds. Restrict this login in `pg_hba.conf` to the application database.
+* `TEMPORARY` on the current database.
+* PUBLIC-executable built-ins such as `pg_advisory_lock` and `lo_create`. A compromised process could use them to hold advisory locks, including the billing and hold locks, or to create large objects. The next start-up would refuse a large object it owns.
+* Triggers and rules on the `kalillac` tables the process writes. They run as part of its writes, and they are reviewed by the V1 catalog classification (`kalillac_accounts/v1_schema.py`), not by this check.
+
+### Which mutations belong at the database boundary
+
+Today, the database restricts which tables and columns the process may write. Which values it writes, and whether every change is audited, is enforced only by the HTTP and service code. If the administration process or its credentials are compromised, the attacker holds the grants above. The following assessment is a recommendation only. None of it is implemented here, and it changes no grant or migration.
+
+| Mutation | Enforced today | Risk if the process is compromised | Recommendation | Dependencies |
+| --- | --- | --- | --- | --- |
+| `account_billing` updates (reconcile, attempt resolution, cancel, closure refresh) | Column-limited `UPDATE` grant. Values come from Stripe re-reads under the per-account lock in `kalillac_billing.service`. Audit rows are written by `actions.Auditor`. | The closure guard (`commercial_billing_closure_guard`) trusts this row. Setting `subscription_status = 'canceled'` and clearing the Checkout columns makes a closure pass while Stripe still charges, which defeats KLB01. The process can also write its own backend id into `closure_backend_pid` and hold the matching advisory locks (`pg_advisory_lock` is PUBLIC), which forges the KLB02 confirmation. Rewriting `stripe_customer_id` or `stripe_subscription_id` re-points webhooks to another account. None of this needs an audit row. | Move these writes into reviewed `SECURITY DEFINER` routines with atomic audit: an "apply subscription state" routine that writes billing, the derived entitlement and the intent and outcome audit rows in one transaction, and refuses to re-link an account to an id already linked elsewhere; and a "record closure confirmation" routine that sets `closure_backend_pid = pg_backend_pid()` itself. Then revoke the column `UPDATE`. The database cannot verify Stripe's answer, but it can bound what changes and guarantee the audit. | A new migration. The webhook path (runtime role) shares `kalillac_billing.service`, so it needs its own routine or a shared one. The routines must be pinned like the hold routine (`hold_function_verified`) and classified in V1. `ADMIN_TABLE_GRANTS` and these checks must be updated. |
+| `account_entitlements` `INSERT`/`UPDATE` | Table-wide grant. The tier is derived in `kalillac_billing.service`. No database rule ties the tier to billing. | Paid tier with any expiry for any account (lost revenue, plus the paid tier's larger provider budgets); downgrading paying customers; rewriting `user_id` or `created_at`. | Short term: restrict to column grants (tier, source, expiry, `updated_at`; `INSERT` without `created_at`). Then derive the entitlement inside the billing-state routine above: paid only for a paying status and never past `current_period_end`. | The same migration and routine. Registration creates entitlements through the runtime role. Any manual-grant tooling needs its own audited routine. |
+| `billing_cases` `INSERT` and provider-field `UPDATE` | Grants. The transition rules (open → acknowledged → closed) live in `kalillac_admin/billing_cases.py`. | Close or forge cases to hide a dispute or refund; re-point a case to another account (`user_id`). | Confirm whether the administration path needs `INSERT` and the provider columns at all (they belong to webhook processing). If it does not, restrict to `UPDATE (review_status, updated_at)`. Better still, move acknowledge/close into a routine that enforces the transition and writes the audit row. | Removing columns is a grant change in a new migration and in `ADMIN_TABLE_GRANTS`, so the reconcile code paths need checking first. |
+| `support_requests` status | `UPDATE (status, updated_at)` plus the table's status CHECK. The audit is written in the same local transaction by the HTTP code. | Mark customers' requests resolved or closed, hiding them from the queue. The financial impact is low. | Keep the column grant. Optionally add an owner-side status history (a trigger into an owner-only table) so status changes cannot be made silently. | A trigger needs V1 classification. Low priority. |
+| `support_request_notes` `INSERT` | Append only: no `UPDATE` or `DELETE`. | Misleading internal notes, possibly backdated through `created_at`. Existing notes cannot be altered. | Keep. Restrict `INSERT` to the columns other than `created_at`, so the server default applies. | Column-grant change in a new migration. |
+| `admin_audit_events` `INSERT` | Append only. Completeness depends on the HTTP code (`actions.Auditor`). | Forged or backdated rows (`occurred_at` is insertable). Operation ids can be claimed in advance to block real operations. Mutations can be made without any audit row. Existing rows cannot be erased or rewritten. | Restrict `INSERT` to exclude `occurred_at`, or force it with an owner-side trigger. Make audit completeness a database property by having the mutation routines above, and the hold routine, write their own audit rows. | New migration. `actions.Auditor` must adapt to routines that audit themselves. |
+| Spending hold | Already a reviewed `SECURITY DEFINER` routine: an advisory lock, a revision check, `READ COMMITTED` required, a fixed `search_path`, source pinned by SHA-256, and an ACL limited to this role. The audit rows are inserted by the HTTP code in the same transaction. | Pause all paid generation (a service outage) or lift an emergency pause without any audit row, with a backdated `p_now`. | Keep the routine as the only write path. In a new reviewed version, take the operation id and actor, insert the intent and outcome audit rows inside the routine, and use the transaction time instead of the caller's `p_now` (or bound `p_now` to it). Hold changes are then audited by construction. | New migration, a new `HOLD_SOURCE_SHA256`, `hold_function_verified`, and changes in `actions.py`/`adapters.py`. |
+| Closure requests | Through the separate V1 operator authority and login, judged by the closure guard trigger. | The guard is only as strong as the `account_billing` row it reads (see the first row). If the operator credentials file sits on the same host, compromising the administration host also exposes the operator authority. | Keep the authority. Harden `account_billing` as above. Keep the operator credentials readable only by a different service user where possible. | None beyond the first row. |
+| `users.row_lock_anchor` | Column `UPDATE`, needed only for `SELECT … FOR UPDATE`. | Writes to an inert column, which fire the pinned `users` triggers. Lock contention. | Keep. | None. |
+
+The most valuable first step is to put the `account_billing` and `account_entitlements` writes behind an audited routine, because the closure guard and paid access both depend on them. The hold routine should write its own audit next. Column restrictions on the audit and notes tables are cheap hardening that can be done along the way.
+
 ## Requests
 
 * Every request needs `Authorization: Bearer <token>` and an allowed `Host`. A missing or wrong token gets `401 {"error":"not_authenticated"}` with `WWW-Authenticate: Bearer`, and a foreign host gets `400 host_not_allowed`. The token check is constant-time.
