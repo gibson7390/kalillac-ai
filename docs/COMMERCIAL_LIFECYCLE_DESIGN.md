@@ -236,10 +236,12 @@ So billing resolution is not a moment. It is a condition that is re-checked from
 - **Atomic claim.** An operation id is claimed by inserting its intent row. Resuming an abandoned
   attempt uses an insert of the next attempt number under the unique `(operation_id, attempt,
   phase)` key, so concurrent retries cannot both execute.
-- **Binding.** The intent row's detail records the provider object the operation targets (for
-  example, the subscription id digest). A retry re-reads the account. If the account's current
-  provider object differs, the retry is refused (`target_changed`): it never acts on a replacement
-  subscription.
+- **Binding.** The intent row's detail records the provider object the operation targets:
+  `<when>:<sha256 of the subscription id>`. A retry recomputes it. If the account now links another
+  subscription, the operation no longer matches (`409 operation_id_reused`). The service also re-checks
+  the bound id under the account lock before sending anything (`target_changed`). So a retry never acts
+  on a replacement subscription. The abandoned-attempt timeout (300 s) exceeds every external
+  operation's own deadline.
 - **Uncertainty is sticky.** Once any attempt of an operation recorded `outcome_unknown`, a later
   attempt that sent nothing does not replace that state. The operation stays uncertain until an
   authoritative reconciliation records the provider state.

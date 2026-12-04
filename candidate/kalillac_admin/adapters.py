@@ -27,7 +27,7 @@ RESOLVE_REFUSED = frozenset({"checkout_attempt_changed", "checkout_attempt_pendi
 RECONCILE_REFUSALS = frozenset({"ownership_mismatch", "owner_metadata_missing", "owner_metadata_mismatch",
                                 "checkout_state_unrecognized", "subscription_state_unrecognized"})
 CANCEL_OUTCOMES = frozenset({"scheduled", "canceled", "already_canceled", "no_subscription",
-                             "provider_unavailable", "outcome_unknown"})
+                             "provider_unavailable", "outcome_unknown", "target_changed"})
 CANCEL_COMPLETED = frozenset({"scheduled", "canceled", "already_canceled", "no_subscription"})
 CLOSURE_OUTCOMES = frozenset({"requested", "already_requested", "not_found", "security_unavailable",
                               "billing_resolution_required", "billing_unavailable"})
@@ -119,9 +119,11 @@ class BillingActions:
             allowed_price_ids=self.allowed_price_ids, reconcile=getattr(service, "_reconcile_account", service.reconcile_account),
         )
 
-    def cancel(self, account_id: uuid.UUID, *, at_period_end: bool, operation_id=None) -> CancelResult:
+    def cancel(self, account_id: uuid.UUID, *, at_period_end: bool, operation_id=None,
+               expected_subscription_id=None) -> CancelResult:
         """The operation id (when the service accepts one) makes Stripe's idempotency key, so a resumed
-        administration operation repeats the same provider request."""
+        administration operation repeats the same provider request; expected_subscription_id binds it to the
+        subscription it was issued for, so a retry never acts on a replacement (target_changed)."""
         import inspect
         from kalillac_billing.gateway import BillingProviderError
         cancel = getattr(self.service(), "cancel_subscription", None)
@@ -129,8 +131,11 @@ class BillingActions:
             raise NotConfigured("not_available")
         options = {}
         try:
-            if operation_id is not None and "operation_id" in inspect.signature(cancel).parameters:
+            parameters = inspect.signature(cancel).parameters
+            if operation_id is not None and "operation_id" in parameters:
                 options["operation_id"] = operation_id
+            if expected_subscription_id is not None and "expected_subscription_id" in parameters:
+                options["expected_subscription_id"] = expected_subscription_id
         except (TypeError, ValueError):
             pass
         try:

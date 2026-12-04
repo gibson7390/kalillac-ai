@@ -1783,10 +1783,12 @@ CANCELLATION_OUTCOMES = frozenset(
         "no_subscription",      # nothing linked to cancel
         "provider_unavailable", # Stripe refused, or was not reached: nothing changed
         "outcome_unknown",      # may have changed in Stripe; not confirmed here
+        "target_changed",       # bound to another subscription than the one linked now: nothing sent
     }
 )
 RESUME_OUTCOMES = frozenset(
     {
+        "target_changed",
         "resumed",              # renews again at period end
         "not_scheduled",        # no cancellation was scheduled; nothing changed
         "already_canceled",
@@ -1846,7 +1848,11 @@ def _change_subscription(gateway, subscription_id, change, achieved):
 
 
 def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids,
-                         action, authorize, operation_id):
+                         action, authorize, operation_id, expected_subscription_id=None):
+    """expected_subscription_id binds an operation to the subscription it was first issued for (an
+    administration retry, A5): when given, the linked subscription must still be exactly that one ("" means
+    none was linked), checked under the account lock before anything is sent; otherwise target_changed and
+    nothing is sent. None: unbound (the customer's own request acts on whatever is linked now)."""
     if not isinstance(user_id, uuid.UUID):
         raise TypeError("user_id must be a UUID.")
 
@@ -1864,9 +1870,13 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
             if action == "resume" and closed:
                 return CancellationOutcome("account_closed")
             billing = get_billing(session, user_id)
-            if billing is None or billing.stripe_subscription_id is None:
+            linked = billing.stripe_subscription_id if billing is not None else None
+            if expected_subscription_id is not None and (linked or "") != expected_subscription_id:
+                print("WARN: BILLING_SUBSCRIPTION_CHANGE_TARGET_CHANGED")
+                return CancellationOutcome("target_changed")
+            if linked is None:
                 return CancellationOutcome("no_subscription")
-            subscription_id = billing.stripe_subscription_id
+            subscription_id = linked
             try:
                 current = gateway.retrieve_subscription(subscription_id)
                 _require_requested_subscription(current, subscription_id)
@@ -1948,6 +1958,7 @@ def cancel_subscription(
     at_period_end: bool = True,
     authorize: Callable[[Session], None] | None = None,
     operation_id: uuid.UUID | None = None,
+    expected_subscription_id: str | None = None,
 ) -> CancellationOutcome:
     """Cancel the account's linked subscription: at its period end (default;
     paid access continues until then and nothing more is charged) or now.
@@ -1961,7 +1972,7 @@ def cancel_subscription(
     return _mutate_subscription(
         user_id, gateway=gateway, session_factory=session_factory, allowed_price_ids=allowed_price_ids,
         action="cancel-period-end" if at_period_end else "cancel-now", authorize=authorize,
-        operation_id=operation_id,
+        operation_id=operation_id, expected_subscription_id=expected_subscription_id,
     )
 
 
@@ -1973,6 +1984,7 @@ def resume_subscription(
     allowed_price_ids: frozenset[str],
     authorize: Callable[[Session], None] | None = None,
     operation_id: uuid.UUID | None = None,
+    expected_subscription_id: str | None = None,
 ) -> CancellationOutcome:
     """Undo a scheduled cancellation of the linked subscription. Refused
     for an account whose deletion was requested (account_closed). Same
@@ -1981,4 +1993,5 @@ def resume_subscription(
     return _mutate_subscription(
         user_id, gateway=gateway, session_factory=session_factory, allowed_price_ids=allowed_price_ids,
         action="resume", authorize=authorize, operation_id=operation_id,
+        expected_subscription_id=expected_subscription_id,
     )

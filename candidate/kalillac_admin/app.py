@@ -261,6 +261,13 @@ def _attempt_evidence(body):
             "session:" + hashlib.sha256(bound.encode()).hexdigest()[:40])
 
 
+def subscription_binding(when, subscription_id):
+    """A cancel operation's audit detail: the requested timing and a digest of the subscription it is bound to
+    (never the id itself). At most 48 characters."""
+    digest = hashlib.sha256(subscription_id.encode()).hexdigest()[:32] if subscription_id else "none"
+    return f"{when}:{digest}"
+
+
 def _note_text(value):
     if not isinstance(value, str):
         raise ApiError(422, "invalid_note")
@@ -336,6 +343,13 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
             if sqlstate(error) == "42501":
                 return {"unavailable": "not_permitted_for_database_role"}
             return {"unavailable": "not_readable"}
+
+    def linked_subscription(account_id):
+        """The account's linked Stripe subscription id now, or "" when none is linked."""
+        from sqlalchemy import select
+        from kalillac_db.models import AccountBilling
+        return read(lambda s: s.scalar(select(AccountBilling.stripe_subscription_id)
+                                       .where(AccountBilling.user_id == account_id))) or ""
 
     def account_exists(account_id):
         from sqlalchemy import select
@@ -463,18 +477,25 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
         if billing is None:
             raise ApiError(503, "not_configured")
 
-        def call():
-            result = billing.cancel(account_id, at_period_end=body["when"] == "period_end",
-                                    operation_id=body["operation_id"])
-            return result.outcome, {"access_until": queries.iso(result.access_until)}
-
         def work():
             if not account_exists(account_id):
                 raise TargetNotFound()
             if not callable(getattr(billing.service(), "cancel_subscription", None)):
                 raise NotConfigured("not_available")
+            # A5: the operation is bound to the subscription linked when it is (re)issued. The audit detail
+            # carries a digest of it, so a retry after the account's subscription was replaced no longer
+            # matches the operation (operation_id_reused); and the service re-checks the same id under the
+            # account lock before anything is sent (target_changed).
+            bound = linked_subscription(account_id)
+
+            def call():
+                result = billing.cancel(account_id, at_period_end=body["when"] == "period_end",
+                                        operation_id=body["operation_id"], expected_subscription_id=bound)
+                return result.outcome, {"access_until": queries.iso(result.access_until)}
+
             return auditor.external(operation_id=body["operation_id"], action="subscription_cancel",
-                                    target_kind="account", target_id=str(account_id), detail=body["when"],
+                                    target_kind="account", target_id=str(account_id),
+                                    detail=subscription_binding(body["when"], bound),
                                     completed=CANCEL_COMPLETED, call=call)
         return json_response((await run_in_threadpool(run_action, work)).as_json())
 

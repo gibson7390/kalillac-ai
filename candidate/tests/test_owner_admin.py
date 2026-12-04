@@ -24,10 +24,11 @@ from sqlalchemy import event, select
 from account_test_db import make_session_factory, make_sqlite_engine
 from kalillac_admin import auth as admin_auth
 from kalillac_admin.adapters import BillingActions, OperatorActions
-from kalillac_admin.app import CLOSURE_REASONS, build_admin_app
+from kalillac_admin.actions import IN_PROGRESS_SECONDS
+from kalillac_admin.app import CLOSURE_REASONS, build_admin_app, subscription_binding
 from kalillac_admin.auth import AdminConfigError, TokenVerifier, parse_token_hash
 from kalillac_admin.config import AdminSettings, load_admin_settings, load_server_settings
-from kalillac_billing import service as billing_service
+from kalillac_billing import deadlines, service as billing_service
 from kalillac_billing.gateway import BillingProviderError
 from kalillac_db.models import (AccountBilling, AccountEntitlement, AdminAuditEvent, Base, BillingCase,
                                 SupportRequest, User)
@@ -706,7 +707,8 @@ def test_cancellation_reports_its_outcome_truthfully(world, result, outcome, com
     operation = op()
     body = post(world, f"/accounts/{world.closed}/cancel-subscription",
                 {"operation_id": operation, "when": "immediately"}).json()
-    assert (body["outcome"], body["completed"], body["detail"]) == (outcome, completed, "immediately")
+    assert (body["outcome"], body["completed"], body["detail"]) == (
+        outcome, completed, subscription_binding("immediately", "sub_3"))
     assert world.service.calls == [("cancel", world.closed, False, uuid.UUID(operation))]
     if outcome == "scheduled":
         assert body["access_until"] == (NOW + timedelta(days=3)).isoformat()
@@ -736,18 +738,19 @@ def test_an_interrupted_operation_is_in_progress_then_resumed_once(world):
     with world.factory() as session, session.begin():
         admin_audit.append(session, operation_id=operation, phase="intent", actor="owner-test",
                            action="subscription_cancel", target_kind="account", target_id=str(world.closed),
-                           detail="period_end", outcome=None, now=NOW)
+                           detail=subscription_binding("period_end", "sub_3"), outcome=None, now=NOW)
     body = {"operation_id": str(operation), "when": "period_end"}
     reply = post(world, f"/accounts/{world.closed}/cancel-subscription", body)
     assert reply.status_code == 409 and reply.json() == {"error": "operation_in_progress"}
     assert world.service.calls == []
-    world.time[0] = NOW + timedelta(minutes=5)
+    world.time[0] = NOW + timedelta(seconds=IN_PROGRESS_SECONDS + 1)
     resumed = post(world, f"/accounts/{world.closed}/cancel-subscription", body).json()
-    assert (resumed["outcome"], resumed["replayed"]) == ("scheduled", False)
+    # Resumed as a fresh attempt, claimed by its own intent row (A5): the abandoned one keeps its record.
+    assert (resumed["outcome"], resumed["replayed"], resumed["attempt"]) == ("scheduled", False, 2)
     assert world.service.calls == [("cancel", world.closed, True, operation)]
     replayed = post(world, f"/accounts/{world.closed}/cancel-subscription", body).json()
     assert replayed["replayed"] is True and len(world.service.calls) == 1
-    assert [r.phase for r in audit_rows(world)] == ["intent", "outcome"]
+    assert sorted((r.attempt, r.phase) for r in audit_rows(world)) == [(1, "intent"), (2, "intent"), (2, "outcome")]
 
 
 def test_an_outcome_that_is_not_final_can_be_retried_under_the_same_operation_id(world):
@@ -760,8 +763,9 @@ def test_an_outcome_that_is_not_final_can_be_retried_under_the_same_operation_id
     assert (first["outcome"], first["attempt"], first["retry"]) == ("outcome_unknown", 1, "same_operation_id")
     world.service.reconcile_result = BillingProviderError()
     second = post(world, url, {"operation_id": operation}).json()
+    # Attempt 2 sent nothing, so attempt 1's unknown effect stands (A5): never reported as "nothing changed".
     assert (second["outcome"], second["attempt"], second["replayed"], second["retry"]) == (
-        "provider_unavailable", 2, False, "same_operation_id")
+        "outcome_unknown", 2, False, "same_operation_id")
     world.service.reconcile_result = billing_service.ReconcileOutcome("subscription_reconciled")
     third = post(world, url, {"operation_id": operation}).json()
     assert (third["outcome"], third["completed"], third["attempt"], third["retry"]) == (
@@ -812,6 +816,62 @@ def test_a_concurrently_claimed_retry_is_in_progress_not_run_twice(world):
     reply = post(world, f"/accounts/{world.paying}/reconcile", {"operation_id": str(operation)})
     assert reply.status_code == 409 and reply.json() == {"error": "operation_in_progress"}
     assert len(world.service.calls) == 1
+
+
+def test_concurrent_resumptions_of_an_abandoned_attempt_run_it_at_most_once(world):
+    operation = uuid.uuid4()
+    with world.factory() as session, session.begin():
+        admin_audit.append(session, operation_id=operation, phase="intent", actor="owner-test",
+                           action="account_reconcile", target_kind="account", target_id=str(world.paying),
+                           detail=None, outcome=None, now=NOW)
+        # Another resumption already claimed attempt 2.
+        admin_audit.append(session, operation_id=operation, phase="intent", actor="owner-test",
+                           action="account_reconcile", target_kind="account", target_id=str(world.paying),
+                           detail=None, outcome=None, now=NOW, attempt=2)
+    world.time[0] = NOW + timedelta(seconds=IN_PROGRESS_SECONDS + 1)
+    reply = post(world, f"/accounts/{world.paying}/reconcile", {"operation_id": str(operation)})
+    # Attempt 2's intent is itself abandoned now, so a third attempt may be claimed exactly once.
+    assert reply.status_code == 200 and reply.json()["attempt"] == 3
+    assert len(world.service.calls) == 1
+    again = post(world, f"/accounts/{world.paying}/reconcile", {"operation_id": str(operation)}).json()
+    assert again["replayed"] is True and len(world.service.calls) == 1
+
+
+def test_an_unsent_attempt_never_erases_an_earlier_unknown_effect_even_on_replay(world):
+    operation = op()
+    url = f"/accounts/{world.closed}/cancel-subscription"
+    body = {"operation_id": operation, "when": "period_end"}
+    world.service.cancel_result = SimpleNamespace(outcome="outcome_unknown", access_until=None)
+    assert post(world, url, body).json()["outcome"] == "outcome_unknown"
+    world.service.cancel_result = SimpleNamespace(outcome="provider_unavailable", access_until=None)
+    for _ in range(2):
+        reply = post(world, url, body).json()
+        assert (reply["outcome"], reply["completed"], reply["retry"]) == ("outcome_unknown", False,
+                                                                        "same_operation_id")
+    world.service.cancel_result = SimpleNamespace(outcome="scheduled", access_until=NOW + timedelta(days=3))
+    settled = post(world, url, body).json()
+    assert (settled["outcome"], settled["completed"]) == ("scheduled", True)
+
+
+def test_a_retry_after_the_subscription_was_replaced_is_refused_not_redirected(world):
+    operation = op()
+    url = f"/accounts/{world.closed}/cancel-subscription"
+    world.service.cancel_result = SimpleNamespace(outcome="outcome_unknown", access_until=None)
+    assert post(world, url, {"operation_id": operation, "when": "period_end"}).json()["outcome"] == "outcome_unknown"
+    with world.factory() as session, session.begin():
+        session.get(AccountBilling, world.closed).stripe_subscription_id = "sub_replacement"
+    reply = post(world, url, {"operation_id": operation, "when": "period_end"})
+    assert reply.status_code == 409 and reply.json() == {"error": "operation_id_reused"}
+    assert len(world.service.calls) == 1
+
+
+def test_a_cancel_detail_binds_the_subscription_without_revealing_it():
+    detail = subscription_binding("immediately", "sub_SECRET1")
+    assert detail.startswith("immediately:") and len(detail) <= 48 and "SECRET" not in detail
+    assert subscription_binding("period_end", "") == "period_end:none"
+    assert subscription_binding("period_end", "sub_a") != subscription_binding("period_end", "sub_b")
+    assert IN_PROGRESS_SECONDS > max(deadlines.CLOSURE_DEADLINE_SECONDS, deadlines.RECONCILE_DEADLINE_SECONDS,
+                                     deadlines.SUBSCRIPTION_CHANGE_DEADLINE_SECONDS)
 
 
 def test_a_failed_audit_append_is_reported_not_hidden(world, monkeypatch):

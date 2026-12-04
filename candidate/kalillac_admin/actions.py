@@ -14,11 +14,20 @@ external(...)  an effect outside one local transaction (Stripe, the V1 operator 
                  attempt is claimed by inserting its own intent row, so two concurrent retries never both
                  run. After MAX_ATTEMPTS the last outcome is replayed and a new operation id is required.
                - A repeated id whose latest intent has no outcome yet is refused as in progress for
-                 IN_PROGRESS_SECONDS, and after that resumed: the call runs again and its outcome is
-                 recorded once.
-               Every external action here is safe to repeat: reconciliation re-reads Stripe; cancellation
-               and the hold are idempotent and cancellation reuses the operation id as Stripe's idempotency
-               key; the V1 authority replays its own operation id.
+                 IN_PROGRESS_SECONDS (longer than any external operation's own deadline), and after that a
+                 fresh attempt is claimed exactly like a retry: by inserting the next attempt's intent row
+                 under the unique (operation_id, attempt, phase) key, so concurrent resumptions never both
+                 run. The abandoned attempt keeps its own record (it may still append its outcome).
+               - Uncertainty is sticky. While an earlier attempt's effect is unknown (it recorded
+                 outcome_unknown, or never recorded an outcome), a later attempt that sent nothing
+                 (NOT_SENT: provider, authority or database unavailable) reports outcome_unknown, never the
+                 "nothing changed" of its own outcome. Only an authoritative outcome (one that read or
+                 changed the provider) settles it. Each attempt's row records its own outcome truthfully.
+               Every external action here is safe to repeat, which is what makes a late abandoned attempt
+               harmless: reconciliation re-reads Stripe; cancellation reuses the operation id as Stripe's
+               idempotency key and is bound to the subscription it was first sent for (a retry that finds a
+               different linked subscription is refused: target_changed); the hold carries its revision;
+               the V1 authority replays its own operation id.
 
 Every result carries `retry`: null when the action completed; "same_operation_id" when its outcome is not
 final and the same id may be sent again; "new_operation_id" when the outcome is final (or the attempts are
@@ -37,11 +46,27 @@ from sqlalchemy.exc import IntegrityError
 from kalillac_db.models.admin_audit_event import MAX_ATTEMPTS
 from kalillac_db.repositories import admin_audit
 
-IN_PROGRESS_SECONDS = 120
+IN_PROGRESS_SECONDS = 300
 
 # Outcomes that are not a final answer: the same operation id may be attempted again.
 RETRYABLE = frozenset({"outcome_unknown", "provider_unavailable", "reconciliation_busy", "security_unavailable",
                        "billing_unavailable"})
+# Retryable outcomes that mean this attempt sent nothing; they never settle an earlier unknown effect.
+NOT_SENT = RETRYABLE - {"outcome_unknown"}
+
+
+def _uncertain_before(stored, attempt):
+    """An attempt before `attempt` whose effect is unknown: it recorded outcome_unknown, or no outcome."""
+    return any(earlier < attempt and ("outcome" not in phases or phases["outcome"][4] == "outcome_unknown")
+               for earlier, phases in stored.items())
+
+
+def effective_outcome(outcome, stored, attempt):
+    """The operation's outcome as reported: an earlier unknown effect is not erased by a later attempt that
+    sent nothing."""
+    if outcome in NOT_SENT and _uncertain_before(stored, attempt):
+        return "outcome_unknown"
+    return outcome
 
 
 class OperationConflict(Exception):
@@ -124,8 +149,9 @@ class Auditor:
     def _replay(self, stored, attempt, operation_id, action, target_kind, target_id, detail, completed):
         """This attempt's recorded outcome as a replay, after checking the id names this same action."""
         self._check(stored, action, target_kind, target_id, detail)
-        return self._result(operation_id, action, target_kind, target_id, detail, stored[attempt]["outcome"][4],
-                            completed, attempt, replayed=True)
+        outcome = effective_outcome(stored[attempt]["outcome"][4], stored, attempt)
+        return self._result(operation_id, action, target_kind, target_id, detail, outcome, completed, attempt,
+                            replayed=True)
 
     def _append(self, session, operation_id, phase, action, target_kind, target_id, detail, outcome, attempt=1):
         admin_audit.append(session, operation_id=operation_id, phase=phase, actor=self.actor, action=action,
@@ -157,7 +183,6 @@ class Auditor:
     def external(self, *, operation_id, action, target_kind, target_id, detail, completed, call):
         """call() -> (outcome code, extra dict). Each attempt: its intent recorded first, its outcome after."""
         stored = self._stored(operation_id)
-        claim = True
         if stored:
             self._check(stored, action, target_kind, target_id, detail)
             attempt = max(stored)
@@ -167,25 +192,27 @@ class Auditor:
                 if outcome in completed or outcome not in RETRYABLE or attempt >= MAX_ATTEMPTS:
                     return self._replay(stored, attempt, operation_id, action, target_kind, target_id, detail,
                                         completed)
-                attempt += 1                            # A fresh attempt after an outcome that is not final.
             elif self.clock() - latest["intent"][5] < timedelta(seconds=IN_PROGRESS_SECONDS):
                 raise OperationInProgress()
-            else:
-                claim = False                           # Resume the abandoned attempt.
+            elif attempt >= MAX_ATTEMPTS:
+                # Abandoned, and no attempt is left: its effect stays unknown.
+                return self._result(operation_id, action, target_kind, target_id, detail, "outcome_unknown",
+                                    completed, attempt, replayed=True)
+            # A fresh attempt, after an outcome that is not final or an abandoned attempt, claimed atomically.
+            attempt += 1
         else:
             attempt = 1
-        if claim:
-            try:
-                with self.factory() as session, session.begin():
-                    self._append(session, operation_id, "intent", action, target_kind, target_id, detail, None,
-                                 attempt)
-            except IntegrityError:
-                # A concurrent request claimed this attempt: its outcome when recorded, else in progress.
-                stored = self._stored(operation_id)
-                if "outcome" in stored.get(attempt, {}):
-                    return self._replay(stored, attempt, operation_id, action, target_kind, target_id, detail,
-                                        completed)
-                raise OperationInProgress() from None
+        try:
+            with self.factory() as session, session.begin():
+                self._append(session, operation_id, "intent", action, target_kind, target_id, detail, None,
+                             attempt)
+        except IntegrityError:
+            # A concurrent request claimed this attempt: its outcome when recorded, else in progress.
+            stored = self._stored(operation_id)
+            if "outcome" in stored.get(attempt, {}):
+                return self._replay(stored, attempt, operation_id, action, target_kind, target_id, detail,
+                                    completed)
+            raise OperationInProgress() from None
         outcome, extra = call()
         recorded = True
         try:
@@ -202,5 +229,6 @@ class Auditor:
         except Exception:
             # The action ran; only its record failed. Report the outcome truthfully, flagged unrecorded.
             recorded = False
-        return self._result(operation_id, action, target_kind, target_id, detail, outcome, completed, attempt,
+        return self._result(operation_id, action, target_kind, target_id, detail,
+                            effective_outcome(outcome, stored, attempt), completed, attempt,
                             replayed=False, audit_recorded=recorded, extra=extra)
