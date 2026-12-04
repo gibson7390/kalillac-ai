@@ -53,11 +53,15 @@ import pytest
 MARKER = "github-actions-service-container"
 NAMESPACE_MARKER = "commercial-disposable-network-namespace"
 WORKFLOW_FILE = ".github/workflows/provider-ceilings-postgres.yml"
+# The only workflows that may set the disposable-PostgreSQL marker: each starts its own throwaway PostgreSQL 16
+# on a GitHub-hosted Linux runner with random per-run passwords.
+WORKFLOW_FILES = (WORKFLOW_FILE, ".github/workflows/commercial-backend-verification.yml")
 CANDIDATE_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 5432
-HEAD = "0032_commercial_support_admin"
+HEAD = "0033_commercial_closure_terminal"
 CHAIN = (
+    "0033_commercial_closure_terminal",
     "0032_commercial_support_admin",
     "0031_finance_spending_controls",
     "0030_commercial_billing_closure",
@@ -135,8 +139,8 @@ def authorization_decision(environ):
         return "fail", "GitHub Actions without the exact disposable-PostgreSQL marker"
     if environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or environ.get("RUNNER_OS") != "Linux":
         return "fail", "the marker is set outside a GitHub-hosted Linux runner"
-    if f"/{WORKFLOW_FILE}@" not in environ.get("GITHUB_WORKFLOW_REF", ""):
-        return "fail", "the marker is set outside " + WORKFLOW_FILE
+    if not any(f"/{workflow}@" in environ.get("GITHUB_WORKFLOW_REF", "") for workflow in WORKFLOW_FILES):
+        return "fail", "the marker is set outside " + " or ".join(WORKFLOW_FILES)
     return "run", "disposable GitHub Actions PostgreSQL job"
 
 
@@ -157,6 +161,8 @@ def test_authorization_decision_logic():
     good = {"GITHUB_ACTIONS": "true", "CEILING_PG_DISPOSABLE": MARKER, "RUNNER_ENVIRONMENT": "github-hosted",
             "RUNNER_OS": "Linux", "GITHUB_WORKFLOW_REF": f"owner/repo/{WORKFLOW_FILE}@refs/heads/x"}
     assert authorization_decision(good)[0] == "run"
+    assert authorization_decision(dict(good, GITHUB_WORKFLOW_REF=(
+        "owner/repo/.github/workflows/commercial-backend-verification.yml@refs/heads/x")))[0] == "run"
     assert authorization_decision({})[0] == "skip"
     local = {"CEILING_PG_DISPOSABLE": NAMESPACE_MARKER, "CEILING_PG_PARENT_NETNS": "1234",
              "CEILING_PG_DATA_ROOT": "/tmp/kalillac-commercial-provider.AbCD1234/data"}
@@ -170,6 +176,7 @@ def test_authorization_decision_logic():
             dict(good, RUNNER_ENVIRONMENT="self-hosted"),
             dict(good, RUNNER_OS="Windows"),
             dict(good, GITHUB_WORKFLOW_REF="owner/repo/.github/workflows/other.yml@refs/heads/x"),
+            dict(good, GITHUB_WORKFLOW_REF="owner/repo/.github/workflows/commercial-backend-verification.yml.x@r"),
     ):
         assert authorization_decision(environ)[0] == "fail", environ
 

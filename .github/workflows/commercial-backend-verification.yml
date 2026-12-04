@@ -1,0 +1,683 @@
+# Verification of the commercial backend (billing, finance, provider controls, accounts, closure, owner admin,
+# migrations and recovery) at one exact commit. Synthetic fixtures only: no repository secret, Stripe key,
+# provider, deployment or existing database is used; candidate/tests/conftest.py refuses every non-loopback
+# connection. Permissions are read-only and the checkout keeps no credential.
+#
+# Jobs (each on its own hosted runner, so database work cannot interfere across jobs; within a job every pytest
+# invocation gets its own disposable PostgreSQL 16 cluster from candidate/tools/run_with_disposable_postgres.py,
+# built from the runner image's /usr/lib/postgresql/16/bin as in encryption-s2-governed-verification):
+#   commercial-unit      keyword selection without PostgreSQL (ci/commercial/shard.py UNIT_FILTER)
+#   closure-wiring       billing closure, account routes, premium journey, lifecycle, recovery credential, issuance
+#   admin-privileges     owner admin and its database privileges
+#   migration-recovery   commercial recovery, release preflight, account migration, V1 transition
+#   postgres-shard (x4)  every other tests/test_*_postgres.py, deterministic round-robin; the partition is verified
+#   provider-ceilings    tests/test_provider_controls_postgres.py on a disposable postgres:16 container on
+#                        127.0.0.1:5432 whose passwords are generated per run and masked
+#   governed             tests/test_governed_*.py with the governed controls and trace
+#   source-trust         tests/test_source_trust_behavior.py with Node 22 (no skip allowed)
+#   summary              complete accounting; fails on any missing JUnit, failure, error or rerun-only pass
+#
+# Diagnostic reruns (ci/commercial/rerun_policy.py, ci/commercial/infra-rerun-allowlist.txt): only when every
+# failing id is allowlisted with a written infrastructure reason, once, into <suite>-rerun.xml. A rerun never makes
+# a job or the workflow green.
+#
+# Evidence: raw output stays in $RUNNER_TEMP/commercial-raw (never uploaded, never printed whole). Only sanitized
+# copies of the JUnit, pytest logs, the run record and commit.txt are uploaded (ci/commercial/sanitize.py), never
+# PostgreSQL server logs, cluster records, data directories or environment dumps. See ci/commercial/README.md.
+name: commercial-backend-verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "Full lowercase 40-character commit SHA to verify"
+        required: true
+        type: string
+  # Never on a push of the feature branch or a pull request: runner minutes are spent only when a verifier asks
+  # for a verdict on one commit, by dispatch (once this file is on the default branch) or, before that, by
+  # pushing that commit to a dedicated verify/commercial-backend/<name> branch.
+  push:
+    branches: ["verify/commercial-backend/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.commit_sha || github.sha }}
+  cancel-in-progress: false
+
+env:
+  # The dispatch input reaches shells only through this variable (never interpolated into script source) and is
+  # validated as the first step of every job before anything is checked out.
+  TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.commit_sha || github.sha }}
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_NO_INPUT: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  commercial-unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
+      KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
+      KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      # May contact the Python package index. Billing (the stripe library, used offline) and the document
+      # libraries are needed by selected suites, which would otherwise skip (subscription-foundation pattern).
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          -r requirements-files.txt -r requirements-dev.txt
+      - name: Run the commercial unit selection (no PostgreSQL)
+        run: >-
+          python -B ci/commercial/run_suite.py --suite commercial-unit --raw "$RAW" --root candidate
+          --pg none --deadline-minutes 40 --rerun-deadline-minutes 10
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/commercial-unit" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-commercial-unit
+          path: ${{ runner.temp }}/commercial-publish/commercial-unit/
+          if-no-files-found: error
+          retention-days: 14
+
+  closure-wiring:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
+      KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
+      KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
+      KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
+      KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          -r requirements-files.txt -r requirements-dev.txt
+      - name: Require the runner's PostgreSQL 16 server binaries and no ambient libpq variables
+        run: |
+          for tool in initdb pg_ctl postgres psql; do
+            [ -x "$KALILLAC_GOVERNED_PGBIN/$tool" ] || { echo "::error::$tool missing in $KALILLAC_GOVERNED_PGBIN"; exit 1; }
+          done
+          version="$("$KALILLAC_GOVERNED_PGBIN/postgres" --version)"; echo "$version"
+          [[ "$version" =~ \(PostgreSQL\)\ 16\. ]] || { echo "::error::PostgreSQL 16 is required"; exit 1; }
+          if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
+      - name: Run the closure and account wiring suites (disposable PostgreSQL per invocation)
+        run: >-
+          python -B ci/commercial/run_suite.py --suite closure-wiring --raw "$RAW" --root candidate
+          --pg disposable --deadline-minutes 35 --rerun-deadline-minutes 10
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/closure-wiring" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-closure-wiring
+          path: ${{ runner.temp }}/commercial-publish/closure-wiring/
+          if-no-files-found: error
+          retention-days: 14
+
+  admin-privileges:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
+      KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
+      KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
+      KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
+      KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          -r requirements-files.txt -r requirements-dev.txt
+      - name: Require the runner's PostgreSQL 16 server binaries and no ambient libpq variables
+        run: |
+          for tool in initdb pg_ctl postgres psql; do
+            [ -x "$KALILLAC_GOVERNED_PGBIN/$tool" ] || { echo "::error::$tool missing in $KALILLAC_GOVERNED_PGBIN"; exit 1; }
+          done
+          version="$("$KALILLAC_GOVERNED_PGBIN/postgres" --version)"; echo "$version"
+          [[ "$version" =~ \(PostgreSQL\)\ 16\. ]] || { echo "::error::PostgreSQL 16 is required"; exit 1; }
+          if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
+      - name: Run the owner admin and privilege suites (disposable PostgreSQL per invocation)
+        run: >-
+          python -B ci/commercial/run_suite.py --suite admin-privileges --raw "$RAW" --root candidate
+          --pg disposable --deadline-minutes 25 --rerun-deadline-minutes 10
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/admin-privileges" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-admin-privileges
+          path: ${{ runner.temp }}/commercial-publish/admin-privileges/
+          if-no-files-found: error
+          retention-days: 14
+
+  migration-recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
+      KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
+      KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
+      KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
+      KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          -r requirements-files.txt -r requirements-dev.txt
+      - name: Require the runner's PostgreSQL 16 server binaries and no ambient libpq variables
+        run: |
+          for tool in initdb pg_ctl postgres psql; do
+            [ -x "$KALILLAC_GOVERNED_PGBIN/$tool" ] || { echo "::error::$tool missing in $KALILLAC_GOVERNED_PGBIN"; exit 1; }
+          done
+          version="$("$KALILLAC_GOVERNED_PGBIN/postgres" --version)"; echo "$version"
+          [[ "$version" =~ \(PostgreSQL\)\ 16\. ]] || { echo "::error::PostgreSQL 16 is required"; exit 1; }
+          if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
+      - name: Run the migration and recovery suites (disposable PostgreSQL per invocation)
+        run: >-
+          python -B ci/commercial/run_suite.py --suite migration-recovery --raw "$RAW" --root candidate
+          --pg disposable --deadline-minutes 25 --rerun-deadline-minutes 10
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/migration-recovery" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-migration-recovery
+          path: ${{ runner.temp }}/commercial-publish/migration-recovery/
+          if-no-files-found: error
+          retention-days: 14
+
+  postgres-shard:
+    name: postgres-shard-${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        # Must equal ci/commercial/shard.py SHARDS; summarize.py requires every shard's artifact.
+        shard: [1, 2, 3, 4]
+    env:
+      KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
+      KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
+      KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
+      KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
+      KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          -r requirements-files.txt -r requirements-dev.txt
+      - name: Require the runner's PostgreSQL 16 server binaries and no ambient libpq variables
+        run: |
+          for tool in initdb pg_ctl postgres psql; do
+            [ -x "$KALILLAC_GOVERNED_PGBIN/$tool" ] || { echo "::error::$tool missing in $KALILLAC_GOVERNED_PGBIN"; exit 1; }
+          done
+          version="$("$KALILLAC_GOVERNED_PGBIN/postgres" --version)"; echo "$version"
+          [[ "$version" =~ \(PostgreSQL\)\ 16\. ]] || { echo "::error::PostgreSQL 16 is required"; exit 1; }
+          if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
+      # run_suite.py also verifies the partition (no PostgreSQL file dropped or run twice) and records it.
+      - name: Show the shard plan
+        run: python -B ci/commercial/shard.py plan --root candidate
+      - name: Run this shard (disposable PostgreSQL per invocation)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: >-
+          python -B ci/commercial/run_suite.py --suite "postgres-shard-$SHARD" --raw "$RAW" --root candidate
+          --pg disposable --deadline-minutes 50 --rerun-deadline-minutes 10
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/postgres-shard-$SHARD" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-postgres-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/commercial-publish/postgres-shard-${{ matrix.shard }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  provider-ceilings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # The suite's contract (tests/test_provider_controls_postgres.py): the exact marker, 127.0.0.1:5432 and the
+      # three passwords, which are generated per run below instead of being committed.
+      CEILING_PG_DISPOSABLE: github-actions-service-container
+      CEILING_PG_HOST: 127.0.0.1
+      CEILING_PG_PORT: "5432"
+      CEILING_PG_ADMIN_USER: postgres
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      # The same three files as provider-ceilings-postgres.yml.
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-dev.txt
+      # The suite refuses any GitHub Actions workflow other than the one named in its WORKFLOW_FILE constant
+      # (GITHUB_WORKFLOW_REF). Until it also accepts this file, its collection fails here, which the JUnit records.
+      - name: Check that the provider suite authorizes this workflow
+        run: |
+          if ! grep -q 'commercial-backend-verification\.yml' candidate/tests/test_provider_controls_postgres.py; then
+            echo "::error::tests/test_provider_controls_postgres.py authorizes only provider-ceilings-postgres.yml; its collection will fail in this workflow until the test also accepts .github/workflows/commercial-backend-verification.yml"
+          fi
+      - name: Generate the per-run disposable passwords (masked)
+        run: |
+          for name in CEILING_PG_ADMIN_PASSWORD CEILING_PG_MIGRATE_PASSWORD CEILING_PG_APP_PASSWORD; do
+            value="$(openssl rand -hex 24)"
+            [ "${#value}" -eq 48 ] || { echo "::error::password generation failed"; exit 1; }
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+      # A step-started container rather than a service container: service containers start before any step, so
+      # their password could only be a committed constant. Same image, user, database, port and health check.
+      - name: Start the disposable PostgreSQL 16 container on 127.0.0.1:5432
+        run: |
+          if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
+          POSTGRES_PASSWORD="$CEILING_PG_ADMIN_PASSWORD" docker run --detach --name kalillac-ceiling-pg \
+            --env POSTGRES_USER=postgres --env POSTGRES_PASSWORD --env POSTGRES_DB=postgres \
+            --publish 127.0.0.1:5432:5432 \
+            --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 20 \
+            postgres:16 > /dev/null
+          for _ in $(seq 1 60); do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' kalillac-ceiling-pg)" = healthy ]; then
+              docker exec kalillac-ceiling-pg postgres --version
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::the disposable PostgreSQL container did not become healthy"; exit 1
+      - name: Run the provider-ceiling suite
+        run: >-
+          python -B ci/commercial/run_suite.py --suite provider-ceilings --raw "$RAW" --root candidate
+          --pg none --deadline-minutes 20 --rerun-deadline-minutes 10
+          --secret-env CEILING_PG_ADMIN_PASSWORD --secret-env CEILING_PG_MIGRATE_PASSWORD
+          --secret-env CEILING_PG_APP_PASSWORD
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/provider-ceilings" --commit "$TARGET_SHA"
+          --secret-env CEILING_PG_ADMIN_PASSWORD --secret-env CEILING_PG_MIGRATE_PASSWORD
+          --secret-env CEILING_PG_APP_PASSWORD
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-provider-ceilings
+          path: ${{ runner.temp }}/commercial-publish/provider-ceilings/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove the disposable PostgreSQL container
+        if: ${{ always() }}
+        run: docker rm --force --volumes kalillac-ceiling-pg > /dev/null 2>&1 || true
+
+  governed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      KALILLAC_GOVERNED_PGBIN: /usr/lib/postgresql/16/bin
+      KALILLAC_GOVERNED_TEST_CONTROLS: "1"
+      KALILLAC_GOVERNED_TRACE: "1"
+      KALILLAC_REGISTRATION_REQUIRE_POSTGRES: "true"
+      KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
+      KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
+      KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      # The same four files as encryption-s2-governed-verification.yml (the governed module checks its pins).
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-dev.txt -r requirements-database.txt
+          -r requirements-files.txt
+      - name: Require the runner's PostgreSQL 16 server binaries and no ambient libpq variables
+        run: |
+          for tool in initdb pg_ctl postgres psql; do
+            [ -x "$KALILLAC_GOVERNED_PGBIN/$tool" ] || { echo "::error::$tool missing in $KALILLAC_GOVERNED_PGBIN"; exit 1; }
+          done
+          version="$("$KALILLAC_GOVERNED_PGBIN/postgres" --version)"; echo "$version"
+          [[ "$version" =~ \(PostgreSQL\)\ 16\. ]] || { echo "::error::PostgreSQL 16 is required"; exit 1; }
+          if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
+      # The governed fixtures create their own disposable clusters; the outer one serves any fixture that reads
+      # KALILLAC_REGISTRATION_TEST_POSTGRES_URL outside them (the local runner's arrangement).
+      - name: Run the governed suites (governed controls and trace on)
+        run: >-
+          python -B ci/commercial/run_suite.py --suite governed --raw "$RAW" --root candidate
+          --pg disposable --deadline-minutes 35 --rerun-deadline-minutes 10
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/governed" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-governed
+          path: ${{ runner.temp }}/commercial-publish/governed/
+          if-no-files-found: error
+          retention-days: 14
+
+  source-trust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      - name: Install the repository's pinned dependencies
+        run: >-
+          python -m pip install
+          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
+          -r requirements-files.txt -r requirements-dev.txt
+      # No dependency cache is restored or saved; nothing is installed with npm.
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Require Node 22 and a Chromium-family browser on PATH
+        run: |
+          node_version="$(node --version)"; echo "node $node_version"
+          [[ "$node_version" == v22.* ]] || { echo "::error::Node 22 is required"; exit 1; }
+          for name in microsoft-edge microsoft-edge-stable chromium chromium-browser google-chrome google-chrome-stable; do
+            if command -v "$name" >/dev/null 2>&1; then echo "browser: $name"; exit 0; fi
+          done
+          echo "::error::no supported Chromium-family browser is installed on this runner"; exit 1
+      - name: Run the source-trust suite (no skip allowed)
+        run: >-
+          python -B ci/commercial/run_suite.py --suite source-trust --raw "$RAW" --root candidate
+          --pg none --deadline-minutes 15 --rerun-deadline-minutes 10 --require-no-skips
+      - name: Sanitize the evidence
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/source-trust" --commit "$TARGET_SHA"
+      - name: Upload the sanitized evidence
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-source-trust
+          path: ${{ runner.temp }}/commercial-publish/source-trust/
+          if-no-files-found: error
+          retention-days: 14
+
+  summary:
+    needs:
+      - commercial-unit
+      - closure-wiring
+      - admin-privileges
+      - migration-recovery
+      - postgres-shard
+      - provider-ceilings
+      - governed
+      - source-trust
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Validate the commit SHA and prepare the private raw directory
+        run: |
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit_sha must be a full lowercase 40-character commit SHA"; exit 1
+          fi
+          umask 077; mkdir -p "$RUNNER_TEMP/commercial-raw"
+          echo "RAW=$RUNNER_TEMP/commercial-raw" >> "$GITHUB_ENV"
+      - name: Check out exactly that commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          persist-credentials: false
+      - name: Confirm the checked-out commit
+        id: head
+        run: |
+          head="$(git rev-parse HEAD)"
+          [ "$head" = "$TARGET_SHA" ] || { echo "::error::checked out $head, expected $TARGET_SHA"; exit 1; }
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.15"
+      # A missing artifact is not an error here: the accounting below reports it as a crashed or timed-out job.
+      - name: Download every job's sanitized evidence
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: commercial-*
+          path: ${{ runner.temp }}/commercial-artifacts
+      - name: Account for every job (fails on any missing JUnit, failure, error or rerun-only pass)
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set +e
+          python -B ci/commercial/summarize.py --artifacts "$RUNNER_TEMP/commercial-artifacts" \
+            --commit "$TARGET_SHA" --root candidate --markdown "$RAW/summary.md" --json "$RAW/summary.json" \
+            --needs-json "$NEEDS_JSON"
+          rc=$?
+          python -B ci/commercial/shard.py verify --root candidate || rc=1
+          python -B ci/commercial/rerun_policy.py check || rc=1
+          # A GitHub "re-run jobs" attempt mixes artifacts of different attempts and is itself a rerun: it is
+          # diagnostic only. Dispatch a fresh run for the same commit to obtain a verdict.
+          if [ "$RUN_ATTEMPT" != "1" ]; then
+            echo "::error::run attempt $RUN_ATTEMPT: re-run attempts are diagnostic and never a verdict"
+            echo "**Run attempt $RUN_ATTEMPT: re-run attempts are diagnostic only; this run cannot pass.**" >> "$GITHUB_STEP_SUMMARY"
+            rc=1
+          fi
+          exit $rc
+      - name: Sanitize the summary
+        id: sanitize
+        if: ${{ always() && steps.head.outcome == 'success' }}
+        run: >-
+          python -B ci/commercial/sanitize.py --raw "$RAW"
+          --out "$RUNNER_TEMP/commercial-publish/summary" --commit "$TARGET_SHA"
+      - name: Upload the summary
+        if: ${{ always() && steps.sanitize.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: commercial-summary
+          path: ${{ runner.temp }}/commercial-publish/summary/
+          if-no-files-found: error
+          retention-days: 14

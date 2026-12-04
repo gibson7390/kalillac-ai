@@ -1,0 +1,13 @@
+# Infrastructure-only diagnostic rerun allowlist for .github/workflows/commercial-backend-verification.yml.
+#
+# Format: <pytest node id relative to candidate/> | <written infrastructure reason (20+ characters)>
+# '*' is the only wildcard; brackets are literal. See ci/commercial/README.md ("Diagnostic rerun policy").
+#
+# An entry here never makes a run green. It only allows ONE rerun of exactly the failing ids, into a separate
+# JUnit file, when every failing id of the initial run is listed. The workflow still fails and the summary marks
+# the test "initial failure - diagnostic rerun passed - requires human classification". Add an entry only with a
+# documented infrastructure cause (see docs/KNOWN-INTERMITTENT-TESTS.md), never for a product assertion.
+
+tests/test_provider_controls_postgres.py::test_anonymous_first_row_race_admits_exactly_the_limit | Connection timeout under runner CPU contention: the concurrent racer processes connect with bounded timeouts, which CPU starvation can exceed before any assertion is reached.
+tests/test_provider_controls_postgres.py::test_finance_provider_budgets_are_independent_under_concurrency | Worker process teardown under load: the spawned worker processes must exit within a bound, which runner load can overrun independently of the budgets asserted.
+tests/test_v1_issuance_postgres.py::test_interrupted_issuance_rolls_back_everything[lock-timeout] | Blocker thread release timing: the case depends on when a blocker thread releases its lock, which scheduler delay on a loaded runner can shift.
