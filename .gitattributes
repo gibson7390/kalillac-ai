@@ -39,3 +39,5 @@ candidate/tests/vectors/encryption_foundation/wycheproof_aes256_gcm_siv.json tex
 
 # The stage-S3 CI job checks its expected-test inventory by SHA-256 and Git blob ID: LF in every working copy.
 .github/encryption-s3/expected-tests.txt text eol=lf
+# Verbatim historical migration files: their bytes are checked against the original git blobs.
+candidate/tests/fixtures/commercial_predecessors/*.py -text

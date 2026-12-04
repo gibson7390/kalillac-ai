@@ -1,0 +1,291 @@
+"""The commercial catalog fingerprint and repair, without PostgreSQL: the vendored predecessor definitions,
+the reviewed digests and grant sets, the classification table, the repair plans and the operator command's
+argument and report-path refusals. The catalog itself is exercised on PostgreSQL by
+test_commercial_migration_repair_postgres.py."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+from pathlib import Path
+import sys
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+
+from kalillac_billing import closure
+from kalillac_db import commercial_catalog as catalog
+from kalillac_db import commercial_repair as repair
+from kalillac_db.commercial_catalog import (ABSENT, CORRECTED, EARLY, NONE, ORIGINAL, PRESENT, TERMINAL, UNKNOWN,
+                                            ACTIONS_0032 as A32, ACTIONS_0033 as A33)
+
+CANDIDATE = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "commercial_predecessors"
+# `git ls-tree <commit> candidate/migrations/versions/` at the commits that defined them.
+BLOBS = {"original_0030_91fcfcc.py": "e00c59ba0a2b2709c7dbf673bd9765a21c718ba1",
+         "original_0032_eef5026.py": "f3ee5ff9455388fb5c43e6ab8a33526726b5f1e5"}
+
+_spec = importlib.util.spec_from_file_location("commercial_schema_repair",
+                                               CANDIDATE / "tools" / "commercial_schema_repair.py")
+tool = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = tool
+_spec.loader.exec_module(tool)
+
+R29, R30, R31, R32 = catalog.BEFORE_REVISION, *catalog.COMMERCIAL_REVISIONS
+R33, R34 = catalog.TERMINAL_REVISIONS
+
+
+def fixture(name):
+    spec = importlib.util.spec_from_file_location(f"commercial_predecessor_{name[:-3]}", FIXTURES / name)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# --- the vendored predecessors and the reviewed definitions ----------------------------------------------
+
+@pytest.mark.parametrize("name", sorted(BLOBS))
+def test_the_vendored_predecessors_are_the_historical_blobs(name):
+    data = (FIXTURES / name).read_bytes()
+    assert b"\r" not in data
+    assert hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == BLOBS[name]
+
+
+def test_the_original_guard_digest_is_the_vendored_body():
+    original = fixture("original_0030_91fcfcc.py")
+    assert original.BODY_SHA256 == catalog.ORIGINAL_GUARD_SHA256
+    assert original.revision == R30 and original.TRIGGER_DEFINITION == catalog.migration(R30).TRIGGER_DEFINITION
+
+
+def test_the_reviewed_guard_digests_come_from_the_migrations():
+    digests = catalog.guard_digests()
+    assert digests[TERMINAL] == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    assert digests[CORRECTED] == "724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998"
+    assert len(set(digests.values())) == 3
+
+
+def test_the_original_admin_grants_are_eef5026s():
+    original = fixture("original_0032_eef5026.py")
+    assert catalog.parse_grants(list(original.ADMIN_GRANTS)) == catalog.original_admin_grants()
+    assert catalog.original_admin_grants() <= catalog.corrected_admin_grants()
+
+
+def test_the_admin_grant_sets():
+    base, fenced = catalog.corrected_admin_grants(), catalog.corrected_admin_grants(fenced=True)
+    assert ("schema", "kalillac", "USAGE") in base
+    assert ("function", "commercial_change_spending_hold", "EXECUTE") in base
+    assert ("column", "account_billing", "checkout_escalation", "UPDATE") in fenced - base
+    assert base not in catalog.incomplete_admin_grants() and fenced not in catalog.incomplete_admin_grants(True)
+    assert base in catalog.incomplete_admin_grants(True)
+    assert all(entry[1] not in catalog.EARLY_ADMIN_MISSING_TABLES
+               for entry in min(catalog.incomplete_admin_grants(), key=len))
+
+
+def test_the_check_renderings_match_postgresql():
+    # As test_billing_closure_postgres reads it from PostgreSQL 16.
+    assert catalog.any_check("kind", catalog.migration(R30).KINDS) == (
+        "CHECK (((kind)::text = ANY ((ARRAY['refund'::character varying, 'dispute'::character varying,"
+        " 'closed_account'::character varying])::text[])))")
+    assert catalog.fence_check().startswith("CHECK (((checkout_escalation IS NULL) OR ((checkout_escalation)::text")
+
+
+def test_the_corrected_0030_upgrade_is_recorded_from_its_own_file():
+    columns, cap = repair.corrected_0030_upgrade()
+    assert columns == catalog.CLOSURE_COLUMNS
+    assert cap.strip().startswith("UPDATE kalillac.account_entitlements AS e")
+    from alembic import op
+    assert catalog.migration(R30).op is op            # The shared copy is never patched.
+
+
+def test_the_guard_repair_statements_replace_only_the_body():
+    m30 = catalog.migration(R30)
+    statements = repair._guard_statements(m30)
+    assert statements[1].startswith("CREATE OR REPLACE FUNCTION kalillac.commercial_billing_closure_guard()")
+    assert m30.BODY in statements[1] and statements[-1] == m30.POSTCONDITION
+    assert not any("CREATE TRIGGER" in statement for statement in statements)
+
+
+# --- the classification table ----------------------------------------------------------------------------
+
+HEAD_STATES = (TERMINAL, PRESENT, CORRECTED, A33)
+
+CASES = [
+    ([R34], *HEAD_STATES, CORRECTED, PRESENT, catalog.HEAD),
+    ([R34], *HEAD_STATES, NONE, PRESENT, catalog.HEAD),
+    ([R34], *HEAD_STATES, EARLY, PRESENT, catalog.EARLY_ADMIN_GRANTS),
+    ([R33], *HEAD_STATES, NONE, ABSENT, catalog.TERMINAL_PREDECESSOR),
+    ([R33], *HEAD_STATES, NONE, PRESENT, catalog.UNSUPPORTED_MIXED),
+    ([R34], *HEAD_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], CORRECTED, PRESENT, CORRECTED, A32, NONE, ABSENT, catalog.CORRECTED_0032),
+    ([R32], CORRECTED, PRESENT, CORRECTED, A32, CORRECTED, ABSENT, catalog.CORRECTED_0032),
+    ([R32], CORRECTED, PRESENT, CORRECTED, A32, EARLY, ABSENT, catalog.EARLY_ADMIN_GRANTS),
+    ([R31], CORRECTED, PRESENT, ABSENT, ABSENT, NONE, ABSENT, catalog.CORRECTED_PARTIAL),
+    ([R30], CORRECTED, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.CORRECTED_PARTIAL),
+    ([R32], ORIGINAL, PRESENT, ORIGINAL, A32, ORIGINAL, ABSENT, catalog.ORIGINAL_0032),         # eef5026
+    ([R32], ORIGINAL, PRESENT, ORIGINAL, A32, NONE, ABSENT, catalog.ORIGINAL_0032),
+    ([R32], ORIGINAL, PRESENT, CORRECTED, A32, NONE, ABSENT, catalog.ORIGINAL_0032),       # 0031 then 1d0e118
+    ([R32], ORIGINAL, PRESENT, ABSENT, ABSENT, NONE, ABSENT, catalog.ORIGINAL_PARTIAL),     # d96edf8
+    ([R32], ORIGINAL, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.ORIGINAL_PARTIAL),      # 91fcfcc
+    ([R30], ORIGINAL, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.ORIGINAL_PARTIAL),
+    ([R31], ORIGINAL, PRESENT, ABSENT, ABSENT, NONE, ABSENT, catalog.ORIGINAL_PARTIAL),
+    ([R30], ABSENT, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.STUB_ONLY),               # dfc28b5
+    ([R32], ABSENT, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.STUB_ONLY),
+    ([R29], ABSENT, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.BEFORE_COMMERCIAL),
+    (["0028_account_profiles"], ABSENT, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.BEFORE_COMMERCIAL),
+    ([R32], CORRECTED, PRESENT, ORIGINAL, A32, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], ABSENT, PRESENT, ABSENT, ABSENT, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], ABSENT, ABSENT, ORIGINAL, A32, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], CORRECTED, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R30], ORIGINAL, PRESENT, ABSENT, ABSENT, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R29], CORRECTED, ABSENT, ABSENT, ABSENT, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R33], ORIGINAL, PRESENT, ORIGINAL, A32, ORIGINAL, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], *HEAD_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], CORRECTED, PRESENT, CORRECTED, ABSENT, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R32], UNKNOWN, PRESENT, CORRECTED, A32, NONE, ABSENT, catalog.UNKNOWN_STATE),
+    ([R34], *HEAD_STATES, UNKNOWN, PRESENT, catalog.UNKNOWN_STATE),
+    ([R34], TERMINAL, PRESENT, CORRECTED, A33, NONE, UNKNOWN, catalog.UNKNOWN_STATE),
+    ([], *HEAD_STATES, NONE, PRESENT, catalog.UNKNOWN_STATE),
+    ([R34, R33], *HEAD_STATES, NONE, PRESENT, catalog.UNKNOWN_STATE),
+]
+
+
+@pytest.mark.parametrize("revisions, c0030, c0031, c0032, actions, admin, c0034, expected", CASES)
+def test_the_classification_table(revisions, c0030, c0031, c0032, actions, admin, c0034, expected):
+    classification, reasons, installed = catalog.classify(revisions, c0030, c0031, c0032, actions, admin, c0034)
+    assert classification == expected
+    assert (installed is None) == (classification in (catalog.UNSUPPORTED_MIXED, catalog.UNKNOWN_STATE))
+    assert bool(reasons) == (classification in (catalog.UNSUPPORTED_MIXED, catalog.UNKNOWN_STATE))
+    assert all(reason.replace("_", "").isalnum() for reason in reasons)
+
+
+def test_the_head_is_the_last_terminal_revision():
+    assert catalog.HEAD_REVISION == R34
+    preflight = importlib.util.spec_from_file_location("preflight_head",
+                                                       CANDIDATE.parent / "deploy" / "commercial" / "preflight.py")
+    module = importlib.util.module_from_spec(preflight)
+    preflight.loader.exec_module(module)
+    assert module.HEAD == catalog.HEAD_REVISION
+
+
+# --- repair plans ------------------------------------------------------------------------------------------
+
+def fp(revisions, c0030, c0031, c0032, actions, admin, c0034=ABSENT, role=None):
+    classification, reasons, installed = catalog.classify(revisions, c0030, c0031, c0032, actions, admin, c0034)
+    return catalog.Fingerprint(revisions[0] if len(revisions) == 1 else None, c0030, c0031, c0032, actions, c0034,
+                               admin, role, True if role else None, None, classification, installed, reasons)
+
+
+def test_the_plan_for_the_original_0032():
+    plan = repair.plan(fp([R32], ORIGINAL, PRESENT, ORIGINAL, A32, ORIGINAL, role="kalillac_admin"))
+    assert plan.steps == [repair.ADD_CLOSURE_COLUMNS, repair.CAP_ENTITLEMENTS, repair.REPLACE_GUARD_BODY,
+                          repair.CREATE_HOLD_FUNCTION, repair.GRANT_ADMIN_PRIVILEGES, repair.VERIFY]
+    assert plan.target_revision is None and plan.expected == catalog.CORRECTED_0032
+
+
+@pytest.mark.parametrize("finance, installed", [(False, R30), (True, R31)])
+def test_the_plan_for_a_placeholder_era_original_0030(finance, installed):
+    plan = repair.plan(fp([R32], ORIGINAL, PRESENT if finance else ABSENT, ABSENT, ABSENT, NONE))
+    assert plan.steps == [repair.ADD_CLOSURE_COLUMNS, repair.CAP_ENTITLEMENTS, repair.REPLACE_GUARD_BODY,
+                          repair.RESTAMP_REVISION, repair.VERIFY]
+    assert plan.target_revision == installed and plan.expected == catalog.CORRECTED_PARTIAL
+
+
+@pytest.mark.parametrize("revision", catalog.COMMERCIAL_REVISIONS)
+def test_the_plan_for_placeholders_only_restamps(revision):
+    plan = repair.plan(fp([revision], ABSENT, ABSENT, ABSENT, ABSENT, NONE))
+    assert (plan.steps, plan.target_revision, plan.expected) == (
+        [repair.RESTAMP_REVISION, repair.VERIFY], R29, catalog.BEFORE_COMMERCIAL)
+
+
+def test_the_plan_for_incomplete_admin_grants_at_the_head():
+    plan = repair.plan(fp([R34], *HEAD_STATES, EARLY, PRESENT, role="kalillac_admin"))
+    assert (plan.steps, plan.target_revision, plan.expected) == (
+        [repair.GRANT_ADMIN_PRIVILEGES, repair.VERIFY], None, catalog.HEAD)
+
+
+@pytest.mark.parametrize("state", [
+    ([R34], *HEAD_STATES, NONE, PRESENT), ([R32], CORRECTED, PRESENT, CORRECTED, A32, NONE),
+    ([R31], CORRECTED, PRESENT, ABSENT, ABSENT, NONE), ([R29], ABSENT, ABSENT, ABSENT, ABSENT, NONE)])
+def test_a_reviewed_state_needs_no_repair(state):
+    found = fp(*state)
+    assert repair.plan(found) == repair.Plan([], None, found.classification)
+
+
+@pytest.mark.parametrize("state", [
+    ([R32], CORRECTED, PRESENT, ORIGINAL, A32, NONE), ([R32], UNKNOWN, PRESENT, CORRECTED, A32, NONE),
+    ([R33], ORIGINAL, PRESENT, ORIGINAL, A32, ORIGINAL), ([], *HEAD_STATES, NONE, PRESENT)])
+def test_unsupported_and_unknown_states_are_refused(state):
+    with pytest.raises(repair.RepairRefused) as refused:
+        repair.plan(fp(*state))
+    assert refused.value.code == "unsupported_state"
+
+
+def test_only_this_releases_revisions_below_0030_count_as_before_commercial():
+    predecessors = repair.release_predecessors()
+    assert R29 in predecessors
+    assert not predecessors & set(catalog.COMMERCIAL_REVISIONS + catalog.TERMINAL_REVISIONS)
+    # The unfinished S4 branch's colliding revisions (docs/COMMERCIAL_MIGRATION_RECOVERY.md).
+    assert not predecessors & {"0030_service_gate_key_state", "0031_v1_service_gate"}
+
+
+def test_the_administration_role_must_match_the_setting_and_be_isolated():
+    found = fp([R32], ORIGINAL, PRESENT, ORIGINAL, A32, ORIGINAL, role="kalillac_admin")
+    assert repair._admin_role(found, None) == repair._admin_role(found, "kalillac_admin") == "kalillac_admin"
+    with pytest.raises(repair.RepairRefused, match="admin_role_mismatch"):
+        repair._admin_role(found, "kalillac_other")
+    with pytest.raises(repair.RepairRefused, match="admin_role_not_isolated"):
+        repair._admin_role(catalog.Fingerprint(**{**found.__dict__, "admin_isolated": False}), None)
+    with pytest.raises(repair.RepairRefused, match="admin_role_invalid"):
+        repair._admin_role(catalog.Fingerprint(**{**found.__dict__, "admin_role": "Bad-Name"}), None)
+
+
+def test_sqlite_is_never_judged_or_repaired():
+    engine = create_engine("sqlite://")
+    with engine.connect() as connection:
+        found = catalog.fingerprint(connection, [R32])
+    assert found.classification == catalog.UNKNOWN_STATE and found.reasons == ("unsupported_database",)
+    with Session(engine) as session, pytest.raises(repair.RepairRefused, match="unsupported_database"):
+        repair.begin(session, read_only=True)
+    engine.dispose()
+
+
+# --- the operator command ----------------------------------------------------------------------------------
+
+class NoDatabase:
+    def __call__(self):
+        raise AssertionError("the command must refuse before opening the database")
+
+
+def command(*argv):
+    out = io.StringIO()
+    return tool.run(list(argv), factory=NoDatabase(), out=out), out.getvalue()
+
+
+def test_the_command_is_a_dry_run_by_default():
+    args = tool.parse([])
+    assert args.apply is False and args.report is None
+    assert tool.parse(["--apply"]).apply is True
+
+
+def test_the_command_refuses_bad_arguments_before_the_database(tmp_path):
+    assert command("--apply", "--unknown") == (tool.EXIT_REFUSED, "refused invalid_arguments\n")
+    assert command("--report", str(tmp_path / "r.json")) == (tool.EXIT_REFUSED, "refused report_requires_apply\n")
+    existing = tmp_path / "existing.json"
+    existing.write_text("{}", encoding="utf-8")
+    assert command("--apply", "--report", str(existing)) == (tool.EXIT_REFUSED, "refused report_exists\n")
+    assert existing.read_text(encoding="utf-8") == "{}"
+    missing = tmp_path / "missing" / "r.json"
+    assert command("--apply", "--report", str(missing)) == (tool.EXIT_REFUSED, "refused report_directory_missing\n")
+    assert not missing.parent.exists()
+
+
+def test_the_report_is_created_exclusively(tmp_path):
+    found = fp([R32], ORIGINAL, PRESENT, ORIGINAL, A32, NONE)
+    outcome = repair.Outcome(before=found, plan=repair.plan(found), after=found, closed_with_live_subscription=0,
+                             closed_with_pending_checkout=0)
+    path = tmp_path / "report.json"
+    tool.write_report(path, outcome)
+    assert path.read_bytes().endswith(b"}\n") and b"\r" not in path.read_bytes()
+    with pytest.raises(FileExistsError):
+        tool.write_report(path, outcome)

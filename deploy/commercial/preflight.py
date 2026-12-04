@@ -12,9 +12,11 @@ import sys
 from urllib.parse import urlsplit
 
 CANDIDATE = Path(__file__).resolve().parents[2] / "candidate"
-HEAD = "0033_commercial_closure_terminal"
+HEAD = "0034_commercial_checkout_fence"
 ISOLATED_DB = re.compile(r"kalillac_commercial_dev_[a-z0-9_]+")
 ISOLATED_DEPLOYMENT = re.compile(r"kalillac-commercial-dev-[a-z0-9-]+")
+REPAIR_HINT = ("the installed commercial catalog is not this release's reviewed head; run"
+               " candidate/tools/commercial_schema_repair.py (dry run) and see docs/COMMERCIAL_MIGRATION_RECOVERY.md")
 REQUIRED = (
     "KALILLAC_DB_ENABLED", "KALILLAC_ACCOUNTS_ENABLED", "KALILLAC_V1_ACCOUNT_SECURITY_ENABLED",
     "KALILLAC_PROVIDER_CEILINGS_ENABLED", "KALILLAC_REQUEST_BUDGET_ENABLED", "KALILLAC_USAGE_METERING_ENABLED",
@@ -97,9 +99,13 @@ def check(environ, state_root, heads, load_financial_config):
 
 
 def check_database_head(environ):
-    """Use the validated loopback endpoint and a separate, read-only version login."""
+    """Use the validated loopback endpoint and a separate, read-only version login. Besides the revision
+    and the two routine digests, the whole commercial catalog (kalillac_db.commercial_catalog: every
+    0030-0034 object, owner, ACL, trigger, configuration and the administration role's grants) must be
+    exactly this release's head, read from the same REPEATABLE READ snapshot."""
     import psycopg
     from kalillac_billing.closure import GUARD_SIGNATURE, GUARD_SOURCE_SHA256
+    from kalillac_db import commercial_catalog
     from kalillac_db.admin_privileges import HOLD_FUNCTION, HOLD_SOURCE_SHA256
 
     reader = environ.get("KALILLAC_COMMERCIAL_DB_VERSION_USER", "")
@@ -122,6 +128,9 @@ def check_database_head(environ):
             """, (signature,)).fetchone()
             if routine is None or hashlib.sha256(routine[0].encode()).hexdigest() != digest:
                 raise PreflightError("the installed commercial migration differs from this release")
+        state = commercial_catalog.fingerprint(db, [revision for (revision,) in revisions])
+        if HEAD != commercial_catalog.HEAD_REVISION or state.classification != commercial_catalog.HEAD:
+            raise PreflightError(REPAIR_HINT)
     return HEAD
 
 
