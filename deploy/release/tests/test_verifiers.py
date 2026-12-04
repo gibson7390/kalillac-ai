@@ -192,3 +192,30 @@ def test_launcher_removing_a_declared_variable_is_refused():
 def test_pending_systemd_change_still_detected_with_brave_approved():
     pending = {**DECLARED, "KALILLAC_BILLING_ENABLED": "true"}   # reloaded drop-in, not yet in the process
     assert "pending change) for: KALILLAC_BILLING_ENABLED" in refusal(pending, RUNNING, {"BRAVE_API_KEY"})
+
+
+# ------------------------------------------------------------------ authorized configuration changes (reconfigure.sh)
+def test_a_profile_may_change_exactly_its_names():
+    env = {**DECLARED, "KALILLAC_BILLING_ENABLED": "true", "STRIPE_SECRET_KEY": "sk-synthetic"}
+    changes = envcheck.allowed_changes("KALILLAC_BILLING_ENABLED STRIPE_SECRET_KEY")
+    assert envcheck.compare(env, RUNNING, {"BRAVE_API_KEY"}, changes) == ["BRAVE_API_KEY"]
+    # Without the authorization the same next start is a pending change, named without its value.
+    message = refusal(env, RUNNING, {"BRAVE_API_KEY"})
+    assert "KALILLAC_BILLING_ENABLED" in message and "STRIPE_SECRET_KEY" in message
+
+
+def test_a_change_outside_the_profile_is_still_refused():
+    env = {**DECLARED, "KALILLAC_BILLING_ENABLED": "true", "OPENAI_API_KEY": "sk-other"}
+    with pytest.raises(envcheck.Refuse) as refused:
+        envcheck.compare(env, RUNNING, {"BRAVE_API_KEY"}, envcheck.allowed_changes("KALILLAC_BILLING_ENABLED"))
+    assert str(refused.value).endswith("(pending change) for: OPENAI_API_KEY")
+
+
+@pytest.mark.parametrize("name", ["KALILLAC_PROVIDER_CEILINGS_ENABLED", "KALILLAC_OPENAI_TOTAL_ATTEMPTS",
+                                  "KALILLAC_TAVILY_PERIOD_SECONDS", "KALILLAC_ANONYMOUS_ABUSE_ENABLED",
+                                  "KALILLAC_ANONYMOUS_SESSION_LIMIT", "OPENAI_MODEL", "PATH", "PYTHONPATH",
+                                  "LD_PRELOAD", "INVOCATION_ID", "bad-name"])
+def test_a_profile_may_never_change_ceilings_model_or_interpreter_settings(name):
+    with pytest.raises(envcheck.Refuse) as refused:
+        envcheck.allowed_changes("KALILLAC_ACCOUNTS_ENABLED " + name)
+    assert name in str(refused.value)

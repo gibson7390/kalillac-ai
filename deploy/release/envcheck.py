@@ -18,6 +18,10 @@ Checks, by mode:
                  generates per start and names the launcher is approved to add or override
                  (--launcher-vars, which can never include a flag, ceiling or model name);
   --approved F   the next-start environment equals an approved snapshot (rollback restarts);
+  --allow-changes NAMES  only with --pid, for reconfigure.sh: these exact names may differ between the
+                 running process and the next start (an authorized configuration profile). They can
+                 never include a ceiling, the model, PATH, PYTHON*, LD_* or a per-start name; flags among
+                 them stay pinned by the policy for the next start;
   always         the policy holds for the NEXT start: FLAGS_OFF off, FLAGS_ON on, FLAG_VALUES
                  exact, OPENAI_MODEL unset or approved, provider ceilings on with all limits.
 --snapshot-out writes the next-start snapshot: one line per variable, "NAME sha256(NAME=VALUE)",
@@ -51,6 +55,24 @@ CEILING_KINDS = ("TOTAL_ATTEMPTS", "ANONYMOUS_ATTEMPTS", "PERIOD_SECONDS")
 
 class Refuse(Exception):
     pass
+
+
+CEILING_NAMES = re.compile(r"KALILLAC_(PROVIDER_CEILINGS_ENABLED|ANONYMOUS_ABUSE_ENABLED|ANONYMOUS_SESSION_[A-Z_]+|"
+                           r"(OPENAI|BRAVE|TAVILY)_(TOTAL_ATTEMPTS|ANONYMOUS_ATTEMPTS|PERIOD_SECONDS))\Z")
+
+
+def allowed_changes(names):
+    """The names an authorized profile may change, or Refuse naming the ones it never may."""
+    changes, refused = set(), []
+    for name in names.split():
+        if (not NAME.match(name) or name in GENERATED or name == "OPENAI_MODEL" or name == "PATH"
+                or name.startswith(("PYTHON", "LD_")) or CEILING_NAMES.match(name)):
+            refused.append(name)
+        else:
+            changes.add(name)
+    if refused:
+        raise Refuse("a configuration change may never include: " + " ".join(sorted(refused)))
+    return changes
 
 
 def bus(*args):
@@ -182,20 +204,21 @@ def policy(env, args):
         raise Refuse("next start: " + "; ".join(problems))
 
 
-def compare(env, running, launcher):
+def compare(env, running, launcher, changes=frozenset()):
     """Next-start environment `env` against a running process's environment `running`.
 
     Only names in `launcher` (exact names approved through LAUNCHER_ENV_VARS) may be added or
     overridden by the launcher; their values are not compared. Every other declared name must have
     the same value in the process (a different or missing value is a pending change, or an
     unapproved launcher override or removal), and the process may hold no other name except those
-    systemd generates per start. Returns the launcher-supplied names present; raises Refuse naming
-    the offending variables, never their values.
+    systemd generates per start. Names in `changes` (an authorized profile, allowed_changes) may be
+    added, changed or removed. Returns the launcher-supplied names present; raises Refuse naming the
+    offending variables, never their values.
     """
-    pending = sorted(n for n in env if n not in launcher and running.get(n) != env[n])
+    pending = sorted(n for n in env if n not in launcher and n not in changes and running.get(n) != env[n])
     if pending:
         raise Refuse("next-start value differs from the running process (pending change) for: " + " ".join(pending))
-    extra = sorted(n for n in running if n not in env and n not in GENERATED and n not in launcher)
+    extra = sorted(n for n in running if n not in env and n not in GENERATED and n not in launcher and n not in changes)
     if extra:
         raise Refuse("set in the running process but not in the next-start configuration "
                      "(removed, or added by the launcher without approval): " + " ".join(extra))
@@ -213,14 +236,18 @@ def main(argv):
     parser.add_argument("--flag-values", default="")
     parser.add_argument("--model", default="")
     parser.add_argument("--launcher-vars", default="")
+    parser.add_argument("--allow-changes", default="")
     args = parser.parse_args(argv)
     try:
         launcher = set(args.launcher_vars.split())
+        changes = allowed_changes(args.allow_changes)
+        if changes and not args.pid:
+            raise Refuse("--allow-changes compares with a running process: --pid is required")
         env, sources = next_start_environment(args.service)
         policy(env, args)
         notes = []
         if args.pid:
-            supplied = compare(env, running_environment(args.pid), launcher)
+            supplied = compare(env, running_environment(args.pid), launcher, changes)
             notes.append("= running process; launcher-supplied: " + (" ".join(supplied) or "none"))
         current = snapshot(env)
         if args.approved:

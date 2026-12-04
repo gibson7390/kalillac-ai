@@ -148,6 +148,7 @@ load_all_conf() {
         [[ ! $name =~ ^(KALILLAC_|OPENAI_|PYTHON|LD_) && $name != PATH ]] || die "LAUNCHER_ENV_VARS may not contain $name"
         for pair in $FLAGS_OFF $FLAGS_ON $FLAG_VALUES; do [[ ${pair%%=*} != "$name" ]] || die "LAUNCHER_ENV_VARS may not contain $name"; done
     done
+    load_active_profile
     NEW_RELEASE=$RELEASE_PARENT/$RELEASE_PREFIX$RELEASE_SHORT
     OLD_RELEASE_EXPECTED=$RELEASE_PARENT/$RELEASE_PREFIX$PREVIOUS_SHORT
     NEW_CWD=$NEW_RELEASE/candidate
@@ -155,10 +156,65 @@ load_all_conf() {
     readonly ENV_FILE VENV_PYTHON NEW_RELEASE OLD_RELEASE_EXPECTED NEW_CWD LOCAL_BASE
 }
 
+# ---------------------------------------------------------------- configuration profiles (reconfigure.sh)
+# A profile is the flag policy of one release commit after an authorized reconfiguration: the same keys
+# as release.env's policy, plus its name, commit and PROFILE_CHANGES (non-flag names the operator adds
+# to the EnvironmentFile for it). The release's own policy stays in RELEASE_POLICY_*; once reconfigure.sh
+# has recorded a profile as active for THIS release commit, every script judges the running service by
+# the profile instead. A profile recorded for another commit is ignored (the next release's release.env
+# must then state the policy it runs under).
+readonly PROFILE_KEYS=(PROFILE_NAME PROFILE_RELEASE PROFILE_TITLE FLAGS_OFF FLAGS_ON FLAG_VALUES EMPTY_TABLES
+    INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES ?PROFILE_CHANGES)
+readonly POLICY_KEYS=(FLAGS_OFF FLAGS_ON FLAG_VALUES EMPTY_TABLES INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES)
+policy_save() {   # policy_save <prefix>: copy the policy variables to <prefix><name>
+    local key; for key in "${POLICY_KEYS[@]}"; do printf -v "$1$key" '%s' "${!key-}"; done
+}
+policy_load() {   # policy_load <prefix>: make <prefix><name> the policy in force
+    local key ref; for key in "${POLICY_KEYS[@]}"; do ref=$1$key; printf -v "$key" '%s' "${!ref-}"; done
+}
+# read_profile <file>: validate a profile and keep it in PROFILE_POLICY_*, PROFILE_NAME, PROFILE_RELEASE,
+# PROFILE_CHANGES; the policy in force is unchanged.
+read_profile() {
+    local name pair
+    policy_save PROFILE_HELD_
+    load_conf "$1" "${PROFILE_KEYS[@]}"
+    policy_save PROFILE_POLICY_
+    policy_load PROFILE_HELD_
+    [[ $PROFILE_NAME =~ ^[A-Z][A-Z0-9]{0,15}$ ]] || die "PROFILE_NAME must be 1-16 upper-case letters or digits"
+    [[ $PROFILE_RELEASE =~ ^[0-9a-f]{40}$ ]] || die "PROFILE_RELEASE must be a full commit SHA"
+    for name in $PROFILE_POLICY_FLAGS_OFF $PROFILE_POLICY_FLAGS_ON; do
+        [[ $name =~ ^KALILLAC_[A-Z0-9_]+_ENABLED$ ]] || die "profile flag $name is not a KALILLAC_*_ENABLED name"
+    done
+    for pair in $PROFILE_POLICY_FLAG_VALUES; do
+        [[ $pair =~ ^KALILLAC_[A-Z0-9_]+=[A-Za-z0-9._:-]*$ ]] || die "profile value $pair is not KALILLAC_NAME=<plain value>"
+    done
+    for name in $PROFILE_POLICY_FLAGS_ON; do [[ " $PROFILE_POLICY_FLAGS_OFF " != *" $name "* ]] || die "$name is both on and off"; done
+    for name in KALILLAC_PROVIDER_CEILINGS_ENABLED KALILLAC_DB_ENABLED; do
+        [[ " $PROFILE_POLICY_FLAGS_ON " == *" $name "* ]] || die "a profile must keep $name on"
+    done
+    for name in $PROFILE_CHANGES; do
+        [[ $name =~ ^[A-Z][A-Z0-9_]*$ && ! $name =~ _ENABLED$ ]] || die "PROFILE_CHANGES: $name (flags change only through the profile's flag lists)"
+    done
+}
+load_active_profile() {
+    policy_save RELEASE_POLICY_
+    ACTIVE_PROFILE=""
+    local active=$ROLLBACK_PARENT/profile/active.env
+    [[ -e $active ]] || return 0
+    [[ -f $active && ! -L $active && "$(stat -c '%U %a' -- "$active")" == "root 600" ]] \
+        || die "$active must be a regular root-owned file with mode 600"
+    read_profile "$active"
+    if [[ $PROFILE_RELEASE == "$RELEASE_COMMIT" ]]; then
+        policy_load PROFILE_POLICY_
+        ACTIVE_PROFILE=$PROFILE_NAME
+    fi
+}
+
 banner() {   # banner <script name>
     log "$1: release $RELEASE_SHORT ($RELEASE_TITLE), previous $PREVIOUS_SHORT"
     log "environment: $ENVIRONMENT_KIND ($(basename "$ENV_FILE") sha256 $(sha256 "$ENV_FILE" | cut -c1-16)), service $SERVICE"
     [[ -f $KD_DIR/PACKAGE.txt ]] && log "package: $(tr '\n' ' ' <"$KD_DIR/PACKAGE.txt")"
+    [[ -z ${ACTIVE_PROFILE:-} ]] || log "configuration profile in force: $ACTIVE_PROFILE (reconfigure.sh)"
     return 0
 }
 
@@ -576,7 +632,7 @@ verify_public() {   # public health and /app/ through the edge (GET only, cache-
 # Only variable names are ever printed.
 env_check() {
     local out
-    out=$("$VENV_PYTHON" -I -B "$KD_DIR/envcheck.py" --service "$SERVICE" --pid "${1#-}" --approved "${2:-}"         --snapshot-out "${3:-}" --flags-off "$FLAGS_OFF" --flags-on "$FLAGS_ON" --flag-values "$FLAG_VALUES"         --model "$OPENAI_MODEL_ALLOWED" --launcher-vars "$LAUNCHER_ENV_VARS" 2>&1)         || { log "$(tail -n 1 <<<"$out")"; die "the next start would not use the approved configuration"; }
+    out=$("$VENV_PYTHON" -I -B "$KD_DIR/envcheck.py" --service "$SERVICE" --pid "${1#-}" --approved "${2:-}"         --snapshot-out "${3:-}" --flags-off "$FLAGS_OFF" --flags-on "$FLAGS_ON" --flag-values "$FLAG_VALUES"         --model "$OPENAI_MODEL_ALLOWED" --launcher-vars "$LAUNCHER_ENV_VARS" --allow-changes "${ENV_ALLOW_CHANGES:-}" 2>&1)         || { log "$(tail -n 1 <<<"$out")"; die "the next start would not use the approved configuration"; }
     log "$(tail -n 1 <<<"$out")"
 }
 
