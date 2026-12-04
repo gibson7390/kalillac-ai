@@ -260,3 +260,25 @@ changed here.
     by upgrade, preflight and the V1 classifier;
   * idempotence, the placeholder eras, incomplete admin grants and the dry run;
   * tampered variants refused untouched.
+
+### Assumptions not yet confirmed on PostgreSQL
+
+Nothing above has run against a database yet; hosted CI (`migration-recovery`) is the first check. If
+an assumption is wrong, the fingerprint classifies the head as `unknown`. The preflight then refuses
+(fail-closed), and the one fixed string is corrected:
+
+* 0031's `op.create_check_constraint("month_start_valid", …)` is named
+  `ck_finance_account_buckets_month_start_valid` by the metadata naming convention
+  (`ck_%(table_name)s_%(constraint_name)s`, the same rule that produced 0017's
+  `ck_billing_cases_ck_billing_cases_kind`).
+* 0034's escalation check renders as
+  `CHECK (((checkout_escalation IS NULL) OR ((checkout_escalation)::text = ANY ((ARRAY[…])::text[]))))`.
+  0017's original kind check renders like 0030's downgrade.
+* Identity columns have `atthasdef = false`. Comparing `proargtypes::oid[]` with a `regtype` array
+  identifies the hold routine.
+* The fingerprint requires exactly one runtime grantee on the 0031 and 0032 tables. An environment that
+  granted them to extra roles is classified `unknown`. This is stricter than before, and deliberate.
+* The repair records 0030's column list by running the corrected `upgrade()` against a recording
+  stand-in for `op`. It refuses if that list differs from `CLOSURE_COLUMNS`.
+* A dry run does not count the entitlements the cap would change, because that needs a read-write
+  transaction. `--apply` reports the count, and `--report` lists each capped entitlement.
