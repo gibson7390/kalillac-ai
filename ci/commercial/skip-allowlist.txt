@@ -1,0 +1,11 @@
+# Skip allowlist for .github/workflows/commercial-backend-verification.yml.
+#
+# Format: <exact pytest node id relative to candidate/> | <written justification (30+ characters)>
+# One test per line, no wildcard. A node id without parameters covers every parametrized case of that test.
+#
+# A skip that is not listed here fails its suite. Entries are refused (the manifest gate fails) for files that are
+# mandatory acceptance requirements (catalogue.NO_SKIP_FILES), and listed skips still fail in suites that allow
+# none (every suite except commercial-unit, migration-recovery and postgres-shard-1..4). An entry whose test is in
+# no manifest is stale and also fails the gate.
+#
+# Intentionally empty: no skip has been justified yet.

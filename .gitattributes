@@ -41,3 +41,5 @@ candidate/tests/vectors/encryption_foundation/wycheproof_aes256_gcm_siv.json tex
 .github/encryption-s3/expected-tests.txt text eol=lf
 # Verbatim historical migration files: their bytes are checked against the original git blobs.
 candidate/tests/fixtures/commercial_predecessors/*.py -text
+# CI manifests are compared byte for byte with the generator output.
+ci/commercial/manifests/*.txt text eol=lf

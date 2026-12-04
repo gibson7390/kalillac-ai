@@ -27,6 +27,7 @@ import uuid
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
 
 from kalillac_admin.auth import AdminConfigError
 from kalillac_admin.config import _expected_grants, verify_admin_grants
@@ -535,7 +536,10 @@ def test_large_objects_languages_types_and_other_objects_are_refused(world):
 def test_parameter_privileges_are_refused(world):
     w = world
     if server_version(w) < 150000:
-        pytest.skip("GRANT ... ON PARAMETER (pg_parameter_acl) exists from PostgreSQL 15")
+        # No skip in a mandatory suite: below 15 the risk cannot exist, and the server proves it.
+        with pytest.raises(DBAPIError):
+            admin_sql(w, "GRANT SET ON PARAMETER work_mem TO PUBLIC")
+        return
     with provisioned(w) as p:
         cycle(w, p, OBJECTS, [
             # session_replication_role = replica would stop ordinary triggers from firing.
@@ -551,7 +555,10 @@ def test_parameter_privileges_are_refused(world):
 def test_maintain_on_a_kalillac_table_is_refused(world):
     w = world
     if server_version(w) < 170000:
-        pytest.skip("the MAINTAIN table privilege exists from PostgreSQL 17")
+        # No skip in a mandatory suite: below 17 the privilege cannot be granted, and the server proves it.
+        with pytest.raises(DBAPIError):
+            owner_sql(w, "GRANT MAINTAIN ON kalillac.finance_spending_holds TO PUBLIC")
+        return
     with provisioned(w) as p:
         for grantee in ("PUBLIC", p.role):
             owner_sql(w, f"GRANT MAINTAIN ON kalillac.finance_spending_holds TO {grantee}")

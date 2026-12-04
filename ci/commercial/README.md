@@ -1,110 +1,161 @@
-# Commercial backend verification (CI helpers)
+# Commercial backend verification (acceptance infrastructure)
 
-Helpers for `.github/workflows/commercial-backend-verification.yml`. Python 3.12 standard library only.
+Helpers for `.github/workflows/commercial-backend-verification.yml`. Python 3.12 standard library only (except
+`provision_subscription_pg.py`, which imports psycopg inside its job, as the subscription-foundation step it mirrors).
 
 | file | role |
 |---|---|
-| `shard.py` | suite catalogue (every selection the workflow runs), deterministic PostgreSQL sharding, partition check |
-| `run_suite.py` | runs one suite: initial pytest run (optionally inside a disposable PostgreSQL 16 cluster), then at most one diagnostic rerun |
-| `rerun_policy.py` | the rerun decision and the allowlist parser/validator |
-| `infra-rerun-allowlist.txt` | test ids that may get one diagnostic rerun, each with a written infrastructure reason |
-| `sanitize.py` | builds the redacted, uploadable copy of a job's evidence and re-scans it |
-| `summarize.py` | complete accounting over every job's artifact; the workflow's final verdict |
-| `_junit.py` | shared JUnit reading (node ids, outcomes, counts) |
+| `catalogue.py` | every suite (explicit file lists, job, required environment, skip policy), PostgreSQL sharding and partition, tool expectations, placement checks |
+| `manifest.py` | AST generator and drift check of the mandatory-test manifests |
+| `manifests/<suite>.txt` | committed, generated: every mandatory test of a suite and its minimum number of cases |
+| `run_suite.py` | runs one suite (initial run, at most one diagnostic rerun); raw output stays private |
+| `run_tool.py` | runs one non-pytest check and records whether its committed expectation was met |
+| `evidence.py` | builds the job's only uploaded file, `evidence.json`; the shared acceptance rules (`verify_suite`) |
+| `summarize.py` | recomputes every verdict from all evidence and the committed manifests; the run's accounting |
+| `sanitize.py` | redaction, fail-closed free text (`safe_text`), document scan |
+| `_junit.py` | JUnit reading (node ids, outcomes, durations, consistency) |
+| `rerun_policy.py`, `infra-rerun-allowlist.txt` | diagnostic rerun decision (never a pass) |
+| `skip-allowlist.txt` | the only skips that may pass, each with a justification (empty) |
+| `pg5432.py`, `provision_subscription_pg.py` | disposable PostgreSQL 16 on 127.0.0.1:5432; subscription-foundation provisioning |
+| `tests/` | stdlib `unittest` regression tests of all of the above (`python -m unittest discover -s ci/commercial/tests -t ci/commercial/tests`, < 1 s) |
 
 ## Dispatching
 
-The workflow never runs on a push of the feature branch or on a pull request. It runs by hand:
+The workflow never runs on a push of the feature branch or a pull request:
 
 ```
-gh workflow run commercial-backend-verification.yml --ref feat/commercial-backend-20261202 \
-  -f commit_sha=<full lowercase 40-character SHA>
+gh workflow run commercial-backend-verification.yml --ref <branch> -f commit_sha=<full lowercase 40-character SHA>
 ```
 
-`--ref` selects the branch whose copy of the workflow file runs; `commit_sha` selects the code under test. A
-workflow can only be dispatched by hand once its file exists on the default branch; until then, push the exact
-commit to a dedicated branch, which runs it once at `github.sha`:
+Before the file is on the default branch, push the exact commit to a dedicated branch instead (owner's
+authorization required): `git push origin <SHA>:refs/heads/verify/commercial-backend/<SHA>`.
+
+Only one run of this workflow is active at a time, across all commits (`concurrency: commercial-backend-verification`,
+queued, never cancelled; GitHub keeps one pending run per group, so a third request replaces the pending one). A
+GitHub "Re-run jobs" attempt (`run_attempt > 1`) is diagnostic only and is always REJECTED: dispatch a fresh run.
+
+## Mandatory coverage (B1)
+
+**No keyword selection remains.** Every suite is an explicit file list in `catalogue.py`; `manifests/<suite>.txt` lists
+every test pytest collects from those files (by its default rules: `test*` functions, `Test*` classes without
+`__init__`, nested and in-module inherited classes, `unittest.TestCase` methods, imported `test*` names) and a minimum
+case count per test (the product of literal `@pytest.mark.parametrize` lengths on the function, its classes and
+`pytestmark`; 1 for a non-literal argvalues, a lower bound). Deselected ids are left out.
+
+A suite is accepted only when its JUnit contains every manifest test with at least its minimum cases, **no** test
+outside the manifest, no collection error, no failure or error, pytest exit 0 (2/3/4/5 and a deadline are named
+failures), a readable JUnit whose declared counts equal its cases, the selection and deselection of the manifest, and
+the suite's required environment. Skips fail unless listed individually in `skip-allowlist.txt`; they always fail in
+no-skip suites and in `catalogue.NO_SKIP_FILES` (the four new acceptance files, billing core, closure, concurrency,
+provider controls, owner admin, finance controls, usage enforcement, source trust), whose entries the gate refuses.
+
+**Regenerating (one command, stdlib, about 3 s):**
 
 ```
-git push origin <full SHA>:refs/heads/verify/commercial-backend/<SHA>
+python ci/commercial/manifest.py generate          # rewrites ci/commercial/manifests/*.txt; then commit them
+python ci/commercial/manifest.py check             # what the manifest-gate job runs: exit 1 on any difference
+python ci/commercial/manifest.py skip-sites        # informational: skip/skipif/importorskip sites in suite files
 ```
 
-(Pushing requires the owner's authorization.) Every job validates the SHA, checks out exactly that commit with
-`persist-credentials: false`, verifies `git rev-parse HEAD`, and every artifact carries `commit.txt`.
+`manifest-gate` (first job; every other job needs it) fails when any committed manifest differs from the generator's
+output at the commit: a new, renamed or removed test function, a changed literal parametrization, a file added to a
+suite, a new `tests/test_*_postgres.py` (it joins the shard pool and moves the round-robin), a new governed file not
+placed, or a new test file whose module name matches the old commercial keywords (billing, finance, provider_controls,
+deletion, owner_admin, support, closure, entitle, paid, usage, quota, allowance, request_budget, ...) that is in no
+suite and not in `KEYWORD_EXCLUSIONS` with a reason. To add a non-PostgreSQL test file, add it to the right list in
+`catalogue.py`, run `generate`, commit both. A scanner blind spot cannot pass silently either: an id pytest collects that
+the manifest lacks fails as unexpected, and a listed test pytest does not collect fails as missing.
 
-No repository secret, Stripe key or provider is used. Database passwords are generated per run (the disposable
-clusters use a random password from `run_with_disposable_postgres.py`; the provider job uses `openssl rand -hex 24`,
-masked with `::add-mask::`).
+Optional: after a hosted run has shown the exact collected totals, they can be pinned per suite in
+`catalogue.EXPECTED_TOTALS` (exact equality on top of the minimums).
 
-## Jobs
+### Mandatory suites (manifests generated at this commit; regenerate before committing)
 
-Each job runs on its own hosted runner (ubuntu-24.04). Within a job every pytest invocation that needs PostgreSQL
-runs inside `candidate/tools/run_with_disposable_postgres.py`, which creates a fresh cluster from
-`/usr/lib/postgresql/16/bin` on a free loopback port and removes it afterwards; the diagnostic rerun gets its own.
+| job | suite | files | tests | min cases | skips |
+|---|---|---:|---:|---:|---|
+| commercial-unit | commercial-unit (billing, checkout resolution, deadlines, concurrency, reconciliation, finance, pricing, provider controls and usage observation, owner admin/report, support, deletion, entitlements, paid access, usage, quotas, allowances, request budget, unsafe-request guard, V1 schema) | 35 | ~1020 | ~1880 | allowlist |
+| closure-wiring | closure-wiring (closure, terminal closure, account routes, premium journey, lifecycle, recovery credential, issuance) | 10 | ~185 | ~345 | never |
+| admin-privileges | admin-privileges (owner admin, privileges and extensions) | 2 | ~13 | ~13 | never |
+| migration-recovery | migration-recovery | 4 | ~64 | ~99 | allowlist |
+| postgres-shard-1..4 | every other `tests/test_*_postgres.py` (28 files, round-robin) | 7 each | ~290 | ~490 | allowlist |
+| provider-ceilings | provider-ceilings (`test_provider_controls_postgres.py`, 127.0.0.1:5432) | 1 | 47 | 53 | never |
+| governed | governed-static, governed (controls + trace), spaces-ungoverned, spaces-governed | 3/17/3/3 | 71/132/15/15 | 117/166/17/17 | never |
+| source-trust | source-trust (Node 22, browser) | 1 | 90 | 730 | never |
+| subscription-suites | sf-suites, sf-slice2, sf-slice3 + tool sf-protected-files | 40/4/3 | 939/63/96 | 1708/113/259 | never |
+| subscription-postgres | sf-registration-postgres, sf-v1-01, sf-v1-02a/b/c, sf-v1-02d, sf-local-reset-root + 9 tools | 2/2/2/2/2/49/2 | 41/38/47/49/65/448/35 | 53/96/127/53/75/812/66 | never |
 
-| job | selection | PostgreSQL | estimated run (setup included) | timeout |
-|---|---|---|---|---|
-| `commercial-unit` | `tests -k "<UNIT_FILTER>"`, ignoring `test_*_postgres.py` and `test_governed_*.py` | none | 10-20 min | 65 |
-| `closure-wiring` | `FIXED["closure-wiring"]` (10 files) | disposable | 8-15 min | 60 |
-| `admin-privileges` | owner admin + owner admin privileges | disposable | 4-10 min | 45 |
-| `migration-recovery` | commercial recovery, release preflight, account migration, V1 transition | disposable | 5-12 min | 45 |
-| `postgres-shard-1..4` | every other `tests/test_*_postgres.py`, sorted, round-robin | disposable | 15-35 min each | 75 |
-| `provider-ceilings` | `tests/test_provider_controls_postgres.py` | `postgres:16` container on 127.0.0.1:5432 | 5-15 min | 40 |
-| `governed` | `tests/test_governed_*.py` with `KALILLAC_GOVERNED_TEST_CONTROLS=1`, `KALILLAC_GOVERNED_TRACE=1` | disposable (+ the suites' own clusters) | 10-20 min | 55 |
-| `source-trust` | `tests/test_source_trust_behavior.py`, Node 22, no skip allowed | none | 3-8 min | 30 |
-| `summary` | accounting over all of the above | none | 1-2 min | 15 |
+Every `tests/test_*_postgres.py` (42) is in exactly one partition suite (shards, closure-wiring, admin-privileges,
+migration-recovery, provider-ceilings, governed); `catalogue.py verify` proves it. The governed and subscription
+suites re-run some of those files under their own configured environments, as the workflows they mirror do.
 
-Estimates are extrapolated from local timings on an overloaded laptop (unit selection about 20 min; all
-`*_postgres.py` sequentially about 130 min; provider 3-13 min; governed about 15 min; source-trust 1-6 min;
-closure set 10-15 min) and have not been observed on a runner yet. Each run deadline inside `run_suite.py` is
-shorter than the job timeout, so a hang still leaves a JUnit-less record and the logs to upload.
+Mirrored configurations: `governed*`/`spaces-*` = `encryption-s2-governed-verification.yml` (same file lists,
+`python -I`, `KALILLAC_GOVERNED_TEST_CONTROLS=1`, `KALILLAC_GOVERNED_TRACE=1`, `KALILLAC_TEST_GOVERNED_SPACES=1`,
+`KALILLAC_REGISTRATION_REQUIRE_POSTGRES=true`, observations kept private). `sf-*` = both jobs of
+`subscription-foundation-verification.yml` (same lists, deselections, root steps, tools, expectations and job
+environment); deviations: Python 3.12.15 instead of floating 3.12, the runner image's PostgreSQL 16 on
+127.0.0.1:5432 with per-run passwords (`SF_PG_*`) instead of a `postgres:16` service container with committed ones,
+and pytest run from `candidate/` with `--rootdir=.` (also for the root step).
 
-`python ci/commercial/shard.py plan` prints the current assignment; `shard.py verify` proves that every
-`tests/test_*_postgres.py` at the commit is in exactly one job (a shard, a fixed job, the provider job or the
-governed job). The shard jobs and the summary both run that check. A path listed in a fixed job that does not
-exist at the commit is reported and fails that job; the present files still run.
+## Evidence integrity (B2)
 
-## Diagnostic rerun policy
+Each job uploads exactly one file, `evidence.json` (artifact `commercial-<job>`, 14 days), holding: the source
+commit and checked-out HEAD; the workflow file's Git blob at that commit (`git hash-object`), `GITHUB_WORKFLOW_REF`
+and `GITHUB_WORKFLOW_SHA`; run id, run attempt, job, runner image, Python version; the sha256 of `ci/commercial` and of
+every manifest; per suite the manifest's sha256 and Git blob, the run (exit status and category, timing, required
+environment), every collected test id with outcome and duration, failures and errors (category and sanitized first
+line), skips with their allowlist status, the diagnostic rerun **apart from** the initial result, the verification
+and the suite's acceptance; per tool its expectation and result; the job's acceptance.
 
-After the initial run, `run_suite.py` asks `rerun_policy.py`:
+The `summary` job recomputes every suite's verdict from that evidence and the committed manifests (never trusting a
+job's own verdict, and flagging any disagreement), requires every job's evidence to name this commit, run id, run
+attempt 1, workflow SHA, workflow blob, ci digest and manifest digest, requires every job result `success`, and
+checks out the running workflow file at `GITHUB_WORKFLOW_SHA` to require it byte-identical to the commit's own copy.
+It uploads `summary.json` / `summary.md` (`commercial-summary`). Its last step writes the final verdict to the step
+summary and exits with it: ACCEPTED only if the accounting accepted and the summary was uploaded, so the reported
+verdict always equals the workflow outcome. A rerun never helps: an initial failure that passed on rerun is listed
+as "initial failure - diagnostic rerun passed - requires human classification" and the run is REJECTED.
 
-* no rerun if the initial run passed, timed out, left no readable JUnit, or exited non-zero without a failing test;
-* no rerun if any failing or erroring id is not matched by `infra-rerun-allowlist.txt`, or more than 10 would be;
-* otherwise exactly those ids are rerun once, in a new process (and a new disposable cluster), into
-  `<suite>-rerun.xml` / `<suite>-rerun.log`. The initial JUnit and log are kept unchanged.
+## Evidence confidentiality (B3)
 
-A rerun never makes anything green: the job keeps the initial exit status, and the summary lists such a test as
-**initial failure — diagnostic rerun passed — requires human classification** and fails the workflow.
+Not uploaded, ever: JUnit XML, pytest or tool output, system-out/system-err (also disabled with
+`junit_logging=no`), PostgreSQL server logs, cluster records, data directories (`$RUNNER_TEMP/commercial-pg5432`,
+the disposable clusters under `/tmp`), governed observations, environment dumps. Raw material stays in
+`$RUNNER_TEMP/commercial-raw` (0700) and is never printed; the console shows the same structured, redacted values as
+the evidence. Free text (test parameters, failure and skip first lines, workflow ref) goes through
+`sanitize.safe_text`: first line, printable ASCII, 200 characters, every redaction rule (PEM, DSNs, URL credentials,
+JWT, Stripe `sk_/rk_/pk_/whsec_`, other API key formats, Bearer/Basic, SQL passwords, secret-named settings, SQL
+parameters and literals, emails, long hex, per-run literal secrets), then a generic opaque-token rule for unknown
+formats, then a re-scan that withholds the whole value (`<withheld>`) if anything secret-like remains. The finished
+document is scanned again; any residue means nothing is written and the job fails. Regression tests:
+`tests/test_confidentiality.py`.
 
-Allowlist entries are `<node id> | <reason>`; `*` is the only wildcard and brackets are literal. Add an entry only
-for a documented infrastructure cause (see `docs/KNOWN-INTERMITTENT-TESTS.md`), never for a product assertion.
+## Workflow security and cost (B4)
 
-A GitHub "Re-run jobs" attempt (`run_attempt > 1`) is also a rerun: the summary fails it as diagnostic only.
-Dispatch a fresh run for the same commit to obtain a verdict.
+Every action is pinned to a commit SHA (`manifest-gate` fails otherwise): `actions/checkout` v4.4.0, `setup-python`
+v5.6.0 and `upload-artifact` v4.6.2 (SHAs already reviewed in this repository), `actions/setup-node`
+`49933ea5288caeca8642d1e84afbd3f7d6820020` (v4.4.0) and `actions/download-artifact`
+`d3f86a106a0bac45b974a628896c90dbdf5c8093` (v4.3.0), both read from the tags on github.com (lightweight tags
+pointing at those commits). No container image is used. `permissions: contents: read`; every checkout has
+`persist-credentials: false`.
 
-## Evidence and sanitization
+Runner minutes (ubuntu-24.04, 15 jobs per run including the 4 shards):
 
-Raw output is written only to `$RUNNER_TEMP/commercial-raw` (mode 0700), never uploaded and never printed whole;
-the step log shows counts, the rerun decision and a redacted tail. `sanitize.py` then copies only the exact names
-`<suite>.xml`, `<suite>.log`, `<suite>-rerun.xml`, `<suite>-rerun.log`, `job.json` (and `summary.md` /
-`summary.json` in the summary job), and writes `commit.txt`. PostgreSQL server logs, cluster records, data
-directories and environment dumps are never created there (`--keep-log` / `--record` are not used) and any other
-name is refused.
+| job | timeout (worst case) | expected |
+|---|---:|---:|
+| manifest-gate | 10 | 2 |
+| commercial-unit | 50 | 15 |
+| closure-wiring | 60 | 12 |
+| admin-privileges | 30 | 6 |
+| migration-recovery | 40 | 8 |
+| postgres-shard x4 | 4 x 75 = 300 | 4 x 15 = 60 |
+| provider-ceilings | 40 | 8 |
+| governed | 80 | 20 |
+| source-trust | 30 | 6 |
+| subscription-suites | 60 | 20 |
+| subscription-postgres | 100 | 40 |
+| summary | 15 | 2 |
+| **total** | **815** | **about 200** |
 
-Redactions: URL credentials (`scheme://user:***@`), `PASSWORD '***'`, `password=` / `PGPASSWORD=` style settings,
-Stripe-style keys (`sk_live_`, `sk_test_`, `rk_live_`, `rk_test_`, `whsec_`), `Bearer <redacted>`, hex tokens of 32+
-characters (the commit SHA under test excepted), `[parameters: <redacted>]`, string literals inside `[SQL: ...]`,
-email addresses (`<email>`) and the literal values of the per-run passwords. JUnit is parsed, redacted value by
-value and re-serialized by ElementTree, so escaping stays correct. Every copy is then read back from disk, XML and
-JSON are parsed again, and every detector is re-run; any residue fails the step and nothing is uploaded (the
-summary then reports that job as having no JUnit).
-
-Artifacts: `commercial-<suite>` per job and `commercial-summary`, `retention-days: 14`, uploaded on failure too.
-
-## Summary verdict
-
-`summarize.py` reports, per job and in total, tests / passed / failures / errors / skipped from the initial JUnit,
-lists every failing, erroring and skipped test id, and writes Markdown to `$GITHUB_STEP_SUMMARY`. It fails when
-any job has no artifact or JUnit, a wrong `commit.txt`, zero tests, any failure or error, a missing listed path, a
-partition violation, a non-zero exit without a failing test, skips in `source-trust`, or an initial failure that
-only passed on the diagnostic rerun.
+Expected values are extrapolations from local timings (not yet observed on a runner); wall-clock is about 45 minutes
+(manifest-gate, then the jobs in parallel, then the summary). Each suite's deadline in `run_suite.py` is shorter than
+its job timeout so a hang still leaves a run record and evidence. If `manifest-gate` fails, nothing else runs.
