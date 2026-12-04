@@ -29,6 +29,8 @@ Settings (every error names the setting, never its value):
   KALILLAC_OPS_EXPECTED_HEAD                the schema revision this release expects (default: the head of
                                             this checkout's migrations)
   KALILLAC_OPS_VOLUMES                      name=/path,... volumes to watch (default: state directory)
+  KALILLAC_OPS_ENCRYPTED_VOLUMES            name=/path,... volumes that must be on dm-crypt (component
+                                            `encryption`, by deploy/release/volumecheck.py); unset: disabled
   KALILLAC_OPS_EXPECTED_JOBS                name=max_age_seconds,... (ops_check records its own heartbeat
                                             "ops_check"; its freshness shows as the report's age)
   KALILLAC_OPS_BACKUP_MONITORING            on (default) | off
@@ -58,6 +60,8 @@ from . import alerts, checks, health, jobs, metrics, model, monitor_role, recove
 from .events import DEPLOYMENT, SHA, EventLog, new_id
 
 REPORT_NAME = "latest-report.json"
+# The release checkout's own verifier (a full checkout: candidate/ and deploy/ side by side).
+VOLUMECHECK = Path(__file__).resolve().parents[2] / "deploy" / "release" / "volumecheck.py"
 EVENTS_NAME = "events.jsonl"
 LEDGER_NAME = "recovery-ledger.jsonl"
 HEARTBEATS = "heartbeats"
@@ -109,6 +113,7 @@ class Settings:
     snapshot_max_age_seconds: int = 120
     forbidden_roles: tuple = ()
     app_snapshot_dir: Path | None = None
+    encrypted_volumes: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def app_dir(self) -> Path:
@@ -202,6 +207,9 @@ def load_settings(environ: Mapping, *, migrations_dir: Path | None = None) -> Se
     if not head and migrations_dir is not None:
         head = migrations_head(migrations_dir) or ""
     volumes = _pairs(environ, "KALILLAC_OPS_VOLUMES", os.path.isabs) or {"state": state}
+    encrypted = _pairs(environ, "KALILLAC_OPS_ENCRYPTED_VOLUMES", checks.ENCRYPTED_PATH.fullmatch)
+    if len(set(encrypted.values())) != len(encrypted):
+        raise OpsConfigurationError("KALILLAC_OPS_ENCRYPTED_VOLUMES must name each path once.")
     expected = {k: int(v) for k, v in _pairs(environ, "KALILLAC_OPS_EXPECTED_JOBS",
                                               lambda v: v.isdigit() and 60 <= int(v) <= 90 * 86400).items()}
     backup = (environ.get("KALILLAC_OPS_BACKUP_MONITORING", "") or "on").strip().lower()
@@ -220,7 +228,8 @@ def load_settings(environ: Mapping, *, migrations_dir: Path | None = None) -> Se
         event_keep=_int(environ, "KALILLAC_OPS_EVENT_KEEP", 5, 1, 50),
         event_max_age_days=_int(environ, "KALILLAC_OPS_EVENT_MAX_AGE_DAYS", 30, 1, 3650),
         snapshot_max_age_seconds=_int(environ, "KALILLAC_OPS_SNAPSHOT_MAX_AGE_SECONDS", 120, 30, 3600),
-        forbidden_roles=monitor_role.forbidden_roles(environ), app_snapshot_dir=Path(app_dir) if app_dir else None)
+        forbidden_roles=monitor_role.forbidden_roles(environ), app_snapshot_dir=Path(app_dir) if app_dir else None,
+        encrypted_volumes=encrypted)
 
 
 # --- sources ------------------------------------------------------------------------------------------
@@ -422,6 +431,8 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
     run_list = [health.Check("app", "app", probe or probe_health(settings.app_url)),
                 *database_checks,
                 health.Check("storage_host", "storage", checks.storage(settings.volumes)),
+                health.Check("encryption", "encryption",
+                             checks.encryption_at_rest(settings.encrypted_volumes, str(VOLUMECHECK))),
                 health.Check("jobs", "jobs", checks.jobs(job_beats, settings.expected_jobs, clock)),
                 health.Check("backup", "backup", checks.backup(status, max_age_hours=settings.backup_max_age_hours,
                                                                verify_max_age_hours=settings.verify_max_age_hours,

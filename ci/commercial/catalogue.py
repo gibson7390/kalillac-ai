@@ -93,7 +93,7 @@ COMMERCIAL_UNIT_FILES = (
     "tests/test_billing_reconciliation.py", "tests/test_entitlements.py", "tests/test_file_allowance.py", "tests/test_files_physical_quota.py",
     "tests/test_finance_allowance.py", "tests/test_finance_budgets.py", "tests/test_finance_ledger.py",
     "tests/test_finance_spending_controls.py", "tests/test_financial_pricing.py", "tests/test_owner_admin.py",
-    "tests/test_owner_report.py", "tests/test_paid_access.py", "tests/test_paid_scope_integration.py",
+    "tests/test_owner_business.py", "tests/test_owner_report.py", "tests/test_paid_access.py", "tests/test_paid_scope_integration.py",
     "tests/test_provider_controls.py", "tests/test_provider_usage_observation.py", "tests/test_reasoning_modes.py",
     "tests/test_request_budget.py", "tests/test_request_budget_integration.py", "tests/test_spaces_quota.py",
     "tests/test_support_requests.py", "tests/test_unsafe_request_guard.py", "tests/test_usage_enforcement.py",

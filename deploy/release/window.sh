@@ -9,7 +9,10 @@
 # The previous release checks no schema version, so it must never run against the migrated schema, and
 # no rolling deployment is possible (B-5, D-7). In one run, holding the deploy lock throughout:
 #   1. preflight (read-only): the running previous release by content; the staged release as activate.sh
-#      checks it; the database at PREVIOUS_DB_REVISION; the migration configuration and the recovery tool;
+#      checks it; a signed, successful restoration rehearsal of exactly this transition (rehearsalcheck.py:
+#      a real point restored, qualified, migrated to DB_REVISION and qualified again, in isolation); verified
+#      encryption at rest (required in production); the database at PREVIOUS_DB_REVISION; the migration
+#      configuration and the recovery tool;
 #      the roles to fence, expanded to every login role that is a member of one (MD7).
 #   2. state: the rollback directory window-<short>-<UTC>, as activate.sh writes it, plus the fence state.
 #   3. FENCE (first production change): every running unit in WRITER_UNITS and the service are stopped;
@@ -53,64 +56,8 @@ OLD_PID=""
 RECOVERY_POINT=""
 readonly SYSTEM_PYTHON=/usr/bin/python3
 
-# ---------------------------------------------------------------- fence helpers
-sql_names() { local n out=""; for n in "$@"; do out+="${out:+,}'$n'"; done; printf 'ARRAY[%s]::name[]' "${out:-NULL}"; }
-
-# Login roles to fence: the configured roles and every non-superuser role that is a member of one.
-fence_targets() {
-    local fence; fence=$(sql_names $DB_FENCE_ROLES)
-    psql_ro "SELECT coalesce(string_agg(r.rolname, ' ' ORDER BY r.rolname), '') FROM pg_catalog.pg_roles r
-             WHERE NOT r.rolsuper AND r.rolcanlogin
-               AND (r.rolname = ANY ($fence) OR EXISTS (
-                    SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = ANY ($fence)
-                      AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')))"
-}
-
-# Sessions in this database of any non-superuser role (other than this one).
-foreign_sessions() {
-    psql_ro "SELECT coalesce(string_agg(DISTINCT a.usename::text, ' '), '-') FROM pg_catalog.pg_stat_activity a
-             JOIN pg_catalog.pg_roles r ON r.oid = a.usesysid
-             WHERE a.datname = pg_catalog.current_database() AND a.pid <> pg_catalog.pg_backend_pid() AND NOT r.rolsuper"
-}
-
-fence_logins() {   # NOLOGIN for every recorded role, then terminate their sessions in this database
-    local roles; roles=$(cat "$ROLLBACK_DIR/state/fenced-roles")
-    [[ -n $roles ]] || return 0
-    local sql="" r
-    for r in $roles; do sql+="ALTER ROLE $r NOLOGIN; "; done
-    psql_admin "$sql" >/dev/null
-    psql_admin "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
-                WHERE datname = pg_catalog.current_database() AND pid <> pg_catalog.pg_backend_pid()
-                  AND usename = ANY ($(sql_names $roles))" >/dev/null
-}
-
-unfence_logins() {   # LOGIN again for exactly the roles this run set NOLOGIN
-    local roles; roles=$(cat "$ROLLBACK_DIR/state/fenced-roles" 2>/dev/null) || return 1
-    [[ -n $roles ]] || return 0
-    local sql="" r
-    for r in $roles; do sql+="ALTER ROLE $r LOGIN; "; done
-    psql_admin "$sql" >/dev/null
-}
-
-fence_holds() {   # every recorded role NOLOGIN and no non-superuser session in this database
-    local roles n
-    roles=$(cat "$ROLLBACK_DIR/state/fenced-roles")
-    if [[ -n $roles ]]; then
-        n=$(psql_ro "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolcanlogin AND rolname = ANY ($(sql_names $roles))")
-        [[ $n == 0 ]] || { log "fence: $n fenced role(s) can log in again"; return 1; }
-    fi
-    # '-' means none; an empty answer means the query failed (this function may run where errexit is off).
-    n=$(foreign_sessions)
-    [[ $n == - ]] || { log "fence: sessions of [${n:-unknown: the check failed}] are open in $DB_NAME"; return 1; }
-}
-
-release_processes() {   # processes whose working directory is inside a release directory
-    local proc cwd
-    for proc in /proc/[0-9]*; do
-        cwd=$(readlink "$proc/cwd" 2>/dev/null) || continue
-        case $cwd in "$OLD_RELEASE"|"$OLD_RELEASE"/*|"$NEW_RELEASE"|"$NEW_RELEASE"/*) echo "${proc#/proc/}" ;; esac
-    done
-}
+# The fence helpers (fence_targets, fence_logins, unfence_logins, fence_holds, release_processes) are in
+# lib.sh, shared with backup-window.sh.
 
 # The migration program, as the migration OS user, with its environment file, from the staged release.
 run_alembic() {   # run_alembic <alembic arguments...>
@@ -210,10 +157,13 @@ migrating_release || die "this release does not migrate the database (DB_REVISIO
 [[ $MIGRATION_HEAD == "$DB_REVISION" ]] || die "DB_REVISION $DB_REVISION is not the release's migration head $MIGRATION_HEAD"
 [[ $DB_CHECK == psql-peer ]] || die "the migration window needs DB_CHECK=psql-peer"
 for key in DB_FENCE_ROLES MIGRATION_DB_ROLE MIGRATION_OS_USER MIGRATION_ENV_FILE RECOVERY_TOOL RECOVERY_COLLECTION \
-           RECOVERY_ALLOWED_SIGNERS RECOVERY_IDENTITY RECOVERY_CUSTODY; do
+           RECOVERY_ALLOWED_SIGNERS RECOVERY_IDENTITY RECOVERY_CUSTODY RECOVERY_OPERATOR_SIGNERS REHEARSAL_RECEIPT \
+           RECOVERY_OS_USER; do
     [[ -n ${!key} ]] || die "production.env: $key is not set (a production fact still to be recorded); the window cannot run"
 done
-for key in MIGRATION_ENV_FILE RECOVERY_TOOL RECOVERY_COLLECTION RECOVERY_ALLOWED_SIGNERS RECOVERY_IDENTITY RECOVERY_CUSTODY; do
+recovery_user_ok
+for key in MIGRATION_ENV_FILE RECOVERY_TOOL RECOVERY_COLLECTION RECOVERY_ALLOWED_SIGNERS RECOVERY_IDENTITY RECOVERY_CUSTODY \
+           RECOVERY_OPERATOR_SIGNERS REHEARSAL_RECEIPT; do
     [[ ${!key} == /* && ${!key} != *[[:space:]]* ]] || die "$key must be an absolute path without spaces"
 done
 [[ $MIGRATION_OS_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ && $MIGRATION_OS_USER != root ]] || die "MIGRATION_OS_USER must be an unprivileged user name"
@@ -227,6 +177,16 @@ grep -Eq '^(KALILLAC_DATABASE_URL|KALILLAC_DB_ENABLED)=' -- "$MIGRATION_ENV_FILE
 grep -Eq '^KALILLAC_V1_SECURITY_OPERATOR_ROLE=' -- "$MIGRATION_ENV_FILE" || die "$MIGRATION_ENV_FILE does not name KALILLAC_V1_SECURITY_OPERATOR_ROLE (0022 needs role P; see provision_roles.py)"
 expect_file "$RECOVERY_TOOL"; expect_dir "$RECOVERY_COLLECTION"; expect_file "$RECOVERY_ALLOWED_SIGNERS"
 expect_file "$RECOVERY_IDENTITY"; expect_file "$RECOVERY_CUSTODY"; expect_file "$SYSTEM_PYTHON"
+expect_file "$RECOVERY_OPERATOR_SIGNERS"; expect_file "$REHEARSAL_RECEIPT"; expect_file "$REHEARSAL_RECEIPT.sig"
+# The rehearsal gate: this exact transition, restored from a real recovery point and migrated in isolation, must
+# have succeeded and been signed by the recovery operator before anything here is fenced or migrated.
+rehearsal=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/rehearsalcheck.py" --receipt "$REHEARSAL_RECEIPT" \
+    --signature "$REHEARSAL_RECEIPT.sig" --operator-signers "$RECOVERY_OPERATOR_SIGNERS" \
+    --collection "$RECOVERY_COLLECTION" --allowed-signers "$RECOVERY_ALLOWED_SIGNERS" \
+    --source-sha "$PREVIOUS_COMMIT" --source-revision "$PREVIOUS_DB_REVISION" \
+    --release-commit "$RELEASE_COMMIT" --release-revision "$DB_REVISION" \
+    --max-age-days "$REHEARSAL_MAX_AGE_DAYS") || die "no accepted restoration rehearsal: $rehearsal"
+log "$rehearsal (this transition was restored and migrated in isolation before this window)"
 exec {TTY_FD}</dev/tty || die "the window needs an interactive terminal (it asks for the recovery point)"
 acquire_deploy_lock
 
@@ -246,7 +206,7 @@ g "$NEW_RELEASE" diff --quiet "$PREVIOUS_COMMIT" "$RELEASE_COMMIT" -- $IDENTICAL
 [[ "$(migration_head "$NEW_RELEASE" "$RELEASE_COMMIT")" == "$DB_REVISION" ]] || die "the staged release's migration head is not $DB_REVISION"
 expect_file "$NEW_CWD/alembic.ini"
 verify_webroot_policy "$NEW_RELEASE"
-verify_volume_encryption
+verify_volume_encryption required
 OLD_WEBROOT_HASH=$(webroot_hash)
 app_preflight "$OLD_PID" "$NEW_RELEASE"
 "$VENV_PYTHON" -I -B -c 'import alembic, sqlalchemy, psycopg' || die "the environment $VENV cannot import alembic, sqlalchemy and psycopg"
@@ -313,7 +273,8 @@ while :; do
         MIGRATE\ *)
             point=${answer#MIGRATE }
             [[ $point =~ ^[0-9a-f]{32}$ ]] || { echo "the point id is 32 lowercase hex characters"; continue; }
-            out=$("$SYSTEM_PYTHON" -B -E -s "$RECOVERY_TOOL" inspect --collection "$RECOVERY_COLLECTION" --point "$point" \
+            # As the collection's owner: the DR tool refuses root and any collection not private to its user.
+            out=$(runuser -u "$RECOVERY_OS_USER" -- "$SYSTEM_PYTHON" -B -E -s "$RECOVERY_TOOL" inspect --collection "$RECOVERY_COLLECTION" --point "$point" \
                 --allowed-signers "$RECOVERY_ALLOWED_SIGNERS" --identity "$RECOVERY_IDENTITY" --custody "$RECOVERY_CUSTODY" 2>&1) \
                 || { echo "inspection failed: $(tail -n 1 <<<"$out")"; continue; }
             printf '%s\n' "$out" >"$ROLLBACK_DIR/state/recovery-inspect.json"

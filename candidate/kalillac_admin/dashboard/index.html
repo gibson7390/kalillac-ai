@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Kalillac owner dashboard</title>
+<link rel="stylesheet" href="/admin/dashboard/app.css">
+<script src="/admin/dashboard/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Kalillac owner dashboard</h1>
+  <p class="note">Private. Reached only through an SSH tunnel to this server's loopback address. Tokens stay in
+  this page's memory and are forgotten when the tab closes. Figures marked <em>estimate</em> are not
+  accounting records: Stripe is authoritative for revenue, the finance ledger for provider cost.</p>
+</header>
+
+<section id="signin">
+  <h2>Sign in</h2>
+  <form id="signin-form" autocomplete="off">
+    <label>Owner admin token <input id="admin-token" type="password" required autocomplete="off"></label>
+    <label>Monitoring (ops) token, optional <input id="ops-token" type="password" autocomplete="off"></label>
+    <button type="submit">Load dashboard</button>
+    <button type="button" id="forget">Forget tokens</button>
+  </form>
+  <p id="status" role="status"></p>
+</section>
+
+<main id="dashboard" hidden>
+  <nav>
+    <button type="button" id="refresh">Refresh all</button>
+    <span id="loaded-at"></span>
+  </nav>
+
+  <section>
+    <h2>Business (estimate)</h2>
+    <div id="revenue" class="panel"></div>
+  </section>
+
+  <section>
+    <h2>Customers, subscriptions and usage</h2>
+    <div id="overview" class="panel"></div>
+    <div id="subscriptions" class="panel"></div>
+  </section>
+
+  <section>
+    <h2>Financial safeguards</h2>
+    <div class="controls">
+      <strong>Emergency spending hold:</strong> <span id="hold-state">unknown</span>
+      <button type="button" id="hold-pause" class="danger">Pause all provider spending</button>
+      <button type="button" id="hold-resume">Resume spending</button>
+    </div>
+    <div id="finance" class="panel"></div>
+    <div id="anomalies" class="panel"></div>
+  </section>
+
+  <section>
+    <h2>Billing cases and support requests</h2>
+    <div id="billing-cases" class="panel"></div>
+    <div id="support-requests" class="panel"></div>
+  </section>
+
+  <section>
+    <h2>Operations</h2>
+    <p class="note">Read from the monitoring service with the ops token. A status is shown only as the
+    monitoring report states it; nothing here infers success.</p>
+    <div id="ops-health" class="panel"></div>
+    <div id="ops-incidents" class="panel"></div>
+    <div id="ops-backup" class="panel"></div>
+    <div id="ops-recovery" class="panel"></div>
+    <div id="ops-encryption" class="panel"></div>
+    <div id="ops-release" class="panel"></div>
+  </section>
+
+  <section>
+    <h2>One account</h2>
+    <form id="account-form" autocomplete="off">
+      <label>Account id <input id="account-id" pattern="[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" required></label>
+      <button type="submit">Look up</button>
+    </form>
+    <div id="account" class="panel"></div>
+  </section>
+</main>
+</body>
+</html>

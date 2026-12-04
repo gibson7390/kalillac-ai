@@ -47,8 +47,9 @@ jobs:
         tests/test_ops_model_health.py tests/test_ops_checks.py tests/test_ops_events_alerts.py
         tests/test_ops_metrics_integration.py tests/test_ops_collect_api.py
         tests/test_ops_recovery_evidence.py tests/test_ops_access_boundaries.py tests/test_ops_forward_outbox.py
+        tests/test_ops_encryption_at_rest.py
         tests/test_launcher_restart_policy.py tests/test_kalillac_server.py tests/test_preview_supervisor.py
-      OPS_UNIT_MINIMUM: "300"
+      OPS_UNIT_MINIMUM: "322"
     steps:
       - name: Validate the commit SHA and prepare the private directory
         run: |

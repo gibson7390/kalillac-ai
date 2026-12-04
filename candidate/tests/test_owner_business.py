@@ -1,0 +1,90 @@
+"""The owner's revenue and margin estimate (kalillac_admin.business): pure arithmetic, labelled an estimate.
+
+    python -m pytest candidate/tests/test_owner_business.py -v
+"""
+from datetime import datetime, timezone
+import hashlib
+
+import pytest
+
+from kalillac_admin import business
+from kalillac_admin.auth import AdminConfigError
+from kalillac_admin.config import load_admin_settings
+
+DIGEST = hashlib.sha256(b"a strong owner token used only by these tests").hexdigest()
+MID_MONTH = datetime(2026, 12, 16, 0, 0, tzinfo=timezone.utc)   # 15 of 31 days elapsed
+
+
+def ledger(openai=0, brave=0, tavily=0, reserved=0):
+    month = {"openai": {"reserved": reserved, "settled": openai, "overrun": 0},
+             "brave": {"reserved": 0, "settled": brave, "overrun": 0},
+             "tavily": {"reserved": 0, "settled": tavily, "overrun": 0}}
+    return {"providers": {"day": month, "month": month}}
+
+
+def test_revenue_is_active_subscriptions_times_the_configured_price():
+    found = business.estimate({"active": 12, "trialing": 3, "past_due": 2, "canceled": 9}, 1, ledger(),
+                              2000, MID_MONTH)
+    assert found["basis"] == "estimate" and found["authoritative"]["revenue"] == "stripe_dashboard"
+    assert found["subscriptions"] == {"active": 12, "trialing": 3, "past_due": 2, "cancel_scheduled": 1}
+    assert found["estimated_monthly_revenue_usd"] == "240.00" and found["price_per_month_usd"] == "20.00"
+    assert "stripe_fees" in found["excludes"] and "refunds" in found["excludes"]
+
+
+def test_provider_cost_is_the_settled_ledger_projected_over_the_month():
+    found = business.estimate({"active": 10}, 0, ledger(openai=15_000_000, brave=1_500_000, reserved=250_000),
+                              2000, MID_MONTH)
+    cost = found["provider_cost"]
+    assert cost["month_to_date_usd"] == "16.50" and cost["in_flight_usd"] == "0.25"
+    assert cost["projected_month_usd"] == "34.10"                 # 16.50 x 31 / 15
+    assert cost["by_provider_month_to_date_usd"] == {"openai": "15.00", "brave": "1.50", "tavily": "0.00"}
+    assert found["estimated_monthly_margin_usd"] == "165.90"      # 200.00 - 34.10
+
+
+def test_without_a_price_there_is_no_revenue_or_margin_figure():
+    found = business.estimate({"active": 10}, 0, ledger(openai=1_000_000), None, MID_MONTH)
+    assert found["price_configured"] is False
+    assert found["estimated_monthly_revenue_usd"] is None and found["estimated_monthly_margin_usd"] is None
+    assert found["provider_cost"]["month_to_date_usd"] == "1.00"
+
+
+def test_an_unreadable_ledger_is_reported_never_taken_as_zero_cost():
+    found = business.estimate({"active": 10}, 0, {"unavailable": "not_readable"}, 2000, MID_MONTH)
+    assert found["provider_cost"] == {"unavailable": "not_readable"}
+    assert found["estimated_monthly_margin_usd"] is None
+
+
+def test_the_first_hour_of_a_month_does_not_explode_the_projection():
+    start = datetime(2026, 12, 1, 0, 0, 5, tzinfo=timezone.utc)
+    found = business.estimate({}, 0, ledger(openai=1_000), 2000, start)
+    assert found["provider_cost"]["projected_month_usd"] == "0.74"   # 0.001 x 744 hours
+
+
+@pytest.mark.parametrize("value,cents", [("20", 2000), ("19.99", 1999), ("0.5", 50), ("9999.99", 999999)])
+def test_the_price_setting(value, cents):
+    settings = load_admin_settings({"KALILLAC_ADMIN_TOKEN_SHA256": DIGEST, "KALILLAC_ADMIN_PLAN_PRICE_USD": value})
+    assert settings.plan_price_cents == cents
+
+
+@pytest.mark.parametrize("value", ["0", "0.00", "-5", "20.001", "1e3", "$20", "10000", "20,00"])
+def test_a_bad_price_is_refused(value):
+    with pytest.raises(AdminConfigError):
+        load_admin_settings({"KALILLAC_ADMIN_TOKEN_SHA256": DIGEST, "KALILLAC_ADMIN_PLAN_PRICE_USD": value})
+
+
+@pytest.mark.parametrize("value,ok", [("http://127.0.0.1:8071", True), ("http://[::1]:8071/", True),
+                                      ("http://localhost:8071", False), ("https://127.0.0.1:8071", False),
+                                      ("http://10.0.0.5:8071", False), ("http://127.0.0.1:8071/ops", False),
+                                      ("http://127.0.0.1:99999", False), ("http://user@127.0.0.1:8071", False)])
+def test_the_ops_url_must_be_loopback(value, ok):
+    environ = {"KALILLAC_ADMIN_TOKEN_SHA256": DIGEST, "KALILLAC_ADMIN_OPS_URL": value}
+    if ok:
+        assert load_admin_settings(environ).ops_url == value.rstrip("/")
+    else:
+        with pytest.raises(AdminConfigError):
+            load_admin_settings(environ)
+
+
+def test_both_are_optional():
+    settings = load_admin_settings({"KALILLAC_ADMIN_TOKEN_SHA256": DIGEST})
+    assert settings.plan_price_cents is None and settings.ops_url is None

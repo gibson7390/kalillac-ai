@@ -14,8 +14,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
+import subprocess
+import sys
 from typing import Callable, Iterable, Mapping
 
 from . import model
@@ -297,6 +300,53 @@ def storage(paths: Mapping[str, str], *, low_ratio: float = 0.85, exhausted_rati
         codes = {OK: "capacity_available", DEGRADED: "capacity_low", UNAVAILABLE: "capacity_exhausted",
                  UNKNOWN: "capacity_unreadable"}
         return result("storage", worst, codes[worst], **facts)
+    return check
+
+
+ENCRYPTED_PATH = re.compile(r"/[A-Za-z0-9._/-]*")
+
+
+def encryption_at_rest(volumes: Mapping[str, str], verifier: str, *, timeout: float = 10.0, run=None):
+    """Whether every named volume (name: a code such as `database` or `files`; value: an absolute path on
+    it) is on a dm-crypt mapping, as deploy/release/volumecheck.py establishes from the kernel's own mount
+    and block-device tables (docs/LAUNCH_ENCRYPTION_BOUNDARY.md). This is volume (at-rest) encryption, not
+    per-customer record encryption.
+
+    `ok` only when the verifier exits 0, prints VOLUMES_ENCRYPTED last and one ENCRYPTED line for every
+    path; `unsafe` only when it exits 3 with VOLUMES_NOT_ENCRYPTED; anything else is `unknown`. A volume
+    is never reported encrypted on any other evidence."""
+    for name, path in volumes.items():
+        model.code(name)
+        if not ENCRYPTED_PATH.fullmatch(path):
+            raise ValueError("encrypted volume path")
+    if len(set(volumes.values())) != len(volumes):
+        raise ValueError("encrypted volume paths must differ")
+    run = run or subprocess.run
+
+    def check():
+        if not volumes:
+            return result("encryption", DISABLED, "encryption_paths_not_configured")
+        names = {path: name for name, path in volumes.items()}
+        try:
+            done = run([sys.executable, "-I", "-B", verifier, *names], capture_output=True, text=True,
+                       timeout=timeout, check=False)
+            lines = [line.split() for line in done.stdout.splitlines() if line.strip()]
+            code = done.returncode
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError, AttributeError, TypeError, ValueError):
+            return result("encryption", UNKNOWN, "encryption_unverifiable")
+        per_path = {}
+        for parts in lines[:-1]:
+            if len(parts) >= 2 and parts[0] in ("ENCRYPTED", "NOT_ENCRYPTED") and parts[1] in names:
+                per_path.setdefault(parts[1], set()).add(parts[0])
+        final = lines[-1] if lines else []
+        encrypted = sorted(names[p] for p, seen in per_path.items() if seen == {"ENCRYPTED"})
+        exposed = sorted(names[p] for p, seen in per_path.items() if "NOT_ENCRYPTED" in seen)
+        if code == 0 and final == ["VOLUMES_ENCRYPTED"] and set(per_path) == set(names) and not exposed:
+            return result("encryption", OK, "volumes_encrypted", encrypted=tuple(encrypted))
+        if code == 3 and final == ["VOLUMES_NOT_ENCRYPTED"] and exposed:
+            return result("encryption", UNSAFE, "volumes_not_encrypted", not_encrypted=tuple(exposed),
+                          encrypted=tuple(encrypted))
+        return result("encryption", UNKNOWN, "encryption_unverifiable")
     return check
 
 

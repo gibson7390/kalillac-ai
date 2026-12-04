@@ -118,7 +118,7 @@ ENV_ALLOW_CHANGES=$PROFILE_CHANGES
 identify_live "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
 OLD_PID=$LIVE_PID
 OLD_CEILING_HASH=$(ceiling_hash "$OLD_PID")
-verify_volume_encryption
+verify_volume_encryption required
 db_check
 # The next start under the profile: its policy, and no difference beyond the profile's own names.
 policy_load PROFILE_POLICY_

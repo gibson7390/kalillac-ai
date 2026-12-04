@@ -9,12 +9,18 @@
     KALILLAC_ADMIN_ALLOW_NON_LOOPBACK  "true" to bind a non-loopback address (default refused)
     KALILLAC_ADMIN_ALLOWED_HOSTS       extra accepted Host header names, comma separated
     KALILLAC_ADMIN_ACTOR               the actor label written to the audit, default "owner"
+    KALILLAC_ADMIN_PLAN_PRICE_USD      optional: the monthly list price (e.g. 20.00) the revenue ESTIMATE uses;
+                                       unset: no revenue figure (Stripe stays authoritative either way)
+    KALILLAC_ADMIN_OPS_URL             optional: the monitoring API on loopback (http://127.0.0.1:8071); the
+                                       dashboard reads health, incidents, backup, recovery and encryption
+                                       through it with the ops token the owner types (never stored here)
 
 Every error names the setting, never its value.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import ipaddress
 import os
 from pathlib import Path
@@ -29,6 +35,10 @@ PORT_ENV = "KALILLAC_ADMIN_PORT"
 NON_LOOPBACK_ENV = "KALILLAC_ADMIN_ALLOW_NON_LOOPBACK"
 ALLOWED_HOSTS_ENV = "KALILLAC_ADMIN_ALLOWED_HOSTS"
 ACTOR_ENV = "KALILLAC_ADMIN_ACTOR"
+PRICE_ENV = "KALILLAC_ADMIN_PLAN_PRICE_USD"
+OPS_URL_ENV = "KALILLAC_ADMIN_OPS_URL"
+_PRICE = re.compile(r"(0|[1-9][0-9]{0,3})(\.[0-9]{1,2})?")
+_OPS_URL = re.compile(r"http://(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})")
 DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8070
 _ACTOR = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 _HOSTNAME = re.compile(r"[a-z0-9.-]{1,253}|\[[0-9a-f:]{2,39}\]")
@@ -40,6 +50,8 @@ class AdminSettings:
     token_sha256: bytes
     actor: str = "owner"
     allowed_hosts: frozenset = frozenset({"127.0.0.1", "localhost", "[::1]"})
+    plan_price_cents: int | None = None
+    ops_url: str | None = None
 
     def __repr__(self):
         return f"AdminSettings(actor={self.actor!r})"
@@ -76,7 +88,15 @@ def load_admin_settings(environ=os.environ) -> AdminSettings:
         if not _HOSTNAME.fullmatch(name):
             raise AdminConfigError(f"{ALLOWED_HOSTS_ENV} must list host names.")
         hosts.add(name)
-    return AdminSettings(token_sha256=digest, actor=actor, allowed_hosts=frozenset(hosts))
+    price = environ.get(PRICE_ENV, "").strip()
+    if price and (not _PRICE.fullmatch(price) or Decimal(price) <= 0):
+        raise AdminConfigError(f"{PRICE_ENV} must be a price in USD such as 20.00.")
+    ops_url = environ.get(OPS_URL_ENV, "").strip().rstrip("/")
+    match = _OPS_URL.fullmatch(ops_url) if ops_url else None
+    if ops_url and (match is None or not 1 <= int(match.group(2)) <= 65535):
+        raise AdminConfigError(f"{OPS_URL_ENV} must be http://127.0.0.1:<port> or http://[::1]:<port>.")
+    return AdminSettings(token_sha256=digest, actor=actor, allowed_hosts=frozenset(hosts),
+                         plan_price_cents=int(Decimal(price) * 100) if price else None, ops_url=ops_url or None)
 
 
 def _database_url(environ):

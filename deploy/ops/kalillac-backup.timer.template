@@ -1,0 +1,18 @@
+# Kalillac scheduled backup timer. TEMPLATE: see kalillac-backup.service.template.
+# Schedule: a proposal (owner decision OPS-B1): daily at 04:30 UTC, the lowest-traffic hour to be confirmed.
+# Monitoring expects a created point within KALILLAC_OPS_BACKUP_MAX_AGE_HOURS (26) and a verified one within
+# KALILLAC_OPS_BACKUP_VERIFY_MAX_AGE_HOURS (192); a missed or failed run raises backup_age_excessive,
+# backup_failed or backup_verified_missing.
+
+[Unit]
+Description=Kalillac scheduled encrypted backup timer
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+AccuracySec=1min
+# A run missed while the host was down is not replayed at boot: the service would go down again right after
+# starting. Monitoring reports the missed backup instead.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -22,6 +22,7 @@ import decimal
 import json
 import hashlib
 import hmac
+from pathlib import Path
 import re
 import unicodedata
 import uuid
@@ -35,7 +36,7 @@ from kalillac_db.models.admin_audit_event import ACTIONS as AUDIT_ACTIONS, TARGE
 from kalillac_db.models.support_request import CATEGORIES, NOTE_MAX, STATUSES
 from kalillac_db.repositories import admin_audit, support_requests
 
-from . import billing_cases, queries
+from . import billing_cases, business, queries
 from .actions import Auditor, OperationConflict, OperationInProgress, TargetNotFound
 from .adapters import (CANCEL_COMPLETED, CLOSURE_COMPLETED, RECONCILE_COMPLETED, RESOLVE_COMPLETED, NotConfigured,
                        OperatorActions,
@@ -55,6 +56,21 @@ SECURITY_HEADERS = [(b"cache-control", b"no-store"), (b"pragma", b"no-cache"),
                     (b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"),
                     (b"referrer-policy", b"no-referrer"),
                     (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'")]
+# The private dashboard (docs/OWNER_DASHBOARD.md): three static files holding no data, served to an allowed
+# Host without the bearer token (a browser cannot attach one to a page load). Every figure they show comes
+# from the token-protected JSON routes, called by the page with the token the owner types; the page keeps
+# it in memory only. Scripts, styles and requests are limited to this origin.
+DASHBOARD_DIR = Path(__file__).resolve().parent / "dashboard"
+DASHBOARD_ASSETS = {"/admin/dashboard": ("index.html", b"text/html; charset=utf-8"),
+                    "/admin/dashboard/app.js": ("app.js", b"text/javascript; charset=utf-8"),
+                    "/admin/dashboard/app.css": ("app.css", b"text/css; charset=utf-8")}
+DASHBOARD_CSP = (b"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                 b"base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+# Monitoring documents the dashboard may read through the ops API (kalillac_ops.api.ROUTES).
+OPS_DOCUMENTS = ("health", "components", "incidents", "backup", "recovery", "encryption", "release")
+OPS_TOKEN_HEADER = "x-kalillac-ops-token"
+_OPS_TOKEN = re.compile(r"[\x21-\x7e]{16,256}")
+OPS_MAX_BYTES = 256 * 1024
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # A Stripe Checkout Session id, as an operator copies it from the Stripe Dashboard.
 _CHECKOUT_SESSION = re.compile(r"cs_(?:test|live)_[A-Za-z0-9]{8,200}")
@@ -111,6 +127,23 @@ class AdminGuard:
             name = name.split("]:", 1)[0] + "]"
         return name in self.allowed_hosts
 
+    async def _asset(self, scope, receive, send, secured_send, asset):
+        if scope.get("method") != "GET":
+            await error_response(405, "method_not_allowed")(scope, receive, secured_send)
+            return
+        name, media = asset
+        try:
+            body = (DASHBOARD_DIR / name).read_bytes()
+        except OSError:
+            await error_response(404, "not_found")(scope, receive, secured_send)
+            return
+        headers = [(n, v) for n, v in SECURITY_HEADERS if n != b"content-security-policy"]
+        await send({"type": "http.response.start", "status": 200,
+                    "headers": [(b"content-type", media), (b"content-length", str(len(body)).encode()),
+                                (b"content-security-policy", DASHBOARD_CSP),
+                                (b"cross-origin-opener-policy", b"same-origin"), *headers]})
+        await send({"type": "http.response.body", "body": body})
+
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
@@ -130,6 +163,10 @@ class AdminGuard:
         headers = scope.get("headers", [])
         if not self._host_allowed(headers):
             await error_response(400, "host_not_allowed")(scope, receive, secured_send)
+            return
+        asset = DASHBOARD_ASSETS.get(scope.get("path", ""))
+        if asset is not None:
+            await self._asset(scope, receive, send, secured_send, asset)
             return
         values = [value for name, value in headers if name.lower() == b"authorization"]
         try:
@@ -286,8 +323,33 @@ def _note_text(value):
 # --- the application -----------------------------------------------------------------------------------
 
 
+def _ops_fetch(url, token, timeout=3.0):
+    """GET one monitoring document from the loopback ops API: (status, parsed JSON or None). No redirect is
+    followed; the body is bounded."""
+    import urllib.error
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token,
+                                                   "Accept": "application/json"})
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            status, raw = response.status, response.read(OPS_MAX_BYTES + 1)
+    except urllib.error.HTTPError as error:
+        status, raw = error.code, b""
+    if len(raw) > OPS_MAX_BYTES:
+        return status, None
+    try:
+        return status, json.loads(raw) if raw else None
+    except ValueError:
+        return status, None
+
+
 def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, operator=None,
-                    clock=None):
+                    clock=None, ops_fetch=None):
     """settings: AdminSettings (the token digest, actor label, allowed hosts). session_factory: the
     administration login's sessionmaker. billing: adapters.BillingActions, or None when billing is not
     configured for this process. operator: adapters.OperatorActions (closure requests), or None.
@@ -297,6 +359,7 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
     verifier = TokenVerifier(settings.token_sha256)
     clock = clock or (lambda: datetime.now(timezone.utc))
     operator = operator if operator is not None else OperatorActions(None)
+    ops_fetch = ops_fetch or _ops_fetch
     auditor = Auditor(session_factory, settings.actor, clock)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, title="Kalillac owner administration")
@@ -594,6 +657,42 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
         _params(request, set())
         now = clock()
         return json_response({"generated_at": now, **snapshot_read(lambda s: finance_section(s, now))})
+
+    @app.get(PREFIX + "/revenue")
+    def revenue(request: Request):
+        _params(request, set())
+        now = clock()
+
+        def work(session):
+            from kalillac_db.repositories import finance_admin
+            subscriptions = queries.subscription_summary(session, now)
+            limits, _ = financial_limits()
+            summary = section(session, lambda: finance_admin.summary(session, now, limits))
+            return business.estimate(subscriptions["by_status"], subscriptions["cancel_scheduled"], summary,
+                                     settings.plan_price_cents, now)
+        return json_response({"generated_at": now, **snapshot_read(work)})
+
+    # --- monitoring, through the ops API -----------------------------------------------------------------
+
+    @app.get(PREFIX + "/operations/{name}")
+    def operations(name: str, request: Request):
+        _params(request, set())
+        if name not in OPS_DOCUMENTS:
+            raise ApiError(404, "not_found")
+        if settings.ops_url is None:
+            raise ApiError(503, "ops_not_configured")
+        tokens = request.headers.getlist(OPS_TOKEN_HEADER)
+        if len(tokens) != 1 or not _OPS_TOKEN.fullmatch(tokens[0]):
+            raise ApiError(400, "ops_token_required")
+        try:
+            status, document = ops_fetch(f"{settings.ops_url}/ops/v1/{name}", tokens[0])
+        except Exception:
+            raise ApiError(503, "ops_unreachable") from None
+        if status == 401:
+            raise ApiError(502, "ops_token_refused")
+        if status != 200 or not isinstance(document, dict):
+            raise ApiError(502, "ops_unavailable")
+        return json_response({"source": "ops", "document": document})
 
     @app.get(PREFIX + "/anomalies")
     def anomalies(request: Request):

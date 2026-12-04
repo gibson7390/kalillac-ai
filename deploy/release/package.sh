@@ -24,7 +24,12 @@ short=$1; out=$2
 [[ $short =~ ^[0-9a-f]{8}$ ]] || die "release short sha must be 8 hex characters"
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
-readonly FILES=(lib.sh check.sh stage.sh activate.sh rollback.sh preflight.py envcheck.py bytecheck.py production.env README.md)
+# Every script the operator runs and every helper they call through $KD_DIR (lib.sh resolves them beside itself).
+readonly FILES=(lib.sh check.sh stage.sh activate.sh rollback.sh window.sh reconfigure.sh backup-window.sh
+    preflight.py envcheck.py bytecheck.py volumecheck.py recoverycheck.py rehearsalcheck.py restorecheck.py
+    provision_roles.py production.env README.md)
+# Configuration profile templates for reconfigure.sh, packaged flat beside the scripts.
+readonly PROFILES=(C1-commercial.env.template C2-billing.env.template)
 conf=deploy/release/releases/$short.env
 
 if [[ ${KALILLAC_PACKAGE_FROM_WORKTREE:-} == 1 ]]; then
@@ -42,6 +47,7 @@ git cat-file -e "$commit^{commit}" || die "commit $commit is not in this reposit
 mkdir -p -- "$out"
 
 for f in "${FILES[@]}"; do get "deploy/release/$f" >"$out/$f"; done
+for f in "${PROFILES[@]}"; do get "deploy/release/profiles/$f" >"$out/profile-$f"; done
 get "$conf" >"$out/release.env"
 grep -l $'\r' "$out"/* >/dev/null 2>&1 && die "a packaged file contains CR characters"
 

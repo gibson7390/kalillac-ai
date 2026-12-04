@@ -1101,7 +1101,7 @@ def test_no_administration_route_executes_sql_on_private_tables(world):
     def record(connection, cursor, statement, parameters, context, executemany):
         statements.append(statement)
     for path in ("/health", "/overview", "/subscriptions/summary", "/subscriptions", f"/accounts/{world.paying}",
-                 "/closures", "/finance", "/anomalies", "/spending-hold", "/billing-cases",
+                 "/closures", "/finance", "/revenue", "/anomalies", "/spending-hold", "/billing-cases",
                  f"/billing-cases/{world.case}", "/support-requests", f"/support-requests/{world.request}",
                  "/audit-events"):
         assert world.client.get(P + path, headers=AUTH).status_code == 200, path
@@ -1142,3 +1142,106 @@ def test_support_note_replay_is_bound_to_the_private_payload(world):
     assert [note["note"] for note in detail["internal_notes"]] == ["First private note"]
     events = world.client.get(P + "/audit-events", headers=AUTH).json()["items"]
     assert len(events) == 2 and all(event["detail"] is None for event in events)
+
+
+# --- the private dashboard, the revenue estimate and the monitoring pass-through ---------------------------
+
+DASHBOARD = CANDIDATE / "kalillac_admin" / "dashboard"
+
+
+@pytest.mark.parametrize("path,media", [("/admin/dashboard", "text/html"), ("/admin/dashboard/app.js", "text/javascript"),
+                                        ("/admin/dashboard/app.css", "text/css")])
+def test_the_dashboard_files_load_without_a_token_under_a_strict_policy(world, path, media):
+    response = world.client.get(path)
+    assert response.status_code == 200 and response.headers["content-type"].startswith(media)
+    policy = response.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "script-src 'self'" in policy and "connect-src 'self'" in policy
+    assert "unsafe-inline" not in policy and "unsafe-eval" not in policy and "frame-ancestors 'none'" in policy
+    assert response.headers["cache-control"] == "no-store" and response.headers["x-frame-options"] == "DENY"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def test_the_dashboard_files_still_require_an_allowed_host_and_are_read_only(world):
+    assert world.client.get("/admin/dashboard", headers={"Host": "evil.example"}).status_code == 400
+    assert world.client.post("/admin/dashboard", content=b"x").status_code == 405
+    # Nothing else under /admin is open: every data route still needs the token.
+    assert world.client.get("/admin/dashboard/other.js").status_code == 401
+    for path in ("/revenue", "/finance", "/operations/health", "/overview"):
+        assert world.client.get(P + path).status_code == 401, path
+
+
+def test_the_dashboard_holds_no_data_and_writes_no_markup():
+    script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+    page = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+    for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "Function(",
+                      "localStorage", "sessionStorage", "document.cookie", "indexedDB", "http://", "https://"):
+        assert forbidden not in script, forbidden
+    assert "<script>" not in page and "style=" not in page and " on" + "click" not in page
+    assert re.findall(r'<script[^>]*src="([^"]+)"', page) == ["/admin/dashboard/app.js"]
+    assert 'var API = "/admin/v1";' in script
+    for text in (script, page):
+        assert not PRIVATE_TABLES.search(text)
+
+
+def test_revenue_is_an_estimate_from_subscriptions_and_the_ledger(world):
+    body = world.client.get(P + "/revenue", headers=AUTH).json()
+    assert body["basis"] == "estimate" and body["authoritative"] == {"revenue": "stripe_dashboard",
+                                                                     "provider_cost": "finance_ledger"}
+    assert body["price_configured"] is False and body["estimated_monthly_revenue_usd"] is None
+    assert body["subscriptions"]["active"] >= 1
+    priced = world.build(settings=AdminSettings(token_sha256=bytes.fromhex(DIGEST), actor="owner-test",
+                                                plan_price_cents=2000))
+    found = priced.get(P + "/revenue", headers=AUTH).json()
+    assert found["estimated_monthly_revenue_usd"] == f"{found['subscriptions']['active'] * 20}.00"
+    assert SECRET_EMAIL not in priced.get(P + "/revenue", headers=AUTH).text
+
+
+OPS_TOKEN = "ops-token-" + "x" * 30
+
+
+def ops_client(world, fetch):
+    settings = AdminSettings(token_sha256=bytes.fromhex(DIGEST), actor="owner-test", ops_url="http://127.0.0.1:8071")
+    return world.build(settings=settings, ops_fetch=fetch)
+
+
+def test_operations_forward_the_owners_ops_token_to_the_loopback_ops_api(world):
+    calls = []
+
+    def fetch(url, token):
+        calls.append((url, token))
+        return 200, {"status": "ok", "code": "volumes_encrypted", "facts": {"encrypted": ["database"]}}
+    client = ops_client(world, fetch)
+    response = client.get(P + "/operations/encryption", headers={**AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN})
+    assert response.status_code == 200 and response.json()["document"]["code"] == "volumes_encrypted"
+    assert calls == [("http://127.0.0.1:8071/ops/v1/encryption", OPS_TOKEN)]
+
+
+@pytest.mark.parametrize("fetch_result,status,code", [
+    ((401, {"error": "unauthorized"}), 502, "ops_token_refused"),
+    ((503, {"error": "not_collected"}), 502, "ops_unavailable"),
+    ((200, ["not", "a", "document"]), 502, "ops_unavailable"),
+    ((200, None), 502, "ops_unavailable"),
+    (OSError("refused"), 503, "ops_unreachable"),
+])
+def test_an_ops_failure_is_reported_never_turned_into_a_status(world, fetch_result, status, code):
+    def fetch(url, token):
+        if isinstance(fetch_result, Exception):
+            raise fetch_result
+        return fetch_result
+    response = ops_client(world, fetch).get(P + "/operations/backup",
+                                            headers={**AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN})
+    assert (response.status_code, response.json()) == (status, {"error": code})
+
+
+def test_operations_refuse_without_configuration_token_or_a_known_document(world):
+    never = lambda url, token: pytest.fail("fetched")  # noqa: E731
+    assert world.build(ops_fetch=never).get(P + "/operations/health", headers={
+        **AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN}).json() == {"error": "ops_not_configured"}
+    client = ops_client(world, never)
+    assert client.get(P + "/operations/health", headers=AUTH).json() == {"error": "ops_token_required"}
+    assert client.get(P + "/operations/health", headers={**AUTH, "X-Kalillac-Ops-Token": "short"}).status_code == 400
+    for name in ("events", "finance", "admin-actions", "..%2Fhealth", "provider-cost"):
+        assert client.get(P + "/operations/" + name, headers={
+            **AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN}).status_code == 404, name
+    assert client.get(P + "/operations/health?limit=5", headers={
+        **AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN}).status_code == 400

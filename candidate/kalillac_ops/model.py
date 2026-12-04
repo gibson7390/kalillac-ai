@@ -53,6 +53,7 @@ COMPONENTS = MappingProxyType({c.name: c for c in (
     Component("configuration", True),
     Component("filestore", True),
     Component("storage", True),
+    Component("encryption", False),     # Volume (at-rest) encryption: deploy/release/volumecheck.py.
     Component("crypto", True),
     Component("keys", True),
     Component("billing", False),

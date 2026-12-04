@@ -207,6 +207,10 @@ def recovery_document(state: OpsState) -> dict:
     return _single(state, "recovery")
 
 
+def encryption_document(state: OpsState) -> dict:
+    return _single(state, "encryption")
+
+
 def admin_actions_document(state: OpsState) -> dict:
     report = state.report()
     activity = report.get("admin_activity")
@@ -267,6 +271,7 @@ ROUTES = {
     "/provider-cost": lambda s, n: provider_cost_document(s),
     "/backup": lambda s, n: backup_document(s),
     "/recovery": lambda s, n: recovery_document(s),
+    "/encryption": lambda s, n: encryption_document(s),
     "/admin-actions": lambda s, n: admin_actions_document(s),
     "/release": lambda s, n: release_document(s),
 }

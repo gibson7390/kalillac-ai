@@ -8,7 +8,7 @@ name: deploy-tooling-verification
 
 on:
   push:
-    branches: ["ops/**"]
+    branches: ["ops/**", "verify/deploy-tooling/**"]
     paths:
       - "deploy/**"
       - ".github/workflows/deploy-tooling-verification.yml"
@@ -88,4 +88,4 @@ jobs:
           -r requirements-dev.txt
 
       - name: Application preflight against the real release code; verifier unit tests
-        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py -v -rA -p no:cacheprovider
+        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py -v -rA -p no:cacheprovider

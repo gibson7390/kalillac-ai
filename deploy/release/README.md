@@ -22,6 +22,8 @@ web root, and never deletes a release or rollback directory.
 | `recoverycheck.py` | Checks the DR tool's inspection of the window's recovery point. |
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
+| `rehearsalcheck.py` | Requires a signed, successful restoration-and-migration rehearsal before `window.sh` fences anything. |
+| `backup-window.sh` | The scheduled backup: fence, recovery point, service restored, verification recorded for monitoring. |
 | `volumecheck.py` | Checks, read-only, that the paths in `ENCRYPTED_PATHS` are on dm-crypt volumes. |
 | `lib.sh` | Shared checks (sourced). |
 | `preflight.py` | Imports the staged application with the live environment, in a separate process, and checks the resulting objects. |
@@ -245,12 +247,75 @@ database path on the real schema: production-like roles at 0015, `provision_role
 its lock timeout and left at 0015, 0015 → 0034, the login fence, a DR backup and restore at 0034, and
 `restorecheck.py` qualified with the fence and refused without it. It needs the DR tool in the tree.
 
+### Restoration rehearsal before the migration window (`rehearsalcheck.py`)
+
+A production migration may not run until the exact transition has been rehearsed on real data and succeeded.
+`window.sh` refuses in its read-only preflight, before anything is fenced, unless `REHEARSAL_RECEIPT` holds a
+receipt, signed by the recovery operator, that `rehearsalcheck.py` accepts. The rehearsal, by the operator, on an
+isolated host or cluster with no production credentials, providers or traffic:
+
+1. Take a recovery point of production at `PREVIOUS_DB_REVISION` (the scheduled backup, `backup-window.sh`, or
+   one taken in a maintenance window). Both inspections must pass (`contents_verified`).
+2. Restore it into a fresh isolated target with the DR tool (`register-target`, `restore`):
+   `restored_isolated_review_required`.
+3. `restorecheck.py --revision $PREVIOUS_DB_REVISION ...` against the restored database: `RESTORE_QUALIFIED`.
+4. From a clean checkout of `RELEASE_COMMIT`, with the fence still holding (application roles NOLOGIN), run
+   `alembic upgrade $DB_REVISION` against the restored database as the migration login, with the window's
+   `PGOPTIONS` timeouts. It must reach `DB_REVISION`.
+5. `restorecheck.py --revision $DB_REVISION ...` again: `RESTORE_QUALIFIED`. The restored environment never
+   serves traffic; it is discarded after the review.
+6. Write the receipt (the exact format is in `rehearsalcheck.py`; LF line endings, nothing else in it) and sign
+   it: `ssh-keygen -Y sign -n kalillac-restore-rehearsal -f <operator key> receipt`, which writes `receipt.sig`
+   beside it. Copy both to the production host and set `REHEARSAL_RECEIPT` (and `RECOVERY_OPERATOR_SIGNERS`,
+   principal `kalillac-recovery-operator`).
+
+The checker refuses a receipt that is unsigned or signed by anyone else, edited after signing, for another
+source commit, source revision, release commit or target revision, a failed restore or qualification, a point
+that is not a complete producer-signed point of `RECOVERY_COLLECTION`, a point created after the rehearsal, or a
+rehearsal older than `REHEARSAL_MAX_AGE_DAYS` (default 14). The window still takes and verifies its own point
+after the fence (`recoverycheck.py`) and still waits for the typed `MIGRATE <point>` authorization.
+
+### Scheduled encrypted backups (`backup-window.sh`)
+
+A recovery point needs every writer stopped (deploy/recovery/README.md), so a scheduled backup is a short
+scheduled maintenance window. `backup-window.sh --live release|previous` (root; `deploy/ops/kalillac-backup.service`
+and `.timer` templates, daily 04:30 UTC proposed) holds the deploy lock and:
+
+1. preflight, read-only: the running release by content, the database revision, verified encryption at rest
+   (production), the recovery user and its private collection, the source profile, the FileStore root and an
+   empty mount point, the monitoring user; `--check` stops here and prints `READY_FOR_BACKUP`;
+2. stops `BACKUP_QUIET_UNITS` (the monitoring timer and service, the admin server), `WRITER_UNITS` and the
+   service, sets the fenced roles `NOLOGIN` and proves no non-superuser session remains (the same fence as
+   `window.sh`; the helpers are shared in `lib.sh`);
+3. bind-mounts the FileStore read-only, writes a per-run DR source profile (fresh maintenance id, the mount's
+   device and inode, the running commit and revision), and runs `recovery.py create` as `RECOVERY_OS_USER`: a dry
+   run, then `--apply` with its binding token, within `BACKUP_MAX_FENCE_SECONDS` (900);
+4. releases the mount, lifts the fence, starts the service and verifies it by content exactly as before (same
+   release, configuration, flags, ceilings), and restarts the stopped units;
+5. runs `recovery.py inspect --identity --custody` as `RECOVERY_OS_USER` (`contents_verified`: decrypted and
+   checked), signs the exact outcome line with `BACKUP_ATTESTATION_KEY`, and has `tools/ops_record_recovery.py`,
+   as `OPS_USER`, record `backup_created` and `contents_verified`. The recorder checks the point's producer
+   signature and completion marker and the attestation itself, from copies of public material only.
+
+`BACKUP_VERIFIED <point>` is printed only when monitoring accepted both records. Any failure restores the service
+first, then records a failure (`backup_failed`, or `backup_verified_missing` once the verified point ages);
+`BACKUP_FAILED_SERVICE_RESTORED`, `BACKUP_FAILED_SERVICE_NOT_RESTORED` (manual action) or `BACKUP_NOT_STARTED`.
+The service is down for the fence and the dump only; with the launch's data size, expect one to three minutes
+(measure it in the rehearsal before approving the schedule). Off-host replication of complete points stays an
+owner decision (deploy/recovery/README.md); this script never deletes, expires or restores anything.
+
+Owner decisions before enabling the timer: the schedule and its downtime; `BACKUP_ATTESTATION_KEY` enrolled in
+`RECOVERY_OPERATOR_SIGNERS` as `kalillac-recovery-operator` (the automated verifier); the age identity readable
+by `RECOVERY_OS_USER` on the host (needed for `contents_verified`; otherwise verification stays manual and
+`backup_verified_missing` will fire); the collection on an encrypted volume (`ENCRYPTED_PATHS`).
+
 ### At-rest protection (`volumecheck.py`)
 
 With `ENCRYPTED_PATHS` set in the environment file, `stage.sh` and `window.sh` refuse, and `check.sh` reports,
 any listed path whose mount is not backed by a `CRYPT-` device-mapper layer. LVM or RAID over LUKS counts;
 tmpfs, network file systems, plain partitions and provider-side encryption do not. Empty means not required,
-and every run says so. Why this is the launch's at-rest layer: `docs/LAUNCH_ENCRYPTION_BOUNDARY.md`.
+and every run says so, except in production: there `window.sh` and `reconfigure.sh` refuse an empty
+`ENCRYPTED_PATHS`, and `check.sh` reports it. Why this is the launch's at-rest layer: `docs/LAUNCH_ENCRYPTION_BOUNDARY.md`.
 
 ### Launch release N1
 

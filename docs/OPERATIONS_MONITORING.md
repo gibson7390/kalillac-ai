@@ -264,6 +264,9 @@ Rules (`alerts.default_rules`):
 * app_unavailable, database_unavailable, error_rate_elevated (≥5% over ≥50 requests, 3 runs);
 * storage_capacity_low (2 runs), storage_capacity_exhausted;
 * crypto_configuration_unsafe (crypto or keys);
+* storage_not_encrypted (critical: a volume in `KALILLAC_OPS_ENCRYPTED_VOLUMES` is not on dm-crypt, as
+  `deploy/release/volumecheck.py` reports it), storage_encryption_unverifiable (2 runs: the verifier could
+  not prove either way; never treated as encrypted);
 * financial_safeguard_failure, spending_hold_active, provider_cost_anomaly (2 runs);
 * billing_reconciliation_failure (`billing_reconcile` job failed, or billing configuration unsafe);
 * backup_failed, backup_verified_missing, backup_age_excessive;
@@ -306,6 +309,7 @@ severities, incident ids, timestamps and the deployment id.
 | `/ops/v1/finance` | safeguard status and counts, plus links to `/admin/v1/finance`, `/anomalies` and `/spending-hold` |
 | `/ops/v1/provider-cost` | anomaly flag and near-ceiling and latch counts |
 | `/ops/v1/backup`, `/ops/v1/recovery` | backup health, rehearsal readiness |
+| `/ops/v1/encryption` | volume encryption at rest (`encryption` component): `ok` only on the verifier's full evidence |
 | `/ops/v1/admin-actions` | counts of administrative actions in 24 h by action and outcome code, plus a link to `/admin/v1/audit-events` |
 | `/ops/v1/release` | release sha, deployment id, deployment and schema status |
 

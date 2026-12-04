@@ -81,7 +81,9 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     PUBLIC_BASE APP_PREFLIGHT DB_CHECK DB_OS_USER DB_NAME DB_SCHEMA
     ?WRITER_UNITS ?DB_FENCE_ROLES ?MIGRATION_DB_ROLE ?MIGRATION_OS_USER ?MIGRATION_ENV_FILE ?MIGRATION_LOCK_TIMEOUT
     ?MIGRATION_STATEMENT_TIMEOUT ?RECOVERY_TOOL ?RECOVERY_COLLECTION ?RECOVERY_ALLOWED_SIGNERS ?RECOVERY_IDENTITY
-    ?RECOVERY_CUSTODY ?ENCRYPTED_PATHS)
+    ?RECOVERY_CUSTODY ?ENCRYPTED_PATHS ?RECOVERY_OPERATOR_SIGNERS ?REHEARSAL_RECEIPT ?REHEARSAL_MAX_AGE_DAYS
+    ?RECOVERY_OS_USER ?BACKUP_SOURCE_PROFILE ?BACKUP_RECIPIENTS ?BACKUP_SIGNING_KEY ?BACKUP_FILES_ROOT ?BACKUP_RO_MOUNT
+    ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -128,6 +130,10 @@ load_all_conf() {
     MIGRATION_STATEMENT_TIMEOUT=${MIGRATION_STATEMENT_TIMEOUT:-0}
     [[ $MIGRATION_LOCK_TIMEOUT =~ ^[1-9][0-9]*(ms|s|min)$ && $MIGRATION_STATEMENT_TIMEOUT =~ ^(0|[1-9][0-9]*(ms|s|min))$ ]] \
         || die "MIGRATION_LOCK_TIMEOUT must be a positive duration, MIGRATION_STATEMENT_TIMEOUT 0 or a positive duration"
+    BACKUP_MAX_FENCE_SECONDS=${BACKUP_MAX_FENCE_SECONDS:-900}
+    [[ $BACKUP_MAX_FENCE_SECONDS =~ ^[1-9][0-9]{1,4}$ && $BACKUP_MAX_FENCE_SECONDS -le 14400 ]] || die "BACKUP_MAX_FENCE_SECONDS must be 10 to 14400"
+    REHEARSAL_MAX_AGE_DAYS=${REHEARSAL_MAX_AGE_DAYS:-14}
+    [[ $REHEARSAL_MAX_AGE_DAYS =~ ^[1-9][0-9]?$ && $REHEARSAL_MAX_AGE_DAYS -le 90 ]] || die "REHEARSAL_MAX_AGE_DAYS must be 1 to 90"
     for path in $ENCRYPTED_PATHS; do
         [[ $path =~ ^/[A-Za-z0-9._/-]*$ && $path != *..* ]] || die "ENCRYPTED_PATHS: invalid path $path"
     done
@@ -533,9 +539,15 @@ verify_webroot_policy() {   # verify_webroot_policy <release dir>
 }
 # At-rest protection (docs/LAUNCH_ENCRYPTION_BOUNDARY.md): with ENCRYPTED_PATHS set, every path in it (the
 # database cluster, the file store, the application state, the backup collection) must sit on a dm-crypt
-# volume (volumecheck.py, read-only). Empty: not required by this environment, and said so.
+# volume (volumecheck.py, read-only). Empty: not required by this environment, and said so; except that
+# `verify_volume_encryption required` (the migration window and commercial activation) refuses an empty
+# ENCRYPTED_PATHS in production: the launch requires verified encryption at rest.
 verify_volume_encryption() {
-    if [[ -z $ENCRYPTED_PATHS ]]; then log "volume encryption: not required (ENCRYPTED_PATHS is empty in $ENV_FILE)"; return 0; fi
+    if [[ -z $ENCRYPTED_PATHS ]]; then
+        [[ ${1:-} != required || $ENVIRONMENT_KIND != production ]] \
+            || die "volume encryption: ENCRYPTED_PATHS is empty in $ENV_FILE; production launch requires verified encryption at rest"
+        log "volume encryption: not required (ENCRYPTED_PATHS is empty in $ENV_FILE)"; return 0
+    fi
     local out
     out=$(/usr/bin/python3 -I -B "$KD_DIR/volumecheck.py" $ENCRYPTED_PATHS) || die "volume encryption required but not in place: $(tr '\n' ' ' <<<"$out")"
     log "volume encryption: $(tail -n1 <<<"$out") for $ENCRYPTED_PATHS"
@@ -680,6 +692,79 @@ identify_live() {
         || die "the last drop-in assigning WorkingDirectory/ExecStart, $LIVE_POINTER, is not exactly the release pointer for $LIVE_RELEASE (unknown override)"
     # The NEXT start must get the environment the running process has (no pending drift).
     env_check "$LIVE_PID"
+}
+
+# ---------------------------------------------------------------- the writer fence (window.sh, backup-window.sh)
+# The fenced roles are recorded in $ROLLBACK_DIR/state/fenced-roles by the caller.
+
+# The DR tool (deploy/recovery) refuses root and needs its collection private to the user running it: every
+# create and inspect runs as RECOVERY_OS_USER, which must own RECOVERY_COLLECTION (mode 700).
+recovery_user_ok() {
+    [[ $RECOVERY_OS_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ && $RECOVERY_OS_USER != root ]] \
+        || die "RECOVERY_OS_USER must be an unprivileged user name"
+    id -u "$RECOVERY_OS_USER" >/dev/null 2>&1 || die "no OS user $RECOVERY_OS_USER"
+    expect_dir "$RECOVERY_COLLECTION"
+    [[ "$(stat -c '%U' -- "$RECOVERY_COLLECTION")" == "$RECOVERY_OS_USER" \
+        && -z "$(find "$RECOVERY_COLLECTION" -maxdepth 0 -perm /077)" ]] \
+        || die "$RECOVERY_COLLECTION must be owned by $RECOVERY_OS_USER with mode 700 (the DR tool's private collection)"
+}
+
+sql_names() { local n out=""; for n in "$@"; do out+="${out:+,}'$n'"; done; printf 'ARRAY[%s]::name[]' "${out:-NULL}"; }
+
+# Login roles to fence: the configured roles and every non-superuser role that is a member of one.
+fence_targets() {
+    local fence; fence=$(sql_names $DB_FENCE_ROLES)
+    psql_ro "SELECT coalesce(string_agg(r.rolname, ' ' ORDER BY r.rolname), '') FROM pg_catalog.pg_roles r
+             WHERE NOT r.rolsuper AND r.rolcanlogin
+               AND (r.rolname = ANY ($fence) OR EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = ANY ($fence)
+                      AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')))"
+}
+
+# Sessions in this database of any non-superuser role (other than this one).
+foreign_sessions() {
+    psql_ro "SELECT coalesce(string_agg(DISTINCT a.usename::text, ' '), '-') FROM pg_catalog.pg_stat_activity a
+             JOIN pg_catalog.pg_roles r ON r.oid = a.usesysid
+             WHERE a.datname = pg_catalog.current_database() AND a.pid <> pg_catalog.pg_backend_pid() AND NOT r.rolsuper"
+}
+
+fence_logins() {   # NOLOGIN for every recorded role, then terminate their sessions in this database
+    local roles; roles=$(cat "$ROLLBACK_DIR/state/fenced-roles")
+    [[ -n $roles ]] || return 0
+    local sql="" r
+    for r in $roles; do sql+="ALTER ROLE $r NOLOGIN; "; done
+    psql_admin "$sql" >/dev/null
+    psql_admin "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
+                WHERE datname = pg_catalog.current_database() AND pid <> pg_catalog.pg_backend_pid()
+                  AND usename = ANY ($(sql_names $roles))" >/dev/null
+}
+
+unfence_logins() {   # LOGIN again for exactly the roles this run set NOLOGIN
+    local roles; roles=$(cat "$ROLLBACK_DIR/state/fenced-roles" 2>/dev/null) || return 1
+    [[ -n $roles ]] || return 0
+    local sql="" r
+    for r in $roles; do sql+="ALTER ROLE $r LOGIN; "; done
+    psql_admin "$sql" >/dev/null
+}
+
+fence_holds() {   # every recorded role NOLOGIN and no non-superuser session in this database
+    local roles n
+    roles=$(cat "$ROLLBACK_DIR/state/fenced-roles")
+    if [[ -n $roles ]]; then
+        n=$(psql_ro "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolcanlogin AND rolname = ANY ($(sql_names $roles))")
+        [[ $n == 0 ]] || { log "fence: $n fenced role(s) can log in again"; return 1; }
+    fi
+    # '-' means none; an empty answer means the query failed (this function may run where errexit is off).
+    n=$(foreign_sessions)
+    [[ $n == - ]] || { log "fence: sessions of [${n:-unknown: the check failed}] are open in $DB_NAME"; return 1; }
+}
+
+release_processes() {   # processes whose working directory is inside a release directory
+    local proc cwd
+    for proc in /proc/[0-9]*; do
+        cwd=$(readlink "$proc/cwd" 2>/dev/null) || continue
+        case $cwd in "$OLD_RELEASE"|"$OLD_RELEASE"/*|"$NEW_RELEASE"|"$NEW_RELEASE"/*) echo "${proc#/proc/}" ;; esac
+    done
 }
 
 # ---------------------------------------------------------------- the release pointer and rollback

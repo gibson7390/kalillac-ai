@@ -76,7 +76,7 @@ else
 fi
 
 echo "== volume encryption (read-only)"
-try verify_volume_encryption || note "volume encryption required by ENCRYPTED_PATHS but not in place"
+try verify_volume_encryption required || note "volume encryption not verified: the migration window and commercial activation will refuse"
 
 echo "== database (read-only)"
 # The previous release runs on PREVIOUS_DB_REVISION, this one on DB_REVISION (equal unless it migrates).
