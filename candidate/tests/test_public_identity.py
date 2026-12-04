@@ -19,7 +19,7 @@ from test_homepage_handoff import (
 from test_route_navigation import Page
 
 ORIGIN = "https://kalillac.ai"
-ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use"}
+ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use", "/faq": "FAQ"}
 
 
 class Head(HTMLParser):
@@ -166,7 +166,7 @@ def test_built_legal_pages_describe_current_service(path, tmp_path_factory):
 CONTACT = "contact@arogetech.com"
 ACCURACY_NOTICE = "Kalillac can make mistakes. Verify important information."
 FOOTER_LINKS = [["Open chat", "/app/"], ["Features", "/#product"], ["Privacy", "/privacy"],
-                ["How it works", "/#how-it-works"], ["Terms", "/terms"]]
+                ["How it works", "/#how-it-works"], ["FAQ", "/faq"], ["Terms", "/terms"]]
 CONTACT_SENTENCE = {
     "/privacy": f"Questions and corrections can be sent to Kalillac AI at {CONTACT}.",
     "/terms": f"Questions about these Terms can be sent to Kalillac AI at {CONTACT}.",
@@ -212,6 +212,10 @@ def test_contact_address_is_exactly_the_two_legal_contact_links():
     for path in public_source_files():
         found = len(re.findall(r"\bLLC\b|Aroge Tech", path.read_text(encoding="utf-8")))
         assert found == (2 if path == SITE / "src/App.tsx" else 0), (path, found)   # "Aroge Tech" and "LLC", once
+    # The FAQ (site/src/faq) names the same address in its two support answers, and nowhere else.
+    faq = (SITE / "src/faq/faq-content.ts").read_text(encoding="utf-8")
+    assert faq.count(f"[{CONTACT}](mailto:{CONTACT})") == 2 and faq.count("mailto:") == 2
+    assert faq.count("arogetech") == 4      # each link names the address twice: its text and its target
     # The approved accuracy notice stays in the footer and beneath the chat composer.
     assert source.count(f"<span>{ACCURACY_NOTICE}</span>") == 1
     assert (REPO / "frontend/index.html").read_text(encoding="utf-8").count(ACCURACY_NOTICE) == 1
@@ -267,6 +271,11 @@ def test_public_pages_render_footer_contact_and_current_branding(path, viewport,
     if path == "/":
         assert seen["contactLinks"] is None
         assert not [href for href in seen["hrefs"] if href.startswith("mailto:")]
+        return
+    if path == "/faq":
+        # The FAQ has no Contact section: its two support answers each carry the one address.
+        assert seen["contactLinks"] is None
+        assert [href for href in seen["hrefs"] if href.startswith("mailto:")] == ["mailto:" + CONTACT] * 2
         return
     # Privacy and Terms: one ordinary mailto link in the Contact section.
     assert seen["contactText"].split("\n", 1)[0].strip() == "Contact"

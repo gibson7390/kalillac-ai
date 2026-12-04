@@ -33,7 +33,8 @@ Path=/, without Domain. No new allowlist, redirect or cookie behavior is introdu
 src/public-identity.ts defines the apex origin and public page metadata.
 public-metadata.ts builds canonical/social metadata, flat privacy.html and
 terms.html entries, robots.txt and sitemap.xml. Client route changes update metadata.
-The sitemap contains only /, /privacy and /terms; /app/ remains separately served and noindex.
+The sitemap contains only /, /privacy, /terms and /faq (the FAQ, added later with its own flat faq.html entry);
+/app/ remains separately served and noindex.
 
 Only robots.txt and sitemap.xml move out of deployment-preserve-live-assets.txt.
 All established icons, the web manifest and the verification file remain protected.
@@ -55,6 +56,7 @@ public routes:
 | --- | --- |
 | /privacy | /privacy.html |
 | /terms | /terms.html |
+| /faq | /faq.html |
 
 These mappings must expose the generated canonical and social crawler metadata in the
 initial HTML response, without relying on client-side JavaScript.

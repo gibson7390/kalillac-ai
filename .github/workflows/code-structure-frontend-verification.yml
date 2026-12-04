@@ -130,6 +130,7 @@ jobs:
           tests/test_handoff_recheck.py
           tests/test_homepage_first_load.py
           tests/test_frontend_trust_presentation.py
+          tests/test_faq.py
           -v -rA -p no:cacheprovider
           --junitxml="$RUNNER_TEMP/code-structure-frontend-verification.xml"
 
@@ -278,7 +279,13 @@ jobs:
           # Phase 4C.3 acceptance correction: a new conversation starts with the account's default reasoning
           # (test_frontend_error_contract.py +11), and Default reasoning's loading, not-offered, offered and failed states
           # read only once settled (test_account_dashboard.py: one test in three cases, +2): 2567 -> 2580, skips unchanged.
-          expected = {"tests": 2580, "passed": 2551, "skipped": 29, "failures": 0, "errors": 0}
+          # FAQ: the customer FAQ at /faq (test_faq.py, 22), and /faq in the existing route lists (test_public_identity.py
+          # +3: canonical identity and the footer on desktop and phone; test_homepage_handoff.py +1: same-origin
+          # requests): 2580 -> 2606, skips unchanged.
+          # FAQ acceptance corrections (test_faq.py +4: malformed and unknown links, the server contracts the
+          # conditional answers rely on, wording that assumed a capability, answers true in every configuration):
+          # 2606 -> 2610, skips unchanged.
+          expected = {"tests": 2610, "passed": 2581, "skipped": 29, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

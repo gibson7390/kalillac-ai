@@ -186,6 +186,19 @@ def test_the_plan_facts_state_only_what_the_deployment_enforces(results):
     assert facts["files_context"] is True
 
 
+def test_with_files_for_any_account_a_free_account_may_add_files_and_the_plan_says_so(tmp_path):
+    """KALILLAC_FILES_TIER=any (the supported alternative to paid): the real application lets a signed-in Free
+    account use the file assistant, and GET /api/plan publishes that tier, which is what the account pages read.
+    The customer FAQ (site/src/faq) must therefore never state that files need Premium (test_faq.py)."""
+    chat, _, facts = _lines(tmp_path, {"KALILLAC_FILES_TIER": "any"})
+    assert facts["plan"]["files"]["tier"] == "any"
+    assert chat["free_with_format"]["status"] == 200 and chat["free_with_format"]["notice"] is None
+    assert chat["free_with_format"]["body"]["reply"] == "Here is your guide."
+    assert chat["free_typed_request"]["notice"] is None          # No "files are part of Premium" notice.
+    # Without an account, files still need one, whatever the tier.
+    assert chat["signed_out_with_format"]["status"] == 401
+
+
 def test_the_files_document_statement_is_accurate_and_keeps_the_no_fabrication_rule():
     import app_fastapi_candidate as app
     text = app.FILES_DOCUMENT_CAPABILITY_CONTEXT
