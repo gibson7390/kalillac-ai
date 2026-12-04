@@ -22,6 +22,7 @@ web root, and never deletes a release or rollback directory.
 | `recoverycheck.py` | Checks the DR tool's inspection of the window's recovery point. |
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
+| `volumecheck.py` | Checks, read-only, that the paths in `ENCRYPTED_PATHS` are on dm-crypt volumes. |
 | `lib.sh` | Shared checks (sourced). |
 | `preflight.py` | Imports the staged application with the live environment, in a separate process, and checks the resulting objects. |
 | `envcheck.py` | Composes the environment systemd will give the **next** start and checks it against the running process, an approved snapshot and the flag/ceiling policy. |
@@ -244,6 +245,13 @@ database path on the real schema: production-like roles at 0015, `provision_role
 its lock timeout and left at 0015, 0015 → 0034, the login fence, a DR backup and restore at 0034, and
 `restorecheck.py` qualified with the fence and refused without it. It needs the DR tool in the tree.
 
+### At-rest protection (`volumecheck.py`)
+
+With `ENCRYPTED_PATHS` set in the environment file, `stage.sh` and `window.sh` refuse, and `check.sh` reports,
+any listed path whose mount is not backed by a `CRYPT-` device-mapper layer. LVM or RAID over LUKS counts;
+tmpfs, network file systems, plain partitions and provider-side encryption do not. Empty means not required,
+and every run says so. Why this is the launch's at-rest layer: `docs/LAUNCH_ENCRYPTION_BOUNDARY.md`.
+
 ### Launch release N1
 
 `releases/N1-0034.env.template` holds the facts for 54e38ecf (0015) → the accepted commit of
@@ -294,7 +302,7 @@ sudo bash deploy/release/tests/disposable-systemd.sh /tmp/pkg /tmp/evidence
 # Packaging under Git replacement objects (no root):
 bash deploy/release/tests/git-provenance.sh "$PWD" "$(git rev-parse HEAD)"
 # Verifier unit tests, and the preflight against the real application (pinned dependencies installed):
-python -m pytest deploy/release/tests/test_verifiers.py deploy/release/tests/test_preflight.py deploy/release/tests/test_window_helpers.py -v
+python -m pytest deploy/release/tests/test_verifiers.py deploy/release/tests/test_preflight.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py -v
 ```
 
 The disposable test uses a uniquely named transient unit (`/run/systemd/system/kalillac-deploytest-<id>.service`),

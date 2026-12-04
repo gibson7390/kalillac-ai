@@ -75,6 +75,9 @@ else
     note "launcher missing"
 fi
 
+echo "== volume encryption (read-only)"
+try verify_volume_encryption || note "volume encryption required by ENCRYPTED_PATHS but not in place"
+
 echo "== database (read-only)"
 # The previous release runs on PREVIOUS_DB_REVISION, this one on DB_REVISION (equal unless it migrates).
 if [[ $running == "$NEW_RELEASE" ]]; then expect_rev=$DB_REVISION; else expect_rev=$PREVIOUS_DB_REVISION; fi

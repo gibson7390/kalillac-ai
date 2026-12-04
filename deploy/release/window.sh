@@ -246,6 +246,7 @@ g "$NEW_RELEASE" diff --quiet "$PREVIOUS_COMMIT" "$RELEASE_COMMIT" -- $IDENTICAL
 [[ "$(migration_head "$NEW_RELEASE" "$RELEASE_COMMIT")" == "$DB_REVISION" ]] || die "the staged release's migration head is not $DB_REVISION"
 expect_file "$NEW_CWD/alembic.ini"
 verify_webroot_policy "$NEW_RELEASE"
+verify_volume_encryption
 OLD_WEBROOT_HASH=$(webroot_hash)
 app_preflight "$OLD_PID" "$NEW_RELEASE"
 "$VENV_PYTHON" -I -B -c 'import alembic, sqlalchemy, psycopg' || die "the environment $VENV cannot import alembic, sqlalchemy and psycopg"

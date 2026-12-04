@@ -118,6 +118,7 @@ log "Web root (kept unchanged)"
 verify_webroot_policy "$NEW_RELEASE"
 
 log "Preflight"
+verify_volume_encryption
 app_preflight "$LIVE_PID" "$NEW_RELEASE"
 verify_release_tree "$NEW_RELEASE" "$RELEASE_COMMIT"
 db_check "$PREVIOUS_DB_REVISION"

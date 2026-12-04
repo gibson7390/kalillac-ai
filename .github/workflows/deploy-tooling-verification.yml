@@ -88,4 +88,4 @@ jobs:
           -r requirements-dev.txt
 
       - name: Application preflight against the real release code; verifier unit tests
-        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py -v -rA -p no:cacheprovider
+        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py -v -rA -p no:cacheprovider

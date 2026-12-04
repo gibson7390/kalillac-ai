@@ -1,0 +1,1978 @@
+diff --git a/.github/workflows/ops-monitoring-verification.yml b/.github/workflows/ops-monitoring-verification.yml
+index 1ec417fa4b1ba28c6caedf0c2dda35ef3c2eb748..57649ac41f376b603f1c9a64bbc8f0254c34f6ac 100644
+--- a/.github/workflows/ops-monitoring-verification.yml
++++ b/.github/workflows/ops-monitoring-verification.yml
+@@ -46,8 +46,9 @@ jobs:
+       OPS_UNIT_FILES: >-
+         tests/test_ops_model_health.py tests/test_ops_checks.py tests/test_ops_events_alerts.py
+         tests/test_ops_metrics_integration.py tests/test_ops_collect_api.py
++        tests/test_ops_recovery_evidence.py tests/test_ops_access_boundaries.py tests/test_ops_forward_outbox.py
+         tests/test_launcher_restart_policy.py tests/test_kalillac_server.py tests/test_preview_supervisor.py
+-      OPS_UNIT_MINIMUM: "260"
++      OPS_UNIT_MINIMUM: "300"
+     steps:
+       - name: Validate the commit SHA and prepare the private directory
+         run: |
+diff --git a/candidate/kalillac_ops/checks.py b/candidate/kalillac_ops/checks.py
+index 0e0b6ccf50121e97dfddbf854611ad5bb31f268e..5232979b1577a38bc543fbd52d739451d5afdc88 100644
+--- a/candidate/kalillac_ops/checks.py
++++ b/candidate/kalillac_ops/checks.py
+@@ -332,8 +332,8 @@ def billing(environ: Mapping, credentials_directory: str | None = None):
+ 
+ 
+ def finance_summary(anomalies: list) -> dict:
+-    """Counts by kind and severity from kalillac_db.repositories.finance_admin.anomalies: never an account
+-    id, an amount or a date (an operator reads those through the existing finance report)."""
++    """Counts by kind from kalillac_ops.finance_view.anomalies: never an account (that module reads no account
++    id at all), an amount or a date (an operator reads those through the existing finance report)."""
+     counts: dict[str, int] = {}
+     for item in anomalies:
+         kind = item.get("kind")
+@@ -349,14 +349,15 @@ FINANCE_CONCERNS = ("stale_reservation", "scope_near_ceiling", "provider_near_ce
+ 
+ def finance(session_factory_provider: Callable, limits_provider: Callable | None = None,
+             clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
+-    """The financial safeguards, from the existing ledger reconciliation (finance_admin.anomalies) in one
+-    REPEATABLE READ, READ ONLY snapshot. Ledger drift or an overrun: unsafe (exposure is not what the ledger
++    """The financial safeguards, from the ledger reconciliation without account identifiers
++    (kalillac_ops.finance_view.anomalies, finding F-3) in one REPEATABLE READ, READ ONLY snapshot. Ledger drift or an overrun: unsafe (exposure is not what the ledger
+     says); a latch or the spending hold: degraded (paid calls are being refused, by design)."""
+     def check():
+         factory = session_factory_provider()
+         if factory is None:
+             return result("finance", DISABLED, "database_disabled")
+         from kalillac_db.repositories import finance_admin
++        from . import finance_view
+         limits = None
+         if limits_provider is not None:
+             try:
+@@ -367,7 +368,7 @@ def finance(session_factory_provider: Callable, limits_provider: Callable | None
+             with factory() as session, session.begin():
+                 finance_admin.read_snapshot(session)
+                 _bounded(session)
+-                found = finance_admin.anomalies(session, clock(), limits)
++                found = finance_view.anomalies(session, clock(), limits)
+         except Exception as error:
+             if _sqlstate(error) == "42501":
+                 return result("finance", UNKNOWN, "not_permitted")
+diff --git a/candidate/kalillac_ops/collect.py b/candidate/kalillac_ops/collect.py
+index 5494a457432c4e401b2a150265ee18c2c4d08467..e320f5a500b19da16692bc4a435f547d3dfb79f8 100644
+--- a/candidate/kalillac_ops/collect.py
++++ b/candidate/kalillac_ops/collect.py
+@@ -15,8 +15,12 @@ evaluates the alert rules (kalillac_ops.alerts), emits events, writes latest-rep
+ and records its own heartbeat. A second concurrent run is refused (lock), never queued.
+ 
+ Settings (every error names the setting, never its value):
+-  KALILLAC_OPS_STATE_DIR                    required, absolute: the private state directory (shared with the
+-                                            application's snapshot; see docs for ownership)
++  KALILLAC_OPS_STATE_DIR                    required, absolute: monitoring's private state directory (alert
++                                            state, outbox, events, recovery ledger, report)
++  KALILLAC_OPS_APP_SNAPSHOT_DIR             absolute: where the application writes its snapshot and its jobs
++                                            their heartbeats, when monitoring runs as its own user (finding
++                                            F-1: the application cannot then write monitoring's state).
++                                            Default: KALILLAC_OPS_STATE_DIR (one shared user, as before)
+   KALILLAC_OPS_APP_URL                      required: http://127.0.0.1:<port> or http://[::1]:<port>
+   KALILLAC_OPS_DATABASE_URL                 the monitoring login's URL (or the credential file
+                                             kalillac_ops_database_url in $CREDENTIALS_DIRECTORY); absent:
+@@ -62,6 +66,8 @@ OUTBOX_FALLBACK = "outbox-fallback"
+ RUN_LOCK = "ops-check.lock"
+ DATABASE_URL_CREDENTIAL = "kalillac_ops_database_url"
+ OWN_JOB = "ops_check"
++# Jobs run by the monitoring user itself (their heartbeats are in monitoring's own directory).
++MONITORING_JOBS = (OWN_JOB, "alert_forward")
+ RUN_BUDGET_SECONDS = 15.0
+ PER_CHECK_SECONDS = 5.0
+ ADMIN_WINDOW_HOURS = 24
+@@ -102,6 +108,11 @@ class Settings:
+     event_max_age_days: int = 30
+     snapshot_max_age_seconds: int = 120
+     forbidden_roles: tuple = ()
++    app_snapshot_dir: Path | None = None
++
++    @property
++    def app_dir(self) -> Path:
++        return self.app_snapshot_dir or self.state_dir
+ 
+ 
+ def _int(environ, name, default, low, high) -> int:
+@@ -180,6 +191,11 @@ def load_settings(environ: Mapping, *, migrations_dir: Path | None = None) -> Se
+         raise OpsConfigurationError("KALILLAC_OPS_DATABASE_URL must be a postgresql+psycopg:// URL.")
+     if url and url == (environ.get("KALILLAC_DATABASE_URL", "") or "").strip():
+         raise OpsConfigurationError("KALILLAC_OPS_DATABASE_URL must not be the application's login.")
++    app_dir = (environ.get("KALILLAC_OPS_APP_SNAPSHOT_DIR", "") or "").strip()
++    if app_dir and not os.path.isabs(app_dir):
++        raise OpsConfigurationError("KALILLAC_OPS_APP_SNAPSHOT_DIR must be an absolute path.")
++    if app_dir and os.path.normpath(app_dir) == os.path.normpath(state):
++        app_dir = ""
+     head = (environ.get("KALILLAC_OPS_EXPECTED_HEAD", "") or "").strip()
+     if head and not re.fullmatch(r"[A-Za-z0-9_]{1,64}", head):
+         raise OpsConfigurationError("KALILLAC_OPS_EXPECTED_HEAD is not a revision id.")
+@@ -204,7 +220,7 @@ def load_settings(environ: Mapping, *, migrations_dir: Path | None = None) -> Se
+         event_keep=_int(environ, "KALILLAC_OPS_EVENT_KEEP", 5, 1, 50),
+         event_max_age_days=_int(environ, "KALILLAC_OPS_EVENT_MAX_AGE_DAYS", 30, 1, 3650),
+         snapshot_max_age_seconds=_int(environ, "KALILLAC_OPS_SNAPSHOT_MAX_AGE_SECONDS", 120, 30, 3600),
+-        forbidden_roles=monitor_role.forbidden_roles(environ))
++        forbidden_roles=monitor_role.forbidden_roles(environ), app_snapshot_dir=Path(app_dir) if app_dir else None)
+ 
+ 
+ # --- sources ------------------------------------------------------------------------------------------
+@@ -358,6 +374,16 @@ def _default_engine(url: str):
+                                                                 "application_name": "kalillac_ops_check"})
+ 
+ 
++class _AppJobs:
++    """Heartbeats of the application's jobs from its directory; monitoring's own jobs from its private one."""
++
++    def __init__(self, app_directory: Path, own: jobs.Heartbeats):
++        self.app, self.own = jobs.Heartbeats(app_directory), own
++
++    def read(self, job: str):
++        return (self.own if job in MONITORING_JOBS else self.app).read(job)
++
++
+ def run(settings: Settings, *, clock: Callable[[], datetime] | None = None, engine_factory: Callable | None = None,
+         probe: Callable | None = None, channel=None) -> RunResult:
+     clock = clock or (lambda: datetime.now(timezone.utc))
+@@ -381,7 +407,8 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
+     now = clock()
+     correlation = new_id()
+     beats = jobs.Heartbeats(state_dir / HEARTBEATS)
+-    snapshot, snapshot_result = read_snapshot(state_dir / metrics.SNAPSHOT_NAME, now,
++    job_beats = beats if settings.app_snapshot_dir is None else _AppJobs(settings.app_dir / HEARTBEATS, beats)
++    snapshot, snapshot_result = read_snapshot(settings.app_dir / metrics.SNAPSHOT_NAME, now,
+                                               settings.snapshot_max_age_seconds)
+     identity = dict((snapshot or {}).get("identity") or {})
+     deployment, release = identity.get("deployment"), identity.get("release")
+@@ -395,7 +422,7 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
+     run_list = [health.Check("app", "app", probe or probe_health(settings.app_url)),
+                 *database_checks,
+                 health.Check("storage_host", "storage", checks.storage(settings.volumes)),
+-                health.Check("jobs", "jobs", checks.jobs(beats, settings.expected_jobs, clock)),
++                health.Check("jobs", "jobs", checks.jobs(job_beats, settings.expected_jobs, clock)),
+                 health.Check("backup", "backup", checks.backup(status, max_age_hours=settings.backup_max_age_hours,
+                                                                verify_max_age_hours=settings.verify_max_age_hours,
+                                                                clock=clock)),
+diff --git a/candidate/kalillac_ops/finance_view.py b/candidate/kalillac_ops/finance_view.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..485bb97903260c3355736dda0167707da2ac2ffc
+--- /dev/null
++++ b/candidate/kalillac_ops/finance_view.py
+@@ -0,0 +1,119 @@
++"""The financial safeguards as monitoring sees them: no account identifier ever read (finding F-3).
++
++kalillac_db.repositories.finance_admin.anomalies is the operator's report: it reconciles every account bucket
++and names the accounts near their ceilings, so it must read `account_id`. Monitoring only needs to know that
++something is wrong, so the monitoring login is granted every finance column EXCEPT `account_id`
++(deploy/ops/monitor-role.sql.template; kalillac_ops.monitor_role.verify refuses a login that can read it), and
++this module computes the same kinds of findings without referencing that column:
++
++* spending_hold, latch, stale_reservation, overrun, scope/provider_near_ceiling: exactly as finance_admin
++  computes them (none of them involves an account);
++* ledger_drift: the scope ("global" and per scope) and provider buckets against the sum of their reservations,
++  as finance_admin.verify does for those tables. Per-account buckets are not reconciled here: that needs the
++  account identifier, and stays in the operator's finance report (tools/finance_ledger_admin.py), which the
++  incident runbook runs whenever monitoring reports a finance concern. Every reserved or charged amount is still
++  covered by the global and scope buckets, so drift in money is still detected;
++* account_near_ceiling: from the account buckets' amounts alone (period, scope, amounts; no identifier), so the
++  finding says how many accounts are near a ceiling, never which.
++
++Like finance_admin it needs one REPEATABLE READ, READ ONLY snapshot (finance_admin.read_snapshot first).
++"""
++from __future__ import annotations
++
++from datetime import timedelta
++
++from sqlalchemy import case, func, select
++
++from kalillac_db.models import (FinanceAccountBucket, FinanceLedgerBucket, FinanceProviderBucket, FinanceReservation,
++                                FinanceUnsafeLatch)
++from kalillac_db.repositories import finance_admin as admin
++from kalillac_db.repositories import finance_spending_hold
++
++# What the monitoring login may read of the two account-keyed tables (everything but account_id).
++RESERVATION_COLUMNS = ("id", "provider", "scope", "day", "month", "reserved_microusd", "state", "charged_microusd",
++                       "overrun_microusd", "bound_exceeded", "basis", "created_at", "resolved_at")
++ACCOUNT_BUCKET_COLUMNS = ("period_kind", "period_start", "scope", "reserved_microusd", "settled_microusd",
++                          "overrun_microusd")
++ACCOUNT_KEYED = {"finance_reservations": RESERVATION_COLUMNS, "finance_account_buckets": ACCOUNT_BUCKET_COLUMNS}
++
++
++def _expected(session):
++    """{(table, kind, start, name): amounts} for the scope and provider tables, from reservations, without
++    account_id (finance_admin._expected minus the account key)."""
++    R = FinanceReservation
++    reserved = func.coalesce(func.sum(case((R.state == "reserved", R.reserved_microusd), else_=0)), 0)
++    settled = func.coalesce(func.sum(case((R.state == "settled", R.charged_microusd), else_=0)), 0)
++    overrun = func.coalesce(func.sum(case((R.state == "settled", R.overrun_microusd), else_=0)), 0)
++    expected = {}
++    for kind, column in (("day", R.day), ("month", R.month)):
++        for start, scope, provider, *amounts in session.execute(
++                select(column, R.scope, R.provider, reserved, settled, overrun).group_by(column, R.scope, R.provider)):
++            for key in (("scope", kind, start, "global"), ("scope", kind, start, scope),
++                        ("provider", kind, start, provider)):
++                current = expected.get(key, admin.ZERO)
++                expected[key] = tuple(current[i] + int(amounts[i]) for i in range(3))
++    return expected
++
++
++def _actual(session):
++    actual = {}
++    for table, model, column in (("scope", FinanceLedgerBucket, FinanceLedgerBucket.scope),
++                                 ("provider", FinanceProviderBucket, FinanceProviderBucket.provider)):
++        for kind, start, name, *amounts in session.execute(select(
++                model.period_kind, model.period_start, column, model.reserved_microusd, model.settled_microusd,
++                model.overrun_microusd)):
++            actual[(table, kind, start, name)] = tuple(int(v) for v in amounts)
++    return actual
++
++
++def anomalies(session, now, limits=None):
++    """[{"kind", "severity", ...}] like finance_admin.anomalies, with no account identifier read or returned."""
++    admin._require_snapshot(session)
++    found = []
++
++    def add(kind, severity, **details):
++        found.append({"kind": kind, "severity": severity, **details})
++
++    hold = finance_spending_hold.status(session)
++    if hold["paused"]:
++        add("spending_hold", "warning", paused=True)
++    L = FinanceUnsafeLatch
++    for scope, reason in session.execute(select(L.scope, L.reason).order_by(L.scope)):
++        add("latch", "critical", scope=scope, reason=reason)
++    expected, actual = _expected(session), _actual(session)
++    for key in sorted(set(expected) | set(actual), key=lambda k: (k[0], k[1], k[2], k[3])):
++        if actual.get(key, admin.ZERO) != expected.get(key, admin.ZERO):
++            add("ledger_drift", "critical", table=key[0], period=key[1])
++    R = FinanceReservation
++    cutoff = now - timedelta(seconds=admin.MIN_STALE_SECONDS)
++    count = session.execute(select(func.count()).select_from(R).where(R.state == "reserved",
++                                                                       R.created_at < cutoff)).scalar_one()
++    if count:
++        add("stale_reservation", "warning", count=int(count))
++    for kind, start in admin._periods(now):
++        for scope in admin.SCOPES:
++            if actual.get(("scope", kind, start, scope), admin.ZERO)[2] > 0:
++                add("overrun", "critical", period=kind, scope=scope)
++    if limits is None:
++        add("configuration", "info", detail="ceilings_unavailable")
++        return found
++    for kind, start in admin._periods(now):
++        for table, names, ceiling in (("scope", admin.SCOPES, limits.limit),
++                                      ("provider", admin.PROVIDERS, limits.provider_limit)):
++            for name in names:
++                reserved, settled, _overrun = actual.get((table, kind, start, name), admin.ZERO)
++                severity = admin._ceiling_severity(reserved + settled, ceiling(kind, name))
++                if severity is not None:
++                    add(table + "_near_ceiling", severity, period=kind, **{table: name})
++    if getattr(limits, "account_exposure", None) is not None:
++        A = FinanceAccountBucket
++        near = 0
++        for kind, start in admin._periods(now):
++            for scope, reserved, settled in session.execute(
++                    select(A.scope, A.reserved_microusd, A.settled_microusd)
++                    .where(A.period_kind == kind, A.period_start == start)):
++                if admin._ceiling_severity(int(reserved) + int(settled), limits.account_limit(kind, scope)) is not None:
++                    near += 1
++                    if near <= admin.MAX_ACCOUNT_ANOMALIES:
++                        add("account_near_ceiling", "warning", period=kind, scope=scope)
++    return found
+diff --git a/candidate/kalillac_ops/integration.py b/candidate/kalillac_ops/integration.py
+index 42cc3a663880e9e491e0a4d738b43e06222b6656..6b4937df0c95194dcc1b6ee2896019e646cefd3f 100644
+--- a/candidate/kalillac_ops/integration.py
++++ b/candidate/kalillac_ops/integration.py
+@@ -6,6 +6,9 @@
+                                      200 for ready or degraded, 503 for not_ready, maintenance or unsafe
+     KALILLAC_OPS_STATE_DIR           absolute path of a private directory (required by metrics)
+     KALILLAC_OPS_SNAPSHOT_SECONDS    snapshot interval, 5..300 (default 15)
++    KALILLAC_OPS_SNAPSHOT_GROUP_READABLE  on: the snapshot is written 0640 instead of 0600, for a separate
++                                     monitoring user in the directory's group (setgid 2750; finding F-1,
++                                     docs/OPERATIONS_MONITORING.md, "Monitoring user"). Default off.
+ 
+ Both flags are off by default; then nothing is installed and the application is byte-for-byte the same.
+ An invalid value stops startup (fail closed), like every other Kalillac flag.
+@@ -122,10 +125,11 @@ def install(api, environ: Mapping | None = None):
+     if metrics_on:
+         directory = state_directory(environ, required=True)
+         interval = snapshot_interval(environ)
++        mode = 0o640 if flag(environ, "KALILLAC_OPS_SNAPSHOT_GROUP_READABLE") else 0o600
+         from kalillac_db.engine import get_engine
+         writer = metrics.SnapshotWriter(os.path.join(directory, metrics.SNAPSHOT_NAME), interval=interval,
+                                         pools={"db_pool": get_engine, "billing_pool": _billing_engine},
+-                                        readiness=cached.get, identity=identity(environ))
++                                        readiness=cached.get, identity=identity(environ), mode=mode)
+         # Added last, so it is the outermost middleware and also observes requests other middleware refuse.
+         api.add_middleware(metrics.MetricsMiddleware)
+ 
+diff --git a/candidate/kalillac_ops/jobs.py b/candidate/kalillac_ops/jobs.py
+index 38dc040b162e6a0d6261f9136d6a0feccfb942e2..612c47ed8c20fc4f9a0e174e2139fbb7fd3f2917 100644
+--- a/candidate/kalillac_ops/jobs.py
++++ b/candidate/kalillac_ops/jobs.py
+@@ -23,8 +23,9 @@ class Heartbeat:
+ 
+ 
+ class Heartbeats:
+-    def __init__(self, directory):
++    def __init__(self, directory, *, mode: int = 0o600):
+         self.directory = Path(directory)
++        self.mode = mode                     # 0o640 when a separate monitoring user reads them (finding F-1).
+ 
+     def _path(self, job: str) -> Path:
+         return self.directory / f"{model.code(job)}.json"
+@@ -33,7 +34,7 @@ class Heartbeats:
+         if outcome not in OUTCOMES:
+             raise ValueError("outcome")
+         storefile.write_json(self._path(job), {"job": job, "outcome": outcome,
+-                                               "finished_at": model.utc_timestamp(now)})
++                                               "finished_at": model.utc_timestamp(now)}, mode=self.mode)
+ 
+     def read(self, job: str) -> Heartbeat | None:
+         try:
+diff --git a/candidate/kalillac_ops/metrics.py b/candidate/kalillac_ops/metrics.py
+index f762d9614949587059ac8d8a6c8c4d4df18efd46..e16794cc30b6358f897bc68536389d87620eba25 100644
+--- a/candidate/kalillac_ops/metrics.py
++++ b/candidate/kalillac_ops/metrics.py
+@@ -149,9 +149,12 @@ class SnapshotWriter:
+ 
+     def __init__(self, path, registry: Registry | None = None, *, interval: float = 15.0,
+                  pools: Mapping[str, Callable] | None = None, readiness: Callable | None = None,
+-                 identity: Mapping | None = None):
++                 identity: Mapping | None = None, mode: int = 0o600):
+         if interval < 1.0:
+             raise ValueError("interval")
++        if mode not in storefile.MODES:
++            raise ValueError("mode")
++        self.mode = mode                     # 0o640: readable by the monitoring group (finding F-1).
+         self.path, self.registry, self.interval = path, registry or REGISTRY, interval
+         self.pools = dict(pools or {})
+         self.readiness = readiness           # () -> health.Report: the in-process checks, for ops_check.
+@@ -178,7 +181,7 @@ class SnapshotWriter:
+                 snapshot["readiness"] = self.readiness().as_dict()
+             except Exception:
+                 snapshot["readiness"] = None
+-        storefile.write_json(self.path, snapshot)
++        storefile.write_json(self.path, snapshot, mode=self.mode)
+ 
+     def _run(self):
+         delay = 1.0                              # First snapshot shortly after start, then every interval.
+diff --git a/candidate/kalillac_ops/monitor_role.py b/candidate/kalillac_ops/monitor_role.py
+index 3a9efba3906d623f1ee58c41c946183c585e095a..e81250c6e58d3ee7df9f51eeb264164193dfb70d 100644
+--- a/candidate/kalillac_ops/monitor_role.py
++++ b/candidate/kalillac_ops/monitor_role.py
+@@ -4,7 +4,9 @@ Monitoring never uses the runtime role, the owner, the migration login or the ad
+ its own login with exactly the reads below, nothing more:
+ 
+     SELECT on kalillac.alembic_version                    schema compatibility (the runtime is denied it)
+-    SELECT on the finance ledger tables (FINANCE_TABLES)  finance_admin.anomalies, reduced to counts
++    SELECT on the finance tables without an account key   kalillac_ops.finance_view.anomalies, reduced to counts
++    SELECT on every column of finance_reservations and finance_account_buckets EXCEPT account_id (finding F-3):
++                                                          the login can never read which account spent what
+     SELECT (action, phase, outcome, occurred_at) on kalillac.admin_audit_events
+                                                           counts of recent administrative actions;
+                                                           never the actor, target, detail or operation id
+@@ -12,17 +14,24 @@ its own login with exactly the reads below, nothing more:
+ `verify(session)` runs as that login (ops_check runs it before every collection, and refuses to collect if
+ it fails) and returns the problems it finds: any write privilege anywhere in the schema, any read beyond
+ the allowlist, a forbidden audit column, a role attribute (superuser, createrole, createdb, replication,
+-bypassrls), membership in an owner, runtime, migration or administration role, CREATE on the schema, or
+-EXECUTE on a SECURITY DEFINER function. It is a check, not a grant: provisioning stays with the owner.
++bypassrls), membership in an owner, runtime, migration or administration role, CREATE on the schema,
++EXECUTE on a SECURITY DEFINER function, a table-level read or an `account_id` read on an account-keyed finance
++table, or a missing column grant there. It is a check, not a grant: provisioning stays with the owner.
+ """
+ from __future__ import annotations
+ 
+ from typing import Iterable
+ 
+ SCHEMA = "kalillac"
+-FINANCE_TABLES = ("finance_ledger_buckets", "finance_provider_buckets", "finance_reservations",
+-                  "finance_account_buckets", "finance_unsafe_latches", "finance_spending_holds")
++FINANCE_TABLES = ("finance_ledger_buckets", "finance_provider_buckets", "finance_unsafe_latches",
++                  "finance_spending_holds")
+ READ_TABLES = ("alembic_version",) + FINANCE_TABLES
++# Column-level reads only (kalillac_ops.finance_view.ACCOUNT_KEYED): never account_id, never the whole table.
++COLUMN_TABLES = {"finance_reservations": ("id", "provider", "scope", "day", "month", "reserved_microusd", "state",
++                                          "charged_microusd", "overrun_microusd", "bound_exceeded", "basis",
++                                          "created_at", "resolved_at"),
++                 "finance_account_buckets": ("period_kind", "period_start", "scope", "reserved_microusd",
++                                             "settled_microusd", "overrun_microusd")}
+ AUDIT_TABLE = "admin_audit_events"
+ AUDIT_COLUMNS = ("action", "phase", "outcome", "occurred_at")
+ WRITE_PRIVILEGES = ("INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+@@ -75,9 +84,22 @@ def verify(session, forbidden: Iterable[str] = ()) -> list:
+             problems.append("write_privilege")
+         if can_read and name not in READ_TABLES:
+             problems.append("read_beyond_allowlist")
+-    for name in READ_TABLES:
++    for name in (*READ_TABLES, *COLUMN_TABLES):
+         if name not in present:
+             problems.append("allowlisted_table_missing")
++    for name, allowed in COLUMN_TABLES.items():
++        if name not in present:
++            continue
++        readable = {column for column, can_read in session.execute(text(
++            "SELECT a.attname, has_column_privilege(current_user, a.attrelid, a.attnum, 'SELECT') "
++            "FROM pg_attribute a WHERE a.attrelid = to_regclass(:t) AND a.attnum > 0 AND NOT a.attisdropped"),
++            {"t": f"{SCHEMA}.{name}"}).all() if can_read}
++        if "account_id" in readable:
++            problems.append("account_identifier_readable")
++        if readable - set(allowed) - {"account_id"}:
++            problems.append("finance_column_beyond_allowlist")
++        if set(allowed) - readable:
++            problems.append("allowlisted_column_missing")
+     if AUDIT_TABLE in present:
+         columns = session.execute(text(
+             "SELECT a.attname, has_column_privilege(current_user, a.attrelid, a.attnum, 'SELECT') "
+diff --git a/candidate/kalillac_ops/recovery_attest.py b/candidate/kalillac_ops/recovery_attest.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd0dc0824397c822e682cdbe065a8de737b7b666
+--- /dev/null
++++ b/candidate/kalillac_ops/recovery_attest.py
+@@ -0,0 +1,110 @@
++"""Evidence that binds a disaster-recovery outcome line to something monitoring can check itself (finding F-2).
++
++An outcome line piped into tools/ops_record_recovery.py is only text: before this module, a forged
++`contents_verified` line cleared `backup_verified_missing`, and replaying an old `backup_created` line made a stale
++backup look fresh. A success now counts only with evidence:
++
++* every success names its point, and the point must exist in the collection with a COMPLETE marker equal to the
++  SHA-256 of its manifest and a valid backup-producer signature over that manifest (namespace
++  kalillac-disaster-recovery, principal kalillac-backup: the DR tool's own check). The time recorded for the
++  point is the signed manifest's `created_at`, never the line's or the clock's: replaying an old line names an
++  old point and moves nothing forward, and a new point needs the backup signing key;
++* `contents_verified` and `restored_isolated_review_required` also need the recovery operator's attestation: an
++  SSH signature (namespace kalillac-recovery-outcome, principal kalillac-recovery-operator) over
++  ATTESTATION_HEADER, the operation, an attestation time and the exact outcome line. The attestation time must
++  be within ATTESTATION_WINDOW of the recording, so an old signed attestation cannot be replayed later. The
++  operator's key is held where the DR tool runs, never by the service or monitoring user.
++
++The signature checks run `ssh-keygen -Y verify` (OpenSSH), as the DR tool does. Nothing here reads key material,
++decrypts anything or keeps a point id, path or signature: only the derived time and a boolean reach the ledger.
++"""
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++import hashlib
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++
++from . import model
++
++POINT = re.compile(r"[0-9a-f]{32}")
++MANIFEST, SIGNATURE, COMPLETE = "manifest.json", "manifest.json.sig", "COMPLETE"
++BACKUP_NAMESPACE, BACKUP_SIGNER = "kalillac-disaster-recovery", "kalillac-backup"
++OUTCOME_NAMESPACE, OUTCOME_SIGNER = "kalillac-recovery-outcome", "kalillac-recovery-operator"
++ATTESTATION_HEADER = "kalillac-recovery-outcome v1"
++ATTESTATION_WINDOW = timedelta(minutes=15)
++MAX_MANIFEST = 65536
++
++
++class EvidenceRefused(Exception):
++    """The evidence does not prove the outcome (a fixed code, never input text)."""
++
++
++def ssh_verify(data: bytes, signature: Path, allowed_signers: Path, principal: str, namespace: str) -> bool:
++    tool = shutil.which("ssh-keygen", path=os.defpath)
++    if not tool:
++        raise EvidenceRefused("ssh_keygen_missing")
++    result = subprocess.run([tool, "-Y", "verify", "-f", str(allowed_signers), "-I", principal, "-n", namespace,
++                             "-s", str(signature)], input=data, stdout=subprocess.DEVNULL,
++                            stderr=subprocess.DEVNULL, check=False, timeout=30)
++    return result.returncode == 0
++
++
++def _regular(path: Path, what: str) -> Path:
++    if path.is_symlink() or not path.is_file():
++        raise EvidenceRefused(what)
++    return path
++
++
++def point_created_at(collection, point: str, allowed_signers, *, verify=ssh_verify) -> str:
++    """The signed creation time of a complete point, or EvidenceRefused."""
++    if not isinstance(point, str) or not POINT.fullmatch(point):
++        raise EvidenceRefused("point_missing")
++    root = Path(collection)
++    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
++        raise EvidenceRefused("collection_invalid")
++    directory = root / point
++    if directory.is_symlink() or not directory.is_dir():
++        raise EvidenceRefused("point_absent")
++    with open(_regular(directory / MANIFEST, "manifest_absent"), "rb") as stream:
++        raw = stream.read(MAX_MANIFEST + 1)
++    if len(raw) > MAX_MANIFEST:
++        raise EvidenceRefused("manifest_too_large")
++    with open(_regular(directory / COMPLETE, "point_incomplete"), "rb") as stream:
++        if stream.read(66) != (hashlib.sha256(raw).hexdigest() + "\n").encode("ascii"):
++            raise EvidenceRefused("point_incomplete")
++    if not verify(raw, _regular(directory / SIGNATURE, "signature_absent"), _regular(Path(allowed_signers),
++                  "signers_absent"), BACKUP_SIGNER, BACKUP_NAMESPACE):
++        raise EvidenceRefused("manifest_signature_invalid")
++    try:
++        manifest = json.loads(raw)
++    except ValueError:
++        raise EvidenceRefused("manifest_invalid") from None
++    created = manifest.get("created_at") if isinstance(manifest, dict) else None
++    if manifest.get("point") != point or not isinstance(created, str) or not model.TIMESTAMP.fullmatch(created):
++        raise EvidenceRefused("manifest_invalid")
++    return created
++
++
++def attestation_message(operation: str, attested_at: str, line: str) -> bytes:
++    return f"{ATTESTATION_HEADER}\n{operation}\n{attested_at}\n{line}".encode("utf-8")
++
++
++def attested(operation: str, line: str, attested_at: str, signature, allowed_signers, *, now: datetime,
++             verify=ssh_verify) -> str:
++    """The attestation time, when the operator signed exactly this line recently; EvidenceRefused otherwise."""
++    if not isinstance(attested_at, str) or not model.TIMESTAMP.fullmatch(attested_at):
++        raise EvidenceRefused("attestation_time_invalid")
++    at = model.parse_timestamp(attested_at)
++    if abs(now.astimezone(timezone.utc) - at) > ATTESTATION_WINDOW:
++        raise EvidenceRefused("attestation_stale")
++    if signature is None or allowed_signers is None:
++        raise EvidenceRefused("attestation_missing")
++    if not verify(attestation_message(operation, attested_at, line), _regular(Path(signature), "attestation_missing"),
++                  _regular(Path(allowed_signers), "signers_absent"), OUTCOME_SIGNER, OUTCOME_NAMESPACE):
++        raise EvidenceRefused("attestation_invalid")
++    return attested_at
+diff --git a/candidate/kalillac_ops/recovery_status.py b/candidate/kalillac_ops/recovery_status.py
+index f3260b96c27e50e7e01a8d8ebc07beb07c17559c..5be8dc554713935bcb2249f0ad5832db49b8dbf4 100644
+--- a/candidate/kalillac_ops/recovery_status.py
++++ b/candidate/kalillac_ops/recovery_status.py
+@@ -6,18 +6,27 @@ command, `{"status": <fixed code>, ...}`. This module does not import, run or de
+ operator (or the backup timer) pipes that line into tools/ops_record_recovery.py, which keeps an allowlisted
+ subset here:
+ 
+-    {"operation": create|inspect|restore, "status": <code>, "recorded_at": <UTC>, "point_created_at": <UTC|null>}
++    {"operation": create|inspect|restore, "status": <code>, "recorded_at": <UTC>, "point_created_at": <UTC|null>,
++     "attested_at": <UTC|null>, "evidence": true|false}
+ 
+-No point id, path, key, revision, configuration name or reason text is kept. Monitoring then derives:
+-  * last_created_at       when the newest successful backup was recorded;
+-  * last_verified_at      creation time of the newest point whose CONTENTS were verified (decryption, keys,
+-                          files: `contents_verified`; `ciphertext_verified` alone does not count);
++A SUCCESS is recorded only with evidence (kalillac_ops.recovery_attest, finding F-2): the point's signed manifest
++supplies `point_created_at`, and verification and restore successes also need the recovery operator's recent
++attestation (`attested_at`). A success line without that evidence is refused: it cannot clear a missing-backup
++alert or make an old backup look new. Failures need no evidence (a forged failure can only raise an alert).
++
++No point id, path, key, revision, configuration name, signature or reason text is kept. Monitoring then derives:
++  * last_created_at       the signed creation time of the newest point whose backup succeeded;
++  * last_verified_at      the signed creation time of the newest point whose CONTENTS were verified (decryption,
++                          keys, files: `contents_verified`; `ciphertext_verified` alone does not count);
+   * failed_since_success  a backup failed after the last successful one;
+-  * last_rehearsal_at / rehearsal_failed_since_success  for isolated restore rehearsals.
++  * last_rehearsal_at / rehearsal_failed_since_success  for isolated restore rehearsals (attestation time).
++Ledger entries written before evidence was required (no "evidence": true) count as failures of nothing and
++successes of nothing: they are ignored for freshness.
+ """
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++from datetime import datetime
+ import json
+ from pathlib import Path
+ 
+@@ -27,6 +36,8 @@ OPERATIONS = ("create", "inspect", "restore")
+ # The disaster-recovery tool's fixed statuses (deploy/recovery/recovery.py emit()).
+ SUCCESS = {"create": "backup_created", "inspect": "contents_verified",
+            "restore": "restored_isolated_review_required"}
++# Successes that need the operator's attestation in addition to the signed point.
++ATTESTED = ("inspect", "restore")
+ FAILURES = ("incomplete_backup", "refused", "interrupted", "failed")
+ NEUTRAL = ("dry_run", "ciphertext_verified", "target_registered", "retention_plan")
+ LEDGER_MAX_BYTES = 256 * 1024
+@@ -37,8 +48,14 @@ class RecordRefused(Exception):
+     pass
+ 
+ 
+-def record(ledger, operation: str, line: str, *, now=None) -> dict:
+-    """Validate one outcome line of the disaster-recovery tool and append its allowlisted summary."""
++@dataclass(frozen=True)
++class Evidence:
++    """What tools/ops_record_recovery.py proved about a success line (kalillac_ops.recovery_attest)."""
++    point_created_at: str | None = None
++    attested_at: str | None = None
++
++
++def parse_line(operation: str, line: str) -> dict:
+     if operation not in OPERATIONS:
+         raise RecordRefused("operation")
+     if len(line) > 65536:
+@@ -49,14 +66,27 @@ def record(ledger, operation: str, line: str, *, now=None) -> dict:
+         raise RecordRefused("not_json") from None
+     if not isinstance(value, dict):
+         raise RecordRefused("not_object")
+-    status = value.get("status")
+-    if status not in (SUCCESS[operation], *FAILURES, *NEUTRAL):
++    if value.get("status") not in (SUCCESS[operation], *FAILURES, *NEUTRAL):
+         raise RecordRefused("status_unknown")
+-    created = value.get("created_at")
+-    if created is not None and not (isinstance(created, str) and model.TIMESTAMP.fullmatch(created)):
+-        created = None
++    return value
++
++
++def record(ledger, operation: str, line: str, *, evidence: Evidence | None = None,
++           now: datetime | None = None) -> dict:
++    """Validate one outcome line of the disaster-recovery tool and append its allowlisted summary."""
++    status = parse_line(operation, line)["status"]
++    point_created = attested = None
++    if status == SUCCESS[operation]:
++        evidence = evidence or Evidence()
++        point_created = evidence.point_created_at
++        if not (isinstance(point_created, str) and model.TIMESTAMP.fullmatch(point_created)):
++            raise RecordRefused("success_without_signed_point")
++        if operation in ATTESTED:
++            attested = evidence.attested_at
++            if not (isinstance(attested, str) and model.TIMESTAMP.fullmatch(attested)):
++                raise RecordRefused("success_without_attestation")
+     entry = {"operation": operation, "status": status, "recorded_at": model.utc_timestamp(now),
+-             "point_created_at": created}
++             "point_created_at": point_created, "attested_at": attested, "evidence": point_created is not None}
+     storefile.append_line(ledger, entry, max_bytes=LEDGER_MAX_BYTES, keep=LEDGER_KEEP)
+     return entry
+ 
+@@ -72,6 +102,10 @@ class RecoveryStatus:
+     verification_failed_since_success: bool = False
+ 
+ 
++def _stamp(value):
++    return value if isinstance(value, str) and model.TIMESTAMP.fullmatch(value) else None
++
++
+ def read_status(ledger) -> RecoveryStatus | None:
+     """None when no ledger is configured; unreadable=True when the ledger cannot be read safely."""
+     if ledger is None:
+@@ -87,25 +121,30 @@ def read_status(ledger) -> RecoveryStatus | None:
+     last_created = last_verified = last_rehearsal = None
+     create_failed = rehearsal_failed = verify_failed = False
+     for item in records:
+-        operation, status, at = item.get("operation"), item.get("status"), item.get("recorded_at")
+-        if operation not in OPERATIONS or not isinstance(at, str) or not model.TIMESTAMP.fullmatch(at):
++        operation, status, at = item.get("operation"), item.get("status"), _stamp(item.get("recorded_at"))
++        if operation not in OPERATIONS or at is None:
+             continue
++        point, attested = _stamp(item.get("point_created_at")), _stamp(item.get("attested_at"))
++        success = status == SUCCESS[operation] and item.get("evidence") is True and point is not None
+         if operation == "create":
+-            if status == SUCCESS["create"]:
+-                last_created, create_failed = at, False
++            if success:
++                create_failed = False
++                if last_created is None or point > last_created:
++                    last_created = point
+             elif status in FAILURES:
+                 create_failed = True
+-        elif operation == "inspect" and status == SUCCESS["inspect"]:
+-            point = item.get("point_created_at")
+-            point = point if isinstance(point, str) and model.TIMESTAMP.fullmatch(point) else at
+-            verify_failed = False
+-            if last_verified is None or point > last_verified:
+-                last_verified = point
+-        elif operation == "inspect" and status in FAILURES:
+-            verify_failed = True
++        elif operation == "inspect":
++            if success and attested is not None:
++                verify_failed = False
++                if last_verified is None or point > last_verified:
++                    last_verified = point
++            elif status in FAILURES:
++                verify_failed = True
+         elif operation == "restore":
+-            if status == SUCCESS["restore"]:
+-                last_rehearsal, rehearsal_failed = at, False
++            if success and attested is not None:
++                rehearsal_failed = False
++                if last_rehearsal is None or attested > last_rehearsal:
++                    last_rehearsal = attested
+             elif status in FAILURES:
+                 rehearsal_failed = True
+     return RecoveryStatus(last_created, last_verified, create_failed, last_rehearsal, rehearsal_failed,
+diff --git a/candidate/kalillac_ops/storefile.py b/candidate/kalillac_ops/storefile.py
+index b2561e97d1f16e40994baad3ab2da36e7b1c8bab..f0fdd2abe3f7fd0de10c1db0682e463e529457e2 100644
+--- a/candidate/kalillac_ops/storefile.py
++++ b/candidate/kalillac_ops/storefile.py
+@@ -1,7 +1,9 @@
+ """Small private state files for operations: atomic JSON replace and bounded JSON-lines append.
+ 
+ Operational state never needs a database write (the monitoring login has none). Files are created mode 0600
+-inside an operator-chosen private directory; a symlinked path is refused. An interrupted append leaves at
++inside an operator-chosen private directory; a symlinked path is refused. The application's own outputs for
++monitoring (its metrics snapshot and job heartbeats) may instead be 0640 in a setgid directory of the
++monitoring group, so a separate monitoring user can read them (finding F-1); nothing else is ever 0640. An interrupted append leaves at
+ most one partial last line, which readers skip; an interrupted replace leaves the previous file intact.
+ """
+ from __future__ import annotations
+@@ -12,6 +14,7 @@ from pathlib import Path
+ import tempfile
+ 
+ MAX_STATE_BYTES = 1 << 20
++MODES = (0o600, 0o640)
+ 
+ 
+ class StateError(Exception):
+@@ -26,8 +29,10 @@ def _check_parent(path: Path) -> None:
+         raise StateError("state path is a link")
+ 
+ 
+-def write_json(path, value) -> None:
++def write_json(path, value, *, mode: int = 0o600) -> None:
+     """Replace path with value as JSON, atomically (temporary file, fsync, os.replace)."""
++    if mode not in MODES:
++        raise ValueError("mode")
+     path = Path(path)
+     _check_parent(path)
+     data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+@@ -39,7 +44,7 @@ def write_json(path, value) -> None:
+             handle.write(data)
+             handle.flush()
+             os.fsync(handle.fileno())
+-        os.chmod(temporary, 0o600)
++        os.chmod(temporary, mode)
+         os.replace(temporary, path)
+     except BaseException:
+         try:
+diff --git a/candidate/tests/test_ops_access_boundaries.py b/candidate/tests/test_ops_access_boundaries.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d07516a5fe91b7e82eb7d5f549ac8daa095cbda8
+--- /dev/null
++++ b/candidate/tests/test_ops_access_boundaries.py
+@@ -0,0 +1,104 @@
++"""What monitoring may read and who may write its state (findings F-1 and F-3), checked without a database.
++
++* F-3: kalillac_ops.finance_view, the only finance code monitoring runs, never names `account_id`, and the
++  column allowlist it documents is exactly what deploy/ops/monitor-role.sql.template grants (the PostgreSQL
++  test tests/test_ops_monitor_role_pg.py proves the grants themselves).
++* F-1: state files are 0600 unless they are the application's outputs for a separate monitoring user (0640),
++  and no other mode can be asked for; the unit templates run monitoring as its own user.
++"""
++from __future__ import annotations
++
++import ast
++import os
++from pathlib import Path
++import re
++import stat
++
++import pytest
++
++from kalillac_ops import storefile
++
++CANDIDATE = Path(__file__).resolve().parents[1]
++ROOT = CANDIDATE.parent
++FINANCE_VIEW = CANDIDATE / "kalillac_ops" / "finance_view.py"
++GRANTS = ROOT / "deploy" / "ops" / "monitor-role.sql.template"
++UNITS = ROOT / "deploy" / "ops"
++
++
++def _allowlist():
++    tree = ast.parse(FINANCE_VIEW.read_text(encoding="utf-8"))
++    found = {}
++    for node in tree.body:
++        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) \
++                and node.targets[0].id in ("RESERVATION_COLUMNS", "ACCOUNT_BUCKET_COLUMNS"):
++            found[node.targets[0].id] = tuple(ast.literal_eval(node.value))
++    return found
++
++
++def test_the_finance_view_never_names_the_account_identifier():
++    tree = ast.parse(FINANCE_VIEW.read_text(encoding="utf-8"))
++    docstrings = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)
++                  and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)}
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Attribute):
++            assert node.attr != "account_id"
++        if isinstance(node, ast.Name):
++            assert node.id != "account_id"
++        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
++            assert "account_id" not in node.value, node.value
++    allowed = _allowlist()
++    assert "account_id" not in allowed["RESERVATION_COLUMNS"] + allowed["ACCOUNT_BUCKET_COLUMNS"]
++
++
++@pytest.mark.parametrize("table,name", [("finance_reservations", "RESERVATION_COLUMNS"),
++                                        ("finance_account_buckets", "ACCOUNT_BUCKET_COLUMNS")])
++def test_the_grant_template_grants_exactly_the_allowlist(table, name):
++    text = GRANTS.read_text(encoding="utf-8")
++    for statement in text.split(";"):
++        body = "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--"))
++        if re.search(r"GRANT\s+SELECT\s+ON\b", body, re.I):
++            assert not re.search(rf"\b{table}\b", body), "table-level grant on " + table
++    match = re.search(rf"GRANT\s+SELECT\s*\(([^)]*)\)\s+ON\s+TABLE\s+(kalillac\.)?{table}\b", text, re.I)
++    assert match, table
++    granted = tuple(column.strip() for column in match.group(1).split(","))
++    assert set(granted) == set(_allowlist()[name]) and "account_id" not in granted
++
++
++@pytest.mark.skipif(os.name != "posix", reason="file modes")
++@pytest.mark.parametrize("mode", [0o600, 0o640])
++def test_state_files_have_only_the_two_modes(tmp_path, mode):
++    storefile.write_json(tmp_path / "s.json", {"a": 1}, mode=mode)
++    assert stat.S_IMODE((tmp_path / "s.json").stat().st_mode) == mode
++
++
++@pytest.mark.parametrize("mode", [0o644, 0o666, 0o660, 0o700])
++def test_no_wider_mode_can_be_asked_for(tmp_path, mode):
++    with pytest.raises(ValueError):
++        storefile.write_json(tmp_path / "s.json", {"a": 1}, mode=mode)
++    assert not (tmp_path / "s.json").exists()
++
++
++def _directives(path):
++    values = {}
++    for line in path.read_text(encoding="utf-8").splitlines():
++        if "=" in line and not line.startswith("#"):
++            key, value = line.split("=", 1)
++            values.setdefault(key.strip(), []).append(value.strip())
++    return values
++
++
++@pytest.mark.parametrize("unit", ["kalillac-ops-check.service.template", "kalillac-ops-api.service.template"])
++def test_monitoring_units_run_as_their_own_user_with_their_own_state(unit):
++    values = _directives(UNITS / unit)
++    assert values["User"] == ["<OPS_USER>"] and values["Group"] == ["<OPS_GROUP>"]
++    assert "<SERVICE_USER>" not in (UNITS / unit).read_text(encoding="utf-8").split("[Service]", 1)[1]
++    state = [v for v in values.get("Environment", []) if v.startswith("KALILLAC_OPS_STATE_DIR=")]
++    assert state == ["KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops"]
++
++
++def test_the_check_unit_reads_the_application_directory_and_writes_only_its_own():
++    values = _directives(UNITS / "kalillac-ops-check.service.template")
++    assert "KALILLAC_OPS_APP_SNAPSHOT_DIR=<STATE_DIR>/ops" in values["Environment"]
++    assert values["ReadWritePaths"] == ["/var/lib/<UNIT_NAME>-ops"]
++    assert values["ReadOnlyPaths"] == ["<STATE_DIR>/ops"]
++    assert values["StateDirectoryMode"] == ["0700"]
+diff --git a/candidate/tests/test_ops_collect_api.py b/candidate/tests/test_ops_collect_api.py
+index a131c544ccb29744f3168d551708044209712f2c..5612dc13b62fcb55ead330826f66df80a94f85d7 100644
+--- a/candidate/tests/test_ops_collect_api.py
++++ b/candidate/tests/test_ops_collect_api.py
+@@ -97,6 +97,32 @@ def test_a_healthy_app_with_missing_backups_alerts_on_backups_only(tmp_path):
+     assert any((tmp_path / collect.OUTBOX).iterdir())
+ 
+ 
++def test_a_separate_monitoring_user_reads_the_app_directory_and_writes_only_its_own(tmp_path):
++    # Finding F-1: the application writes its snapshot and job heartbeats in its own directory; everything
++    # monitoring decides (alert state, outbox, events, report, its own heartbeat) stays in a directory the
++    # application cannot write.
++    own, app = tmp_path / "ops-state", tmp_path / "app-snapshot"
++    own.mkdir()
++    app.mkdir()
++    write_snapshot(app, identity={"release": "c" * 40, "deployment": "prod-2"})
++    (app / collect.HEARTBEATS).mkdir()
++    storefile.write_json(app / collect.HEARTBEATS / "billing_reconcile.json",
++                         {"job": "billing_reconcile", "outcome": "failed", "finished_at": model.utc_timestamp(NOW)})
++    before = sorted(p.relative_to(app) for p in app.rglob("*"))
++    found = settings(own, KALILLAC_OPS_APP_SNAPSHOT_DIR=str(app), KALILLAC_OPS_EXPECTED_JOBS="billing_reconcile=93600")
++    result = collect.run(found, clock=lambda: NOW, probe=ok_probe)
++    assert storefile.read_json(own / collect.REPORT_NAME)["identity"] == {"release": "c" * 40, "deployment": "prod-2"}
++    assert any(item["component"] == "jobs" and item["status"] != model.OK for item in result.report["components"])
++    assert (own / collect.HEARTBEATS / f"{collect.OWN_JOB}.json").is_file()
++    assert sorted(p.relative_to(app) for p in app.rglob("*")) == before
++
++
++def test_the_app_directory_setting_must_be_absolute(tmp_path):
++    with pytest.raises(collect.OpsConfigurationError):
++        settings(tmp_path, KALILLAC_OPS_APP_SNAPSHOT_DIR="relative")
++    assert settings(tmp_path, KALILLAC_OPS_APP_SNAPSHOT_DIR=str(tmp_path)).app_snapshot_dir is None
++
++
+ def test_an_unreachable_app_opens_app_unavailable(tmp_path):
+     result = collect.run(settings(tmp_path), clock=lambda: NOW, probe=down_probe)
+     assert "app_unavailable" in result.outcome.opened and result.report["overall"] == "not_ready"
+@@ -176,14 +202,21 @@ def record(tmp_path, operation, text):
+ 
+ 
+ def test_recovery_outcomes_are_recorded_as_codes_only(tmp_path):
+-    line = json.dumps({"status": "contents_verified", "created_at": "2026-12-04T11:00:00Z",
++    # A success needs evidence (tests/test_ops_recovery_evidence.py); a failure line is recorded as its code alone.
++    line = json.dumps({"status": "refused", "created_at": "2026-12-04T11:00:00Z",
+                        "point": PLANTED[3], "path": "/srv/backup/" + PLANTED[3], "reason": PLANTED[2]})
+     assert record(tmp_path, "inspect", "progress text\n" + line + "\n") == 0
+     ledger = (tmp_path / collect.LEDGER_NAME).read_text()
+     for planted in PLANTED:
+         assert planted not in ledger
+     status = recovery_status.read_status(tmp_path / collect.LEDGER_NAME)
+-    assert status.last_verified_at == "2026-12-04T11:00:00Z"
++    assert status.verification_failed_since_success is True and status.last_verified_at is None
++
++
++def test_a_success_line_without_evidence_is_refused(tmp_path):
++    line = json.dumps({"status": "contents_verified", "created_at": "2026-12-04T11:00:00Z", "point": "a" * 32})
++    assert record(tmp_path, "inspect", line) == 2
++    assert recovery_status.read_status(tmp_path / collect.LEDGER_NAME).last_verified_at is None
+ 
+ 
+ def test_unknown_outcomes_are_refused_and_silence_counts_as_interrupted(tmp_path):
+@@ -311,7 +344,8 @@ def test_planted_sensitive_values_never_reach_state_or_api(tmp_path, monkeypatch
+         monkeypatch.setenv(f"KALILLAC_PLANTED_{index}", planted)
+     write_snapshot(tmp_path, components=[model.result("crypto", "ok", "encryption_inactive")],
+                    identity={"release": PLANTED[0], "deployment": PLANTED[1]})
+-    record(tmp_path, "create", json.dumps({"status": "backup_created", "detail": PLANTED[2]}))
++    record(tmp_path, "create", json.dumps({"status": "incomplete_backup", "detail": PLANTED[2]}))
++    record(tmp_path, "create", json.dumps({"status": "backup_created", "point": PLANTED[3]}))   # Refused: no evidence.
+     s = settings(tmp_path, KALILLAC_OPS_DATABASE_URL=PLANTED[4])
+ 
+     def engine_factory(url):
+diff --git a/candidate/tests/test_ops_forward_outbox.py b/candidate/tests/test_ops_forward_outbox.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a861c5f4510ccba21549bc3e49663f2f4a2181e1
+--- /dev/null
++++ b/candidate/tests/test_ops_forward_outbox.py
+@@ -0,0 +1,113 @@
++"""Outbox forwarding (tools/ops_forward_outbox.py): nothing is sent without a configured channel, only the
++allowlisted notification leaves the host, every notification is sent once, and a failed send is retried."""
++from __future__ import annotations
++
++import io
++import json
++from pathlib import Path
++import sys
++
++import pytest
++
++from kalillac_ops import storefile
++
++CANDIDATE = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(CANDIDATE / "tools"))
++import ops_forward_outbox as forward  # noqa: E402
++
++PLANTED = "PLANTED PROMPT ABOUT MY HEALTH"
++
++
++def notification(nid="a" * 32, **extra):
++    value = {"notification_id": nid, "created_at": "2026-12-20T03:00:00Z", "deployment": "prod-1",
++             "alerts": [{"rule": "backup_failed", "severity": "critical", "change": "opened",
++                         "incident": "b" * 32, "since": "2026-12-20T02:59:00Z"}]}
++    value.update(extra)
++    return value
++
++
++@pytest.fixture()
++def state(tmp_path):
++    (tmp_path / "outbox").mkdir()
++    (tmp_path / "outbox-fallback").mkdir()
++    return tmp_path
++
++
++def put(state, value, folder="outbox", name=None):
++    storefile.write_json(state / folder / f"{name or value['notification_id']}.json", value)
++
++
++def run(state, send=None, **environ):
++    out = io.StringIO()
++    code = forward.main([], {"KALILLAC_OPS_STATE_DIR": str(state), **environ}, send=send, stdout=out)
++    return code, out.getvalue()
++
++
++def test_without_a_channel_nothing_is_sent_and_nothing_moves(state):
++    put(state, notification())
++    code, out = run(state)
++    assert code == 0 and "delivery_not_configured" in out
++    assert (state / "outbox" / ("a" * 32 + ".json")).exists()
++
++
++def test_each_notification_is_sent_once_with_only_allowlisted_fields(state):
++    put(state, notification(note=PLANTED))
++    put(state, notification("c" * 32), folder="outbox-fallback")
++    sent = []
++    assert run(state, send=sent.append)[0] == 0
++    assert sorted(n["notification_id"] for n in sent) == ["a" * 32, "c" * 32]
++    assert all(PLANTED not in json.dumps(n) for n in sent)
++    assert set(sent[0]) == {"notification_id", "created_at", "deployment", "alerts"}
++    assert run(state, send=sent.append)[0] == 0 and len(sent) == 2          # Moved to outbox-sent: not resent.
++    assert len(list((state / forward.SENT).iterdir())) == 2
++
++
++def test_a_failed_send_stays_queued_and_exits_1(state):
++    put(state, notification())
++
++    def refuse(_):
++        raise OSError("down")
++    assert run(state, send=refuse)[0] == 1
++    assert (state / "outbox" / ("a" * 32 + ".json")).exists()
++
++
++@pytest.mark.parametrize("damage", [{"notification_id": "x"}, {"created_at": "yesterday"},
++                                    {"deployment": PLANTED},
++                                    {"alerts": [{"rule": PLANTED, "severity": "critical", "change": "opened"}]},
++                                    {"alerts": [{"rule": "backup_failed", "severity": "loud", "change": "opened"}]},
++                                    {"alerts": []}])
++def test_a_malformed_notification_is_rejected_never_sent(state, damage):
++    put(state, notification(**damage), name="d" * 32)
++    sent = []
++    code, out = run(state, send=sent.append)
++    assert code == 0 and not sent and "rejected=1" in out
++    assert (state / forward.REJECTED / ("d" * 32 + ".json")).exists()
++
++
++@pytest.mark.parametrize("environ", [
++    {"KALILLAC_OPS_DELIVERY": "pager"},
++    {"KALILLAC_OPS_DELIVERY": "webhook", "KALILLAC_OPS_WEBHOOK_URL": "http://hooks.example.test/x"},
++    {"KALILLAC_OPS_DELIVERY": "webhook", "KALILLAC_OPS_WEBHOOK_URL": "https://user:pw@hooks.example.test/x"},
++    {"KALILLAC_OPS_DELIVERY": "webhook", "KALILLAC_OPS_WEBHOOK_URL": "https://hooks.example.test/x?token=1"},
++    {"KALILLAC_OPS_DELIVERY": "smtp", "KALILLAC_OPS_SMTP_HOST": "mail.example.test"},
++    {"KALILLAC_OPS_DELIVERY": "smtp", "KALILLAC_OPS_SMTP_HOST": "mail.example.test", "KALILLAC_OPS_SMTP_FROM":
++     "ops@example.test", "KALILLAC_OPS_SMTP_TO": "owner@example.test", "KALILLAC_OPS_SMTP_USER": "ops"},
++])
++def test_an_invalid_channel_is_refused_before_anything_is_read(state, environ):
++    put(state, notification())
++    assert run(state, **environ)[0] == 2
++    assert (state / "outbox" / ("a" * 32 + ".json")).exists()
++
++
++def test_valid_channels_are_built_without_contacting_anything():
++    assert forward.channel_from({"KALILLAC_OPS_DELIVERY": "webhook",
++                                 "KALILLAC_OPS_WEBHOOK_URL": "https://hooks.example.test/kalillac"})[0] == "webhook"
++    assert forward.channel_from({"KALILLAC_OPS_DELIVERY": "smtp", "KALILLAC_OPS_SMTP_HOST": "127.0.0.1",
++                                 "KALILLAC_OPS_SMTP_PORT": "25", "KALILLAC_OPS_SMTP_FROM": "ops@example.test",
++                                 "KALILLAC_OPS_SMTP_TO": "owner@example.test"})[0] == "smtp"
++    assert forward.channel_from({}) == (None, None)
++
++
++def test_the_mail_text_carries_codes_only():
++    subject, body = forward.text_of(forward.clean(notification(note=PLANTED)))
++    assert "critical" in subject and "backup_failed" in body and PLANTED not in subject + body
+diff --git a/candidate/tests/test_ops_monitor_role_pg.py b/candidate/tests/test_ops_monitor_role_pg.py
+index d3065ac90fcec8450fa4f787b7065a273a3afd2b..3269b3cf3d44af52a4d080040a1c8313a0b015f7 100644
+--- a/candidate/tests/test_ops_monitor_role_pg.py
++++ b/candidate/tests/test_ops_monitor_role_pg.py
+@@ -101,6 +101,9 @@ def test_the_login_is_read_only(provisioned):
+     ("GRANT CREATE ON SCHEMA kalillac TO {login}", "schema_create"),
+     ("GRANT {app} TO {login}", "member_of_forbidden_role"),
+     ("ALTER ROLE {login} CREATEROLE", "role_attribute_createrole"),
++    ("GRANT SELECT ON kalillac.finance_reservations TO {login}", "account_identifier_readable"),
++    ("GRANT SELECT (account_id) ON kalillac.finance_account_buckets TO {login}", "account_identifier_readable"),
++    ("REVOKE SELECT (scope) ON kalillac.finance_account_buckets FROM {login}", "allowlisted_column_missing"),
+ ])
+ def test_each_excess_privilege_is_refused(provisioned, grant, problem):
+     w, login, engine, factory = provisioned
+@@ -109,6 +112,20 @@ def test_each_excess_privilege_is_refused(provisioned, grant, problem):
+     assert problem in problems(w, factory)
+ 
+ 
++def test_the_monitoring_login_never_reads_which_account_spent_what(provisioned):
++    # Finding F-3: the account-keyed finance tables are readable column by column, never account_id.
++    w, login, engine, factory = provisioned
++    for table in ("finance_reservations", "finance_account_buckets"):
++        with pytest.raises(Exception) as denied:
++            with factory() as session, session.begin():
++                session.execute(text(f"SELECT account_id FROM kalillac.{table} LIMIT 1"))
++        assert checks._sqlstate(denied.value) == "42501", table
++        with pytest.raises(Exception) as denied:
++            with factory() as session, session.begin():
++                session.execute(text(f"SELECT * FROM kalillac.{table} LIMIT 1"))
++        assert checks._sqlstate(denied.value) == "42501", table
++
++
+ def test_the_monitoring_login_cannot_read_customer_content(provisioned):
+     w, login, engine, factory = provisioned
+     for table in ("users", "conversations", "messages", "spaces", "support_requests"):
+diff --git a/candidate/tests/test_ops_recovery_evidence.py b/candidate/tests/test_ops_recovery_evidence.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f0593c9a2cf15e98518d3ad255a704243f40085
+--- /dev/null
++++ b/candidate/tests/test_ops_recovery_evidence.py
+@@ -0,0 +1,184 @@
++"""Recovery outcomes count only with evidence (finding F-2; kalillac_ops.recovery_attest, tools/ops_record_recovery.py).
++
++No OpenSSH here: the signature check is injected. A fake verifier accepts exactly the (data, principal, namespace)
++triples a test signs, so every refusal path is exercised. The real check, recovery_attest.ssh_verify, is the same
++`ssh-keygen -Y verify` call the DR tool makes for its manifests."""
++from __future__ import annotations
++
++from datetime import datetime, timedelta, timezone
++import hashlib
++import io
++import json
++from pathlib import Path
++import sys
++
++import pytest
++
++from kalillac_ops import collect, recovery_attest, recovery_status
++
++CANDIDATE = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(CANDIDATE / "tools"))
++import ops_record_recovery  # noqa: E402
++
++NOW = datetime(2026, 12, 20, 3, 30, tzinfo=timezone.utc)
++POINT = "0123456789abcdef0123456789abcdef"
++OLD_POINT = "fedcba9876543210fedcba9876543210"
++
++
++class Signatures:
++    """Stands in for ssh-keygen -Y verify: valid only for what a test signed, under the right principal and
++    namespace, with the signature file the test wrote."""
++
++    def __init__(self):
++        self.signed = set()
++
++    def sign(self, data: bytes, principal: str, namespace: str, path: Path) -> Path:
++        token = hashlib.sha256(data + principal.encode() + namespace.encode()).hexdigest()
++        path.write_text(token)
++        self.signed.add(token)
++        return path
++
++    def __call__(self, data, signature, allowed_signers, principal, namespace):
++        token = hashlib.sha256(data + principal.encode() + namespace.encode()).hexdigest()
++        return Path(signature).read_text() == token and token in self.signed
++
++
++@pytest.fixture()
++def world(tmp_path):
++    state, collection = tmp_path / "state", tmp_path / "collection"
++    state.mkdir()
++    collection.mkdir()
++    signers = tmp_path / "allowed_signers"
++    signers.write_text("kalillac-backup ssh-ed25519 AAAA\n")
++    operators = tmp_path / "operator_signers"
++    operators.write_text("kalillac-recovery-operator ssh-ed25519 AAAA\n")
++    return {"state": state, "collection": collection, "signers": signers, "operators": operators,
++            "sig": Signatures(), "tmp": tmp_path}
++
++
++def make_point(w, point, created_at, *, sign=True, complete=True):
++    directory = w["collection"] / point
++    directory.mkdir()
++    raw = json.dumps({"format": 1, "point": point, "created_at": created_at, "artifacts": {}}).encode()
++    (directory / recovery_attest.MANIFEST).write_bytes(raw)
++    if complete:
++        (directory / recovery_attest.COMPLETE).write_bytes((hashlib.sha256(raw).hexdigest() + "\n").encode())
++    if sign:
++        w["sig"].sign(raw, recovery_attest.BACKUP_SIGNER, recovery_attest.BACKUP_NAMESPACE,
++                      directory / recovery_attest.SIGNATURE)
++    else:
++        (directory / recovery_attest.SIGNATURE).write_text("forged")
++
++
++def attest(w, operation, line, at):
++    return w["sig"].sign(recovery_attest.attestation_message(operation, at, line), recovery_attest.OUTCOME_SIGNER,
++                         recovery_attest.OUTCOME_NAMESPACE,
++                         w["tmp"] / f"attestation-{operation}-{at.replace(':', '')}")
++
++
++def record(w, operation, line, *, evidence=True, attestation=None, attested_at=None, now=NOW):
++    argv = [operation]
++    if evidence:
++        argv += ["--collection", str(w["collection"]), "--allowed-signers", str(w["signers"])]
++    if attestation is not None:
++        argv += ["--attestation", str(attestation), "--attested-at", attested_at,
++                 "--operator-signers", str(w["operators"])]
++    return ops_record_recovery.main(argv, {"KALILLAC_OPS_STATE_DIR": str(w["state"])}, io.StringIO(line + "\n"),
++                                    io.StringIO(), clock=lambda: now, verify=w["sig"])
++
++
++def status(w):
++    return recovery_status.read_status(w["state"] / collect.LEDGER_NAME)
++
++
++def created(point):
++    return json.dumps({"status": "backup_created", "point": point, "revision": "0034_commercial_checkout_fence",
++                       "source_sha": "a" * 40})
++
++
++def verified(point, created_at):
++    return json.dumps({"status": "contents_verified", "point": point, "created_at": created_at})
++
++
++def test_a_backup_counts_with_its_signed_point_and_records_the_signed_time(world):
++    make_point(world, POINT, "2026-12-20T03:00:00Z")
++    assert record(world, "create", created(POINT)) == 0
++    assert status(world).last_created_at == "2026-12-20T03:00:00Z"
++
++
++def test_a_success_without_evidence_is_refused_and_recorded_nowhere(world):
++    make_point(world, POINT, "2026-12-20T03:00:00Z")
++    assert record(world, "create", created(POINT), evidence=False) == 2
++    assert status(world).last_created_at is None
++    assert not (world["state"] / collect.LEDGER_NAME).exists()
++
++
++@pytest.mark.parametrize("damage", ["unsigned", "incomplete", "absent", "no_point"])
++def test_a_forged_or_unfinished_point_does_not_count(world, damage):
++    if damage == "unsigned":
++        make_point(world, POINT, "2026-12-20T03:00:00Z", sign=False)
++    elif damage == "incomplete":
++        make_point(world, POINT, "2026-12-20T03:00:00Z", complete=False)
++    line = created(POINT) if damage != "no_point" else json.dumps({"status": "backup_created"})
++    assert record(world, "create", line) == 2
++    assert status(world).last_created_at is None
++
++
++def test_replaying_an_old_success_never_makes_the_backup_look_newer(world):
++    make_point(world, OLD_POINT, "2026-12-01T03:00:00Z")
++    make_point(world, POINT, "2026-12-20T03:00:00Z")
++    assert record(world, "create", created(POINT)) == 0
++    assert record(world, "create", created(OLD_POINT), now=NOW + timedelta(days=3)) == 0
++    assert status(world).last_created_at == "2026-12-20T03:00:00Z"
++    # And replaying the old point alone, later, still reports the old point's time.
++    other = dict(world, state=world["tmp"] / "state2")
++    other["state"].mkdir()
++    assert record(other, "create", created(OLD_POINT), now=NOW + timedelta(days=3)) == 0
++    assert status(other).last_created_at == "2026-12-01T03:00:00Z"
++
++
++def test_contents_verified_needs_the_operators_recent_attestation(world):
++    make_point(world, POINT, "2026-12-20T03:00:00Z")
++    line = verified(POINT, "2026-12-20T03:00:00Z")
++    assert record(world, "inspect", line) == 2                                   # No attestation.
++    at = "2026-12-20T03:25:00Z"
++    assert record(world, "inspect", line, attestation=attest(world, "inspect", line, at), attested_at=at) == 0
++    assert status(world).last_verified_at == "2026-12-20T03:00:00Z"
++    assert POINT not in (world["state"] / collect.LEDGER_NAME).read_text()       # Codes and times only.
++
++
++@pytest.mark.parametrize("case", ["stale", "future", "other_line", "other_operation", "malformed_time"])
++def test_an_attestation_that_does_not_cover_this_outcome_now_is_refused(world, case):
++    make_point(world, POINT, "2026-12-20T03:00:00Z")
++    line = verified(POINT, "2026-12-20T03:00:00Z")
++    at = {"stale": "2026-12-20T03:00:00Z", "future": "2026-12-20T04:00:00Z"}.get(case, "2026-12-20T03:25:00Z")
++    signed_line = verified(POINT, "2026-12-19T03:00:00Z") if case == "other_line" else line
++    signed_operation = "restore" if case == "other_operation" else "inspect"
++    signature = attest(world, signed_operation, signed_line, at)
++    stated = "20261220T032500Z" if case == "malformed_time" else at
++    assert record(world, "inspect", line, attestation=signature, attested_at=stated) == 2
++    assert status(world).last_verified_at is None
++
++
++def test_a_restore_rehearsal_counts_at_its_attestation_time(world):
++    make_point(world, POINT, "2026-12-20T03:00:00Z")
++    line = json.dumps({"status": "restored_isolated_review_required", "point": POINT, "target": "b" * 32})
++    at = "2026-12-20T03:20:00Z"
++    assert record(world, "restore", line, attestation=attest(world, "restore", line, at), attested_at=at) == 0
++    assert status(world).last_rehearsal_at == at
++
++
++def test_failures_need_no_evidence_and_always_count(world):
++    assert record(world, "create", json.dumps({"status": "incomplete_backup", "point": POINT}), evidence=False) == 0
++    assert status(world).failed_since_success is True
++
++
++def test_ledger_entries_without_evidence_are_ignored_for_freshness(world):
++    ledger = world["state"] / collect.LEDGER_NAME
++    ledger.write_text(json.dumps({"operation": "create", "status": "backup_created",
++                                  "recorded_at": "2026-12-20T03:00:00Z", "point_created_at": None}) + "\n"
++                      + json.dumps({"operation": "inspect", "status": "contents_verified",
++                                    "recorded_at": "2026-12-20T03:00:00Z",
++                                    "point_created_at": "2026-12-20T03:00:00Z"}) + "\n")
++    found = status(world)
++    assert found.last_created_at is None and found.last_verified_at is None
+diff --git a/candidate/tools/ops_forward_outbox.py b/candidate/tools/ops_forward_outbox.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e0f93fe3c14c67c1b4468b5e08388cdbb4862d4
+--- /dev/null
++++ b/candidate/tools/ops_forward_outbox.py
+@@ -0,0 +1,221 @@
++"""Forward monitoring notifications from the local outbox to the owner's chosen channel (owner decision OPS-1).
++
++    KALILLAC_OPS_STATE_DIR=/var/lib/<unit>-ops python tools/ops_forward_outbox.py
++
++kalillac_ops.alerts writes every notification as <state>/outbox/<id>.json (and, when that fails,
++<state>/outbox-fallback/<id>.json). This command, run by the monitoring user after each monitoring run
++(deploy/ops/kalillac-ops-forward.service.template), sends each of them once and moves it to
++<state>/outbox-sent/. It selects and contacts no provider by itself: with no channel configured it sends
++nothing and says so. The channel is configured in deploy/ops/alert-delivery.env.example:
++
++  KALILLAC_OPS_DELIVERY       none (default) | webhook | smtp
++  webhook: KALILLAC_OPS_WEBHOOK_URL (https:// only); optional bearer token in the systemd credential
++           kalillac_ops_webhook_token. The JSON body is the notification itself (below).
++  smtp:    KALILLAC_OPS_SMTP_HOST, KALILLAC_OPS_SMTP_PORT (default 587), KALILLAC_OPS_SMTP_FROM,
++           KALILLAC_OPS_SMTP_TO (comma-separated). STARTTLS is required unless the host is a loopback relay
++           (the host's own MTA). Optional KALILLAC_OPS_SMTP_USER with the credential kalillac_ops_smtp_password.
++
++What leaves the host is rebuilt from an allowlist, never copied: notification id, creation time, deployment
++id, and per alert its rule id, severity, change (opened, reminder, resolved), incident id and start time.
++A file that does not fit is moved to <state>/outbox-rejected/ and counted, never sent.
++
++Exit codes: 0 everything pending was sent (or no channel is configured), 1 at least one send failed (it stays
++in the outbox and is retried next run), 2 refused configuration. Wrap it in tools/ops_job.py --job
++alert_forward so a failing channel also shows as a failed job.
++"""
++from __future__ import annotations
++
++import ipaddress
++import json
++import os
++from pathlib import Path
++import re
++import sys
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
++SOURCES = ("outbox", "outbox-fallback")
++SENT, REJECTED = "outbox-sent", "outbox-rejected"
++MAX_PER_RUN = 20
++HEX32 = re.compile(r"[0-9a-f]{32}")
++CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
++SEVERITIES = ("info", "warning", "critical")
++CHANGES = ("opened", "reminder", "resolved")
++WEBHOOK_TOKEN, SMTP_PASSWORD = "kalillac_ops_webhook_token", "kalillac_ops_smtp_password"
++
++
++class Refused(Exception):
++    pass
++
++
++def clean(notification) -> dict:
++    """The allowlisted notification, or Refused."""
++    from kalillac_ops import model
++    from kalillac_ops.events import DEPLOYMENT
++    if not isinstance(notification, dict):
++        raise Refused("not_object")
++    nid, created, deployment = (notification.get(k) for k in ("notification_id", "created_at", "deployment"))
++    if not (isinstance(nid, str) and HEX32.fullmatch(nid)):
++        raise Refused("notification_id")
++    if not (isinstance(created, str) and model.TIMESTAMP.fullmatch(created)):
++        raise Refused("created_at")
++    if deployment is not None and not (isinstance(deployment, str) and DEPLOYMENT.fullmatch(deployment)):
++        raise Refused("deployment")
++    items = notification.get("alerts")
++    if not isinstance(items, list) or not 1 <= len(items) <= 100:
++        raise Refused("alerts")
++    alerts = []
++    for item in items:
++        if not isinstance(item, dict):
++            raise Refused("alert")
++        rule, severity, change = item.get("rule"), item.get("severity"), item.get("change")
++        incident, since = item.get("incident"), item.get("since")
++        if not (isinstance(rule, str) and CODE.fullmatch(rule)) or severity not in SEVERITIES or change not in CHANGES:
++            raise Refused("alert")
++        if incident is not None and not (isinstance(incident, str) and HEX32.fullmatch(incident)):
++            raise Refused("incident")
++        if since is not None and not (isinstance(since, str) and model.TIMESTAMP.fullmatch(since)):
++            raise Refused("since")
++        alerts.append({"rule": rule, "severity": severity, "change": change, "incident": incident, "since": since})
++    return {"notification_id": nid, "created_at": created, "deployment": deployment, "alerts": alerts}
++
++
++def text_of(notification: dict) -> tuple:
++    worst = max((SEVERITIES.index(a["severity"]) for a in notification["alerts"]), default=0)
++    subject = (f"[Kalillac {SEVERITIES[worst]}] {notification['deployment'] or 'deployment'}: "
++               f"{len(notification['alerts'])} alert change(s)")
++    lines = [f"{a['change']:9} {a['severity']:8} {a['rule']}  incident={a['incident'] or '-'}  since={a['since'] or '-'}"
++             for a in notification["alerts"]]
++    body = "\n".join([f"notification {notification['notification_id']} at {notification['created_at']}", "", *lines,
++                      "", "Details: the owner operational API (docs/OPERATIONS_MONITORING.md)."])
++    return subject, body
++
++
++def _credential(environ, name):
++    directory = environ.get("CREDENTIALS_DIRECTORY")
++    if not directory:
++        return None
++    try:
++        return (Path(directory) / name).read_text(encoding="utf-8").strip() or None
++    except OSError:
++        return None
++
++
++def _loopback(host: str) -> bool:
++    if host == "localhost":
++        return True
++    try:
++        return ipaddress.ip_address(host.strip("[]")).is_loopback
++    except ValueError:
++        return False
++
++
++def channel_from(environ):
++    """(name, send) for the configured channel; (None, None) when none is configured; Refused when invalid."""
++    kind = (environ.get("KALILLAC_OPS_DELIVERY", "") or "none").strip().lower()
++    if kind == "none":
++        return None, None
++    if kind == "webhook":
++        url = (environ.get("KALILLAC_OPS_WEBHOOK_URL", "") or "").strip()
++        if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d{1,5})?(/[A-Za-z0-9._~/%-]*)?", url):
++            raise Refused("KALILLAC_OPS_WEBHOOK_URL must be an https:// URL without query or credentials.")
++        token = _credential(environ, WEBHOOK_TOKEN)
++
++        def send(notification):
++            import urllib.request
++            headers = {"Content-Type": "application/json", "Idempotency-Key": notification["notification_id"]}
++            if token:
++                headers["Authorization"] = "Bearer " + token
++            request = urllib.request.Request(url, data=json.dumps(notification).encode(), method="POST",
++                                             headers=headers)
++            with urllib.request.urlopen(request, timeout=10) as response:
++                if not 200 <= response.status < 300:
++                    raise OSError("webhook status")
++        return "webhook", send
++    if kind == "smtp":
++        host = (environ.get("KALILLAC_OPS_SMTP_HOST", "") or "").strip()
++        port = (environ.get("KALILLAC_OPS_SMTP_PORT", "") or "587").strip()
++        sender = (environ.get("KALILLAC_OPS_SMTP_FROM", "") or "").strip()
++        recipients = [r.strip() for r in (environ.get("KALILLAC_OPS_SMTP_TO", "") or "").split(",") if r.strip()]
++        user = (environ.get("KALILLAC_OPS_SMTP_USER", "") or "").strip()
++        address = re.compile(r"[^@\s<>,;]+@[^@\s<>,;]+")
++        if not host or not port.isdigit() or not address.fullmatch(sender) or not recipients \
++                or not all(address.fullmatch(r) for r in recipients):
++            raise Refused("KALILLAC_OPS_SMTP_HOST, _PORT, _FROM and _TO must be set and valid.")
++        password = _credential(environ, SMTP_PASSWORD)
++        if user and not password:
++            raise Refused("KALILLAC_OPS_SMTP_USER needs the kalillac_ops_smtp_password credential.")
++        plain = _loopback(host)
++
++        def send(notification):
++            import smtplib
++            import ssl
++            from email.message import EmailMessage
++            subject, body = text_of(notification)
++            message = EmailMessage()
++            message["From"], message["To"], message["Subject"] = sender, ", ".join(recipients), subject
++            message["Message-ID"] = f"<{notification['notification_id']}@kalillac-ops>"
++            message.set_content(body)
++            with smtplib.SMTP(host, int(port), timeout=15) as client:
++                if not plain:
++                    client.starttls(context=ssl.create_default_context())
++                if user:
++                    client.login(user, password)
++                client.send_message(message)
++        return "smtp", send
++    raise Refused("KALILLAC_OPS_DELIVERY must be none, webhook or smtp.")
++
++
++def pending(state: Path):
++    found = []
++    for source in SOURCES:
++        directory = state / source
++        if directory.is_dir() and not directory.is_symlink():
++            found += [p for p in directory.glob("*.json") if p.is_file() and not p.is_symlink()]
++    return sorted(found, key=lambda p: (p.stat().st_mtime, p.name))[:MAX_PER_RUN]
++
++
++def _move(path: Path, folder: Path):
++    folder.mkdir(mode=0o700, exist_ok=True)
++    os.replace(path, folder / path.name)
++
++
++def main(argv=None, environ=os.environ, *, send=None, stdout=None) -> int:
++    from kalillac_ops import storefile
++    stdout = stdout or sys.stdout
++    state = (environ.get("KALILLAC_OPS_STATE_DIR", "") or "").strip()
++    if not state or not os.path.isabs(state) or not os.path.isdir(state) or os.path.islink(state):
++        print("refused: KALILLAC_OPS_STATE_DIR must name an existing absolute directory", file=sys.stderr)
++        return EXIT_REFUSED
++    try:
++        name, configured = channel_from(environ)
++    except Refused as refused:
++        print(f"refused: {refused}", file=sys.stderr)
++        return EXIT_REFUSED
++    send = send or configured
++    if send is None:
++        print("delivery_not_configured: notifications stay in the outbox (owner decision OPS-1)", file=stdout)
++        return EXIT_OK
++    root = Path(state)
++    sent = failed = rejected = 0
++    for path in pending(root):
++        try:
++            notification = clean(storefile.read_json(path))
++        except (Refused, storefile.StateError):
++            _move(path, root / REJECTED)
++            rejected += 1
++            continue
++        try:
++            send(notification)
++        except Exception:
++            failed += 1
++            continue
++        _move(path, root / SENT)
++        sent += 1
++    print(f"forwarded channel={name or 'injected'} sent={sent} failed={failed} rejected={rejected}", file=stdout)
++    return EXIT_FAILED if failed else EXIT_OK
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/candidate/tools/ops_job.py b/candidate/tools/ops_job.py
+index a34e138413aa96cb6d365d198e493b588a68bf31..4502574f67297c1ab1e439312e6bd53fad3e74bb 100644
+--- a/candidate/tools/ops_job.py
++++ b/candidate/tools/ops_job.py
+@@ -37,13 +37,15 @@ def main(argv=None, environ=os.environ, runner=subprocess.call) -> int:
+         print("refused: --job must be a code", file=sys.stderr)
+         return 2
+     state = (environ.get("KALILLAC_OPS_STATE_DIR", "") or "").strip()
++    readable = (environ.get("KALILLAC_OPS_SNAPSHOT_GROUP_READABLE", "") or "").strip().lower() in ("1", "true",
++                                                                                               "yes", "on")
+     status = runner(command)
+     outcome = "ok" if status == 0 else "interrupted" if status < 0 else "failed"
+     if state and os.path.isabs(state):
+         try:
+             directory = Path(state) / collect.HEARTBEATS
+-            directory.mkdir(mode=0o700, exist_ok=True)
+-            jobs.Heartbeats(directory).record(options.job, outcome)
++            directory.mkdir(mode=0o750 if readable else 0o700, exist_ok=True)
++            jobs.Heartbeats(directory, mode=0o640 if readable else 0o600).record(options.job, outcome)
+         except Exception:
+             print("warning: heartbeat not recorded", file=sys.stderr)
+     else:
+diff --git a/candidate/tools/ops_record_recovery.py b/candidate/tools/ops_record_recovery.py
+index ede8da98d92f235341be0a3634ec1664d7f92c2b..7188af046ed40773e8360a0c1235aa31562d95be 100644
+--- a/candidate/tools/ops_record_recovery.py
++++ b/candidate/tools/ops_record_recovery.py
+@@ -1,8 +1,18 @@
+ """Record one outcome line of the disaster-recovery tool for monitoring (kalillac_ops.recovery_status).
+ 
+-    python deploy/recovery/recovery.py create ... | python tools/ops_record_recovery.py create
+-    python deploy/recovery/recovery.py inspect ... | python tools/ops_record_recovery.py inspect
+-    python deploy/recovery/recovery.py restore ... | python tools/ops_record_recovery.py restore
++    ... recovery.py create ...  | python tools/ops_record_recovery.py create  --collection C --allowed-signers S
++    ... recovery.py inspect ... | python tools/ops_record_recovery.py inspect --collection C --allowed-signers S
++                                      --attested-at T --attestation SIG --operator-signers O
++    ... recovery.py restore ... | python tools/ops_record_recovery.py restore (same options as inspect)
++
++A success counts only with evidence (kalillac_ops.recovery_attest, finding F-2): the point it names must be
++complete and signed by the backup producer in collection C (verified with the DR allowed-signers file S), and
++its signed creation time is what is recorded. Verification and restore successes also need the recovery
++operator's attestation SIG: `ssh-keygen -Y sign -n kalillac-recovery-outcome` with the operator's key over the
++four lines "kalillac-recovery-outcome v1", the operation, T and the exact last JSON line (joined by newlines,
++no trailing newline), with T (UTC, %Y-%m-%dT%H:%M:%SZ) within 15 minutes of recording, verified against O
++(principal kalillac-recovery-operator). A success without that evidence is refused (exit 2) and recorded
++nowhere, so it cannot clear a missing-backup alert.
+ 
+ Reads standard input (at most 64 KiB) and keeps, from the LAST JSON line, only its operation, fixed status
+ code, the time it was recorded and the point's creation time, in <KALILLAC_OPS_STATE_DIR>/recovery-ledger.jsonl.
+@@ -27,12 +37,36 @@ EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+ MAX_INPUT = 65536
+ 
+ 
+-def main(argv=None, environ=os.environ, stdin=None, stdout=None) -> int:
+-    from kalillac_ops import collect, recovery_status, storefile
++def evidence_for(options, line, *, now, verify):
++    """The evidence for a success line, or EvidenceRefused / RecordRefused."""
++    from kalillac_ops import recovery_attest, recovery_status
++    value = recovery_status.parse_line(options.operation, line)
++    if value["status"] != recovery_status.SUCCESS[options.operation]:
++        return None
++    if not options.collection or not options.allowed_signers:
++        raise recovery_attest.EvidenceRefused("point_evidence_missing")
++    created = recovery_attest.point_created_at(options.collection, value.get("point"), options.allowed_signers,
++                                               verify=verify)
++    attested = None
++    if options.operation in recovery_status.ATTESTED:
++        attested = recovery_attest.attested(options.operation, line, options.attested_at, options.attestation,
++                                            options.operator_signers, now=now, verify=verify)
++    return recovery_status.Evidence(point_created_at=created, attested_at=attested)
++
++
++def main(argv=None, environ=os.environ, stdin=None, stdout=None, *, clock=None, verify=None) -> int:
++    from datetime import datetime, timezone
++    from kalillac_ops import collect, recovery_attest, recovery_status, storefile
+     from kalillac_ops.events import EventLog
+     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
++    now = (clock or (lambda: datetime.now(timezone.utc)))()
+     parser = argparse.ArgumentParser(prog="ops_record_recovery")
+     parser.add_argument("operation", choices=recovery_status.OPERATIONS)
++    parser.add_argument("--collection")
++    parser.add_argument("--allowed-signers")
++    parser.add_argument("--attested-at")
++    parser.add_argument("--attestation")
++    parser.add_argument("--operator-signers")
+     options = parser.parse_args(argv)
+     state = (environ.get("KALILLAC_OPS_STATE_DIR", "") or "").strip()
+     if not state or not os.path.isabs(state) or not os.path.isdir(state):
+@@ -48,8 +82,9 @@ def main(argv=None, environ=os.environ, stdin=None, stdout=None) -> int:
+     ledger = Path(state) / collect.LEDGER_NAME
+     events = EventLog(Path(state) / collect.EVENTS_NAME)
+     try:
+-        entry = recovery_status.record(ledger, options.operation, line)
+-    except recovery_status.RecordRefused as refused:
++        evidence = evidence_for(options, line, now=now, verify=verify or recovery_attest.ssh_verify)
++        entry = recovery_status.record(ledger, options.operation, line, evidence=evidence, now=now)
++    except (recovery_status.RecordRefused, recovery_attest.EvidenceRefused) as refused:
+         try:
+             events.emit("recovery_outcome_refused", "warning", "backup", "outcome_line_refused",
+                         facts={"reason": str(refused)})
+diff --git a/deploy/ops/alert-delivery.env.example b/deploy/ops/alert-delivery.env.example
+new file mode 100644
+index 0000000000000000000000000000000000000000..306b4b9d1b5e1f7ba0acbfc999413bc8a95ec7a5
+--- /dev/null
++++ b/deploy/ops/alert-delivery.env.example
+@@ -0,0 +1,29 @@
++# External alert delivery for tools/ops_forward_outbox.py (<DIR>/alert-delivery.env). TEMPLATE: owner decision
++# OPS-1 chooses the channel and recipients; nothing is selected, purchased or contacted until then.
++#
++# What leaves the host: notification id, time, deployment id, and per alert its rule id, severity, change,
++# incident id and start time. Never user data, prompts, account ids, amounts, keys or URLs.
++#
++# The rules that page (kalillac_ops.alerts.default_rules), the three the launch needs first:
++#   service unavailable        app_unavailable, database_unavailable (critical)
++#   backup failure             backup_failed, backup_verified_missing (critical), backup_age_excessive
++#   financial safeguard        financial_safeguard_failure (critical), spending_hold_active,
++#                              provider_cost_anomaly, billing_reconciliation_failure
++# The host being down silences every rule, including these: pair the channel with an external check of
++# /api/health from outside the host (owner decision OPS-11).
++
++# none (default) | webhook | smtp
++KALILLAC_OPS_DELIVERY=none
++
++# Option A: an HTTPS webhook the owner controls or subscribes to (any chat or paging service that accepts a
++# JSON POST; the body is the notification above, with an Idempotency-Key header = notification id).
++# The bearer token, if any, is a systemd credential (kalillac_ops_webhook_token), never in this file.
++#KALILLAC_OPS_WEBHOOK_URL=https://<WEBHOOK_HOST>/<PATH>
++
++# Option B: e-mail through an SMTP relay. STARTTLS is required unless the relay is the host's own MTA on
++# loopback. The password, if any, is a systemd credential (kalillac_ops_smtp_password).
++#KALILLAC_OPS_SMTP_HOST=<RELAY_HOST>
++#KALILLAC_OPS_SMTP_PORT=587
++#KALILLAC_OPS_SMTP_FROM=<OPS_SENDER_ADDRESS>
++#KALILLAC_OPS_SMTP_TO=<OWNER_ADDRESS>[,<SECOND_ADDRESS>]
++#KALILLAC_OPS_SMTP_USER=<RELAY_USER>
+diff --git a/deploy/ops/kalillac-ops-api.service.template b/deploy/ops/kalillac-ops-api.service.template
+index f3a326bbf3f31492d77698e3373c265fb85382de..f8bc7fbf2ff9357002cf50b7629768c2c68a3957 100644
+--- a/deploy/ops/kalillac-ops-api.service.template
++++ b/deploy/ops/kalillac-ops-api.service.template
+@@ -2,7 +2,9 @@
+ # Copy to /etc/systemd/system/<UNIT_NAME>-ops-api.service, replace every <PLACEHOLDER>, daemon-reload.
+ #
+ # Loopback only (127.0.0.1:<OPS_API_PORT>, default 8071; reach it over SSH). No database access: every answer
+-# comes from <STATE_DIR>/ops. Its token is NOT the admin token (the same digest is refused at startup).
++# comes from monitoring's state /var/lib/<UNIT_NAME>-ops, read-only, as the monitoring user <OPS_USER>
++# (finding F-1; kalillac-ops-check.service.template). Its token is NOT the admin token (the same digest is
++# refused at startup).
+ 
+ [Unit]
+ Description=Kalillac owner operational API (<DEPLOYMENT_ID>)
+@@ -10,11 +12,11 @@ After=network-online.target
+ 
+ [Service]
+ Type=simple
+-User=<SERVICE_USER>
+-Group=<SERVICE_GROUP>
++User=<OPS_USER>
++Group=<OPS_GROUP>
+ UMask=0077
+ WorkingDirectory=<RELEASE_DIR>/candidate
+-Environment=KALILLAC_OPS_STATE_DIR=<STATE_DIR>/ops
++Environment=KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops
+ Environment=KALILLAC_OPS_API_PORT=<OPS_API_PORT>
+ # The SHA-256 digest (not the token) of the ops read token; a file holding KALILLAC_OPS_API_TOKEN_SHA256=...
+ EnvironmentFile=<DIR>/private/ops-api.env
+@@ -28,7 +30,7 @@ MemoryMax=128M
+ CPUQuota=10%
+ NoNewPrivileges=true
+ ProtectSystem=strict
+-ReadOnlyPaths=<STATE_DIR>/ops
++ReadOnlyPaths=/var/lib/<UNIT_NAME>-ops
+ PrivateTmp=true
+ 
+ [Install]
+diff --git a/deploy/ops/kalillac-ops-check.service.template b/deploy/ops/kalillac-ops-check.service.template
+index 31740589cce658d9e2fc0ce2b7fa516cbed92d40..558b5384e4bdffb0e25e586e6f4402c25438a0c8 100644
+--- a/deploy/ops/kalillac-ops-check.service.template
++++ b/deploy/ops/kalillac-ops-check.service.template
+@@ -5,7 +5,16 @@
+ #
+ # Read-only: it probes the application on loopback, reads the application's snapshot, and reads the database
+ # through the monitoring login only. It never restarts, stops or changes anything; notifications go to the
+-# local outbox <STATE_DIR>/ops/outbox (no external delivery).
++# local outbox /var/lib/<UNIT_NAME>-ops/outbox (external delivery: deploy/ops/alert-delivery.env.example).
++#
++# Its own user (finding F-1): <OPS_USER> (system user, no login shell, no sudo, not in <SERVICE_GROUP>),
++# primary group <OPS_GROUP>. The application cannot write monitoring's state (alert state, outbox, events,
++# recovery ledger, report), so a compromised application process can no longer suppress or forge alerts.
++# The application writes only its own snapshot and job heartbeats into <STATE_DIR>/ops, which is
++#   owner <SERVICE_USER>, group <OPS_GROUP>, mode 2750 (setgid: new files inherit <OPS_GROUP>),
++# with KALILLAC_OPS_SNAPSHOT_GROUP_READABLE=on in the application's environment (files 0640). Before the
++# first run: `install -d -o <SERVICE_USER> -g <OPS_GROUP> -m 2750 <STATE_DIR>/ops` and, for jobs wrapped by
++# tools/ops_job.py, `install -d -o <SERVICE_USER> -g <OPS_GROUP> -m 2750 <STATE_DIR>/ops/heartbeats`.
+ 
+ [Unit]
+ Description=Kalillac monitoring run (<DEPLOYMENT_ID>)
+@@ -13,15 +22,17 @@ After=network-online.target
+ 
+ [Service]
+ Type=oneshot
+-# The application's service user: it owns <STATE_DIR>/ops, where the application writes its snapshot.
+-User=<SERVICE_USER>
+-Group=<SERVICE_GROUP>
++User=<OPS_USER>
++Group=<OPS_GROUP>
+ UMask=0077
++StateDirectory=<UNIT_NAME>-ops
++StateDirectoryMode=0700
+ WorkingDirectory=<RELEASE_DIR>/candidate
+ # Monitoring settings only (KALILLAC_OPS_*; optionally the KALILLAC_FINANCE_* ceiling names so finance
+ # anomalies are judged against the same limits). Never the application's settings or provider keys.
+ EnvironmentFile=<DIR>/ops.env
+-Environment=KALILLAC_OPS_STATE_DIR=<STATE_DIR>/ops
++Environment=KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops
++Environment=KALILLAC_OPS_APP_SNAPSHOT_DIR=<STATE_DIR>/ops
+ Environment=KALILLAC_OPS_APP_URL=http://127.0.0.1:<PORT>
+ # The monitoring login's URL (deploy/ops/monitor-role.sql.template), visible to this unit only.
+ LoadCredential=kalillac_ops_database_url:<DIR>/private/kalillac_ops_database_url
+@@ -35,5 +46,6 @@ CPUQuota=25%
+ Nice=10
+ NoNewPrivileges=true
+ ProtectSystem=strict
+-ReadWritePaths=<STATE_DIR>/ops
++ReadWritePaths=/var/lib/<UNIT_NAME>-ops
++ReadOnlyPaths=<STATE_DIR>/ops
+ PrivateTmp=true
+diff --git a/deploy/ops/kalillac-ops-forward.service.template b/deploy/ops/kalillac-ops-forward.service.template
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a313de44ff261abd58f561bd6d5027301362ab1
+--- /dev/null
++++ b/deploy/ops/kalillac-ops-forward.service.template
+@@ -0,0 +1,31 @@
++# Kalillac alert forwarding (tools/ops_forward_outbox.py). TEMPLATE: nothing installs it. Copy to
++# /etc/systemd/system/<UNIT_NAME>-ops-forward.service with kalillac-ops-forward.timer.template, replace every
++# <PLACEHOLDER>, daemon-reload, and enable the TIMER only after owner decision OPS-1 (alert-delivery.env).
++#
++# Runs as the monitoring user (finding F-1). Reads and moves files in monitoring's own state only; sends each
++# notification once to the one configured channel. With KALILLAC_OPS_DELIVERY=none it sends nothing.
++
++[Unit]
++Description=Kalillac alert forwarding (<DEPLOYMENT_ID>)
++After=network-online.target <UNIT_NAME>-ops-check.service
++
++[Service]
++Type=oneshot
++User=<OPS_USER>
++Group=<OPS_GROUP>
++UMask=0077
++WorkingDirectory=<RELEASE_DIR>/candidate
++EnvironmentFile=<DIR>/alert-delivery.env
++Environment=KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops
++# Only the one the chosen channel needs; remove the other line.
++LoadCredential=kalillac_ops_webhook_token:<DIR>/private/kalillac_ops_webhook_token
++LoadCredential=kalillac_ops_smtp_password:<DIR>/private/kalillac_ops_smtp_password
++ExecStart=<VENV>/bin/python3 -B tools/ops_job.py --job alert_forward -- <VENV>/bin/python3 -B tools/ops_forward_outbox.py
++TimeoutStartSec=300
++MemoryMax=128M
++CPUQuota=10%
++NoNewPrivileges=true
++ProtectSystem=strict
++ProtectHome=true
++ReadWritePaths=/var/lib/<UNIT_NAME>-ops
++PrivateTmp=true
+diff --git a/deploy/ops/kalillac-ops-forward.timer.template b/deploy/ops/kalillac-ops-forward.timer.template
+new file mode 100644
+index 0000000000000000000000000000000000000000..28f30750cc4e079dcfd670ea076ab20bc872fa02
+--- /dev/null
++++ b/deploy/ops/kalillac-ops-forward.timer.template
+@@ -0,0 +1,15 @@
++# Kalillac alert forwarding timer. TEMPLATE: see kalillac-ops-forward.service.template. Enable only after
++# owner decision OPS-1. Add `alert_forward=600` to KALILLAC_OPS_EXPECTED_JOBS so a forwarder that stops
++# running, or keeps failing, is itself reported (it shows in the owner API even when no alert can be sent).
++
++[Unit]
++Description=Kalillac alert forwarding timer (<DEPLOYMENT_ID>)
++
++[Timer]
++OnBootSec=3min
++OnUnitInactiveSec=1min
++AccuracySec=10s
++Persistent=false
++
++[Install]
++WantedBy=timers.target
+diff --git a/deploy/ops/monitor-role.sql.template b/deploy/ops/monitor-role.sql.template
+index d29c622191add9e5ff31eb1bed8b1c9e077f9912..e0e5ad85f31afc49ac500f055911c20526e176a1 100644
+--- a/deploy/ops/monitor-role.sql.template
++++ b/deploy/ops/monitor-role.sql.template
+@@ -8,10 +8,12 @@
+ -- The password is set out of band (\password in psql) and delivered to ops_check as a systemd credential;
+ -- it never appears in this file, a command line or a log.
+ --
+--- The login can read: the schema revision, the finance ledger (reduced to counts by ops_check), and four
+--- columns of the administrative audit (action, phase, outcome, time). It cannot write anything, cannot
+--- read accounts, conversations, files, spaces, support requests, billing customers or sessions, and is not
+--- a member of the owner, runtime, migration or administration roles.
++-- The login can read: the schema revision, the finance ledger (reduced to counts by ops_check) WITHOUT any
++-- account identifier (finance_reservations and finance_account_buckets: every column except account_id;
++-- finding F-3), and four columns of the administrative audit (action, phase, outcome, time). It cannot write
++-- anything, cannot read accounts, conversations, files, spaces, support requests, billing customers or
++-- sessions, cannot tell which account spent what, and is not a member of the owner, runtime, migration or
++-- administration roles.
+ 
+ CREATE ROLE <MONITOR_LOGIN> LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+     CONNECTION LIMIT 2;
+@@ -27,11 +29,13 @@ GRANT SELECT ON TABLE kalillac.alembic_version TO <MONITOR_LOGIN>;
+ GRANT SELECT ON TABLE
+     kalillac.finance_ledger_buckets,
+     kalillac.finance_provider_buckets,
+-    kalillac.finance_reservations,
+-    kalillac.finance_account_buckets,
+     kalillac.finance_unsafe_latches,
+     kalillac.finance_spending_holds
+ TO <MONITOR_LOGIN>;
++GRANT SELECT (id, provider, scope, day, month, reserved_microusd, state, charged_microusd, overrun_microusd,
++              bound_exceeded, basis, created_at, resolved_at) ON TABLE kalillac.finance_reservations TO <MONITOR_LOGIN>;
++GRANT SELECT (period_kind, period_start, scope, reserved_microusd, settled_microusd, overrun_microusd)
++    ON TABLE kalillac.finance_account_buckets TO <MONITOR_LOGIN>;
+ GRANT SELECT (action, phase, outcome, occurred_at) ON TABLE kalillac.admin_audit_events TO <MONITOR_LOGIN>;
+ 
+ -- Removal: REVOKE ALL ON ALL TABLES IN SCHEMA kalillac FROM <MONITOR_LOGIN>;
+diff --git a/docs/OPERATIONS_MONITORING.md b/docs/OPERATIONS_MONITORING.md
+index ddae9079dc842c6c48d1194d270c1dde54f27bd3..abf8ccef5f71492f990614e6773a76b2df2c1fdd 100644
+--- a/docs/OPERATIONS_MONITORING.md
++++ b/docs/OPERATIONS_MONITORING.md
+@@ -73,6 +73,37 @@ Modules (`candidate/kalillac_ops/`):
+ | `api.py` | Owner operational API documents, authorization and a minimal ASGI app. |
+ | `storefile.py` | Atomic JSON replace and bounded JSON-lines append in a private directory (mode 0600, links refused, torn lines skipped). |
+ 
++## 3a. Monitoring user (finding F-1, closed)
++
++Monitoring runs as its own system user `<OPS_USER>` (group `<OPS_GROUP>`), never as the application's service
++user:
++* monitoring's state (`/var/lib/<UNIT_NAME>-ops`, systemd `StateDirectory`, 0700) holds the alert state,
++  outbox, events, recovery ledger, report and monitoring's own job heartbeats. The application cannot write it,
++  so a compromised application can no longer suppress, forge or clear an alert;
++* the application writes only its own outputs, its metrics snapshot and its jobs' heartbeats, into
++  `<STATE_DIR>/ops` (owner `<SERVICE_USER>`, group `<OPS_GROUP>`, mode 2750), with
++  `KALILLAC_OPS_SNAPSHOT_GROUP_READABLE=on` so they are written 0640 (no other mode can be requested);
++  ops_check reads them through `KALILLAC_OPS_APP_SNAPSHOT_DIR`, read-only;
++* the application can still lie about itself in its snapshot (its in-process readiness and counters). That is
++  inherent to a self-report and is why the external probe, the database checks through the monitoring login,
++  storage, backup evidence and the alert rules are all computed by monitoring itself;
++* `ops_record_recovery.py` and `ops_forward_outbox.py` run as `<OPS_USER>` too
++  (`runuser -u <OPS_USER> -- env KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops ...`).
++
++## 3b. External alert delivery (owner decision OPS-1)
++
++`tools/ops_forward_outbox.py` (unit and timer templates `kalillac-ops-forward.*`, settings
++`deploy/ops/alert-delivery.env.example`) sends each outbox notification once to ONE configured channel: an
++HTTPS webhook or an SMTP relay. No provider is chosen or contacted: the default `KALILLAC_OPS_DELIVERY=none`
++sends nothing. What leaves the host is rebuilt from an allowlist (ids, times, rule ids, severities, changes);
++a file that does not fit is moved to `outbox-rejected/`. A failed send stays queued and the run exits 1;
++wrapped in `ops_job.py --job alert_forward`, a failing channel also shows as a failed job.
++
++The launch-minimum alerts: service unavailable (`app_unavailable`, `database_unavailable`), backup failure
++(`backup_failed`, `backup_verified_missing`, `backup_age_excessive`) and financial safeguard failure
++(`financial_safeguard_failure`, `spending_hold_active`, `provider_cost_anomaly`). A host that is down sends
++nothing, so an external check of `/api/health` from outside the host is owner decision OPS-11.
++
+ ## 4. Health model (package 1)
+ 
+ Statuses: `ok`, `degraded`, `unavailable`, `unsafe`, `maintenance`, `disabled`, `unknown`.
+@@ -120,7 +151,8 @@ Bounds:
+ * ops_check uses a dedicated **monitoring login** (`deploy/ops/monitor-role.sql.template`). It is NOINHERIT,
+   default read-only, has 2 connections and short timeouts, and holds only these privileges:
+   * SELECT on `kalillac.alembic_version`;
+-  * SELECT on the six finance ledger tables that `finance_admin.anomalies` reads;
++  * SELECT on the four finance tables without an account key, and column SELECT on every column of
++    `finance_reservations` and `finance_account_buckets` EXCEPT `account_id` (finding F-3);
+   * SELECT on four columns of `kalillac.admin_audit_events` (`action`, `phase`, `outcome`, `occurred_at`).
+ * Before every collection, `kalillac_ops.monitor_role.verify` runs as that login. A write privilege, a read beyond
+   the allowlist, an audit column beyond the four, a role attribute, membership in a forbidden role, CREATE on the
+@@ -128,16 +160,35 @@ Bounds:
+   with that login.
+ * The monitoring subsystem never holds owner, runtime-owner, migration or administration privileges.
+   `ops_check.py verify-role` prints the verdict.
+-* Known breadth: `finance_account_buckets` and `finance_reservations` contain account ids. The login can read
+-  them (anomalies needs them); ops_check reduces everything to counts by kind. A column-restricted or view-based
+-  grant is owner decision OPS-6.
++* No account identifier is readable (finding F-3, closed). Monitoring computes its finance findings with
++  `kalillac_ops.finance_view.anomalies`, which never references `account_id`: latch, spending hold, stale
++  reservations, overrun, scope and provider ceilings, scope and provider ledger drift, and a count of accounts
++  near a ceiling (from amounts alone). Per-account bucket reconciliation needs the identifier and stays in the
++  operator's report (`tools/finance_ledger_admin.py`), which the incident runbook runs on any finance alert.
++  `monitor_role.verify` refuses a login that can read `account_id` (`account_identifier_readable`), reads a
++  column beyond the allowlist, or lacks one (`allowlisted_column_missing`). No database object is added.
+ 
+ ## 6. Backup and recovery integration
+ 
+ The DR tool prints one JSON line per command. The operator, or the backup timer, pipes it through
+-`tools/ops_record_recovery.py <create|inspect|restore>`:
++`tools/ops_record_recovery.py <create|inspect|restore>`, run as the monitoring user (§3a):
+ * The output passes through unchanged.
+-* Only `{operation, status, recorded_at, point_created_at}` is kept, and only for the DR tool's fixed statuses:
++* **A success counts only with evidence** (finding F-2, closed; `kalillac_ops.recovery_attest`):
++  * every success must name a point that exists in the collection (`--collection`), is COMPLETE, and carries a
++    valid backup-producer signature (`--allowed-signers`, the DR tool's own allowed-signers file). The recorded
++    time is the signed manifest's `created_at`: replaying an old line moves nothing forward, and a new point
++    needs the backup signing key;
++  * `contents_verified` and `restored_isolated_review_required` also need the recovery operator's attestation:
++    `ssh-keygen -Y sign -n kalillac-recovery-outcome` over `kalillac-recovery-outcome v1`, the operation, the
++    attestation time and the exact outcome line, recorded within 15 minutes (`--attested-at`, `--attestation`,
++    `--operator-signers`, principal `kalillac-recovery-operator`). The operator key is never on the service or
++    monitoring user;
++  * a success without that evidence is refused (exit 2), recorded nowhere, and emits
++    `recovery_outcome_refused`. Ledger entries written before this change are ignored for freshness, so after
++    the upgrade the backup alerts stay open until the first evidenced backup and verification.
++* Failures need no evidence: a forged failure can only raise an alert.
++* Only `{operation, status, recorded_at, point_created_at, attested_at, evidence}` is kept, and only for the DR
++  tool's fixed statuses:
+   * success: `backup_created`, `contents_verified`, `restored_isolated_review_required`;
+   * failure: `incomplete_backup`, `refused`, `interrupted`, `failed`;
+   * neutral: `dry_run`, `ciphertext_verified`, `target_registered`, `retention_plan`.
+@@ -283,15 +334,18 @@ Deferred because it would touch protected paths:
+ ## 13. Activation (not authorized; for the owner's later decision)
+ 
+ 1. Accept this package (independent verification, §15).
+-2. Create `<STATE_DIR>/ops` (mode 0700, owned by the application's service user). Set `KALILLAC_OPS_STATE_DIR` and
+-   the flags in the application's settings, staging first.
++2. Create the monitoring user and group (§3a) and `<STATE_DIR>/ops` (`install -d -o <SERVICE_USER> -g <OPS_GROUP>
++   -m 2750`, and the same for `<STATE_DIR>/ops/heartbeats`). Set `KALILLAC_OPS_STATE_DIR=<STATE_DIR>/ops`,
++   `KALILLAC_OPS_SNAPSHOT_GROUP_READABLE=on` and the flags in the application's settings, staging first.
+ 3. Provision the monitoring login from the template and store its URL as the `kalillac_ops_database_url` credential.
+ 4. Run `python tools/ops_check.py verify-role` as the monitoring unit's user. It must print `monitoring_login=ok`.
+ 5. Install the `kalillac-ops-check` service and timer, and `ops.env`. Run once by hand (`ops_check.py run --json`).
+ 6. Pipe every DR command through `ops_record_recovery.py`, and wrap `billing_reconcile_all.py` in `ops_job.py`.
+ 7. Optionally install `kalillac-ops-api` with its own token.
+-8. Choose an external channel (OPS-1) before relying on alerts: until then, nobody is notified unless the outbox is
+-   read.
++8. Choose an external channel (OPS-1) and install `kalillac-ops-forward` before relying on alerts: until then,
++   nobody is notified unless the outbox is read.
++9. Provision the recovery operator's signing key (principal `kalillac-recovery-operator`) where the DR tool runs,
++   and its public key in the operator allowed-signers file readable by `<OPS_USER>` (OPS-12).
+ 
+ ## 14. Owner decisions
+ 
+@@ -302,11 +356,13 @@ Deferred because it would touch protected paths:
+ | OPS-3 | Monitoring cadence | every minute |
+ | OPS-4 | Thresholds | error 5% over 50 requests, sustained 3 runs; storage 85% and 95% or under 1 GiB free; pool 80% |
+ | OPS-5 | Backup and rehearsal ages (follow the RPO and DR schedule) | 26 h newest, 192 h verified, 35 days rehearsal |
+-| OPS-6 | Monitoring login breadth on account-keyed finance tables | table SELECT now; a counts-only view later |
++| OPS-6 | Monitoring login breadth on account-keyed finance tables | decided by F-3: column grants without `account_id` |
+ | OPS-7 | Readiness probe exposure (`/api/ready` public, or loopback only via the proxy) | loopback only |
+ | OPS-8 | Whether production adopts the controlled launcher (maintenance marker, restart policy) | staging first |
+ | OPS-9 | Ops API token holders and rotation | owner only; rotate with the admin token |
+ | OPS-10 | Notification flood cap | 6 per hour |
++| OPS-11 | External availability check from outside the host (the host down sends nothing) | any owner-controlled checker of `/api/health` |
++| OPS-12 | Who holds the recovery operator key (attests verification and restore outcomes) | the owner, on the DR host only |
+ 
+ Incident-response decisions IR-1…IR-14 are in [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md) §6.
+ 
+diff --git a/docs/OPS_SECURITY_REVIEW.md b/docs/OPS_SECURITY_REVIEW.md
+index d33575538619222bf8869d2ea8ae935858a0ba68..6652b8e7e871a9c27a452e5bd8767839c5b01b1d 100644
+--- a/docs/OPS_SECURITY_REVIEW.md
++++ b/docs/OPS_SECURITY_REVIEW.md
+@@ -10,7 +10,7 @@ become customer surveillance.** It observes the service, never a customer.
+ | --- | --- | --- |
+ | Prompts, responses, conversation or Space content, files | No | No code path reads them. The middleware never reads bodies (`metrics.MetricsMiddleware`). The monitoring login cannot read the content tables (PG test `test_the_monitoring_login_cannot_read_customer_content`). |
+ | Emails, names, account ids, session ids, IPs, user agents | No | No header, path, query or client address is recorded. Paths reduce to 9 fixed families. Events, facts and notifications refuse identifiers (`model._is_code`: hex runs of 12 or more, digit-bearing long tokens, `@`, `/`, spaces, uppercase outside setting names). |
+-| Account-keyed finance rows | Readable by the monitoring login, never kept | `finance_admin.anomalies` needs them. `checks.finance_summary` keeps only counts by kind (finding F-3). |
++| Account-keyed finance rows | Amounts readable, account ids NOT readable | Column grants without `account_id`; `finance_view.anomalies` never references it; `monitor_role.verify` refuses a login that can read it (finding F-3, closed). |
+ | Administrative actions | Counts by action and outcome code only | Column-level grant: `action`, `phase`, `outcome`, `occurred_at`. Never `actor`, `target_id`, `detail` or `operation_id`. |
+ | Secrets, keys, credentials | No | Key files are checked by `lstat` only, never opened. Billing secrets are checked by name or credential-file existence. The monitoring DB URL is hidden from `repr`, absent from logs, and errors name only the setting. |
+ | Backup points | Status codes and times | `recovery_status.record` keeps 4 allowlisted fields. Point ids, paths, revisions and reasons are dropped. |
+@@ -32,17 +32,17 @@ failing engine. It then asserts none of them appears in any state file or API an
+ | **Resource exhaustion** | Checks have per-check and total time budgets, never overlap themselves, and readiness is cached for 5 s. The event log, alert queue, incident history, recovery ledger and state files are all bounded. The ops units carry `MemoryMax` and `CPUQuota`. The snapshot thread swallows its failures and cannot disturb requests. |
+ | **Metric cardinality** | Fixed label sets, at most 162 series. Unknown values are dropped, never added (`test_series_cannot_grow_with_traffic`). |
+ | **Unauthorized configuration changes** | All monitoring settings come from root-owned unit files. Invalid values stop startup (fail closed) and name only the setting. Encryption or governed settings present make the service report unsafe (gate G7), but monitoring cannot turn them off (incident doc G-3). |
+-| **Alert manipulation** | The alert state, outbox and ledger sit in a 0700 directory owned by the service user. Links are refused and writes are atomic. Corrupt state restarts empty, which is recorded. Anyone who can write as the service user can suppress alerts (finding F-1). |
+-| **Replay and duplicates** | Notification ids are stable across retries and the outbox ignores an existing id. Concurrent runs are refused by a lock. Replaying an old recovery outcome line only appends a record with the current time, which could mask a failure (finding F-2). |
++| **Alert manipulation** | The alert state, outbox and ledger sit in a 0700 directory owned by the separate monitoring user; the application writes only its own snapshot and heartbeats (0640, setgid group directory). Links are refused and writes are atomic. Corrupt state restarts empty, which is recorded (finding F-1, closed). |
++| **Replay and duplicates** | Notification ids are stable across retries and the outbox ignores an existing id; the forwarder moves each sent notification aside. Concurrent runs are refused by a lock. A recovery success counts at its signed point's creation time and needs a fresh operator attestation, so a replayed line moves nothing forward (finding F-2, closed). |
+ | **Customer surveillance** | No per-customer signal exists: no per-account rates, no request logs, no content. Admin-action counts are by action and outcome only, so they cannot track an operator's targets. |
+ 
+ ## 3. Findings and residual risks
+ 
+ | Id | Finding | Severity | Status |
+ | --- | --- | --- | --- |
+-| F-1 | The application, ops_check and the ops API share the service user and state directory. A compromised application process could therefore forge its snapshot (hiding its own unsafe configuration) or edit the alert state. ops_check's external probe and its own database checks still run independently. | Medium | Accepted for now. A separate monitoring user with a group-readable snapshot is owner decision OPS-8/9. |
+-| F-2 | `ops_record_recovery.py` trusts the line piped to it. A forged `contents_verified` line would clear `backup_verified_missing`. | Medium | Documented. The DR tool's own verification evidence remains the authority. A signed or receipt-linked outcome is future work. |
+-| F-3 | The monitoring login can read account ids in `finance_account_buckets` and `finance_reservations`. | Low | Required by the existing anomalies query. OPS-6 proposes a counts-only `SECURITY INVOKER` view. |
++| F-1 | The application, ops_check and the ops API shared the service user and state directory: a compromised application could edit the alert state. | Medium | **Fixed** (launch patch). ops_check, the ops API, the recorder and the forwarder run as `<OPS_USER>` with their own 0700 state; the application writes only its snapshot and heartbeats into a 2750 directory of the monitoring group (`KALILLAC_OPS_APP_SNAPSHOT_DIR`, `KALILLAC_OPS_SNAPSHOT_GROUP_READABLE`). Residual: the snapshot is still the application's self-report; every alert-deciding check that matters is computed by monitoring itself. Tests: `test_a_separate_monitoring_user_reads_the_app_directory_and_writes_only_its_own`, `test_ops_access_boundaries.py`. |
++| F-2 | `ops_record_recovery.py` trusted the line piped to it: a forged `contents_verified` line cleared `backup_verified_missing`, and a replayed `backup_created` made a stale backup look fresh. | Medium | **Fixed** (launch patch). A success needs its point's signed manifest (COMPLETE, backup signature; the signed `created_at` is what counts) and, for verification and restore, the recovery operator's SSH attestation within 15 minutes. Unevidenced successes are refused; legacy entries are ignored. Tests: `test_ops_recovery_evidence.py`. Residual: whoever holds both the backup signing key and the operator key can still attest; they are the DR authority by definition. |
++| F-3 | The monitoring login could read account ids in `finance_account_buckets` and `finance_reservations`. | Low | **Fixed** (launch patch). Column grants without `account_id`; `finance_view.anomalies` computes monitoring's findings without it; `monitor_role.verify` refuses a login that can read it. Per-account drift stays in the operator's report. Tests: `test_ops_monitor_role_pg.py` (PostgreSQL), `test_ops_access_boundaries.py`. |
+ | F-4 | `/api/ready`, if exposed publicly, reveals the coarse state (for example `maintenance` or `unsafe`). | Low | Flag off by default. OPS-7 proposes loopback only. |
+ | F-5 | No external alert channel exists, so alerts reach nobody until the outbox is read. | High (operational) | Owner decision OPS-1. |
+ | F-6 | The ops API has no Host-header check. DNS rebinding cannot succeed without the bearer token, which a browser does not send. | Low | Accepted. |

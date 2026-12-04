@@ -81,7 +81,7 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     PUBLIC_BASE APP_PREFLIGHT DB_CHECK DB_OS_USER DB_NAME DB_SCHEMA
     ?WRITER_UNITS ?DB_FENCE_ROLES ?MIGRATION_DB_ROLE ?MIGRATION_OS_USER ?MIGRATION_ENV_FILE ?MIGRATION_LOCK_TIMEOUT
     ?MIGRATION_STATEMENT_TIMEOUT ?RECOVERY_TOOL ?RECOVERY_COLLECTION ?RECOVERY_ALLOWED_SIGNERS ?RECOVERY_IDENTITY
-    ?RECOVERY_CUSTODY)
+    ?RECOVERY_CUSTODY ?ENCRYPTED_PATHS)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -128,6 +128,9 @@ load_all_conf() {
     MIGRATION_STATEMENT_TIMEOUT=${MIGRATION_STATEMENT_TIMEOUT:-0}
     [[ $MIGRATION_LOCK_TIMEOUT =~ ^[1-9][0-9]*(ms|s|min)$ && $MIGRATION_STATEMENT_TIMEOUT =~ ^(0|[1-9][0-9]*(ms|s|min))$ ]] \
         || die "MIGRATION_LOCK_TIMEOUT must be a positive duration, MIGRATION_STATEMENT_TIMEOUT 0 or a positive duration"
+    for path in $ENCRYPTED_PATHS; do
+        [[ $path =~ ^/[A-Za-z0-9._/-]*$ && $path != *..* ]] || die "ENCRYPTED_PATHS: invalid path $path"
+    done
     VENV_PYTHON=$VENV/bin/python3
     # The approved server process: the launcher replaces itself (exec) with exactly this argv. It
     # must start with the venv interpreter and bind exactly LISTEN_HOST and LISTEN_PORT.
@@ -471,6 +474,15 @@ webroot_hash() { (cd "$WEBROOT" && find . -type f -exec sha256sum {} + | LC_ALL=
 verify_webroot_policy() {   # verify_webroot_policy <release dir>
     if [[ $WEBROOT_POLICY == unchanged ]]; then log "web root: kept as it is (WEBROOT_POLICY=unchanged); fingerprint $(webroot_hash)"
     else verify_webroot_app "$1"; log "live /app/ equals frontend/ at $RELEASE_SHORT"; fi
+}
+# At-rest protection (docs/LAUNCH_ENCRYPTION_BOUNDARY.md): with ENCRYPTED_PATHS set, every path in it (the
+# database cluster, the file store, the application state, the backup collection) must sit on a dm-crypt
+# volume (volumecheck.py, read-only). Empty: not required by this environment, and said so.
+verify_volume_encryption() {
+    if [[ -z $ENCRYPTED_PATHS ]]; then log "volume encryption: not required (ENCRYPTED_PATHS is empty in $ENV_FILE)"; return 0; fi
+    local out
+    out=$(/usr/bin/python3 -I -B "$KD_DIR/volumecheck.py" $ENCRYPTED_PATHS) || die "volume encryption required but not in place: $(tr '\n' ' ' <<<"$out")"
+    log "volume encryption: $(tail -n1 <<<"$out") for $ENCRYPTED_PATHS"
 }
 verify_webroot_app() {   # /app/ is the release's frontend/, byte for byte
     local entry
