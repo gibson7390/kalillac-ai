@@ -1,0 +1,39 @@
+# Kalillac monitoring run (tools/ops_check.py). TEMPLATE: nothing installs it. Copy to
+# /etc/systemd/system/<UNIT_NAME>-ops-check.service with kalillac-ops-check.timer.template, replace every
+# <PLACEHOLDER>, `systemctl daemon-reload`, then enable the TIMER only after docs/OPERATIONS_MONITORING.md,
+# "Activation", steps 1-6 (the monitoring login verified with `ops_check.py verify-role`).
+#
+# Read-only: it probes the application on loopback, reads the application's snapshot, and reads the database
+# through the monitoring login only. It never restarts, stops or changes anything; notifications go to the
+# local outbox <STATE_DIR>/ops/outbox (no external delivery).
+
+[Unit]
+Description=Kalillac monitoring run (<DEPLOYMENT_ID>)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The application's service user: it owns <STATE_DIR>/ops, where the application writes its snapshot.
+User=<SERVICE_USER>
+Group=<SERVICE_GROUP>
+UMask=0077
+WorkingDirectory=<RELEASE_DIR>/candidate
+# Monitoring settings only (KALILLAC_OPS_*; optionally the KALILLAC_FINANCE_* ceiling names so finance
+# anomalies are judged against the same limits). Never the application's settings or provider keys.
+EnvironmentFile=<DIR>/ops.env
+Environment=KALILLAC_OPS_STATE_DIR=<STATE_DIR>/ops
+Environment=KALILLAC_OPS_APP_URL=http://127.0.0.1:<PORT>
+# The monitoring login's URL (deploy/ops/monitor-role.sql.template), visible to this unit only.
+LoadCredential=kalillac_ops_database_url:<DIR>/private/kalillac_ops_database_url
+ExecStart=<VENV>/bin/python3 -B tools/ops_check.py run
+# A run is bounded by its own budgets (15 s for all checks); this is the backstop.
+TimeoutStartSec=120
+# Exit 3 = another run holds the lock: not a failure of this one.
+SuccessExitStatus=3
+MemoryMax=256M
+CPUQuota=25%
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=<STATE_DIR>/ops
+PrivateTmp=true
