@@ -43,6 +43,7 @@ from kalillac_billing.gateway import (
     BillingProviderError,
     CheckoutSessionState,
     InvalidWebhookSignature,
+    SubscriptionPage,
     SubscriptionState,
     WebhookEvent,
 )
@@ -211,6 +212,13 @@ class FakeGateway:
         if self.fail_provider:
             raise BillingProviderError()
         return self.subscriptions[subscription_id]
+
+    def list_customer_subscriptions_page(self, *, customer_id, starting_after):
+        """Stripe's default listing: the customer's subscriptions that are not canceled, one page."""
+        if self.fail_provider:
+            raise BillingProviderError()
+        found = tuple(s for s in self.subscriptions.values() if s.customer_id == customer_id and s.status != "canceled")
+        return SubscriptionPage(subscriptions=found, has_more=False, last_id=found[-1].subscription_id if found else None)
 
     def parse_webhook(self, payload, signature):
         # Stand-in for Stripe signature verification.

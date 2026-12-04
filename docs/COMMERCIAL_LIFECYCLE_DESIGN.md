@@ -24,6 +24,7 @@ Each item is a documented Stripe API contract. Each must be confirmed by the tes
 | P2 | An expired Checkout Session can never be completed. `POST /v1/checkout/sessions/{id}/expire` succeeds only for an `open` session; once it succeeds, the session cannot be completed. | Retiring sessions that were never delivered (A1) and pending sessions at closure (A3) |
 | P3 | Idempotency keys are retained for at least 24 hours. A replay returns the first result. | Retrying a create within its window |
 | P4 | Session `created` is Stripe's clock. The list endpoint filters on it and pages through `has_more` / `starting_after`. | Accounting for an attempt's sessions |
+| P5 | `GET /v1/subscriptions?customer=…` without a status filter returns every subscription of that customer that is not `canceled`, paged through `has_more` / `starting_after`. | The account-wide closure check (A3) |
 
 **Not assumed:**
 
@@ -168,7 +169,21 @@ The previous resolution path is replaced. That path cleared an attempt on an ope
   The attempt keeps blocking. The owner sees the reason in the account view. The only exits are
   verified evidence or a later automatic settlement once the condition clears.
 
-## A3. Account-wide closure (design; implementation status in the report)
+## A3. Account-wide closure
+
+**Implemented:** the account-wide subscription check at closure, step 1, first bullet below. See
+`service._unlinked_live_subscriptions` and `tests/test_billing_closure_account_wide.py`. It runs inside the
+closure refresh's reconciliation, before the confirmation is written. So an account with an untracked
+non-terminal subscription can never obtain a confirmation, and the closure is refused
+(`billing_resolution_required`). An incomplete or failed listing is never evidence. The refresh then
+falls back to the existing provider-unavailable rule, which closes only an account that needs no
+confirmation and has nothing pending. That rule is kept as accepted in 0033.
+
+**Not implemented (design only):**
+
+- expiring a stored open Checkout Session at closure (it still blocks the closure until it settles);
+- extending the safety net to unlinked subscriptions;
+- the post-closure invoice, refund and dispute handling, which is owner policy.
 
 These four are separate obligations, each with its own state:
 
@@ -276,7 +291,9 @@ checks but not the per-statement listener.
    `ci/commercial/stripe_probes.md`. Run only with owner authorization; no live mode.
 2. P2: expiring an `open` session succeeds; expiring a `complete` one fails; an expired session
    cannot be completed.
-3. List consistency: a session appears in `checkout.sessions.list` within the settle margin. Not
+3. P5: a customer's subscription listing without a status filter includes every non-canceled status
+   (`incomplete`, `incomplete_expired`, `paused` included), and paging is complete.
+4. List consistency: a session appears in `checkout.sessions.list` within the settle margin. Not
    documented by Stripe. The residual risk is bounded by I1: a session missed by a listing was never
    delivered, so it cannot be paid.
 

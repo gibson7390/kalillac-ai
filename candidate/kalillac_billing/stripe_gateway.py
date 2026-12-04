@@ -33,6 +33,7 @@ from .gateway import (
     CheckoutSessionPage,
     CheckoutSessionState,
     DisputeState,
+    SubscriptionPage,
     InvalidWebhookSignature,
     SubscriptionState,
     WebhookEvent,
@@ -424,6 +425,33 @@ class StripeGateway:
             sessions=sessions,
             has_more=has_more,
             last_id=sessions[-1].session_id if sessions else None,
+        )
+
+    def list_customer_subscriptions_page(self, *, customer_id: str,
+                                         starting_after: str | None) -> SubscriptionPage:
+        """One page (at most 100) of the customer's subscriptions Stripe has not canceled (no status
+        filter: Stripe's default listing)."""
+        params: dict[str, Any] = {"customer": customer_id, "limit": 100}
+        if starting_after:
+            params["starting_after"] = starting_after
+        try:
+            page = self._client.v1.subscriptions.list(params=params)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+
+        data = _field(page, "data")
+        if not isinstance(data, list):
+            raise BillingProviderError()
+        subscriptions = tuple(subscription_state_from_stripe(item) for item in data)
+        if any(not isinstance(state.subscription_id, str) or not state.status for state in subscriptions):
+            raise BillingProviderError()
+        has_more = _field(page, "has_more")
+        if not isinstance(has_more, bool):
+            raise BillingProviderError()
+        return SubscriptionPage(
+            subscriptions=subscriptions,
+            has_more=has_more,
+            last_id=subscriptions[-1].subscription_id if subscriptions else None,
         )
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:

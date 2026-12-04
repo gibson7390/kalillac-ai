@@ -49,6 +49,14 @@ The account with a live, past-due, unpaid, paused, ending, unknown or missing-st
 closed without a fresh, operation-bound Stripe confirmation. Residual: the owner and runtime database roles
 can write `subscription_status`; they are trusted as before.
 
+Account-wide check (A3). Before the refresh writes a confirmation, it lists every subscription of the
+account's Stripe customer that Stripe has not canceled (up to 5 pages of 100). If any subscription other
+than the linked one is not terminal, the closure is refused with `billing_resolution_required` (409). The
+closed-account safety net covers only the linked subscription, so an untracked one needs an operator.
+Only a complete listing counts as evidence. A failed page, a page naming another customer, or a longer
+listing is treated as Stripe being unreachable, and the rule above applies unchanged. An account with no
+Stripe customer is not listed.
+
 Closed-account safety net: if a subscription is found still live on an account whose deletion was
 requested (a webhook, reconciliation, Checkout recovery, or a resume racing the closure, which then answers
 `account_closed`), Kalillac never grants paid entitlement,

@@ -1386,6 +1386,43 @@ def apply_billing_limits(session: Session) -> None:
     raise RuntimeError("Billing requires PostgreSQL.")
 
 
+# A closure lists every subscription of the account's customer (docs/COMMERCIAL_LIFECYCLE_DESIGN.md, A3).
+CUSTOMER_SUBSCRIPTION_PAGES = 5
+
+
+def _unlinked_live_subscriptions(gateway, billing) -> tuple[str, ...]:
+    """The customer's subscriptions, other than the linked one, that Stripe does not report terminal.
+
+    Only a complete listing is evidence: a failed page, a missing listing method, a page naming another
+    customer or more than CUSTOMER_SUBSCRIPTION_PAGES pages raise BillingProviderError, which the closure
+    refresh treats as Stripe being unreachable (it then closes only an account that needs no confirmation
+    and has nothing pending, exactly as before). The linked subscription is the guard's to judge."""
+    customer = billing.stripe_customer_id
+    if not customer:
+        return ()
+    listing = getattr(gateway, "list_customer_subscriptions_page", None)
+    if listing is None:
+        raise BillingProviderError()
+    found: list[str] = []
+    after = None
+    for _ in range(CUSTOMER_SUBSCRIPTION_PAGES):
+        page = listing(customer_id=customer, starting_after=after)
+        for state in page.subscriptions:
+            if state.customer_id is not None and state.customer_id != customer:
+                raise BillingProviderError()
+            if state.subscription_id == billing.stripe_subscription_id:
+                continue
+            if state.status not in REPLACEABLE_SUBSCRIPTION_STATUSES:
+                found.append(state.subscription_id)
+        if not page.has_more:
+            return tuple(found)
+        after = page.last_id
+        if after is None:
+            raise BillingProviderError()
+    print("WARN: BILLING_CLOSURE_SUBSCRIPTION_LISTING_INCOMPLETE")
+    raise BillingProviderError()
+
+
 def _apply_operator_limits(session: Session) -> None:
     apply_billing_limits(session)
 
@@ -1627,6 +1664,11 @@ def _reconcile_account(
             if closure_confirmation is not None:
                 from .closure import closure_blockers
                 if closure_blockers(billing):
+                    return ReconcileOutcome("billing_resolution_required")
+                if _unlinked_live_subscriptions(gateway, billing):
+                    # A subscription of this customer that Kalillac does not track (A3): the closed-account
+                    # safety net covers only the linked one, so this one is an operator's to resolve.
+                    print("WARN: BILLING_CLOSURE_UNLINKED_SUBSCRIPTION")
                     return ReconcileOutcome("billing_resolution_required")
                 operation, backend, proof = closure_confirmation
                 billing.closure_operation_id = operation

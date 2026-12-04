@@ -79,6 +79,16 @@ class CheckoutSessionPage:
 
 
 @dataclass(frozen=True)
+class SubscriptionPage:
+    """One page of a customer's subscriptions as Stripe lists them. has_more: Stripe reports further
+    subscriptions after this page; last_id: the cursor for the next page."""
+
+    subscriptions: tuple[SubscriptionState, ...]
+    has_more: bool
+    last_id: str | None
+
+
+@dataclass(frozen=True)
 class ChargeState:
     """A charge's refund facts as the provider reports them now. Amounts are in
     the currency's minor unit (cents)."""
@@ -157,6 +167,12 @@ class BillingGateway(Protocol):
         """One page of the Checkout Sessions Stripe created in [created_from, created_to] (for customer_id
         when given), every status included. Optional: a gateway without it cannot resolve an unrecorded
         Checkout attempt automatically (the attempt stays unresolved for an operator)."""
+
+    def list_customer_subscriptions_page(self, *, customer_id: str,
+                                         starting_after: str | None) -> SubscriptionPage:
+        """One page of every subscription of customer_id that Stripe has not canceled (Stripe's default
+        listing), used before an account closure. A gateway without it cannot confirm a closure that needs
+        the account-wide check (the closure falls back to the provider-unavailable rule)."""
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """Create a Customer Portal session; return its URL."""

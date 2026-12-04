@@ -26,8 +26,8 @@ from kalillac_billing import closure, service
 from kalillac_accounts import v1_schema
 from kalillac_billing.config import BillingConfig
 from kalillac_billing.gateway import (BillingOutcomeUnknown, BillingProviderError, BillingRequestRefused,
-                                      CheckoutSessionState, InvalidWebhookSignature, SubscriptionState,
-                                      WebhookEvent)
+                                      CheckoutSessionState, InvalidWebhookSignature, SubscriptionPage,
+                                      SubscriptionState, WebhookEvent)
 from kalillac_billing.router import build_billing_router
 from kalillac_db.models import AccountBilling, AccountEntitlement, Base, BillingCase, StripeWebhookEvent, User
 
@@ -74,6 +74,13 @@ class Stripe:
 
     def retrieve_checkout_session(self, session_id):
         return self.sessions[session_id]
+
+    def list_customer_subscriptions_page(self, *, customer_id, starting_after):
+        """Stripe's default listing: the customer's subscriptions that are not canceled, one page."""
+        if self.fail_retrieve:
+            raise BillingProviderError()
+        found = tuple(s for s in self.subscriptions.values() if s.customer_id == customer_id and s.status != "canceled")
+        return SubscriptionPage(subscriptions=found, has_more=False, last_id=found[-1].subscription_id if found else None)
 
     def _change(self, subscription_id, key, **values):
         self.changes.append((subscription_id, key, values))

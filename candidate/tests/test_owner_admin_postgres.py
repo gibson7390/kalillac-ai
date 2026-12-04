@@ -51,6 +51,11 @@ class Gateway:
                                  current_period_end=datetime.now(timezone.utc) + timedelta(days=30),
                                  kalillac_user_id=str(self.user))
 
+    def list_customer_subscriptions_page(self, *, customer_id, starting_after):
+        # The customer has only the linked subscription (which the closure's account-wide check skips).
+        from kalillac_billing.gateway import SubscriptionPage
+        return SubscriptionPage(subscriptions=(), has_more=False, last_id=None)
+
 
 def denied(engine, statement, **params):
     with pytest.raises(ProgrammingError) as refused:
