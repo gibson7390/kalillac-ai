@@ -28,6 +28,7 @@ MAX_ATTEMPTS = 10
 ACTIONS = (
     "support_status", "support_note", "billing_case_acknowledge", "billing_case_close", "account_reconcile",
     "subscription_cancel", "account_closure_request", "spending_pause", "spending_resume",
+    "checkout_attempt_resolve",   # Added by migration 0033.
 )
 TARGET_KINDS = ("support_request", "billing_case", "account", "spending_hold")
 

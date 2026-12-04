@@ -12,8 +12,11 @@ from __future__ import annotations
 
 import base64
 from datetime import timedelta
+import hashlib
+import importlib.util
 import json
 import os
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -32,7 +35,7 @@ from test_v1_schema_postgres import classify, migrate, version
 from test_v1_session_end_postgres import head_world
 
 DEPLOYMENT = "closure-test"
-HEAD = "0032_commercial_support_admin"
+HEAD = "0033_commercial_closure_terminal"
 CLOSURE = "0030_commercial_billing_closure"
 BEFORE = "0029_account_preferences"
 
@@ -136,6 +139,32 @@ def set_billing(w, user, **values):
               + ", ".join(":" + n for n in columns) + ")", user_id=user, **columns)
 
 
+def installed_guard_digest(w):
+    with w.admin_engine.connect() as c:
+        source = c.scalar(text("SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure(:f)"),
+                          {"f": closure.GUARD_SIGNATURE})
+    return None if source is None else hashlib.sha256(source.encode()).hexdigest()
+
+
+def closure_0030():
+    path = Path(__file__).resolve().parents[1] / "migrations" / "versions" / "0030_commercial_billing_closure.py"
+    spec = importlib.util.spec_from_file_location("migration_0030_closure_for_tests", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Unreachable:
+    """A gateway whose every provider call fails, as when Stripe cannot be reached."""
+
+    def __getattr__(self, name):
+        from kalillac_billing.gateway import BillingProviderError
+
+        def fail(*args, **kwargs):
+            raise BillingProviderError()
+        return fail
+
+
 def guard_ok(factory):
     with factory() as session, session.begin():
         return closure.guard_verified(session)
@@ -212,13 +241,17 @@ def test_downgrade_removes_the_guard_and_is_refused_by_closed_account_history(wo
         assert not c.scalar(text("SELECT count(*) FROM pg_trigger WHERE tgname = :t"), {"t": closure.GUARD_TRIGGER})
     assert classify(w.owner_factory) == v1_schema.PREPARED
     migrate(w, CLOSURE)
-    assert guard_ok(w.owner_factory) and classify(w.owner_factory) == v1_schema.PREPARED
+    # 0030 installs its own (stricter) body; this code accepts only the head's (0033), so the guard is not
+    # qualified until the head is reached, and an 0030-0032 database is refused rather than trusted.
+    assert installed_guard_digest(w) == closure_0030().BODY_SHA256 != closure.GUARD_SOURCE_SHA256
+    assert not guard_ok(w.owner_factory)
     admin_sql(w, "INSERT INTO kalillac.billing_cases (id, kind, provider_object_id, provider_status, review_status,"
                  " last_event_id) VALUES (gen_random_uuid(), 'closed_account', 'sub_x', 'active', 'open', 'evt')")
     with pytest.raises(DBAPIError, match="COMMERCIAL_BILLING_CLOSURE_DOWNGRADE_REFUSED"):
         migrate(w, BEFORE, down=True)
-    assert version(w) == CLOSURE and guard_ok(w.owner_factory)
+    assert version(w) == CLOSURE and installed_guard_digest(w) == closure_0030().BODY_SHA256
     migrate(w, HEAD)
+    assert guard_ok(w.owner_factory) and classify(w.owner_factory) == v1_schema.PREPARED
 
 
 # --- the policy, through both functions ----------------------------------------------------------------
@@ -297,11 +330,13 @@ def test_the_database_and_the_python_mirror_apply_one_policy(world, values):
     set_billing(w, user, **resolved)
     with w.runtime_factory() as session:
         from kalillac_db.models import AccountBilling
-        expected = bool(closure.closure_blockers(session.get(AccountBilling, user), now))
+        row = session.get(AccountBilling, user)
+        expected = bool(closure.closure_blockers(row, now))
+        confirming = closure.confirmation_required(row)
     if expected:
         assert blocked(lambda: operate(w, uuid.uuid4(), user))
         assert requested_at(w, user) is None
-    elif resolved.get("stripe_subscription_id"):
+    elif confirming:
         operation = uuid.uuid4()
         with pytest.raises(DBAPIError) as refused:
             operate(w, operation, user)
@@ -319,6 +354,8 @@ def test_the_database_and_the_python_mirror_apply_one_policy(world, values):
         )
         assert code == "subscription_reconciled" and result == ("requested", False)
     else:
+        # No subscription, or one Stripe already ended (0033): closes with no Stripe confirmation.
+        assert not resolved.get("stripe_subscription_id") or resolved["subscription_status"] in closure.TERMINAL_STATUSES
         assert operate(w, uuid.uuid4(), user) == ("requested", False)
 
 
@@ -354,22 +391,27 @@ def test_the_customers_authority_reports_billing_resolution_and_keeps_the_sessio
                                             verified_password_hash=stored)
     assert (result.outcome, result.retry_after_seconds, result.replayed) == ("billing_resolution_required", None, False)
     assert requested_at(w, user) is None and authorized(w, user, k) is True
-    admin_sql(w, "UPDATE kalillac.account_billing SET subscription_status='canceled' WHERE user_id=:u", u=user)
+    # Scheduled to end: still needs this closure's own Stripe confirmation.
+    admin_sql(w, "UPDATE kalillac.account_billing SET subscription_status='active', cancel_at_period_end=true"
+                 " WHERE user_id=:u", u=user)
+    ending = uuid.uuid4()
+    assert authority.request_own_deletion(operation_id=ending, session_id=k[0], token_hash=k[1],
+                                          verified_password_hash=stored).outcome == "billing_unavailable"
+    assert authorized(w, user, k) is True
+    # Ended in Stripe (0033): closes with no confirmation, so Stripe being unreachable does not lock it out.
+    admin_sql(w, "UPDATE kalillac.account_billing SET subscription_status='canceled', cancel_at_period_end=false"
+                 " WHERE user_id=:u", u=user)
     operation = uuid.uuid4()
 
     def request():
         return authority.request_own_deletion(operation_id=operation, session_id=k[0], token_hash=k[1],
                                               verified_password_hash=stored)
 
-    assert request().outcome == "billing_unavailable" and authorized(w, user, k) is True
-    stripe = Stripe()
-    sub = f"sub_{user.hex[:12]}"
-    stripe.subscriptions[sub] = subscription(user, status="canceled", subscription_id=sub,
-                                             customer_id=f"cus_{user.hex[:12]}")
     code, result = closure.refresh_before_closure(
-        user, operation, request, gateway=stripe, session_factory=w.runtime_factory, allowed_price_ids=ALLOWED,
+        user, operation, request, gateway=Unreachable(), session_factory=w.runtime_factory,
+        allowed_price_ids=ALLOWED,
     )
-    assert code == "subscription_reconciled"
+    assert code == "provider_unavailable"
     assert result.outcome == "requested" and authorized(w, user, k) == 401
 
 

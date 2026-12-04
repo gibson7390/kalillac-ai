@@ -14,7 +14,13 @@ import uuid
 INSUFFICIENT_PRIVILEGE = "42501"
 
 RECONCILE_COMPLETED = frozenset({"subscription_reconciled", "checkout_recovered", "checkout_open",
-                                 "checkout_expired", "nothing_to_reconcile"})
+                                 "checkout_expired", "checkout_attempt_absent", "nothing_to_reconcile"})
+# The Checkout attempt still holds; reported as such, never as success.
+RECONCILE_HELD = frozenset({"account_not_found", "checkout_attempt_unresolved", "checkout_attempt_pending"})
+RESOLVE_COMPLETED = frozenset({"checkout_recovered", "checkout_open", "checkout_expired", "checkout_attempt_absent",
+                               "checkout_attempt_attested_absent", "no_unrecorded_attempt"})
+RESOLVE_REFUSED = frozenset({"checkout_attempt_pending", "evidence_mismatch", "evidence_insufficient",
+                             "account_not_found"})
 RECONCILE_REFUSALS = frozenset({"ownership_mismatch", "owner_metadata_missing", "owner_metadata_mismatch",
                                 "checkout_state_unrecognized", "subscription_state_unrecognized"})
 CANCEL_OUTCOMES = frozenset({"scheduled", "canceled", "already_canceled", "no_subscription",
@@ -64,12 +70,28 @@ class BillingActions:
         return self._service
 
     def reconcile(self, account_id: uuid.UUID) -> str:
+        service = self.service()
+        return self._reconciled(lambda: service.reconcile_account(
+            account_id, gateway=self.gateway, session_factory=self.session_factory,
+            allowed_price_ids=self.allowed_price_ids), RECONCILE_COMPLETED | RECONCILE_HELD)
+
+    def resolve_attempt(self, account_id: uuid.UUID, evidence) -> str:
+        """The operator's evidence-based resolution of an unrecorded Checkout attempt
+        (kalillac_billing.service.resolve_checkout_attempt)."""
+        service = self.service()
+        resolve = getattr(service, "resolve_checkout_attempt", None)
+        if resolve is None:
+            raise NotConfigured("not_available")
+        return self._reconciled(lambda: resolve(
+            account_id, service.AttemptEvidence(**evidence), gateway=self.gateway,
+            session_factory=self.session_factory, allowed_price_ids=self.allowed_price_ids),
+            RESOLVE_COMPLETED | RESOLVE_REFUSED)
+
+    def _reconciled(self, run, known) -> str:
         from kalillac_billing.gateway import BillingProviderError
         service = self.service()
         try:
-            outcome = service.reconcile_account(account_id, gateway=self.gateway,
-                                                session_factory=self.session_factory,
-                                                allowed_price_ids=self.allowed_price_ids)
+            outcome = run()
         except BillingProviderError:
             return "provider_unavailable"
         except service.SubscriptionStateInvalid:
@@ -84,7 +106,7 @@ class BillingActions:
             # A failure that may have followed a commit (or a provider write) is not proof of anything.
             return "outcome_unknown"
         result = getattr(outcome, "result", None)
-        return result if result in RECONCILE_COMPLETED | {"account_not_found", "checkout_attempt_unresolved"} else "outcome_unknown"
+        return result if result in known else "outcome_unknown"
 
     def confirmed_closure(self, account_id, operation_id, close):
         from kalillac_billing.closure import refresh_before_closure

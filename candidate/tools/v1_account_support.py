@@ -287,7 +287,8 @@ def run(argv, *, reader_factory, operator_factory, environ, billing_refresh=None
                 code, result = "not_configured", operate()
             if result is not None:
                 outcome, replayed = result.outcome, result.replayed
-            elif code in ("billing_resolution_required", "checkout_attempt_unresolved"):
+            elif code in ("billing_resolution_required", "checkout_attempt_unresolved",
+                          "checkout_attempt_pending"):
                 outcome, replayed = "billing_resolution_required", False
             elif code == "outcome_unknown":
                 outcome, replayed = "outcome_unknown", False

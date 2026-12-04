@@ -12,7 +12,7 @@ import sys
 from urllib.parse import urlsplit
 
 CANDIDATE = Path(__file__).resolve().parents[2] / "candidate"
-HEAD = "0032_commercial_support_admin"
+HEAD = "0033_commercial_closure_terminal"
 ISOLATED_DB = re.compile(r"kalillac_commercial_dev_[a-z0-9_]+")
 ISOLATED_DEPLOYMENT = re.compile(r"kalillac-commercial-dev-[a-z0-9-]+")
 REQUIRED = (

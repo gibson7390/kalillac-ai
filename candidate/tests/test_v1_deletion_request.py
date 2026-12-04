@@ -32,7 +32,7 @@ def _module():
 
 def test_0023_sits_directly_after_0022_below_0024():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == ["0032_commercial_support_admin"]
+    assert script.get_heads() == ["0033_commercial_closure_terminal"]
     assert script.get_revision("0024_v1_recovery_credential").down_revision == "0023_v1_deletion_request"
     module = _module()
     assert (module.revision, module.down_revision, module.branch_labels, module.depends_on) == (

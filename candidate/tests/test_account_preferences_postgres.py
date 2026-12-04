@@ -24,7 +24,7 @@ from test_v1_revocation_postgres import admin_sql
 from test_v1_session_end_postgres import head_world
 
 BEFORE, HEAD = "0028_account_profiles", "0029_account_preferences"
-RELEASE_HEAD = "0032_commercial_support_admin"   # What the shared head worlds migrate to.
+RELEASE_HEAD = "0033_commercial_closure_terminal"   # What the shared head worlds migrate to.
 
 
 def preferences(w):

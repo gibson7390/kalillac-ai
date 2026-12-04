@@ -2,7 +2,7 @@
 
 Use settings.env.template for a freshly provisioned commercial development environment with
 its own database, listener, and file root. The required migration head is
-0032_commercial_support_admin.
+0033_commercial_closure_terminal.
 
 Export that environment's settings and run
     python deploy/commercial/preflight.py --state-root <isolated-state-root>
@@ -13,6 +13,8 @@ loopback database. Provision a distinct login for `KALILLAC_COMMERCIAL_DB_VERSIO
 `kalillac.alembic_version`. Supply `KALILLAC_COMMERCIAL_DB_VERSION_PASSWORD` separately. The
 release check uses a read-only transaction and verifies the installed closure and spending-hold
 routines, which distinguish this release from earlier development builds with revision `0032`.
+A database at 0030-0032 still carries 0030's closure guard body; this release refuses it (the
+V1 classifier and the preflight accept only 0033's body) until `alembic upgrade head` installs 0033.
 Use `--offline` for build and configuration
 checks before provisioning. The release output must include `database_migration_head`.
 

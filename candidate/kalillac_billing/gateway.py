@@ -59,6 +59,20 @@ class CheckoutSessionState:
     expires_at: datetime | None
     subscription_id: str | None
     attempt_reference: str | None = None
+    # The account Kalillac created the session for (client_reference_id, else metadata), and when Stripe
+    # created it: used only to match a session to an unrecorded Checkout attempt.
+    kalillac_user_id: str | None = None
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class CheckoutSessionPage:
+    """One page of Checkout Sessions, newest first, as Stripe lists them for a creation-time window.
+    has_more: Stripe reports further sessions after this page; last_id: the cursor for the next page."""
+
+    sessions: tuple[CheckoutSessionState, ...]
+    has_more: bool
+    last_id: str | None
 
 
 @dataclass(frozen=True)
@@ -121,6 +135,18 @@ class BillingGateway(Protocol):
 
     def retrieve_checkout_session(self, session_id: str) -> CheckoutSessionState:
         """Fetch a server-stored Checkout Session's current state."""
+
+    def list_checkout_sessions_page(
+        self,
+        *,
+        created_from: datetime,
+        created_to: datetime,
+        customer_id: str | None,
+        starting_after: str | None,
+    ) -> CheckoutSessionPage:
+        """One page of the Checkout Sessions Stripe created in [created_from, created_to] (for customer_id
+        when given), every status included. Optional: a gateway without it cannot resolve an unrecorded
+        Checkout attempt automatically (the attempt stays unresolved for an operator)."""
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """Create a Customer Portal session; return its URL."""

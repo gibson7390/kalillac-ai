@@ -205,20 +205,79 @@ def test_a_pending_checkout_blocks_until_it_can_no_longer_create_a_subscription(
     assert closure.closure_blockers(_row(**values), NOW) == (("checkout_pending",) if blocked else ())
 
 
-def _migration():
-    path = CANDIDATE / "migrations" / "versions" / "0030_commercial_billing_closure.py"
-    spec = importlib.util.spec_from_file_location("closure_0030", path)
+def _migration(name="0030_commercial_billing_closure"):
+    path = CANDIDATE / "migrations" / "versions" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"closure_{name[:4]}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def test_the_migration_installs_exactly_the_reviewed_guard():
+TERMINAL = "0033_commercial_closure_terminal"
+GUARD_0030_SHA256 = "724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998"
+
+
+def test_the_head_migration_installs_exactly_the_reviewed_guard():
+    migration = _migration(TERMINAL)
+    original = _migration()
+    assert (migration.revision, migration.down_revision) == (TERMINAL, "0032_commercial_support_admin")
+    assert migration.BODY == closure.GUARD_BODY
+    assert migration.BODY_SHA256 == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    # 0030 itself is unchanged (it may have run on persistent development databases).
+    assert original.BODY_SHA256 == GUARD_0030_SHA256 != closure.GUARD_SOURCE_SHA256
+    assert migration.SIGNATURE == original.SIGNATURE == closure.GUARD_SIGNATURE
+    upgrade = migration.upgrade_statements()
+    # Requires exactly 0030's reviewed guard, replaces only its body, then verifies the same shape.
+    assert upgrade[0] == original.POSTCONDITION
+    assert upgrade[1].startswith("CREATE OR REPLACE FUNCTION kalillac.commercial_billing_closure_guard() RETURNS"
+                                 " trigger LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE"
+                                 " SET search_path = pg_catalog, pg_temp AS $closure_guard$")
+    assert upgrade[1].endswith(closure.GUARD_BODY + "$closure_guard$")
+    assert closure.GUARD_SOURCE_SHA256 in upgrade[2] and GUARD_0030_SHA256 not in upgrade[2]
+    assert upgrade[2].replace(closure.GUARD_SOURCE_SHA256, GUARD_0030_SHA256)         .replace("COMMERCIAL_CLOSURE_TERMINAL_POSTCONDITION_INVALID", "COMMERCIAL_BILLING_CLOSURE_POSTCONDITION_INVALID")         .replace("$closure_terminal_postcondition$", "$closure_guard_postcondition$") == original.POSTCONDITION
+    downgrade = migration.downgrade_statements()
+    assert downgrade[0] == upgrade[2] and downgrade[2] == original.POSTCONDITION
+    assert downgrade[1].endswith(original.BODY + "$closure_guard$")
+    assert not any("GRANT" in statement or "OWNER" in statement for statement in upgrade + downgrade)
+    assert migration.ACTIONS == migration.ACTIONS_BEFORE + ("checkout_attempt_resolve",)
+    from kalillac_db.models.admin_audit_event import ACTIONS
+    assert ACTIONS == migration.ACTIONS
+
+
+def test_the_terminal_rule_differs_from_0030_only_in_needing_no_confirmation():
+    before = _migration().BODY
+    after = closure.GUARD_BODY
+    # Exactly the subscription branch changed: a terminal subscription skips both checks.
+    assert before.replace(
+        """ IF v_billing.stripe_subscription_id IS NOT NULL THEN
+  IF NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired')
+          OR (v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end), false) THEN""",
+        """ IF v_billing.stripe_subscription_id IS NOT NULL
+    AND NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired'), false) THEN
+  IF NOT COALESCE(v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end, false) THEN""",
+    ) == after
+    # The pending-Checkout refusal still comes first, before any subscription rule.
+    assert after.index("stripe_checkout_session_id IS NOT NULL") < after.index("stripe_subscription_id IS NOT NULL")
+
+
+@pytest.mark.parametrize("status,ending,required", [
+    ("canceled", False, False), ("incomplete_expired", False, False), ("canceled", True, False),
+    ("active", True, True), ("trialing", True, True), ("active", False, True), ("past_due", False, True),
+    ("unpaid", False, True), ("paused", False, True), ("incomplete", False, True), (None, False, True),
+    ("brand_new_status", False, True),
+])
+def test_only_a_terminal_subscription_closes_without_a_stripe_confirmation(status, ending, required):
+    row = _row(stripe_subscription_id="sub_1", subscription_status=status, cancel_at_period_end=ending)
+    assert closure.confirmation_required(row) is required
+    assert closure.confirmation_required(_row()) is False
+    assert closure.confirmation_required(None) is False
+
+
+def test_the_0030_migration_is_unchanged_and_still_installs_its_own_guard():
     migration = _migration()
     assert (migration.revision, migration.down_revision) == ("0030_commercial_billing_closure",
                                                              "0029_account_preferences")
-    assert migration.BODY == closure.GUARD_BODY
-    assert migration.BODY_SHA256 == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    assert migration.BODY_SHA256 == GUARD_0030_SHA256
     assert migration.SIGNATURE == closure.GUARD_SIGNATURE and migration.TRIGGER == closure.GUARD_TRIGGER
     assert migration.TRIGGER_DEFINITION == (f"CREATE TRIGGER {closure.GUARD_TRIGGER} "
                                             + v1_schema.BILLING_GUARD_TRIGGER_DEFINITION)
@@ -268,6 +327,30 @@ def test_the_sqlite_migration_widens_case_kinds_and_downgrade_refuses_closed_acc
             connection.execute(text("INSERT INTO kalillac.billing_cases (id, kind, provider_object_id,"
                                     " provider_status, review_status, last_event_id) VALUES (:i, 'closed_account',"
                                     " 'sub_1', 'active', 'open', 'evt')"), {"i": uuid.uuid4().hex})
+    engine.dispose()
+
+
+def test_the_sqlite_head_admits_the_resolution_action_and_downgrade_refuses_its_history():
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import text
+    engine = make_sqlite_engine()
+    config = Config(str(CANDIDATE / "alembic.ini"))
+    config.set_main_option("script_location", str(CANDIDATE / "migrations"))
+    insert = text("INSERT INTO kalillac.admin_audit_events (id, operation_id, attempt, phase, actor, action,"
+                  " target_kind, target_id) VALUES (:i, :o, 1, 'intent', 'owner', 'checkout_attempt_resolve',"
+                  " 'account', 'x')")
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, TERMINAL)
+        connection.execute(insert, {"i": uuid.uuid4().hex, "o": uuid.uuid4().hex})
+        with pytest.raises(RuntimeError, match="COMMERCIAL_CLOSURE_TERMINAL_DOWNGRADE_REFUSED"):
+            command.downgrade(config, "0032_commercial_support_admin")
+        connection.execute(text("DELETE FROM kalillac.admin_audit_events"))
+        command.downgrade(config, "0032_commercial_support_admin")
+        with pytest.raises(Exception):
+            connection.execute(insert, {"i": uuid.uuid4().hex, "o": uuid.uuid4().hex})
+        command.upgrade(config, TERMINAL)
     engine.dispose()
 
 

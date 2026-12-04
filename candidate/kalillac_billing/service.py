@@ -122,6 +122,18 @@ from kalillac_db.repositories.billing import (
 )
 from kalillac_db.repositories.entitlements import set_entitlement_tier
 
+from .deadlines import (
+    BILLING_TIMEOUT_STATEMENTS,
+    CHECKOUT_DEADLINE_SECONDS,
+    RECONCILE_DEADLINE_SECONDS,
+    SUBSCRIPTION_CHANGE_DEADLINE_SECONDS,
+    TIMEOUT_SQLSTATES,
+    WEBHOOK_DEADLINE_SECONDS,
+    BillingDeadlineExceeded,
+    DeadlineGateway,
+    bounded,
+    is_timeout,
+)
 from .gateway import (
     BillingGateway,
     BillingProviderError,
@@ -297,6 +309,8 @@ def checkout_idempotency_key(user_id: uuid.UUID, attempt_id: uuid.UUID) -> str:
 
 def _locked(session_factory: sessionmaker[Session], user_id: uuid.UUID, work, authorize=None):
     with session_factory() as session, session.begin():
+        # Bounded lock waits and statements (kalillac_billing.deadlines), set before the first lock.
+        apply_billing_limits(session)
         lock_billing_operations(session, user_id)
         # authorize(session), when given, runs first on a clean transaction and raises to refuse; it may
         # lock the account row FOR UPDATE itself (the same lock taken next).
@@ -408,6 +422,170 @@ def _store_session(attempt_id: uuid.UUID, state: CheckoutSessionState):
     return work
 
 
+# --- Checkout attempts whose session was never recorded -----------------------------------------------
+#
+# An attempt is persisted before its create request is sent, and the session is recorded only after Stripe
+# answers. A lost answer (timeout, crash, a refused retry) leaves an attempt with no session. Inside
+# CHECKOUT_RETRY_WINDOW the next request retries the same idempotency key and recovers it. After the
+# window, the key may have been pruned, so the attempt is resolved from Stripe's own records instead:
+#
+# - Stripe lists Checkout Sessions by creation time (and by customer, when the attempt pinned one). Every
+#   session Kalillac creates carries the attempt id as metadata kalillac_checkout_attempt and the account as
+#   client_reference_id, so the attempt's sessions are matched exactly; Stripe has no metadata filter, so
+#   the listing is paged in full over the attempt's search window (checkout_attempt_search_window).
+# - Exactly one matching session: it is re-read on its own and must name this attempt and this account.
+#   It is then recorded on the attempt, exactly as if the original answer had arrived, and handled by the
+#   existing stored-session paths (an open session is served from a fresh read; an expired one is
+#   discarded; a completed one is reconciled). No URL is ever taken from a listing.
+# - No matching session, a complete listing, and the whole window (with its settle margin) already past:
+#   no create under this attempt's key was sent after the window (start_checkout checks it before every
+#   send), and none created inside it exists, so the attempt produced no session. Only then is the
+#   attempt cleared (BILLING_CHECKOUT_ATTEMPT_ABSENT), which lets a new attempt begin and stops it
+#   blocking closure.
+# - Anything else (window not yet past -> checkout_attempt_pending; an incomplete listing, more than one
+#   match, a session for this attempt naming another account, an attempt from before attempt references
+#   with any reference-less session of this account in the window, a gateway that cannot list ->
+#   checkout_attempt_unresolved) keeps the attempt and its hold; the operator's evidence-based resolution
+#   (kalillac_admin, checkout-attempt/resolve) remains for the unresolved case.
+
+# Stripe's clock and ours differ, and a request admitted just before the retry window closes can reach
+# Stripe up to one provider timeout later: the window is widened by this margin on both sides.
+CHECKOUT_ATTEMPT_SETTLE_MARGIN = timedelta(hours=1)
+# A listing longer than this many pages (100 sessions each) is not completed: the attempt stays unresolved.
+CHECKOUT_SEARCH_MAX_PAGES = 10
+# Results after which start_checkout plans again (the attempt was recorded, cleared or replaced).
+CHECKOUT_ATTEMPT_SETTLED = frozenset({
+    "checkout_attempt_absent", "checkout_attempt_stored", "checkout_attempt_changed",
+    "checkout_open", "checkout_expired", "checkout_recovered",
+})
+
+
+def checkout_attempt_search_window(created_at: datetime) -> tuple[datetime, datetime]:
+    """The creation-time window in which every Stripe session of an attempt was created."""
+    created = _as_utc(created_at)
+    return (created - CHECKOUT_ATTEMPT_SETTLE_MARGIN,
+            created + CHECKOUT_RETRY_WINDOW + CHECKOUT_ATTEMPT_SETTLE_MARGIN)
+
+
+@dataclass(frozen=True)
+class _AttemptSnapshot:
+    attempt_id: uuid.UUID
+    reference: str | None
+    customer_id: str | None
+    created_at: datetime | None
+
+
+@dataclass(frozen=True)
+class _AttemptFinding:
+    """found (session_id) | absent | pending | unresolved"""
+
+    kind: str
+    session_id: str | None = None
+
+
+def _snapshot_attempt(billing: AccountBilling | None) -> _AttemptSnapshot | None:
+    """The account's attempt that has no recorded session, or None."""
+    if billing is None or billing.checkout_attempt_id is None or billing.stripe_checkout_session_id:
+        return None
+    return _AttemptSnapshot(
+        attempt_id=billing.checkout_attempt_id,
+        reference=str(billing.checkout_reference) if billing.checkout_reference else None,
+        customer_id=billing.checkout_customer_id,
+        created_at=billing.checkout_attempt_created_at,
+    )
+
+
+def _attempt_match(state: CheckoutSessionState, user_id: uuid.UUID, attempt: _AttemptSnapshot) -> str:
+    """match | conflict (cannot be told apart, or names another account) | other"""
+    if attempt.reference is not None:
+        if state.attempt_reference != attempt.reference:
+            return "other"
+        return "match" if state.kalillac_user_id == str(user_id) else "conflict"
+    # An attempt from before attempt references: its create sent none, so any reference-less session of
+    # this account in the window could be it, or an earlier attempt's.
+    if state.attempt_reference is None and state.kalillac_user_id == str(user_id):
+        return "conflict"
+    return "other"
+
+
+def _search_attempt(user_id: uuid.UUID, attempt: _AttemptSnapshot, gateway, now: datetime) -> _AttemptFinding:
+    """What Stripe's records say about the attempt. Makes only read calls; writes nothing."""
+    list_page = getattr(gateway, "list_checkout_sessions_page", None)
+    if list_page is None or attempt.created_at is None:
+        return _AttemptFinding("unresolved")
+    start, end = checkout_attempt_search_window(attempt.created_at)
+    matches: list[str] = []
+    cursor = None
+    for _ in range(CHECKOUT_SEARCH_MAX_PAGES):
+        page = list_page(created_from=start, created_to=end, customer_id=attempt.customer_id,
+                         starting_after=cursor)
+        for state in page.sessions:
+            kind = _attempt_match(state, user_id, attempt)
+            if kind == "conflict":
+                return _AttemptFinding("unresolved")
+            if kind == "match" and state.session_id not in matches:
+                matches.append(state.session_id)
+        if not page.has_more:
+            break
+        if not page.last_id or page.last_id == cursor:
+            return _AttemptFinding("unresolved")
+        cursor = page.last_id
+    else:
+        print("WARN: BILLING_CHECKOUT_ATTEMPT_SEARCH_INCOMPLETE")
+        return _AttemptFinding("unresolved")
+    if len(matches) > 1:
+        return _AttemptFinding("unresolved")
+    if matches:
+        return _AttemptFinding("found", matches[0])
+    if _as_utc(now) < end:
+        return _AttemptFinding("pending")
+    return _AttemptFinding("absent")
+
+
+def _apply_attempt_finding(session, user_id, billing, attempt, finding, gateway, *, recover,
+                           allowed_price_ids=frozenset()) -> "ReconcileOutcome":
+    """Act on a finding under the account lock. The attempt must still be the one searched for, without a
+    recorded session; otherwise nothing is written (checkout_attempt_changed)."""
+    if (billing is None or billing.checkout_attempt_id != attempt.attempt_id
+            or billing.stripe_checkout_session_id is not None):
+        return ReconcileOutcome("checkout_attempt_changed")
+    if finding.kind == "pending":
+        return ReconcileOutcome("checkout_attempt_pending")
+    if finding.kind == "absent":
+        clear_pending_checkout(billing)
+        print("WARN: BILLING_CHECKOUT_ATTEMPT_ABSENT")
+        return ReconcileOutcome("checkout_attempt_absent")
+    if finding.kind != "found":
+        return ReconcileOutcome("checkout_attempt_unresolved")
+    # The listing only located it: the session's own current state decides.
+    checkout = gateway.retrieve_checkout_session(finding.session_id)
+    if (checkout.session_id != finding.session_id or checkout.attempt_reference != attempt.reference
+            or checkout.kalillac_user_id != str(user_id)):
+        raise ReconciliationRefused("checkout_state_unrecognized")
+    _store_session(attempt.attempt_id, checkout)(billing)
+    print("WARN: BILLING_CHECKOUT_ATTEMPT_RECOVERED")
+    if recover:
+        return _recover_from_checkout(session, user_id, billing, gateway, allowed_price_ids, checkout)
+    if checkout.status == "expired":
+        _discard_session(checkout.session_id)(billing)
+        return ReconcileOutcome("checkout_expired")
+    return ReconcileOutcome("checkout_attempt_stored")
+
+
+def _settle_unstored_attempt(user_id, *, gateway, session_factory, clock, authorize=None) -> str:
+    """start_checkout's resolution: the Stripe listing runs without any lock held; only the final re-check
+    and write (and the one re-read of a found session) run under the account lock. Recording a found
+    session is all it does; a completed one is reconciled by its webhook or an operator."""
+    attempt = _locked(session_factory, user_id, _snapshot_attempt, authorize)
+    if attempt is None:
+        return "checkout_attempt_changed"
+    finding = _search_attempt(user_id, attempt, gateway, clock())
+    if finding.kind in ("pending", "unresolved"):
+        return f"checkout_attempt_{finding.kind}"
+    return _locked(session_factory, user_id, lambda billing: _apply_attempt_finding(
+        None, user_id, billing, attempt, finding, gateway, recover=False), authorize).result
+
+
 def start_checkout(
     user_id: uuid.UUID,
     *,
@@ -427,6 +605,23 @@ def start_checkout(
     of every planning transaction, so each pass that can reach Stripe was
     authorized under the account lock; whatever it raises propagates."""
 
+    gateway = bounded(gateway, CHECKOUT_DEADLINE_SECONDS)
+    try:
+        return _start_checkout(user_id, gateway=gateway, session_factory=session_factory, price_id=price_id,
+                               success_url=success_url, cancel_url=cancel_url, clock=clock,
+                               authorize=authorize)
+    except DBAPIError as exc:
+        # A lock or statement timeout rolled its transaction back: nothing was written, and the attempt
+        # (if any) is kept, so this is the same "retry later" as a provider failure.
+        if is_timeout(exc):
+            print("WARN: BILLING_CHECKOUT_BUSY")
+            raise BillingProviderError() from None
+        raise
+
+
+def _start_checkout(user_id, *, gateway, session_factory, price_id, success_url, cancel_url, clock,
+                    authorize) -> CheckoutResult:
+    resolution_tried = False
     # Several passes cover a concurrent request replacing the attempt, and a
     # retried create whose session must then be re-read for its real state.
     for _ in range(4):
@@ -441,6 +636,20 @@ def start_checkout(
             return CheckoutResult("already_subscribed")
 
         if plan.action == "unresolved":
+            # The attempt's create outcome is unknown and its key may be pruned. Once per request, try to
+            # settle it from Stripe's own records (_resolve_unstored_attempt): a found session is stored
+            # and then served by the guarded "existing" path below; a proven absence clears the attempt.
+            # Anything short of proof keeps the hold. No URL is ever returned from here.
+            if not resolution_tried and getattr(gateway, "list_checkout_sessions_page", None) is not None:
+                resolution_tried = True
+                try:
+                    settled = _settle_unstored_attempt(user_id, gateway=gateway,
+                                                       session_factory=session_factory, clock=clock,
+                                                       authorize=authorize)
+                except (BillingProviderError, ReconciliationRefused):
+                    settled = None
+                if settled in CHECKOUT_ATTEMPT_SETTLED:
+                    continue
             return CheckoutResult("billing_processing")
 
         if plan.action == "blocked":
@@ -817,6 +1026,7 @@ def process_webhook(
     a bad signature and WebhookModeMismatch for an event of the other
     Stripe mode; any other exception means "not processed, retry"."""
 
+    gateway = bounded(gateway, WEBHOOK_DEADLINE_SECONDS)
     event = gateway.parse_webhook(payload, signature)
 
     # Before anything else, irrelevant types included: an event from the
@@ -838,6 +1048,7 @@ def process_webhook(
 
     try:
         with session_factory() as session, session.begin():
+            apply_billing_limits(session)
             if user_id is not None:
                 lock_billing_operations(session, user_id)
             if user_id is None or not lock_account(session, user_id):
@@ -977,6 +1188,7 @@ def _process_case(event: WebhookEvent, *, gateway: BillingGateway,
 
     try:
         with session_factory() as session, session.begin():
+            apply_billing_limits(session)
             user_id = located if located is not None and lock_account(session, located) else None
             if webhook_event_processed(session, event.event_id):
                 return WebhookOutcome("duplicate")
@@ -1006,7 +1218,10 @@ def _process_case(event: WebhookEvent, *, gateway: BillingGateway,
 @dataclass(frozen=True)
 class ReconcileOutcome:
     """subscription_reconciled | checkout_recovered | checkout_open |
-    checkout_expired | nothing_to_reconcile | account_not_found
+    checkout_expired | checkout_attempt_absent | nothing_to_reconcile |
+    account_not_found; refusals that keep the hold: checkout_attempt_pending |
+    checkout_attempt_unresolved (and, for a closure refresh,
+    billing_resolution_required)
 
     closure: the closed-account safety net's case reason when it acted
     (cancellation_scheduled | cancellation_unconfirmed |
@@ -1042,27 +1257,18 @@ class ReconciliationBusy(Exception):
     transaction rolled back; carries no details."""
 
 
-# Fixed bounds for the operator transaction only; not configurable, so an
-# operator cannot disable or widen them. SET LOCAL ends with the
-# transaction, so the pooled connection, webhooks, Checkout and account
-# requests keep their own settings.
-OPERATOR_LOCK_TIMEOUT = "5s"
-OPERATOR_STATEMENT_TIMEOUT = "30s"
-OPERATOR_TIMEOUT_STATEMENTS = (
-    f"SET LOCAL lock_timeout = '{OPERATOR_LOCK_TIMEOUT}'",
-    f"SET LOCAL statement_timeout = '{OPERATOR_STATEMENT_TIMEOUT}'",
-)
-
-# PostgreSQL SQLSTATEs: lock_not_available (lock_timeout) and
-# query_canceled (statement_timeout).
-_OPERATOR_TIMEOUT_SQLSTATES = frozenset({"55P03", "57014"})
+# Fixed bounds for every billing transaction (kalillac_billing.deadlines); not configurable, so an
+# operator cannot disable or widen them. SET LOCAL ends with the transaction, so a pooled connection
+# never keeps them. The operator names are kept for the reconciliation tools and their tests.
+OPERATOR_TIMEOUT_STATEMENTS = BILLING_TIMEOUT_STATEMENTS
+_OPERATOR_TIMEOUT_SQLSTATES = TIMEOUT_SQLSTATES
 
 
-def _apply_operator_limits(session: Session) -> None:
+def apply_billing_limits(session: Session) -> None:
     dialect = session.get_bind().dialect.name
 
     if dialect == "postgresql":
-        for statement in OPERATOR_TIMEOUT_STATEMENTS:
+        for statement in BILLING_TIMEOUT_STATEMENTS:
             session.execute(text(statement))
         return
 
@@ -1072,13 +1278,15 @@ def _apply_operator_limits(session: Session) -> None:
         return
 
     # Never run unbounded against an unrecognized database.
-    raise RuntimeError("Operator reconciliation requires PostgreSQL.")
+    raise RuntimeError("Billing requires PostgreSQL.")
+
+
+def _apply_operator_limits(session: Session) -> None:
+    apply_billing_limits(session)
 
 
 def _is_operator_timeout(exc: DBAPIError) -> bool:
-    original = exc.orig
-    sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
-    return sqlstate in _OPERATOR_TIMEOUT_SQLSTATES
+    return is_timeout(exc)
 
 
 def _require_requested_subscription(
@@ -1216,11 +1424,11 @@ def _recover_from_checkout(
 
 def reconcile_account(
     user_id: uuid.UUID, *, gateway: BillingGateway, session_factory: sessionmaker[Session],
-    allowed_price_ids: frozenset[str],
+    allowed_price_ids: frozenset[str], clock: Callable[[], datetime] = _utc_now,
 ) -> ReconcileOutcome:
     """Reconcile the provider state linked to this account."""
     return _reconcile_account(user_id, gateway=gateway, session_factory=session_factory,
-                              allowed_price_ids=allowed_price_ids)
+                              allowed_price_ids=allowed_price_ids, clock=clock)
 
 
 def _reconcile_account(
@@ -1230,6 +1438,7 @@ def _reconcile_account(
     session_factory: sessionmaker[Session],
     allowed_price_ids: frozenset[str],
     closure_confirmation: tuple[uuid.UUID, int | None, uuid.UUID] | None = None,
+    clock: Callable[[], datetime] = _utc_now,
 ) -> ReconcileOutcome:
     """Repair one account's billing and entitlement from its own stored
     Stripe evidence, for an operator (never an HTTP route).
@@ -1243,7 +1452,13 @@ def _reconcile_account(
        attempt, checkout_expired; complete -> fetch its subscription, which
        must name this account in its metadata, apply it, and clear the
        attempt, checkout_recovered;
-    4. nothing stored -> nothing_to_reconcile, without any Stripe call.
+    4. nothing stored -> nothing_to_reconcile, without any Stripe call;
+    5. a Checkout attempt with no recorded session -> resolved from Stripe's
+       records (_search_attempt, see "Checkout attempts whose session was
+       never recorded"): recorded and handled as in step 3, cleared
+       (checkout_attempt_absent), or kept (checkout_attempt_pending,
+       checkout_attempt_unresolved, returned before any closure
+       confirmation is written).
     A linked subscription Stripe has ended (canceled, incomplete_expired)
     alongside a stored Checkout Session is the re-subscribe case: step 3
     runs, and the shared linkage rule replaces the ended subscription.
@@ -1261,6 +1476,8 @@ def _reconcile_account(
 
     if not isinstance(user_id, uuid.UUID):
         raise TypeError("user_id must be a UUID.")
+    # A closure refresh passes the gateway already bounded by its own, outer deadline.
+    gateway = bounded(gateway, RECONCILE_DEADLINE_SECONDS)
 
     try:
         with session_factory() as session, session.begin():
@@ -1293,8 +1510,14 @@ def _reconcile_account(
             else:
                 result = ReconcileOutcome("nothing_to_reconcile")
 
-            if billing.checkout_attempt_id is not None and billing.stripe_checkout_session_id is None:
-                return ReconcileOutcome("checkout_attempt_unresolved")
+            attempt = _snapshot_attempt(billing)
+            if attempt is not None:
+                finding = _search_attempt(user_id, attempt, gateway, clock())
+                settled = _apply_attempt_finding(session, user_id, billing, attempt, finding, gateway,
+                                                 recover=True, allowed_price_ids=allowed_price_ids)
+                if settled.result in ("checkout_attempt_pending", "checkout_attempt_unresolved"):
+                    return settled
+                result = ReconcileOutcome(settled.result, settled.closure or result.closure)
             if closure_confirmation is not None:
                 from .closure import closure_blockers
                 if closure_blockers(billing):
@@ -1307,6 +1530,123 @@ def _reconcile_account(
     except DBAPIError as exc:
         # The transaction has already rolled back. Neither the driver's
         # message nor its SQL is carried on.
+        if _is_operator_timeout(exc):
+            raise ReconciliationBusy() from None
+        raise
+
+
+# --- operator resolution of an unrecorded Checkout attempt ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AttemptEvidence:
+    """What an operator found in Stripe for an attempt the automatic search could not settle.
+
+    kind "provider_session": session_id is the Checkout Session the operator identified as this attempt's.
+    It is re-read from Stripe and must name this account (and this attempt's reference, when the attempt
+    has one; none, for an attempt from before references) and fall inside the attempt's search window.
+
+    kind "no_session": the operator searched Stripe for this account's Checkout Sessions over
+    [searched_from, searched_to] and found none for this attempt. attempt_id must be the attempt's own id,
+    the range must cover the attempt's whole search window, and the window must already be past."""
+
+    kind: str
+    session_id: str | None = None
+    attempt_id: uuid.UUID | None = None
+    searched_from: datetime | None = None
+    searched_to: datetime | None = None
+
+
+RESOLUTION_OUTCOMES = frozenset({
+    "checkout_recovered", "checkout_open", "checkout_expired", "checkout_attempt_absent",
+    "checkout_attempt_attested_absent", "no_unrecorded_attempt",
+    # Refused, nothing written:
+    "checkout_attempt_pending", "evidence_mismatch", "evidence_insufficient", "account_not_found",
+})
+
+
+def _attested_session(user_id, attempt, evidence, gateway) -> CheckoutSessionState:
+    checkout = gateway.retrieve_checkout_session(evidence.session_id)
+    if checkout.session_id != evidence.session_id or checkout.kalillac_user_id != str(user_id):
+        return None
+    if checkout.attempt_reference != attempt.reference:
+        return None
+    if checkout.created_at is not None and attempt.created_at is not None:
+        start, end = checkout_attempt_search_window(attempt.created_at)
+        if not start <= _as_utc(checkout.created_at) <= end:
+            return None
+    return checkout
+
+
+def resolve_checkout_attempt(
+    user_id: uuid.UUID,
+    evidence: AttemptEvidence,
+    *,
+    gateway: BillingGateway,
+    session_factory: sessionmaker[Session],
+    allowed_price_ids: frozenset[str],
+    clock: Callable[[], datetime] = _utc_now,
+) -> ReconcileOutcome:
+    """Settle an unrecorded Checkout attempt with an operator's evidence, for kalillac_admin only.
+
+    Stripe's own records always come first: the automatic search runs, and a session it finds, or an
+    absence it proves, is applied exactly as reconciliation would; evidence that contradicts it is refused
+    (evidence_mismatch). A window not yet past is never overridden (checkout_attempt_pending). Only when
+    the search cannot decide (an incomplete listing, an attempt from before references) is the evidence
+    applied: a verified session is recorded and reconciled; a covering no-session attestation clears the
+    attempt (checkout_attempt_attested_absent, logged). One transaction under the operator limits, the
+    billing gate and the account lock; raises like _reconcile_account."""
+
+    if not isinstance(user_id, uuid.UUID):
+        raise TypeError("user_id must be a UUID.")
+    gateway = bounded(gateway, RECONCILE_DEADLINE_SECONDS)
+    try:
+        with session_factory() as session, session.begin():
+            _apply_operator_limits(session)
+            lock_billing_operations(session, user_id)
+            if not lock_account(session, user_id):
+                return ReconcileOutcome("account_not_found")
+            billing = get_billing(session, user_id)
+            attempt = _snapshot_attempt(billing)
+            if attempt is None:
+                return ReconcileOutcome("no_unrecorded_attempt")
+            now = _as_utc(clock())
+            if evidence.kind == "no_session":
+                if evidence.attempt_id != attempt.attempt_id:
+                    return ReconcileOutcome("evidence_mismatch")
+                if attempt.created_at is None or evidence.searched_from is None or evidence.searched_to is None:
+                    return ReconcileOutcome("evidence_insufficient")
+                start, end = checkout_attempt_search_window(attempt.created_at)
+                if now < end:
+                    return ReconcileOutcome("checkout_attempt_pending")
+                if _as_utc(evidence.searched_from) > start or _as_utc(evidence.searched_to) < end:
+                    return ReconcileOutcome("evidence_insufficient")
+            elif evidence.kind != "provider_session" or not evidence.session_id:
+                return ReconcileOutcome("evidence_insufficient")
+
+            finding = _search_attempt(user_id, attempt, gateway, now)
+            if finding.kind == "pending":
+                return ReconcileOutcome("checkout_attempt_pending")
+            if finding.kind == "found":
+                if evidence.kind != "provider_session" or evidence.session_id != finding.session_id:
+                    return ReconcileOutcome("evidence_mismatch")
+            elif finding.kind == "absent":
+                if evidence.kind != "no_session":
+                    return ReconcileOutcome("evidence_mismatch")
+            else:
+                if evidence.kind == "provider_session":
+                    checkout = _attested_session(user_id, attempt, evidence, gateway)
+                    if checkout is None:
+                        return ReconcileOutcome("evidence_mismatch")
+                    _store_session(attempt.attempt_id, checkout)(billing)
+                    print("WARN: BILLING_CHECKOUT_ATTEMPT_ATTESTED_SESSION")
+                    return _recover_from_checkout(session, user_id, billing, gateway, allowed_price_ids, checkout)
+                clear_pending_checkout(billing)
+                print("WARN: BILLING_CHECKOUT_ATTEMPT_ATTESTED_ABSENT")
+                return ReconcileOutcome("checkout_attempt_attested_absent")
+            return _apply_attempt_finding(session, user_id, billing, attempt, finding, gateway, recover=True,
+                                          allowed_price_ids=allowed_price_ids)
+    except DBAPIError as exc:
         if _is_operator_timeout(exc):
             raise ReconciliationBusy() from None
         raise
@@ -1357,8 +1697,17 @@ def cancellation_idempotency_key(
 def _change_subscription(gateway, subscription_id, change, achieved):
     """Run a subscription change. Returns (state, confirmed) or a final
     outcome string. A refusal changed nothing; any other failure may have,
-    so Stripe is read back and only a state showing the change counts."""
+    so Stripe is read back and only a state showing the change counts.
 
+    Under an operation deadline the change is sent only while the deadline
+    still covers both the change and its read-back: a change without its
+    read-back could only end as outcome_unknown."""
+
+    if isinstance(gateway, DeadlineGateway):
+        try:
+            gateway.deadline.require_call(calls=2)
+        except BillingDeadlineExceeded:
+            return "provider_unavailable"
     try:
         change()
     except BillingRequestRefused:
@@ -1381,9 +1730,11 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
     if not isinstance(user_id, uuid.UUID):
         raise TypeError("user_id must be a UUID.")
 
+    gateway = bounded(gateway, SUBSCRIPTION_CHANGE_DEADLINE_SECONDS)
     attempted = False
     try:
         with session_factory() as session, session.begin():
+            apply_billing_limits(session)
             lock_billing_operations(session, user_id)
             if authorize is not None:
                 authorize(session)
@@ -1450,7 +1801,15 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
             access_until = (paid_entitlement_expiry(state)
                             if tier_for_subscription(state, allowed_price_ids) == TIER_PAID else None)
             return CancellationOutcome("scheduled", access_until)
-    except (DBAPIError, ReconciliationRefused, ReconciliationConflict, SubscriptionStateInvalid):
+    except DBAPIError:
+        if not attempted:
+            # Rolled back before any change was sent (a lock or statement timeout, a lost
+            # connection): nothing changed anywhere.
+            print("WARN: BILLING_SUBSCRIPTION_CHANGE_NOT_SENT")
+            return CancellationOutcome("provider_unavailable")
+        print("WARN: BILLING_SUBSCRIPTION_CHANGE_UNCONFIRMED")
+        return CancellationOutcome("outcome_unknown")
+    except (ReconciliationRefused, ReconciliationConflict, SubscriptionStateInvalid):
         print("WARN: BILLING_SUBSCRIPTION_CHANGE_UNCONFIRMED")
         return CancellationOutcome("outcome_unknown")
     except Exception:

@@ -3,8 +3,8 @@
 Stripe is the authority for subscriptions. Cancel, resume, webhooks and reconciliation acquire the
 same per-account provider gate before reading or changing Stripe. Kalillac records the current
 subscription under the account row lock and derives entitlement from that state.
-Code: `candidate/kalillac_billing/` (`service.py`, `closure.py`, `router.py`, `stripe_gateway.py`),
-migration `0030_commercial_billing_closure`.
+Code: `candidate/kalillac_billing/` (`service.py`, `closure.py`, `deadlines.py`, `router.py`,
+`stripe_gateway.py`), migrations `0030_commercial_billing_closure` and `0033_commercial_closure_terminal`.
 
 ## Closure policy (database-enforced)
 
@@ -15,8 +15,9 @@ A deletion request is refused while the account's billing is unresolved:
   `past_due`, `unpaid`, `incomplete`, `paused`, a missing or an unknown status all block;
 * an unresolved Checkout blocks regardless of age. A confirmed expired Session or an owned completed
   Session resolves the matching attempt. A signed Checkout event can recover an unrecorded Session
-  when the provider's current Session carries the exact attempt reference. An uncorrelated legacy
-  attempt stays blocked for support review.
+  when the provider's current Session carries the exact attempt reference. An attempt whose Session
+  was never recorded is settled from Stripe's own records (see "Unrecorded Checkout attempts"), never
+  by its age.
 
 Enforcement is a `BEFORE INSERT` trigger, `trg_account_closure_billing_guard`, on
 `kalillac.account_security_events`, firing for the `account_deletion_request` event. Both deletion
@@ -33,9 +34,20 @@ The trigger is on the event table rather than `users` because startup pins the e
 `kalillac.users`.
 
 Customer, CLI and admin closure paths keep the provider gate through the deletion authority call.
-A linked subscription requires an operation-specific confirmation from the current gate holder.
-The database refuses missing or abandoned confirmations with SQLSTATE `KLB02`. A failed refresh
-preserves the account session and returns `billing_unavailable`.
+A linked subscription that is not terminal requires an operation-specific confirmation from the current
+gate holder. The database refuses missing or abandoned confirmations with SQLSTATE `KLB02`.
+
+A terminal subscription (`canceled`, `incomplete_expired`) needs no confirmation (migration 0033). Stripe
+never moves a subscription out of either state: it cannot renew, charge or be resumed, and a new purchase
+is a new subscription that first needs a new Checkout, which blocks closure. Kalillac writes a terminal
+status only from a Stripe read made under the billing gate (webhook, reconciliation, cancellation), and
+every writer of `account_billing` takes that gate, so the stored terminal status cannot be older than a
+newer live one. When Stripe cannot be reached, the closure refresh therefore still closes an account with
+no subscription or a terminal one and nothing pending (`billing_refresh: provider_unavailable` beside the
+closure result); every other account keeps its session and gets `billing_unavailable`, exactly as before.
+The account with a live, past-due, unpaid, paused, ending, unknown or missing-status subscription is never
+closed without a fresh, operation-bound Stripe confirmation. Residual: the owner and runtime database roles
+can write `subscription_status`; they are trusted as before.
 
 Closed-account safety net: if a subscription is found still live on an account whose deletion was
 requested (a webhook, reconciliation, Checkout recovery, or a resume racing the closure, which then answers
@@ -77,6 +89,78 @@ cancellation_scheduled, access_until, closure_blocked}}`. `cancellation_schedule
 subscription is set to end. For active and trialing subscriptions, `access_until` and enforced paid
 access end at the same period boundary, even if the ending webhook is delayed. The existing
 failed-payment grace still applies to `past_due`. `closure_blocked` reflects the local record.
+
+## Unrecorded Checkout attempts
+
+Kalillac persists a Checkout attempt (its id is also the Stripe metadata `kalillac_checkout_attempt`, and
+the account is the Session's `client_reference_id`) before sending the create request, and records the
+Session only after Stripe answers. A customer gets a Checkout URL only after the Session is recorded, or
+from a fresh read of the recorded Session; a concurrent replacement makes the record fail and no URL is
+returned; webhooks never return URLs. So an interrupted request can leave an attempt without a Session,
+but never a URL without a recorded Session.
+
+* Within the 23-hour retry window the next request repeats the same idempotency key, which Stripe answers
+  with the original Session.
+* After it, the attempt is settled from Stripe's Checkout Session list over its search window (creation
+  time minus 1 hour to plus 24 hours; filtered by customer when the attempt pinned one; at most 10 pages of
+  100). One Session with the attempt's reference and this account is re-read and recorded, then handled as
+  any recorded Session (open: served from a fresh read; expired: discarded; complete: reconciled). A
+  complete listing with no match, read after the whole window has passed, proves that no Session exists:
+  the attempt is cleared (`BILLING_CHECKOUT_ATTEMPT_ABSENT`). Before then it is `checkout_attempt_pending`.
+* Anything else is `checkout_attempt_unresolved` and keeps the hold: an incomplete listing, two Sessions
+  for one attempt, a Session with the reference naming another account, an attempt from before references
+  with any reference-less Session of the account in the window, or a provider failure.
+* Checkout requests try this once per request (the listing runs without any lock held); reconciliation and
+  the closure refresh run it inside their locked transaction.
+* For an unresolved attempt an operator can supply evidence through the administration API
+  (`POST /admin/v1/accounts/{id}/checkout-attempt/resolve`, see the owner admin API). Stripe's own records
+  still come first; evidence that contradicts them is refused, and a window not yet past is never
+  overridden. A mistaken "no Session" attestation is covered by the closed-account safety net and by the
+  completed-Checkout webhook, which recovers a Session by its reference.
+
+## Bounded billing work
+
+`kalillac_billing/deadlines.py` fixes every bound; none is configurable.
+
+* One Stripe call: 5 s to connect, 15 s to read, no automatic network retry (`max_network_retries=0`;
+  stripe-python's retries would sleep on a `Retry-After` of up to a minute). A retry is the caller's:
+  the customer resubmits, Stripe redelivers the webhook, an operator reruns, always under the same
+  idempotency key.
+* One operation: Checkout 60 s, webhook 90 s, cancel/resume 75 s, reconciliation and closure refresh 120 s.
+  A provider call is started only while the remaining time covers its 20 s budget, and a subscription
+  change only while it also covers the read-back. A call not started changed nothing
+  (`BillingDeadlineExceeded` is a refusal); a started call keeps its own meaning, so an unknown outcome
+  stays unknown and nothing Stripe did not answer is written.
+* Every billing transaction (Checkout, webhooks, cases, cancel/resume, reconciliation, the closure gate)
+  starts with `SET LOCAL lock_timeout = '5s'`, `statement_timeout = '30s'` and
+  `idle_in_transaction_session_timeout = '180s'`. A lock timeout rolls back: a Checkout request answers
+  "retry later", a webhook is redelivered, a cancel or resume that had not reached Stripe reports
+  `provider_unavailable` (nothing changed), and one that had reports `outcome_unknown`. The idle limit
+  ends a transaction whose worker stopped while holding the gate; a closure gate ended that way loses its
+  locks, and the guard then refuses the closure.
+
+Account-row lock duration. Webhooks, reconciliation and cancel/resume hold the gate and the users row
+while they call Stripe (bounded above). Every billing writer takes the gate first, so the users-row lock
+could be shortened to the final write, with Stripe read under the gate alone. That needs a second
+connection per operation (pool pressure) and a re-validation step, and it was not implemented untested;
+the bounds above cap the hold instead. Checkout already calls Stripe without any lock.
+
+## Migrations
+
+* `0030_commercial_billing_closure` installed the guard and added the attempt-reference and confirmation
+  columns. Its upgrade also capped existing paid Stripe entitlements of active or trialing subscriptions
+  already set to end at the period end (`expires_at = current_period_end` where it was later). The
+  downgrade does not restore the previous, longer expiries: the cap is the corrected entitlement policy,
+  and the earlier value (period end plus the 7-day failed-payment grace) cannot be recovered from the
+  database. Anyone rehearsing a downgrade must restore entitlements from a backup if the old expiries
+  matter; a re-upgrade is idempotent.
+* `0033_commercial_closure_terminal` replaces only the guard body (terminal subscriptions need no
+  confirmation) and admits the `checkout_attempt_resolve` audit action. 0030 was not edited: it is in the
+  commercial branch's history, may have been applied to persistent development or staging databases, and
+  an edited 0030 would leave such a database with the old body under the same revision, which the exact
+  body check would then refuse with no migration path. 0033 requires exactly 0030's reviewed guard before
+  replacing it, verifies the result, and its downgrade restores 0030's body (refused while resolution audit
+  rows exist). Code from this release refuses a database at 0030-0032 until it is upgraded.
 
 ## Webhooks handled
 

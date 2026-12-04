@@ -17,11 +17,17 @@ from typing import Any
 import stripe
 
 from .config import BillingConfig
+from .deadlines import (
+    STRIPE_CONNECT_TIMEOUT_SECONDS,
+    STRIPE_MAX_NETWORK_RETRIES,
+    STRIPE_READ_TIMEOUT_SECONDS,
+)
 from .gateway import (
     BillingOutcomeUnknown,
     BillingProviderError,
     BillingRequestRefused,
     ChargeState,
+    CheckoutSessionPage,
     CheckoutSessionState,
     DisputeState,
     InvalidWebhookSignature,
@@ -108,13 +114,17 @@ def subscription_state_from_stripe(subscription: Any) -> SubscriptionState:
 
 
 def checkout_session_state_from_stripe(session: Any) -> CheckoutSessionState:
+    reference = _field(_field(session, "metadata"), "kalillac_checkout_attempt")
+    user_id = _field(session, "client_reference_id")
     return CheckoutSessionState(
         session_id=_field(session, "id"),
         status=_field(session, "status"),
         url=_field(session, "url"),
         expires_at=_timestamp(_field(session, "expires_at")),
         subscription_id=_id_of(_field(session, "subscription")),
-        attempt_reference=_field(_field(session, "metadata"), "kalillac_checkout_attempt"),
+        attempt_reference=reference if isinstance(reference, str) else None,
+        kalillac_user_id=user_id if isinstance(user_id, str) else _metadata_user_id(session),
+        created_at=_timestamp(_field(session, "created")),
     )
 
 
@@ -247,9 +257,15 @@ def dispute_state_from_stripe(dispute: Any) -> DisputeState:
 class StripeGateway:
     def __init__(self, config: BillingConfig) -> None:
         self._config = config
+        # Bounded calls (kalillac_billing.deadlines): a connect and a read timeout, and no automatic
+        # network retry, so no call can sleep on a provider Retry-After while the caller holds the
+        # account's billing gate. Callers retry under the same idempotency key.
         self._client = stripe.StripeClient(
             config.secret_key,
-            max_network_retries=2,
+            max_network_retries=STRIPE_MAX_NETWORK_RETRIES,
+            http_client=stripe.RequestsClient(
+                timeout=(STRIPE_CONNECT_TIMEOUT_SECONDS, STRIPE_READ_TIMEOUT_SECONDS),
+            ),
         )
 
     def create_checkout_session(
@@ -305,6 +321,45 @@ class StripeGateway:
             raise _provider_error(exc) from exc
 
         return checkout_session_state_from_stripe(session)
+
+    def list_checkout_sessions_page(
+        self,
+        *,
+        created_from: datetime,
+        created_to: datetime,
+        customer_id: str | None,
+        starting_after: str | None,
+    ) -> CheckoutSessionPage:
+        """One page (at most 100) of the Checkout Sessions Stripe created in the window, newest first.
+        Stripe lists every status (open, complete, expired); it has no metadata filter, so the caller
+        matches the attempt reference itself."""
+        params: dict[str, Any] = {
+            "limit": 100,
+            "created": {"gte": int(created_from.timestamp()), "lte": int(created_to.timestamp())},
+        }
+        if customer_id:
+            params["customer"] = customer_id
+        if starting_after:
+            params["starting_after"] = starting_after
+        try:
+            page = self._client.v1.checkout.sessions.list(params=params)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+
+        data = _field(page, "data")
+        if not isinstance(data, list):
+            raise BillingProviderError()
+        sessions = tuple(checkout_session_state_from_stripe(item) for item in data)
+        if any(not isinstance(state.session_id, str) for state in sessions):
+            raise BillingProviderError()
+        has_more = _field(page, "has_more")
+        if not isinstance(has_more, bool):
+            raise BillingProviderError()
+        return CheckoutSessionPage(
+            sessions=sessions,
+            has_more=has_more,
+            last_id=sessions[-1].session_id if sessions else None,
+        )
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         try:

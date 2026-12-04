@@ -60,8 +60,9 @@ PROFILES = "0028_account_profiles"  # Account display names (Phase 4C.2), above 
 PREFERENCES = "0029_account_preferences"  # Account preferences (Phase 4C.3), above 0028.
 CLOSURE = "0030_commercial_billing_closure"  # Commercial billing closure guard, above 0029.
 SPENDING = "0031_finance_spending_controls"  # Financial spending controls, above 0030.
-SUPPORT = "0032_commercial_support_admin"  # Commercial support and administration, the head, above 0031.
-CHAIN = (SUPPORT, SPENDING, CLOSURE, PREFERENCES, PROFILES, SPACE_FILES, ATTEMPTS, ANCHOR, CREDENTIAL, DELETION, QUARANTINE, ACTIVATION, CHANGE, RESET, SESSION_END, BILLING_CASES, FINANCE_HEAD, FINANCE, ISSUANCE, REVOCATION, HEAD, "0011_registration_intents", "0010_spaces", "0009_account_email_verification",
+SUPPORT = "0032_commercial_support_admin"  # Commercial support and administration, above 0031.
+TERMINAL = "0033_commercial_closure_terminal"  # Terminal subscriptions close without Stripe, the head, above 0032.
+CHAIN = (TERMINAL, SUPPORT, SPENDING, CLOSURE, PREFERENCES, PROFILES, SPACE_FILES, ATTEMPTS, ANCHOR, CREDENTIAL, DELETION, QUARANTINE, ACTIVATION, CHANGE, RESET, SESSION_END, BILLING_CASES, FINANCE_HEAD, FINANCE, ISSUANCE, REVOCATION, HEAD, "0011_registration_intents", "0010_spaces", "0009_account_email_verification",
          "0008_account_recovery_tokens", "0007_anonymous_usage", "0006_provider_usage_pools",
          "0005_account_usage_slots", "0004_account_billing", "0003_account_usage_daily",
          "0002_account_entitlements", "0001_account_tables")
@@ -84,7 +85,8 @@ def forbidden():
 
 def test_0012_follows_the_exact_0011_chain_directly_below_0013():
     script = ScriptDirectory.from_config(_config())
-    assert script.get_heads() == [SUPPORT]
+    assert script.get_heads() == [TERMINAL]
+    assert script.get_revision(TERMINAL).down_revision == SUPPORT
     assert script.get_revision(SUPPORT).down_revision == SPENDING
     assert script.get_revision(SPENDING).down_revision == CLOSURE
     assert script.get_revision(CLOSURE).down_revision == PREFERENCES

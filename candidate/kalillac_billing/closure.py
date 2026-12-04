@@ -18,6 +18,21 @@ ENDING_STATUSES = frozenset({"active", "trialing"})       # Resolved when cancel
 CONFIRMATION_SQLSTATE = "KLB02"
 
 # The V1 classifier checks the exact trigger and pinned source digest.
+#
+# Closure is refused (KLB01) while any Checkout is pending, or while a linked subscription can still
+# charge: anything but active/trialing set to end at period end, or explicitly terminal. A subscription
+# that can still renew or is ending at period end additionally needs the operation-bound confirmation
+# (KLB02): a Stripe refresh made by this very closure, whose backend still holds the account's billing
+# gate and the operation's proof lock.
+#
+# A terminal subscription (canceled, incomplete_expired) needs no confirmation. Stripe never moves a
+# subscription out of either state: it cannot renew, charge or be resumed, and a new purchase is a new
+# subscription that needs a new Checkout, which blocks closure through the pending-Checkout check above.
+# Kalillac writes a terminal status only from a Stripe read made under the billing gate (webhook,
+# reconciliation, cancellation), never from a request body, and every writer of account_billing takes the
+# gate, so the terminal status read here cannot be older than a newer non-terminal one. Closure of such an
+# account therefore no longer depends on Stripe being reachable; the closed-account safety net still
+# applies to anything Stripe reports later.
 GUARD_BODY = """
 DECLARE
  v_billing kalillac.account_billing%ROWTYPE;
@@ -32,9 +47,9 @@ BEGIN
  IF v_billing.stripe_checkout_session_id IS NOT NULL OR v_billing.checkout_attempt_id IS NOT NULL THEN
   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
  END IF;
- IF v_billing.stripe_subscription_id IS NOT NULL THEN
-  IF NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired')
-          OR (v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end), false) THEN
+ IF v_billing.stripe_subscription_id IS NOT NULL
+    AND NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired'), false) THEN
+  IF NOT COALESCE(v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end, false) THEN
    RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
   END IF;
   IF v_billing.closure_operation_id IS DISTINCT FROM NEW.operation_id
@@ -61,7 +76,10 @@ BEGIN
  RETURN NEW;
 END
 """
-GUARD_SOURCE_SHA256 = "724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998"
+# Installed by migration 0033 (0030 installed the previous body, digest
+# 724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998, which also required a live
+# confirmation for a terminal subscription).
+GUARD_SOURCE_SHA256 = "041170306e71d9a01cc031b6ac66d0361d2054408e7f83ef19a3fd2a58b6f0e2"
 GUARD_CONFIG = ["search_path=pg_catalog, pg_temp"]
 
 
@@ -84,6 +102,13 @@ def subscription_resolved(status: str | None, cancel_at_period_end: bool | None)
     """A linked subscription no longer blocks closure: explicitly terminal, or active/trialing and set to
     end at its period end."""
     return status in TERMINAL_STATUSES or (status in ENDING_STATUSES and cancel_at_period_end is True)
+
+
+def confirmation_required(billing) -> bool:
+    """Whether the guard requires the operation-bound Stripe confirmation (KLB02) for this row: a linked
+    subscription that is not explicitly terminal. Mirrors the trigger body."""
+    return (billing is not None and billing.stripe_subscription_id is not None
+            and billing.subscription_status not in TERMINAL_STATUSES)
 
 
 def closure_blockers(billing, now: datetime | None = None) -> tuple[str, ...]:
@@ -109,13 +134,22 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
     Only a successful refresh can create the operation-specific confirmation.
     The database independently checks that the confirming backend still owns
     the gate. Neither a failed refresh nor an abandoned confirmation can close
-    a billed account.
+    an account whose subscription can still charge.
+
+    When Stripe cannot be reached (or the refresh's deadline runs out), the
+    closure is still attempted, unconfirmed, while the gate is held, but only
+    for an account with no pending Checkout and no subscription, or one
+    Stripe already reported terminal (the guard admits exactly these without
+    a confirmation). The code is then provider_unavailable, with close()'s
+    result beside it; for every other account the result is None.
     """
     from sqlalchemy import text
-    from kalillac_db.repositories.billing import BILLING_GATE, lock_billing_operations
+    from kalillac_db.repositories.billing import BILLING_GATE, get_billing, lock_billing_operations
+    from .deadlines import CLOSURE_DEADLINE_SECONDS, bounded
     from .gateway import BillingProviderError
     from .service import (ReconciliationBusy, ReconciliationConflict, ReconciliationRefused,
                           SubscriptionStateInvalid, _apply_operator_limits, _reconcile_account)
+    gateway = bounded(gateway, CLOSURE_DEADLINE_SECONDS)
     sent = False
     try:
         with session_factory() as gate, gate.begin():
@@ -128,11 +162,25 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
                 gate.execute(text("SELECT pg_catalog.pg_advisory_xact_lock("
                                   "pg_catalog.hashtextextended(:proof, :namespace))"),
                              {"proof": str(proof_id), "namespace": BILLING_GATE})
-            outcome = (reconcile or _reconcile_account)(
-                user_id, gateway=gateway, session_factory=session_factory,
-                allowed_price_ids=allowed_price_ids, closure_confirmation=(operation_id, pid, proof_id),
-            )
-            if outcome.result in ("checkout_attempt_unresolved", "billing_resolution_required"):
+            try:
+                outcome = (reconcile or _reconcile_account)(
+                    user_id, gateway=gateway, session_factory=session_factory,
+                    allowed_price_ids=allowed_price_ids, closure_confirmation=(operation_id, pid, proof_id),
+                )
+            except BillingProviderError:
+                # Nothing was confirmed (the refresh rolled back). Every writer of account_billing takes
+                # the gate this transaction holds, so the stored state read here stays current until
+                # close() commits. Only an account that needs no confirmation and has nothing pending is
+                # closed; any other is refused here as before (billing_unavailable), and the guard
+                # re-checks the same rule itself.
+                print("WARN: BILLING_PRE_CLOSURE_REFRESH provider_unavailable")
+                billing = get_billing(gate, user_id)
+                if confirmation_required(billing) or closure_blockers(billing):
+                    return "provider_unavailable", None
+                sent = True
+                return "provider_unavailable", close()
+            if outcome.result in ("checkout_attempt_unresolved", "checkout_attempt_pending",
+                                  "billing_resolution_required"):
                 return outcome.result, None
             sent = True
             return outcome.result, close()

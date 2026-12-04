@@ -37,7 +37,7 @@ def test_the_release_head_carries_the_counter_and_the_runtime_login_counts_and_r
     w = live
     with w.admin_engine.connect() as c:
         assert c.scalar(text("SELECT version_num FROM kalillac.alembic_version")) == HEAD \
-            == "0032_commercial_support_admin"
+            == "0033_commercial_closure_terminal"
         assert c.scalar(text("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = "
                              "'ck_account_usage_daily_provider_attempts_non_negative'")) \
             == "CHECK ((provider_attempts >= 0))"

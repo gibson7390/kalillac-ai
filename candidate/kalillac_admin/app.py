@@ -37,7 +37,8 @@ from kalillac_db.repositories import admin_audit, support_requests
 
 from . import billing_cases, queries
 from .actions import Auditor, OperationConflict, OperationInProgress, TargetNotFound
-from .adapters import (CANCEL_COMPLETED, CLOSURE_COMPLETED, RECONCILE_COMPLETED, NotConfigured, OperatorActions,
+from .adapters import (CANCEL_COMPLETED, CLOSURE_COMPLETED, RECONCILE_COMPLETED, RESOLVE_COMPLETED, NotConfigured,
+                       OperatorActions,
                        financial_limits, set_spending_hold, sqlstate)
 from .auth import TokenVerifier
 from .config import AdminSettings
@@ -55,6 +56,8 @@ SECURITY_HEADERS = [(b"cache-control", b"no-store"), (b"pragma", b"no-cache"),
                     (b"referrer-policy", b"no-referrer"),
                     (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'")]
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# A Stripe Checkout Session id, as an operator copies it from the Stripe Dashboard.
+_CHECKOUT_SESSION = re.compile(r"cs_(?:test|live)_[A-Za-z0-9]{8,200}")
 # owner_report sections the overview shows. Saved work (Spaces, conversations, messages) is never read here.
 OVERVIEW_SECTIONS = ("accounts", "plan", "subscriptions", "billing_cases", "usage", "anonymous", "support")
 
@@ -238,6 +241,45 @@ async def _body(request, required, optional=()):
     return body
 
 
+def _instant(value, code):
+    """An ISO 8601 instant with an explicit offset (a naive time is ambiguous)."""
+    if not isinstance(value, str) or len(value) > 40:
+        raise ApiError(422, code)
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ApiError(422, code) from None
+    if moment.utcoffset() is None:
+        raise ApiError(422, code)
+    return moment.astimezone(timezone.utc)
+
+
+def _attempt_evidence(body):
+    """(service evidence fields, the audit detail binding them to the operation id)."""
+    if body["kind"] == "provider_session":
+        if set(body) != {"operation_id", "kind", "session_id"}:
+            raise ApiError(400, "invalid_body")
+        session_id = body["session_id"]
+        if not isinstance(session_id, str) or not _CHECKOUT_SESSION.fullmatch(session_id):
+            raise ApiError(422, "invalid_session_id")
+        # The id itself is not stored in the audit record, only a digest that binds the operation to it.
+        return ({"kind": "provider_session", "session_id": session_id},
+                "session:" + hashlib.sha256(session_id.encode()).hexdigest()[:40])
+    if body["kind"] == "no_session":
+        if set(body) != {"operation_id", "kind", "attempt_id", "searched_from", "searched_to"}:
+            raise ApiError(400, "invalid_body")
+        attempt_id = _uuid(body["attempt_id"], "invalid_attempt_id", 422)
+        searched_from = _instant(body["searched_from"], "invalid_searched_from")
+        searched_to = _instant(body["searched_to"], "invalid_searched_to")
+        if searched_to <= searched_from:
+            raise ApiError(422, "invalid_searched_to")
+        bound = f"{attempt_id}|{searched_from.isoformat()}|{searched_to.isoformat()}"
+        return ({"kind": "no_session", "attempt_id": attempt_id, "searched_from": searched_from,
+                 "searched_to": searched_to},
+                "absent:" + hashlib.sha256(bound.encode()).hexdigest()[:40])
+    raise ApiError(422, "invalid_kind")
+
+
 def _note_text(value):
     if not isinstance(value, str):
         raise ApiError(422, "invalid_note")
@@ -411,6 +453,25 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                                     call=lambda: (billing.reconcile(account_id), {}))
         return json_response((await run_in_threadpool(run_action, work)).as_json())
 
+    @app.post(PREFIX + "/accounts/{account_id}/checkout-attempt/resolve")
+    async def resolve_checkout_attempt(account_id: str, request: Request):
+        # Only for a Checkout attempt whose session was never recorded and that Stripe's own records could
+        # not settle automatically (reconcile reports checkout_attempt_unresolved). See docs/OWNER_ADMIN_API.md.
+        account_id = _uuid(account_id)
+        body = await _body(request, ("kind",), ("session_id", "attempt_id", "searched_from", "searched_to"))
+        evidence, detail = _attempt_evidence(body)
+        if billing is None:
+            raise ApiError(503, "not_configured")
+
+        def work():
+            if not account_exists(account_id):
+                raise TargetNotFound()
+            return auditor.external(operation_id=body["operation_id"], action="checkout_attempt_resolve",
+                                    target_kind="account", target_id=str(account_id), detail=detail,
+                                    completed=RESOLVE_COMPLETED,
+                                    call=lambda: (billing.resolve_attempt(account_id, evidence), {}))
+        return json_response((await run_in_threadpool(run_action, work)).as_json())
+
     @app.post(PREFIX + "/accounts/{account_id}/cancel-subscription")
     async def cancel_subscription(account_id: str, request: Request):
         account_id = _uuid(account_id)
@@ -463,7 +524,8 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                         code, result = "outcome_unknown", None
                 if result is not None:
                     outcome, replayed = result
-                elif code in ("billing_resolution_required", "checkout_attempt_unresolved"):
+                elif code in ("billing_resolution_required", "checkout_attempt_unresolved",
+                              "checkout_attempt_pending"):
                     outcome, replayed = "billing_resolution_required", False
                 elif code == "outcome_unknown":
                     outcome, replayed = "outcome_unknown", False

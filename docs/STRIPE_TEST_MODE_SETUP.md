@@ -51,7 +51,7 @@ KALILLAC_BILLING_PORTAL_RETURN_URL=https://<staging host>/account
 ```
 
 Billing also requires accounts and the database (`KALILLAC_ACCOUNTS_ENABLED`, `KALILLAC_DB_ENABLED`)
-and staging's own database migrated to the release's head (at least `0030_commercial_billing_closure`,
+and staging's own database migrated to the release's head (`0033_commercial_closure_terminal`,
 whose closure guard startup verifies). Start-up names any missing or
 invalid setting and refuses.
 
