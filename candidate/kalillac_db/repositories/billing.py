@@ -74,6 +74,8 @@ def clear_pending_checkout(billing: AccountBilling) -> None:
     billing.checkout_cancel_url = None
     billing.stripe_checkout_session_id = None
     billing.checkout_session_expires_at = None
+    billing.checkout_session_deadline = None
+    billing.checkout_escalation = None
 
 
 def get_billing_by_customer(

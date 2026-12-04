@@ -127,7 +127,8 @@ def account_detail(session, account_id, now):
     billing = session.execute(select(
         B.stripe_customer_id, B.stripe_subscription_id, B.stripe_price_id, B.subscription_status,
         B.cancel_at_period_end, B.current_period_end, B.checkout_attempt_id, B.checkout_attempt_created_at,
-        B.checkout_session_expires_at, B.stripe_checkout_session_id, B.updated_at).where(B.user_id == account_id)
+        B.checkout_session_expires_at, B.stripe_checkout_session_id, B.checkout_session_deadline,
+        B.checkout_escalation, B.updated_at).where(B.user_id == account_id)
     ).one_or_none()
     blockers = closure_blockers(billing, now)
     entitlement = session.execute(select(E.tier, E.source, E.expires_at, E.updated_at)
@@ -157,6 +158,11 @@ def account_detail(session, account_id, now):
             "cancel_at_period_end": bool(billing.cancel_at_period_end),
             "current_period_end": iso(billing.current_period_end),
             "pending_checkout": None if billing.checkout_attempt_id is None else {
+                # The attempt id is what checkout-attempt/resolve evidence must name (A2); the fence and
+                # any escalation say whether and why automation stopped (docs/COMMERCIAL_LIFECYCLE_DESIGN.md).
+                "attempt_id": str(billing.checkout_attempt_id),
+                "fence_deadline": iso(billing.checkout_session_deadline),
+                "escalation": billing.checkout_escalation,
                 "created_at": iso(billing.checkout_attempt_created_at),
                 "session_expires_at": iso(billing.checkout_session_expires_at),
                 "session_created": billing.stripe_checkout_session_id is not None},
@@ -279,6 +285,14 @@ def billing_anomalies(session, now, *, past_due_days=7, case_days=7, checkout_ho
             select(B.user_id, B.checkout_attempt_created_at)
             .where(B.checkout_attempt_id.is_not(None), B.checkout_attempt_created_at.is_not(None),
                    B.checkout_attempt_created_at < now - timedelta(hours=checkout_hours))
+            .order_by(B.user_id).limit(limit)).all())
+    # A Checkout attempt automation could not settle: it blocks Checkout and closure until Stripe evidence
+    # moves it (checkout-attempt/resolve).
+    add(_item("escalated_checkout_attempt", "warning", r.user_id, escalation=r.checkout_escalation,
+              created_at=iso(r.checkout_attempt_created_at))
+        for r in session.execute(
+            select(B.user_id, B.checkout_escalation, B.checkout_attempt_created_at)
+            .where(B.checkout_attempt_id.is_not(None), B.checkout_escalation.is_not(None))
             .order_by(B.user_id).limit(limit)).all())
     # Billing cases still open after case_days (a dispute is critical: it has a response deadline).
     add(_item("stale_billing_case", "critical" if r.kind == "dispute" else "warning", r.user_id,

@@ -34,6 +34,19 @@ ADMIN_TABLE_GRANTS = {
 }
 
 
+# Migration 0032 grants ADMIN_TABLE_GRANTS exactly as defined above, at its own revision; later revisions
+# never edit that set (a fresh 0032 upgrade would otherwise grant on columns that do not exist yet). Each
+# later revision's additions are listed separately, and the administration server expects all of them.
+ADMIN_COLUMN_GRANTS_0034 = {
+    "account_billing": "UPDATE (checkout_session_deadline, checkout_escalation)",
+}
+
+
+def admin_grants_at_head():
+    """Every (table, privileges) the administration role holds at the release head."""
+    return (*ADMIN_TABLE_GRANTS.items(), *ADMIN_COLUMN_GRANTS_0034.items())
+
+
 def hold_function_verified(session):
     """Verify the exact migration routine and its restricted ACL."""
     import hashlib

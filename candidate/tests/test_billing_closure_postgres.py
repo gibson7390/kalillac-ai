@@ -35,7 +35,7 @@ from test_v1_schema_postgres import classify, migrate, version
 from test_v1_session_end_postgres import head_world
 
 DEPLOYMENT = "closure-test"
-HEAD = "0033_commercial_closure_terminal"
+HEAD = "0034_commercial_checkout_fence"
 CLOSURE = "0030_commercial_billing_closure"
 BEFORE = "0029_account_preferences"
 

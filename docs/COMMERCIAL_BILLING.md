@@ -92,31 +92,58 @@ failed-payment grace still applies to `past_due`. `closure_blocked` reflects the
 
 ## Unrecorded Checkout attempts
 
-Kalillac persists a Checkout attempt (its id is also the Stripe metadata `kalillac_checkout_attempt`, and
-the account is the Session's `client_reference_id`) before sending the create request, and records the
-Session only after Stripe answers. A customer gets a Checkout URL only after the Session is recorded, or
-from a fresh read of the recorded Session; a concurrent replacement makes the record fail and no URL is
-returned; webhooks never return URLs. So an interrupted request can leave an attempt without a Session,
-but never a URL without a recorded Session.
+The invariants, the lifecycle states, the proofs and the alternatives considered are in
+`docs/COMMERCIAL_LIFECYCLE_DESIGN.md` (A1, A2). In summary:
 
-* Within the 23-hour retry window the next request repeats the same idempotency key, which Stripe answers
-  with the original Session.
-* After it, the attempt is settled from Stripe's Checkout Session list over its search window (creation
-  time minus 1 hour to plus 24 hours; filtered by customer when the attempt pinned one; at most 10 pages of
-  100). One Session with the attempt's reference and this account is re-read and recorded, then handled as
-  any recorded Session (open: served from a fresh read; expired: discarded; complete: reconciled). A
-  complete listing with no match, read after the whole window has passed, proves that no Session exists:
-  the attempt is cleared (`BILLING_CHECKOUT_ATTEMPT_ABSENT`). Before then it is `checkout_attempt_pending`.
-* Anything else is `checkout_attempt_unresolved` and keeps the hold: an incomplete listing, two Sessions
-  for one attempt, a Session with the reference naming another account, an attempt from before references
-  with any reference-less Session of the account in the window, or a provider failure.
-* Checkout requests try this once per request (the listing runs without any lock held); reconciliation and
-  the closure refresh run it inside their locked transaction.
-* For an unresolved attempt an operator can supply evidence through the administration API
-  (`POST /admin/v1/accounts/{id}/checkout-attempt/resolve`, see the owner admin API). Stripe's own records
-  still come first; evidence that contradicts them is refused, and a window not yet past is never
-  overridden. A mistaken "no Session" attestation is covered by the closed-account safety net and by the
-  completed-Checkout webhook, which recovers a Session by its reference.
+* **Recording.** Kalillac persists a Checkout attempt before sending the create request, and records the
+  Session only after Stripe answers.
+  * The attempt's id is also the Stripe metadata `kalillac_checkout_attempt`, and the account is the
+    Session's `client_reference_id`.
+  * The attempt pins its parameters and a **fence deadline D**, `checkout_session_deadline`, set to the
+    attempt's creation plus 4 hours.
+* **The fence.** Every create of the attempt sends `expires_at = D`.
+  * Stripe refuses to create a Session that expires less than 30 minutes after its creation.
+  * So no Session of the attempt can be created after D minus 30 minutes, or completed after D.
+  * This holds however late a suspended worker finally sends its request.
+  * The local checks before sending only avoid doomed requests; they are not the fence.
+* **URL delivery.** A customer gets a Checkout URL only for the Session recorded on the account's current
+  attempt.
+  * A worker whose attempt was replaced or settled while it was away never serves its Session.
+  * If that Session is still open, the worker asks Stripe to expire it (`BILLING_CHECKOUT_LATE_SESSION`).
+* **Retry window.** Within the 3 hour 20 minute retry window, the next request repeats the same
+  idempotency key. Stripe answers it with the original Session. After the window, no create is sent for
+  the attempt again.
+* **Settling from Stripe's records.** The attempt is settled from Stripe's Checkout Session list over the
+  window from its creation minus 1 hour to D.
+  * The list is filtered by customer when the attempt pinned one, and read to at most 10 pages of 100.
+  * Before D plus 1 hour, a single Session with the attempt's reference is recorded and handled like any
+    recorded Session. Anything else is `checkout_attempt_pending`.
+  * From D plus 1 hour, every matching Session is re-read on its own. Each must name this attempt, this
+    account and the pinned customer, and have a creation time inside the window.
+  * If every match is expired, or there are none, the attempt is cleared
+    (`BILLING_CHECKOUT_ATTEMPT_ABSENT`).
+  * If exactly one match is complete, it is recorded and reconciled.
+* **Escalation.** Anything else is `checkout_attempt_escalated`. The attempt keeps every hold (no new
+  Checkout, no closure), and `checkout_escalation` records why. The escalation reasons are:
+  * an attempt from before the fence (`unfenced_attempt`);
+  * an attempt from before references (`unreferenced_attempt`);
+  * an incomplete listing (`listing_incomplete`);
+  * conflicting account, customer or creation evidence (`identity_conflict`);
+  * two completed Sessions (`multiple_completed`);
+  * an open Session after the fence (`fence_contradicted`).
+* **Provider failures.** A provider failure, or a gateway that cannot list, concludes nothing and writes
+  nothing.
+* **Where the search runs.** Checkout requests try this once per request, and the listing runs without
+  any lock held. Reconciliation and the closure refresh run it inside their locked transaction.
+* **Operator evidence.** An operator can supply a Session id for an escalated attempt through
+  `POST /admin/v1/accounts/{id}/checkout-attempt/resolve`. The evidence names the exact `attempt_id`
+  shown by `GET /accounts/{id}`. Stripe's own records always come first, and no operator statement
+  establishes absence. A verified Session is recorded only where the escalation allows:
+  * an open or complete Session of an unfenced attempt, or of one with an incomplete listing;
+  * one of two completed Sessions, once the other's subscription has ended.
+
+  Nothing else moves an escalated attempt. The owner sees escalations in `GET /anomalies`
+  (`escalated_checkout_attempt`).
 
 ## Bounded billing work
 
@@ -161,6 +188,11 @@ the bounds above cap the hold instead. Checkout already calls Stripe without any
   body check would then refuse with no migration path. 0033 requires exactly 0030's reviewed guard before
   replacing it, verifies the result, and its downgrade restores 0030's body (refused while resolution audit
   rows exist). Code from this release refuses a database at 0030-0032 until it is upgraded.
+* `0034_commercial_checkout_fence` adds the attempt's fence deadline (`checkout_session_deadline`) and its
+  escalation (`checkout_escalation`, a checked set), both nullable, and grants the administration role UPDATE
+  on exactly those two columns. Attempts already present have no fence and are escalated, never cleared
+  automatically. The downgrade is refused while any attempt is fenced or escalated. Databases that ran the
+  original 0030/0032 definitions: `docs/COMMERCIAL_MIGRATION_RECOVERY.md`.
 
 ## Webhooks handled
 

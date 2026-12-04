@@ -125,6 +125,7 @@ def checkout_session_state_from_stripe(session: Any) -> CheckoutSessionState:
         attempt_reference=reference if isinstance(reference, str) else None,
         kalillac_user_id=user_id if isinstance(user_id, str) else _metadata_user_id(session),
         created_at=_timestamp(_field(session, "created")),
+        customer_id=_id_of(_field(session, "customer")),
     )
 
 
@@ -278,6 +279,7 @@ class StripeGateway:
         cancel_url: str,
         idempotency_key: str,
         attempt_reference: str | None = None,
+        expires_at: datetime | None = None,
     ) -> CheckoutSessionState:
         params: dict[str, Any] = {
             "mode": "subscription",
@@ -297,6 +299,10 @@ class StripeGateway:
         if customer_id:
             params["customer"] = customer_id
 
+        if expires_at is not None:
+            # The attempt's dispatch fence (kalillac_billing.service, I2): identical on every retry of the key.
+            params["expires_at"] = int(expires_at.timestamp())
+
         try:
             # Stripe returns the original session for a repeated key, so
             # concurrent requests and crash retries cannot create a second.
@@ -312,6 +318,17 @@ class StripeGateway:
         if not state.url:
             raise BillingProviderError()
 
+        return state
+
+    def expire_checkout_session(self, session_id: str) -> CheckoutSessionState:
+        try:
+            session = self._client.v1.checkout.sessions.expire(session_id)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+
+        state = checkout_session_state_from_stripe(session)
+        if state.session_id != session_id or state.status != "expired":
+            raise BillingProviderError()
         return state
 
     def retrieve_checkout_session(self, session_id: str) -> CheckoutSessionState:

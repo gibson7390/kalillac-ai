@@ -927,7 +927,7 @@ def test_attempt_creation_time_is_persisted_once(memory_db, gateway):
     user_id = _add_user(memory_db, "a@example.com")
     gateway.fail_provider = True
 
-    for offset in (0, 1, 5):
+    for offset in (0, 1, 3):     # All inside the retry window (CHECKOUT_RETRY_WINDOW).
         with pytest.raises(BillingProviderError):
             _checkout_at(user_id, gateway, memory_db, T0 + timedelta(hours=offset))
 
@@ -1105,7 +1105,7 @@ def test_errors_cannot_clear_an_unresolved_earlier_outcome(memory_db, gateway):
 
     # Every later request fails, within and beyond the window.
     gateway.fail_provider = True
-    for hours in (1, 5, 22):
+    for hours in (1, 2, 3):      # Inside the retry window (CHECKOUT_RETRY_WINDOW).
         with pytest.raises(BillingProviderError):
             _checkout_at(user_id, gateway, memory_db, T0 + timedelta(hours=hours))
 

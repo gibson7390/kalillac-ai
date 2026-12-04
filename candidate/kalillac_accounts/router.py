@@ -1058,7 +1058,7 @@ def build_account_router(
             if result is not None:
                 return result
             if code in ("billing_resolution_required", "checkout_attempt_unresolved",
-                        "checkout_attempt_pending"):
+                        "checkout_attempt_pending", "checkout_attempt_escalated"):
                 return DeletionRequested("billing_resolution_required", None, False)
             if code == "outcome_unknown":
                 return DeletionRequested("outcome_unknown", None, False)

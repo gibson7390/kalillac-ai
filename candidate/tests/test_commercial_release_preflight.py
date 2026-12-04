@@ -45,7 +45,7 @@ def test_commercial_preflight_validates_the_real_migration_and_financial_config(
         "postgresql+psycopg://kalillac_commercial_dev_admin:synthetic@127.0.0.1:56312/kalillac_commercial_dev_test"
     )
     result = preflight.check(env, state, heads, load_financial_config)
-    assert result["migration_head"] == "0033_commercial_closure_terminal"
+    assert result["migration_head"] == "0034_commercial_checkout_fence"
     changed = preflight.check({**env, "KALILLAC_FINANCE_ACCOUNT_DAY_FREE_LIMIT_USD": "2"},
                               state, heads, load_financial_config)
     assert changed["finance_configuration_sha256"] != result["finance_configuration_sha256"]

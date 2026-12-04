@@ -180,7 +180,7 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
                 sent = True
                 return "provider_unavailable", close()
             if outcome.result in ("checkout_attempt_unresolved", "checkout_attempt_pending",
-                                  "billing_resolution_required"):
+                                  "checkout_attempt_escalated", "billing_resolution_required"):
                 return outcome.result, None
             sent = True
             return outcome.result, close()

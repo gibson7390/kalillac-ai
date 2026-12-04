@@ -29,7 +29,7 @@ from test_v1_session_end_postgres import head_world
 BEFORE, HEAD = "0027_space_files", "0029_account_preferences"
 # The release head the shared worlds migrate to, and the (empty) tables its commercial revisions 0030-0032 add:
 # rolling back below 0028 from it also removes those, and nothing else besides the names.
-RELEASE_HEAD = "0033_commercial_closure_terminal"
+RELEASE_HEAD = "0034_commercial_checkout_fence"
 LATER_TABLES = frozenset({"admin_audit_events", "finance_account_buckets", "finance_spending_holds",
                           "support_request_notes", "support_requests"})
 LATER_BILLING_COLUMNS = ("checkout_reference", "closure_operation_id", "closure_backend_pid", "closure_proof_id")

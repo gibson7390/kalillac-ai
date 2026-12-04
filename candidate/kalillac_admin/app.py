@@ -241,43 +241,24 @@ async def _body(request, required, optional=()):
     return body
 
 
-def _instant(value, code):
-    """An ISO 8601 instant with an explicit offset (a naive time is ambiguous)."""
-    if not isinstance(value, str) or len(value) > 40:
-        raise ApiError(422, code)
-    try:
-        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        raise ApiError(422, code) from None
-    if moment.utcoffset() is None:
-        raise ApiError(422, code)
-    return moment.astimezone(timezone.utc)
-
-
 def _attempt_evidence(body):
-    """(service evidence fields, the audit detail binding them to the operation id)."""
-    if body["kind"] == "provider_session":
-        if set(body) != {"operation_id", "kind", "session_id"}:
-            raise ApiError(400, "invalid_body")
-        session_id = body["session_id"]
-        if not isinstance(session_id, str) or not _CHECKOUT_SESSION.fullmatch(session_id):
-            raise ApiError(422, "invalid_session_id")
-        # The id itself is not stored in the audit record, only a digest that binds the operation to it.
-        return ({"kind": "provider_session", "session_id": session_id},
-                "session:" + hashlib.sha256(session_id.encode()).hexdigest()[:40])
-    if body["kind"] == "no_session":
-        if set(body) != {"operation_id", "kind", "attempt_id", "searched_from", "searched_to"}:
-            raise ApiError(400, "invalid_body")
-        attempt_id = _uuid(body["attempt_id"], "invalid_attempt_id", 422)
-        searched_from = _instant(body["searched_from"], "invalid_searched_from")
-        searched_to = _instant(body["searched_to"], "invalid_searched_to")
-        if searched_to <= searched_from:
-            raise ApiError(422, "invalid_searched_to")
-        bound = f"{attempt_id}|{searched_from.isoformat()}|{searched_to.isoformat()}"
-        return ({"kind": "no_session", "attempt_id": attempt_id, "searched_from": searched_from,
-                 "searched_to": searched_to},
-                "absent:" + hashlib.sha256(bound.encode()).hexdigest()[:40])
-    raise ApiError(422, "invalid_kind")
+    """(service evidence fields, the audit detail binding them to the operation id).
+
+    The only evidence is a Checkout Session id for the exact attempt the operator reviewed (attempt_id); an
+    operator statement that no session exists is not evidence and is refused (docs/COMMERCIAL_LIFECYCLE_DESIGN.md,
+    A2)."""
+    if body["kind"] != "provider_session":
+        raise ApiError(422, "invalid_kind")
+    if set(body) != {"operation_id", "kind", "session_id", "attempt_id"}:
+        raise ApiError(400, "invalid_body")
+    session_id = body["session_id"]
+    if not isinstance(session_id, str) or not _CHECKOUT_SESSION.fullmatch(session_id):
+        raise ApiError(422, "invalid_session_id")
+    attempt_id = _uuid(body["attempt_id"], "invalid_attempt_id", 422)
+    # The ids themselves are not stored in the audit record, only a digest that binds the operation to them.
+    bound = f"{attempt_id}|{session_id}"
+    return ({"kind": "provider_session", "session_id": session_id, "attempt_id": attempt_id},
+            "session:" + hashlib.sha256(bound.encode()).hexdigest()[:40])
 
 
 def _note_text(value):
@@ -456,9 +437,10 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
     @app.post(PREFIX + "/accounts/{account_id}/checkout-attempt/resolve")
     async def resolve_checkout_attempt(account_id: str, request: Request):
         # Only for a Checkout attempt whose session was never recorded and that Stripe's own records could
-        # not settle automatically (reconcile reports checkout_attempt_unresolved). See docs/OWNER_ADMIN_API.md.
+        # not settle automatically (reconcile reports checkout_attempt_escalated or _unresolved). See
+        # docs/OWNER_ADMIN_API.md and docs/COMMERCIAL_LIFECYCLE_DESIGN.md (A2).
         account_id = _uuid(account_id)
-        body = await _body(request, ("kind",), ("session_id", "attempt_id", "searched_from", "searched_to"))
+        body = await _body(request, ("kind", "session_id", "attempt_id"))
         evidence, detail = _attempt_evidence(body)
         if billing is None:
             raise ApiError(503, "not_configured")
@@ -525,7 +507,7 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                 if result is not None:
                     outcome, replayed = result
                 elif code in ("billing_resolution_required", "checkout_attempt_unresolved",
-                              "checkout_attempt_pending"):
+                              "checkout_attempt_pending", "checkout_attempt_escalated"):
                     outcome, replayed = "billing_resolution_required", False
                 elif code == "outcome_unknown":
                     outcome, replayed = "outcome_unknown", False

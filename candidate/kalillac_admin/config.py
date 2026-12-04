@@ -131,10 +131,10 @@ def load_server_settings(environ=os.environ) -> ServerSettings:
 
 
 def _expected_grants():
-    from kalillac_db.admin_privileges import ADMIN_TABLE_GRANTS
+    from kalillac_db.admin_privileges import admin_grants_at_head
 
     tables, columns = set(), set()
-    for table, grants in ADMIN_TABLE_GRANTS.items():
+    for table, grants in admin_grants_at_head():
         for privilege, names in re.findall(r"([A-Z]+)(?: [(]([^)]*)[)])?", grants):
             if names:
                 columns.update((table, name.strip(), privilege) for name in names.split(","))

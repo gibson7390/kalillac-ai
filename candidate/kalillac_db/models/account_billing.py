@@ -119,6 +119,14 @@ class AccountBilling(Base):
     # Legacy attempts must replay their original Stripe metadata.
     checkout_reference: Mapped[uuid.UUID | None] = mapped_column(Uuid)
 
+    # The attempt's dispatch fence (0034): sent as the session's expires_at on every create of the attempt,
+    # so no session of it can be created after this minus 30 minutes or completed after it. NULL: an attempt
+    # from before the fence, never treated as fenced. See kalillac_billing.service.
+    checkout_session_deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Why automation stopped for the current attempt (service.CHECKOUT_ESCALATIONS), or NULL.
+    checkout_escalation: Mapped[str | None] = mapped_column(String(40), nullable=True)
+
     # Valid for one V1 deletion operation while its billing gate is held.
     closure_operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     closure_backend_pid: Mapped[int | None] = mapped_column(Integer)

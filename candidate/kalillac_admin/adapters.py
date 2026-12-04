@@ -16,10 +16,13 @@ INSUFFICIENT_PRIVILEGE = "42501"
 RECONCILE_COMPLETED = frozenset({"subscription_reconciled", "checkout_recovered", "checkout_open",
                                  "checkout_expired", "checkout_attempt_absent", "nothing_to_reconcile"})
 # The Checkout attempt still holds; reported as such, never as success.
-RECONCILE_HELD = frozenset({"account_not_found", "checkout_attempt_unresolved", "checkout_attempt_pending"})
+RECONCILE_HELD = frozenset({"account_not_found", "checkout_attempt_unresolved", "checkout_attempt_pending",
+                            "checkout_attempt_escalated"})
 RESOLVE_COMPLETED = frozenset({"checkout_recovered", "checkout_open", "checkout_expired", "checkout_attempt_absent",
-                               "checkout_attempt_attested_absent", "no_unrecorded_attempt"})
-RESOLVE_REFUSED = frozenset({"checkout_attempt_pending", "evidence_mismatch", "evidence_insufficient",
+                               "no_unrecorded_attempt"})
+# Nothing was settled; the attempt keeps every hold (an escalation may have been recorded).
+RESOLVE_REFUSED = frozenset({"checkout_attempt_changed", "checkout_attempt_pending", "checkout_attempt_escalated",
+                             "checkout_attempt_unresolved", "evidence_mismatch", "evidence_insufficient",
                              "account_not_found"})
 RECONCILE_REFUSALS = frozenset({"ownership_mismatch", "owner_metadata_missing", "owner_metadata_mismatch",
                                 "checkout_state_unrecognized", "subscription_state_unrecognized"})

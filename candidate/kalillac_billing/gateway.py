@@ -63,6 +63,9 @@ class CheckoutSessionState:
     # created it: used only to match a session to an unrecorded Checkout attempt.
     kalillac_user_id: str | None = None
     created_at: datetime | None = None
+    # The session's customer as Stripe reports it (None until Stripe has one): checked against the customer
+    # an attempt pinned.
+    customer_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,9 +132,16 @@ class BillingGateway(Protocol):
         cancel_url: str,
         idempotency_key: str,
         attempt_reference: str | None = None,
+        expires_at: datetime | None = None,
     ) -> CheckoutSessionState:
         """Create a hosted subscription Checkout Session. The same
-        idempotency key always yields the same session."""
+        idempotency key always yields the same session. expires_at is the
+        attempt's pinned dispatch fence: Stripe refuses the request (creating
+        nothing) once it is less than 30 minutes away."""
+
+    def expire_checkout_session(self, session_id: str) -> CheckoutSessionState:
+        """Expire an open Checkout Session so it can never be completed. Raises BillingProviderError when
+        Stripe refuses (for example, the session is already complete or expired) or fails."""
 
     def retrieve_checkout_session(self, session_id: str) -> CheckoutSessionState:
         """Fetch a server-stored Checkout Session's current state."""

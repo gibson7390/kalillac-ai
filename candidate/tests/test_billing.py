@@ -593,6 +593,8 @@ def test_checkout_uses_only_server_controlled_values(client, db, gateway):
             "idempotency_key": (
                 f"kalillac-checkout-{_user_id(db)}-{billing.checkout_attempt_id}"
             ),
+            # The attempt's dispatch fence, sent as the session's expires_at.
+            "expires_at": billing.checkout_session_deadline.replace(tzinfo=timezone.utc),
         }
     ]
     # The session is stored on the server-generated attempt.
