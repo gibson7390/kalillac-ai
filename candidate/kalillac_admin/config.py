@@ -173,6 +173,111 @@ def missing_admin_grants(connection) -> list[str]:
     return missing
 
 
+# Privileges outside schema kalillac, judged from the object ACLs.
+#
+# Inside kalillac (every customer table, conversation content included) the checks in
+# _verify_role_boundary use the effective has_*_privilege() functions, so a grant counts however it
+# arrives: directly, through the admin role, or through PUBLIC. Outside kalillac those functions are
+# not usable as they are: PostgreSQL gives EXECUTE on every new function to PUBLIC, and extensions
+# (pgcrypto, pg_stat_statements, ...) add PUBLIC-executable functions and PUBLIC-readable views to
+# `public`, so an isolated admin role would be refused on any database with an unrelated extension.
+# The effective functions cannot tell PUBLIC from a named grant; aclexplode() can (grantee 0 is
+# PUBLIC). A NULL ACL means the owner defaults, which acldefault() spells out: owner-only for
+# relations and schemas, owner plus PUBLIC EXECUTE for functions. Column ACLs have no defaults.
+#
+# `named` is the admin login and its dedicated role. The membership check has already proven these
+# are the only roles the login belongs to, so every non-PUBLIC route to a privilege is a grant to one
+# of them, or their ownership of the object. Each flag below refuses start-up:
+#
+# relations: (1) any ACL entry naming the login or role on any relation outside kalillac, system
+#   catalogs included (a named grant there is never part of the reviewed design), or owning any
+#   relation anywhere (a session's own temporary objects excepted: they confer nothing beyond that
+#   session); (2) a PUBLIC privilege other than plain SELECT on a relation in a non-system
+#   schema (INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER/MAINTAIN granted to PUBLIC is a
+#   database-wide misconfiguration the admin must not inherit); (3) PUBLIC SELECT on a foreign table
+#   (it reads through a user mapping, possibly as another login), or on a relation that reaches
+#   kalillac: a view or materialized view is read with its owner's rights, and an inheritance or
+#   partition parent returns its children's rows, so either could expose customer content without
+#   any kalillac grant. `reaching` follows view rules and inheritance transitively from kalillac.
+#   PUBLIC SELECT on any other non-kalillac relation is tolerated: every role already has it, and it
+#   cannot read kalillac data.
+# columns: the same rules for column-level ACL entries.
+# routines: (1) any ACL entry naming the login or role on a function outside kalillac (pg_catalog
+#   included: a named grant of a system function such as pg_read_file is never tolerated), or owning
+#   any function (session-temporary ones excepted); (2) PUBLIC EXECUTE on a SECURITY DEFINER
+#   function in a non-system schema outside kalillac: it would run with its owner's rights (an admin-owned one is already refused by (1));
+#   (3) any PUBLIC grant option. PUBLIC EXECUTE on a SECURITY INVOKER function outside kalillac is
+#   tolerated: it runs with the admin's own rights, so it reaches no more than the reviewed grants.
+#   Functions inside kalillac stay under the effective check (only the reviewed hold routine).
+# schemas: any ACL entry naming the login or role on any schema, except plain USAGE on kalillac
+#   (the reviewed grant), or owning a schema. CREATE through PUBLIC is refused by the effective check.
+# defaults: default privileges (ALTER DEFAULT PRIVILEGES) that name the login or role, or that the
+#   login or role defines, would grant future objects to the admin without review.
+_OUTSIDE_KALILLAC = """
+    WITH RECURSIVE named AS (
+        SELECT oid FROM pg_catalog.pg_roles WHERE rolname IN (:login, :role)
+    ), edges(source, exposer) AS (
+        SELECT d.refobjid, r.ev_class
+        FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_rewrite r ON r.oid = d.objid
+        WHERE d.classid = 'pg_catalog.pg_rewrite'::regclass AND d.refclassid = 'pg_catalog.pg_class'::regclass
+        UNION ALL
+        SELECT i.inhrelid, i.inhparent FROM pg_catalog.pg_inherits i
+    ), reaching(oid) AS (
+        SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'kalillac'
+        UNION
+        SELECT e.exposer FROM reaching x JOIN edges e ON e.source = x.oid
+    )
+    SELECT
+        EXISTS (
+            SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) a
+            WHERE n.nspname <> 'kalillac' AND c.relkind IN ('r','p','v','m','f') AND c.relpersistence <> 't'
+              AND (a.grantee IN (SELECT oid FROM named)
+                   OR (a.grantee = 0 AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                       AND (a.privilege_type <> 'SELECT' OR a.is_grantable OR c.relkind = 'f'
+                            OR c.oid IN (SELECT oid FROM reaching))))
+        ) OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_class c
+            WHERE c.relowner IN (SELECT oid FROM named) AND c.relpersistence <> 't'
+        ),
+        EXISTS (
+            SELECT 1 FROM pg_catalog.pg_attribute att JOIN pg_catalog.pg_class c ON c.oid = att.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
+            WHERE n.nspname <> 'kalillac' AND att.attacl IS NOT NULL AND NOT att.attisdropped
+              AND c.relpersistence <> 't'
+              AND (a.grantee IN (SELECT oid FROM named)
+                   OR (a.grantee = 0 AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                       AND (a.privilege_type <> 'SELECT' OR a.is_grantable OR c.relkind = 'f'
+                            OR c.oid IN (SELECT oid FROM reaching))))
+        ),
+        EXISTS (
+            SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
+            WHERE n.nspname <> 'kalillac' AND n.nspname !~ '^pg_temp_'
+              AND (a.grantee IN (SELECT oid FROM named)
+                   OR (a.grantee = 0 AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                       AND (p.prosecdef OR a.is_grantable OR a.privilege_type <> 'EXECUTE')))
+        ) OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            WHERE p.proowner IN (SELECT oid FROM named) AND n.nspname !~ '^pg_temp_'
+        ) OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_namespace n
+            CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) a
+            WHERE a.grantee IN (SELECT oid FROM named)
+              AND NOT (n.nspname = 'kalillac' AND a.privilege_type = 'USAGE' AND NOT a.is_grantable)
+        ) OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_namespace n WHERE n.nspowner IN (SELECT oid FROM named)
+        ) OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_default_acl d
+            WHERE d.defaclrole IN (SELECT oid FROM named)
+               OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(d.defaclacl) a
+                          WHERE a.grantee IN (SELECT oid FROM named))
+        )
+"""
+
+
 def _verify_role_boundary(connection, role):
     from sqlalchemy import text
     from kalillac_db.admin_privileges import HOLD_FUNCTION
@@ -202,43 +307,54 @@ def _verify_role_boundary(connection, role):
         raise AdminConfigError("The admin login must have only its dedicated, unprivileged NOLOGIN membership.")
 
     tables, columns = _expected_grants()
+    # Outside kalillac: named grants, ownership, and the PUBLIC grants that confer more than every
+    # role already has (see _OUTSIDE_KALILLAC). Evaluated once for the login and its role together.
+    relations_outside, columns_outside, routines_outside = connection.execute(
+        text(_OUTSIDE_KALILLAC), {"login": standalone_login[0], "role": role}).one()
     for effective_role in (standalone_login[0], role):
+        # Inside kalillac the effective privilege must be exactly the reviewed set, however it is
+        # granted (directly, through the admin role, or through PUBLIC): this is what keeps every
+        # other customer table, conversations and messages included, out of reach.
         grants = connection.execute(text("""
-            SELECT n.nspname, c.relname, p.privilege
+            SELECT c.relname, p.privilege
             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER',
                                     'SELECT WITH GRANT OPTION','INSERT WITH GRANT OPTION','UPDATE WITH GRANT OPTION'])
                 AS p(privilege)
-            WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+            WHERE n.nspname = 'kalillac'
               AND CASE WHEN c.relkind IN ('r','p','v','m','f')
                       THEN has_table_privilege(:role, c.oid, p.privilege) ELSE false END
         """), {"role": effective_role}).all()
-        if any(schema != "kalillac" or (table, privilege) not in tables for schema, table, privilege in grants):
+        if relations_outside or any((table, privilege) not in tables for table, privilege in grants):
             raise AdminConfigError("The admin role has unexpected table privileges.")
 
         column_grants = connection.execute(text("""
-            SELECT n.nspname, c.relname, a.attname, p.privilege
+            SELECT c.relname, a.attname, p.privilege
             FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES',
                                     'SELECT WITH GRANT OPTION','INSERT WITH GRANT OPTION','UPDATE WITH GRANT OPTION'])
                 AS p(privilege)
-            WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND a.attnum > 0 AND NOT a.attisdropped
+            WHERE n.nspname = 'kalillac' AND a.attnum > 0 AND NOT a.attisdropped
               AND CASE WHEN c.relkind IN ('r','p','v','m','f')
                       THEN has_column_privilege(:role, c.oid, a.attnum, p.privilege) ELSE false END
         """), {"role": effective_role}).all()
-        if any(schema != "kalillac" or ((table, privilege) not in tables and (table, col, privilege) not in columns)
-               for schema, table, col, privilege in column_grants):
+        if columns_outside or any((table, privilege) not in tables and (table, col, privilege) not in columns
+                                  for table, col, privilege in column_grants):
             raise AdminConfigError("The admin role has unexpected column privileges.")
 
-        excessive = connection.scalar(text("""
+        # CREATE on the database or on any non-system schema, however held (PostgreSQL 15+ no longer
+        # gives PUBLIC CREATE on `public`, so an isolated role has none); EXECUTE on any kalillac
+        # routine other than the reviewed hold routine, PUBLIC's included, and no grant option on it;
+        # any sequence privilege in any non-system schema, however held.
+        excessive = routines_outside or connection.scalar(text("""
             SELECT has_database_privilege(:role, current_database(), 'CREATE')
                 OR EXISTS (
                     SELECT 1 FROM pg_catalog.pg_namespace n WHERE n.nspname !~ '^pg_'
                     AND has_schema_privilege(:role, n.oid, 'CREATE')
                 ) OR EXISTS (
                     SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-                    WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+                    WHERE n.nspname = 'kalillac'
                       AND has_function_privilege(:role, p.oid, 'EXECUTE')
                       AND (p.oid IS DISTINCT FROM to_regprocedure(:hold)
                            OR has_function_privilege(:role, p.oid, 'EXECUTE WITH GRANT OPTION'))
