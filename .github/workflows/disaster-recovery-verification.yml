@@ -1,0 +1,56 @@
+name: disaster-recovery-verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["verify/disaster-recovery/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: disaster-recovery-verification
+  cancel-in-progress: false
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12.15"
+      - name: Run offline boundary tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -B -m unittest discover -s deploy/recovery -p test_recovery.py -v
+      - name: Provision hosted-only rehearsal tools
+        run: |
+          set -euo pipefail
+          test -x /usr/lib/postgresql/16/bin/initdb
+          test -x /usr/lib/postgresql/16/bin/pg_restore
+          if ! command -v age >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends age
+          fi
+          python -m pip install -r requirements-database.txt
+      - name: Rehearse matched PostgreSQL and FileStore recovery
+        run: bash deploy/recovery/hosted-rehearsal.sh
+      - name: Upload only sanitized successful receipts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: recovery-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kalillac-dr-evidence/backup.json
+            ${{ runner.temp }}/kalillac-dr-evidence/verify.json
+            ${{ runner.temp }}/kalillac-dr-evidence/target.json
+            ${{ runner.temp }}/kalillac-dr-evidence/restore.json
+            ${{ runner.temp }}/kalillac-dr-evidence/preservation.json
+            ${{ runner.temp }}/kalillac-dr-evidence/commit.txt
+          if-no-files-found: error
+          retention-days: 14
