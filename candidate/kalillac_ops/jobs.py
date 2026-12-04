@@ -23,8 +23,9 @@ class Heartbeat:
 
 
 class Heartbeats:
-    def __init__(self, directory):
+    def __init__(self, directory, *, mode: int = 0o600):
         self.directory = Path(directory)
+        self.mode = mode                     # 0o640 when a separate monitoring user reads them (finding F-1).
 
     def _path(self, job: str) -> Path:
         return self.directory / f"{model.code(job)}.json"
@@ -33,7 +34,7 @@ class Heartbeats:
         if outcome not in OUTCOMES:
             raise ValueError("outcome")
         storefile.write_json(self._path(job), {"job": job, "outcome": outcome,
-                                               "finished_at": model.utc_timestamp(now)})
+                                               "finished_at": model.utc_timestamp(now)}, mode=self.mode)
 
     def read(self, job: str) -> Heartbeat | None:
         try:

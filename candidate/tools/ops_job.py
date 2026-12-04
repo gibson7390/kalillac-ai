@@ -37,13 +37,15 @@ def main(argv=None, environ=os.environ, runner=subprocess.call) -> int:
         print("refused: --job must be a code", file=sys.stderr)
         return 2
     state = (environ.get("KALILLAC_OPS_STATE_DIR", "") or "").strip()
+    readable = (environ.get("KALILLAC_OPS_SNAPSHOT_GROUP_READABLE", "") or "").strip().lower() in ("1", "true",
+                                                                                               "yes", "on")
     status = runner(command)
     outcome = "ok" if status == 0 else "interrupted" if status < 0 else "failed"
     if state and os.path.isabs(state):
         try:
             directory = Path(state) / collect.HEARTBEATS
-            directory.mkdir(mode=0o700, exist_ok=True)
-            jobs.Heartbeats(directory).record(options.job, outcome)
+            directory.mkdir(mode=0o750 if readable else 0o700, exist_ok=True)
+            jobs.Heartbeats(directory, mode=0o640 if readable else 0o600).record(options.job, outcome)
         except Exception:
             print("warning: heartbeat not recorded", file=sys.stderr)
     else:

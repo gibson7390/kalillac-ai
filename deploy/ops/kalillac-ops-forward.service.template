@@ -1,0 +1,31 @@
+# Kalillac alert forwarding (tools/ops_forward_outbox.py). TEMPLATE: nothing installs it. Copy to
+# /etc/systemd/system/<UNIT_NAME>-ops-forward.service with kalillac-ops-forward.timer.template, replace every
+# <PLACEHOLDER>, daemon-reload, and enable the TIMER only after owner decision OPS-1 (alert-delivery.env).
+#
+# Runs as the monitoring user (finding F-1). Reads and moves files in monitoring's own state only; sends each
+# notification once to the one configured channel. With KALILLAC_OPS_DELIVERY=none it sends nothing.
+
+[Unit]
+Description=Kalillac alert forwarding (<DEPLOYMENT_ID>)
+After=network-online.target <UNIT_NAME>-ops-check.service
+
+[Service]
+Type=oneshot
+User=<OPS_USER>
+Group=<OPS_GROUP>
+UMask=0077
+WorkingDirectory=<RELEASE_DIR>/candidate
+EnvironmentFile=<DIR>/alert-delivery.env
+Environment=KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops
+# Only the one the chosen channel needs; remove the other line.
+LoadCredential=kalillac_ops_webhook_token:<DIR>/private/kalillac_ops_webhook_token
+LoadCredential=kalillac_ops_smtp_password:<DIR>/private/kalillac_ops_smtp_password
+ExecStart=<VENV>/bin/python3 -B tools/ops_job.py --job alert_forward -- <VENV>/bin/python3 -B tools/ops_forward_outbox.py
+TimeoutStartSec=300
+MemoryMax=128M
+CPUQuota=10%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/<UNIT_NAME>-ops
+PrivateTmp=true

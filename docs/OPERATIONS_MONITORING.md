@@ -73,6 +73,37 @@ Modules (`candidate/kalillac_ops/`):
 | `api.py` | Owner operational API documents, authorization and a minimal ASGI app. |
 | `storefile.py` | Atomic JSON replace and bounded JSON-lines append in a private directory (mode 0600, links refused, torn lines skipped). |
 
+## 3a. Monitoring user (finding F-1, closed)
+
+Monitoring runs as its own system user `<OPS_USER>` (group `<OPS_GROUP>`), never as the application's service
+user:
+* monitoring's state (`/var/lib/<UNIT_NAME>-ops`, systemd `StateDirectory`, 0700) holds the alert state,
+  outbox, events, recovery ledger, report and monitoring's own job heartbeats. The application cannot write it,
+  so a compromised application can no longer suppress, forge or clear an alert;
+* the application writes only its own outputs, its metrics snapshot and its jobs' heartbeats, into
+  `<STATE_DIR>/ops` (owner `<SERVICE_USER>`, group `<OPS_GROUP>`, mode 2750), with
+  `KALILLAC_OPS_SNAPSHOT_GROUP_READABLE=on` so they are written 0640 (no other mode can be requested);
+  ops_check reads them through `KALILLAC_OPS_APP_SNAPSHOT_DIR`, read-only;
+* the application can still lie about itself in its snapshot (its in-process readiness and counters). That is
+  inherent to a self-report and is why the external probe, the database checks through the monitoring login,
+  storage, backup evidence and the alert rules are all computed by monitoring itself;
+* `ops_record_recovery.py` and `ops_forward_outbox.py` run as `<OPS_USER>` too
+  (`runuser -u <OPS_USER> -- env KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops ...`).
+
+## 3b. External alert delivery (owner decision OPS-1)
+
+`tools/ops_forward_outbox.py` (unit and timer templates `kalillac-ops-forward.*`, settings
+`deploy/ops/alert-delivery.env.example`) sends each outbox notification once to ONE configured channel: an
+HTTPS webhook or an SMTP relay. No provider is chosen or contacted: the default `KALILLAC_OPS_DELIVERY=none`
+sends nothing. What leaves the host is rebuilt from an allowlist (ids, times, rule ids, severities, changes);
+a file that does not fit is moved to `outbox-rejected/`. A failed send stays queued and the run exits 1;
+wrapped in `ops_job.py --job alert_forward`, a failing channel also shows as a failed job.
+
+The launch-minimum alerts: service unavailable (`app_unavailable`, `database_unavailable`), backup failure
+(`backup_failed`, `backup_verified_missing`, `backup_age_excessive`) and financial safeguard failure
+(`financial_safeguard_failure`, `spending_hold_active`, `provider_cost_anomaly`). A host that is down sends
+nothing, so an external check of `/api/health` from outside the host is owner decision OPS-11.
+
 ## 4. Health model (package 1)
 
 Statuses: `ok`, `degraded`, `unavailable`, `unsafe`, `maintenance`, `disabled`, `unknown`.
@@ -120,7 +151,8 @@ Bounds:
 * ops_check uses a dedicated **monitoring login** (`deploy/ops/monitor-role.sql.template`). It is NOINHERIT,
   default read-only, has 2 connections and short timeouts, and holds only these privileges:
   * SELECT on `kalillac.alembic_version`;
-  * SELECT on the six finance ledger tables that `finance_admin.anomalies` reads;
+  * SELECT on the four finance tables without an account key, and column SELECT on every column of
+    `finance_reservations` and `finance_account_buckets` EXCEPT `account_id` (finding F-3);
   * SELECT on four columns of `kalillac.admin_audit_events` (`action`, `phase`, `outcome`, `occurred_at`).
 * Before every collection, `kalillac_ops.monitor_role.verify` runs as that login. A write privilege, a read beyond
   the allowlist, an audit column beyond the four, a role attribute, membership in a forbidden role, CREATE on the
@@ -128,16 +160,35 @@ Bounds:
   with that login.
 * The monitoring subsystem never holds owner, runtime-owner, migration or administration privileges.
   `ops_check.py verify-role` prints the verdict.
-* Known breadth: `finance_account_buckets` and `finance_reservations` contain account ids. The login can read
-  them (anomalies needs them); ops_check reduces everything to counts by kind. A column-restricted or view-based
-  grant is owner decision OPS-6.
+* No account identifier is readable (finding F-3, closed). Monitoring computes its finance findings with
+  `kalillac_ops.finance_view.anomalies`, which never references `account_id`: latch, spending hold, stale
+  reservations, overrun, scope and provider ceilings, scope and provider ledger drift, and a count of accounts
+  near a ceiling (from amounts alone). Per-account bucket reconciliation needs the identifier and stays in the
+  operator's report (`tools/finance_ledger_admin.py`), which the incident runbook runs on any finance alert.
+  `monitor_role.verify` refuses a login that can read `account_id` (`account_identifier_readable`), reads a
+  column beyond the allowlist, or lacks one (`allowlisted_column_missing`). No database object is added.
 
 ## 6. Backup and recovery integration
 
 The DR tool prints one JSON line per command. The operator, or the backup timer, pipes it through
-`tools/ops_record_recovery.py <create|inspect|restore>`:
+`tools/ops_record_recovery.py <create|inspect|restore>`, run as the monitoring user (§3a):
 * The output passes through unchanged.
-* Only `{operation, status, recorded_at, point_created_at}` is kept, and only for the DR tool's fixed statuses:
+* **A success counts only with evidence** (finding F-2, closed; `kalillac_ops.recovery_attest`):
+  * every success must name a point that exists in the collection (`--collection`), is COMPLETE, and carries a
+    valid backup-producer signature (`--allowed-signers`, the DR tool's own allowed-signers file). The recorded
+    time is the signed manifest's `created_at`: replaying an old line moves nothing forward, and a new point
+    needs the backup signing key;
+  * `contents_verified` and `restored_isolated_review_required` also need the recovery operator's attestation:
+    `ssh-keygen -Y sign -n kalillac-recovery-outcome` over `kalillac-recovery-outcome v1`, the operation, the
+    attestation time and the exact outcome line, recorded within 15 minutes (`--attested-at`, `--attestation`,
+    `--operator-signers`, principal `kalillac-recovery-operator`). The operator key is never on the service or
+    monitoring user;
+  * a success without that evidence is refused (exit 2), recorded nowhere, and emits
+    `recovery_outcome_refused`. Ledger entries written before this change are ignored for freshness, so after
+    the upgrade the backup alerts stay open until the first evidenced backup and verification.
+* Failures need no evidence: a forged failure can only raise an alert.
+* Only `{operation, status, recorded_at, point_created_at, attested_at, evidence}` is kept, and only for the DR
+  tool's fixed statuses:
   * success: `backup_created`, `contents_verified`, `restored_isolated_review_required`;
   * failure: `incomplete_backup`, `refused`, `interrupted`, `failed`;
   * neutral: `dry_run`, `ciphertext_verified`, `target_registered`, `retention_plan`.
@@ -283,15 +334,18 @@ Deferred because it would touch protected paths:
 ## 13. Activation (not authorized; for the owner's later decision)
 
 1. Accept this package (independent verification, §15).
-2. Create `<STATE_DIR>/ops` (mode 0700, owned by the application's service user). Set `KALILLAC_OPS_STATE_DIR` and
-   the flags in the application's settings, staging first.
+2. Create the monitoring user and group (§3a) and `<STATE_DIR>/ops` (`install -d -o <SERVICE_USER> -g <OPS_GROUP>
+   -m 2750`, and the same for `<STATE_DIR>/ops/heartbeats`). Set `KALILLAC_OPS_STATE_DIR=<STATE_DIR>/ops`,
+   `KALILLAC_OPS_SNAPSHOT_GROUP_READABLE=on` and the flags in the application's settings, staging first.
 3. Provision the monitoring login from the template and store its URL as the `kalillac_ops_database_url` credential.
 4. Run `python tools/ops_check.py verify-role` as the monitoring unit's user. It must print `monitoring_login=ok`.
 5. Install the `kalillac-ops-check` service and timer, and `ops.env`. Run once by hand (`ops_check.py run --json`).
 6. Pipe every DR command through `ops_record_recovery.py`, and wrap `billing_reconcile_all.py` in `ops_job.py`.
 7. Optionally install `kalillac-ops-api` with its own token.
-8. Choose an external channel (OPS-1) before relying on alerts: until then, nobody is notified unless the outbox is
-   read.
+8. Choose an external channel (OPS-1) and install `kalillac-ops-forward` before relying on alerts: until then,
+   nobody is notified unless the outbox is read.
+9. Provision the recovery operator's signing key (principal `kalillac-recovery-operator`) where the DR tool runs,
+   and its public key in the operator allowed-signers file readable by `<OPS_USER>` (OPS-12).
 
 ## 14. Owner decisions
 
@@ -302,11 +356,13 @@ Deferred because it would touch protected paths:
 | OPS-3 | Monitoring cadence | every minute |
 | OPS-4 | Thresholds | error 5% over 50 requests, sustained 3 runs; storage 85% and 95% or under 1 GiB free; pool 80% |
 | OPS-5 | Backup and rehearsal ages (follow the RPO and DR schedule) | 26 h newest, 192 h verified, 35 days rehearsal |
-| OPS-6 | Monitoring login breadth on account-keyed finance tables | table SELECT now; a counts-only view later |
+| OPS-6 | Monitoring login breadth on account-keyed finance tables | decided by F-3: column grants without `account_id` |
 | OPS-7 | Readiness probe exposure (`/api/ready` public, or loopback only via the proxy) | loopback only |
 | OPS-8 | Whether production adopts the controlled launcher (maintenance marker, restart policy) | staging first |
 | OPS-9 | Ops API token holders and rotation | owner only; rotate with the admin token |
 | OPS-10 | Notification flood cap | 6 per hour |
+| OPS-11 | External availability check from outside the host (the host down sends nothing) | any owner-controlled checker of `/api/health` |
+| OPS-12 | Who holds the recovery operator key (attests verification and restore outcomes) | the owner, on the DR host only |
 
 Incident-response decisions IR-1…IR-14 are in [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md) §6.
 

@@ -97,6 +97,32 @@ def test_a_healthy_app_with_missing_backups_alerts_on_backups_only(tmp_path):
     assert any((tmp_path / collect.OUTBOX).iterdir())
 
 
+def test_a_separate_monitoring_user_reads_the_app_directory_and_writes_only_its_own(tmp_path):
+    # Finding F-1: the application writes its snapshot and job heartbeats in its own directory; everything
+    # monitoring decides (alert state, outbox, events, report, its own heartbeat) stays in a directory the
+    # application cannot write.
+    own, app = tmp_path / "ops-state", tmp_path / "app-snapshot"
+    own.mkdir()
+    app.mkdir()
+    write_snapshot(app, identity={"release": "c" * 40, "deployment": "prod-2"})
+    (app / collect.HEARTBEATS).mkdir()
+    storefile.write_json(app / collect.HEARTBEATS / "billing_reconcile.json",
+                         {"job": "billing_reconcile", "outcome": "failed", "finished_at": model.utc_timestamp(NOW)})
+    before = sorted(p.relative_to(app) for p in app.rglob("*"))
+    found = settings(own, KALILLAC_OPS_APP_SNAPSHOT_DIR=str(app), KALILLAC_OPS_EXPECTED_JOBS="billing_reconcile=93600")
+    result = collect.run(found, clock=lambda: NOW, probe=ok_probe)
+    assert storefile.read_json(own / collect.REPORT_NAME)["identity"] == {"release": "c" * 40, "deployment": "prod-2"}
+    assert any(item["component"] == "jobs" and item["status"] != model.OK for item in result.report["components"])
+    assert (own / collect.HEARTBEATS / f"{collect.OWN_JOB}.json").is_file()
+    assert sorted(p.relative_to(app) for p in app.rglob("*")) == before
+
+
+def test_the_app_directory_setting_must_be_absolute(tmp_path):
+    with pytest.raises(collect.OpsConfigurationError):
+        settings(tmp_path, KALILLAC_OPS_APP_SNAPSHOT_DIR="relative")
+    assert settings(tmp_path, KALILLAC_OPS_APP_SNAPSHOT_DIR=str(tmp_path)).app_snapshot_dir is None
+
+
 def test_an_unreachable_app_opens_app_unavailable(tmp_path):
     result = collect.run(settings(tmp_path), clock=lambda: NOW, probe=down_probe)
     assert "app_unavailable" in result.outcome.opened and result.report["overall"] == "not_ready"
@@ -176,14 +202,21 @@ def record(tmp_path, operation, text):
 
 
 def test_recovery_outcomes_are_recorded_as_codes_only(tmp_path):
-    line = json.dumps({"status": "contents_verified", "created_at": "2026-12-04T11:00:00Z",
+    # A success needs evidence (tests/test_ops_recovery_evidence.py); a failure line is recorded as its code alone.
+    line = json.dumps({"status": "refused", "created_at": "2026-12-04T11:00:00Z",
                        "point": PLANTED[3], "path": "/srv/backup/" + PLANTED[3], "reason": PLANTED[2]})
     assert record(tmp_path, "inspect", "progress text\n" + line + "\n") == 0
     ledger = (tmp_path / collect.LEDGER_NAME).read_text()
     for planted in PLANTED:
         assert planted not in ledger
     status = recovery_status.read_status(tmp_path / collect.LEDGER_NAME)
-    assert status.last_verified_at == "2026-12-04T11:00:00Z"
+    assert status.verification_failed_since_success is True and status.last_verified_at is None
+
+
+def test_a_success_line_without_evidence_is_refused(tmp_path):
+    line = json.dumps({"status": "contents_verified", "created_at": "2026-12-04T11:00:00Z", "point": "a" * 32})
+    assert record(tmp_path, "inspect", line) == 2
+    assert recovery_status.read_status(tmp_path / collect.LEDGER_NAME).last_verified_at is None
 
 
 def test_unknown_outcomes_are_refused_and_silence_counts_as_interrupted(tmp_path):
@@ -311,7 +344,8 @@ def test_planted_sensitive_values_never_reach_state_or_api(tmp_path, monkeypatch
         monkeypatch.setenv(f"KALILLAC_PLANTED_{index}", planted)
     write_snapshot(tmp_path, components=[model.result("crypto", "ok", "encryption_inactive")],
                    identity={"release": PLANTED[0], "deployment": PLANTED[1]})
-    record(tmp_path, "create", json.dumps({"status": "backup_created", "detail": PLANTED[2]}))
+    record(tmp_path, "create", json.dumps({"status": "incomplete_backup", "detail": PLANTED[2]}))
+    record(tmp_path, "create", json.dumps({"status": "backup_created", "point": PLANTED[3]}))   # Refused: no evidence.
     s = settings(tmp_path, KALILLAC_OPS_DATABASE_URL=PLANTED[4])
 
     def engine_factory(url):

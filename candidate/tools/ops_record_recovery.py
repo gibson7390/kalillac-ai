@@ -1,8 +1,18 @@
 """Record one outcome line of the disaster-recovery tool for monitoring (kalillac_ops.recovery_status).
 
-    python deploy/recovery/recovery.py create ... | python tools/ops_record_recovery.py create
-    python deploy/recovery/recovery.py inspect ... | python tools/ops_record_recovery.py inspect
-    python deploy/recovery/recovery.py restore ... | python tools/ops_record_recovery.py restore
+    ... recovery.py create ...  | python tools/ops_record_recovery.py create  --collection C --allowed-signers S
+    ... recovery.py inspect ... | python tools/ops_record_recovery.py inspect --collection C --allowed-signers S
+                                      --attested-at T --attestation SIG --operator-signers O
+    ... recovery.py restore ... | python tools/ops_record_recovery.py restore (same options as inspect)
+
+A success counts only with evidence (kalillac_ops.recovery_attest, finding F-2): the point it names must be
+complete and signed by the backup producer in collection C (verified with the DR allowed-signers file S), and
+its signed creation time is what is recorded. Verification and restore successes also need the recovery
+operator's attestation SIG: `ssh-keygen -Y sign -n kalillac-recovery-outcome` with the operator's key over the
+four lines "kalillac-recovery-outcome v1", the operation, T and the exact last JSON line (joined by newlines,
+no trailing newline), with T (UTC, %Y-%m-%dT%H:%M:%SZ) within 15 minutes of recording, verified against O
+(principal kalillac-recovery-operator). A success without that evidence is refused (exit 2) and recorded
+nowhere, so it cannot clear a missing-backup alert.
 
 Reads standard input (at most 64 KiB) and keeps, from the LAST JSON line, only its operation, fixed status
 code, the time it was recorded and the point's creation time, in <KALILLAC_OPS_STATE_DIR>/recovery-ledger.jsonl.
@@ -27,12 +37,36 @@ EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
 MAX_INPUT = 65536
 
 
-def main(argv=None, environ=os.environ, stdin=None, stdout=None) -> int:
-    from kalillac_ops import collect, recovery_status, storefile
+def evidence_for(options, line, *, now, verify):
+    """The evidence for a success line, or EvidenceRefused / RecordRefused."""
+    from kalillac_ops import recovery_attest, recovery_status
+    value = recovery_status.parse_line(options.operation, line)
+    if value["status"] != recovery_status.SUCCESS[options.operation]:
+        return None
+    if not options.collection or not options.allowed_signers:
+        raise recovery_attest.EvidenceRefused("point_evidence_missing")
+    created = recovery_attest.point_created_at(options.collection, value.get("point"), options.allowed_signers,
+                                               verify=verify)
+    attested = None
+    if options.operation in recovery_status.ATTESTED:
+        attested = recovery_attest.attested(options.operation, line, options.attested_at, options.attestation,
+                                            options.operator_signers, now=now, verify=verify)
+    return recovery_status.Evidence(point_created_at=created, attested_at=attested)
+
+
+def main(argv=None, environ=os.environ, stdin=None, stdout=None, *, clock=None, verify=None) -> int:
+    from datetime import datetime, timezone
+    from kalillac_ops import collect, recovery_attest, recovery_status, storefile
     from kalillac_ops.events import EventLog
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
+    now = (clock or (lambda: datetime.now(timezone.utc)))()
     parser = argparse.ArgumentParser(prog="ops_record_recovery")
     parser.add_argument("operation", choices=recovery_status.OPERATIONS)
+    parser.add_argument("--collection")
+    parser.add_argument("--allowed-signers")
+    parser.add_argument("--attested-at")
+    parser.add_argument("--attestation")
+    parser.add_argument("--operator-signers")
     options = parser.parse_args(argv)
     state = (environ.get("KALILLAC_OPS_STATE_DIR", "") or "").strip()
     if not state or not os.path.isabs(state) or not os.path.isdir(state):
@@ -48,8 +82,9 @@ def main(argv=None, environ=os.environ, stdin=None, stdout=None) -> int:
     ledger = Path(state) / collect.LEDGER_NAME
     events = EventLog(Path(state) / collect.EVENTS_NAME)
     try:
-        entry = recovery_status.record(ledger, options.operation, line)
-    except recovery_status.RecordRefused as refused:
+        evidence = evidence_for(options, line, now=now, verify=verify or recovery_attest.ssh_verify)
+        entry = recovery_status.record(ledger, options.operation, line, evidence=evidence, now=now)
+    except (recovery_status.RecordRefused, recovery_attest.EvidenceRefused) as refused:
         try:
             events.emit("recovery_outcome_refused", "warning", "backup", "outcome_line_refused",
                         facts={"reason": str(refused)})

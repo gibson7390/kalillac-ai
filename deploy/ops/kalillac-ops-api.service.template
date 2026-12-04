@@ -2,7 +2,9 @@
 # Copy to /etc/systemd/system/<UNIT_NAME>-ops-api.service, replace every <PLACEHOLDER>, daemon-reload.
 #
 # Loopback only (127.0.0.1:<OPS_API_PORT>, default 8071; reach it over SSH). No database access: every answer
-# comes from <STATE_DIR>/ops. Its token is NOT the admin token (the same digest is refused at startup).
+# comes from monitoring's state /var/lib/<UNIT_NAME>-ops, read-only, as the monitoring user <OPS_USER>
+# (finding F-1; kalillac-ops-check.service.template). Its token is NOT the admin token (the same digest is
+# refused at startup).
 
 [Unit]
 Description=Kalillac owner operational API (<DEPLOYMENT_ID>)
@@ -10,11 +12,11 @@ After=network-online.target
 
 [Service]
 Type=simple
-User=<SERVICE_USER>
-Group=<SERVICE_GROUP>
+User=<OPS_USER>
+Group=<OPS_GROUP>
 UMask=0077
 WorkingDirectory=<RELEASE_DIR>/candidate
-Environment=KALILLAC_OPS_STATE_DIR=<STATE_DIR>/ops
+Environment=KALILLAC_OPS_STATE_DIR=/var/lib/<UNIT_NAME>-ops
 Environment=KALILLAC_OPS_API_PORT=<OPS_API_PORT>
 # The SHA-256 digest (not the token) of the ops read token; a file holding KALILLAC_OPS_API_TOKEN_SHA256=...
 EnvironmentFile=<DIR>/private/ops-api.env
@@ -28,7 +30,7 @@ MemoryMax=128M
 CPUQuota=10%
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadOnlyPaths=<STATE_DIR>/ops
+ReadOnlyPaths=/var/lib/<UNIT_NAME>-ops
 PrivateTmp=true
 
 [Install]

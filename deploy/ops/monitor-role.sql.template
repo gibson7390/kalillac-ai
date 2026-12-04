@@ -8,10 +8,12 @@
 -- The password is set out of band (\password in psql) and delivered to ops_check as a systemd credential;
 -- it never appears in this file, a command line or a log.
 --
--- The login can read: the schema revision, the finance ledger (reduced to counts by ops_check), and four
--- columns of the administrative audit (action, phase, outcome, time). It cannot write anything, cannot
--- read accounts, conversations, files, spaces, support requests, billing customers or sessions, and is not
--- a member of the owner, runtime, migration or administration roles.
+-- The login can read: the schema revision, the finance ledger (reduced to counts by ops_check) WITHOUT any
+-- account identifier (finance_reservations and finance_account_buckets: every column except account_id;
+-- finding F-3), and four columns of the administrative audit (action, phase, outcome, time). It cannot write
+-- anything, cannot read accounts, conversations, files, spaces, support requests, billing customers or
+-- sessions, cannot tell which account spent what, and is not a member of the owner, runtime, migration or
+-- administration roles.
 
 CREATE ROLE <MONITOR_LOGIN> LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
     CONNECTION LIMIT 2;
@@ -27,11 +29,13 @@ GRANT SELECT ON TABLE kalillac.alembic_version TO <MONITOR_LOGIN>;
 GRANT SELECT ON TABLE
     kalillac.finance_ledger_buckets,
     kalillac.finance_provider_buckets,
-    kalillac.finance_reservations,
-    kalillac.finance_account_buckets,
     kalillac.finance_unsafe_latches,
     kalillac.finance_spending_holds
 TO <MONITOR_LOGIN>;
+GRANT SELECT (id, provider, scope, day, month, reserved_microusd, state, charged_microusd, overrun_microusd,
+              bound_exceeded, basis, created_at, resolved_at) ON TABLE kalillac.finance_reservations TO <MONITOR_LOGIN>;
+GRANT SELECT (period_kind, period_start, scope, reserved_microusd, settled_microusd, overrun_microusd)
+    ON TABLE kalillac.finance_account_buckets TO <MONITOR_LOGIN>;
 GRANT SELECT (action, phase, outcome, occurred_at) ON TABLE kalillac.admin_audit_events TO <MONITOR_LOGIN>;
 
 -- Removal: REVOKE ALL ON ALL TABLES IN SCHEMA kalillac FROM <MONITOR_LOGIN>;

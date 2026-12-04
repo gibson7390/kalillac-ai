@@ -6,6 +6,9 @@
                                      200 for ready or degraded, 503 for not_ready, maintenance or unsafe
     KALILLAC_OPS_STATE_DIR           absolute path of a private directory (required by metrics)
     KALILLAC_OPS_SNAPSHOT_SECONDS    snapshot interval, 5..300 (default 15)
+    KALILLAC_OPS_SNAPSHOT_GROUP_READABLE  on: the snapshot is written 0640 instead of 0600, for a separate
+                                     monitoring user in the directory's group (setgid 2750; finding F-1,
+                                     docs/OPERATIONS_MONITORING.md, "Monitoring user"). Default off.
 
 Both flags are off by default; then nothing is installed and the application is byte-for-byte the same.
 An invalid value stops startup (fail closed), like every other Kalillac flag.
@@ -122,10 +125,11 @@ def install(api, environ: Mapping | None = None):
     if metrics_on:
         directory = state_directory(environ, required=True)
         interval = snapshot_interval(environ)
+        mode = 0o640 if flag(environ, "KALILLAC_OPS_SNAPSHOT_GROUP_READABLE") else 0o600
         from kalillac_db.engine import get_engine
         writer = metrics.SnapshotWriter(os.path.join(directory, metrics.SNAPSHOT_NAME), interval=interval,
                                         pools={"db_pool": get_engine, "billing_pool": _billing_engine},
-                                        readiness=cached.get, identity=identity(environ))
+                                        readiness=cached.get, identity=identity(environ), mode=mode)
         # Added last, so it is the outermost middleware and also observes requests other middleware refuse.
         api.add_middleware(metrics.MetricsMiddleware)
 

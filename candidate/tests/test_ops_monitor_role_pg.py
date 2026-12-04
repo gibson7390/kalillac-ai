@@ -101,12 +101,29 @@ def test_the_login_is_read_only(provisioned):
     ("GRANT CREATE ON SCHEMA kalillac TO {login}", "schema_create"),
     ("GRANT {app} TO {login}", "member_of_forbidden_role"),
     ("ALTER ROLE {login} CREATEROLE", "role_attribute_createrole"),
+    ("GRANT SELECT ON kalillac.finance_reservations TO {login}", "account_identifier_readable"),
+    ("GRANT SELECT (account_id) ON kalillac.finance_account_buckets TO {login}", "account_identifier_readable"),
+    ("REVOKE SELECT (scope) ON kalillac.finance_account_buckets FROM {login}", "allowlisted_column_missing"),
 ])
 def test_each_excess_privilege_is_refused(provisioned, grant, problem):
     w, login, engine, factory = provisioned
     admin_sql(w, grant.format(login=login, app=w.names["app"]))
     engine.dispose()
     assert problem in problems(w, factory)
+
+
+def test_the_monitoring_login_never_reads_which_account_spent_what(provisioned):
+    # Finding F-3: the account-keyed finance tables are readable column by column, never account_id.
+    w, login, engine, factory = provisioned
+    for table in ("finance_reservations", "finance_account_buckets"):
+        with pytest.raises(Exception) as denied:
+            with factory() as session, session.begin():
+                session.execute(text(f"SELECT account_id FROM kalillac.{table} LIMIT 1"))
+        assert checks._sqlstate(denied.value) == "42501", table
+        with pytest.raises(Exception) as denied:
+            with factory() as session, session.begin():
+                session.execute(text(f"SELECT * FROM kalillac.{table} LIMIT 1"))
+        assert checks._sqlstate(denied.value) == "42501", table
 
 
 def test_the_monitoring_login_cannot_read_customer_content(provisioned):

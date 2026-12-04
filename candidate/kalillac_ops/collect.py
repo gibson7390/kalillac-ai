@@ -15,8 +15,12 @@ evaluates the alert rules (kalillac_ops.alerts), emits events, writes latest-rep
 and records its own heartbeat. A second concurrent run is refused (lock), never queued.
 
 Settings (every error names the setting, never its value):
-  KALILLAC_OPS_STATE_DIR                    required, absolute: the private state directory (shared with the
-                                            application's snapshot; see docs for ownership)
+  KALILLAC_OPS_STATE_DIR                    required, absolute: monitoring's private state directory (alert
+                                            state, outbox, events, recovery ledger, report)
+  KALILLAC_OPS_APP_SNAPSHOT_DIR             absolute: where the application writes its snapshot and its jobs
+                                            their heartbeats, when monitoring runs as its own user (finding
+                                            F-1: the application cannot then write monitoring's state).
+                                            Default: KALILLAC_OPS_STATE_DIR (one shared user, as before)
   KALILLAC_OPS_APP_URL                      required: http://127.0.0.1:<port> or http://[::1]:<port>
   KALILLAC_OPS_DATABASE_URL                 the monitoring login's URL (or the credential file
                                             kalillac_ops_database_url in $CREDENTIALS_DIRECTORY); absent:
@@ -62,6 +66,8 @@ OUTBOX_FALLBACK = "outbox-fallback"
 RUN_LOCK = "ops-check.lock"
 DATABASE_URL_CREDENTIAL = "kalillac_ops_database_url"
 OWN_JOB = "ops_check"
+# Jobs run by the monitoring user itself (their heartbeats are in monitoring's own directory).
+MONITORING_JOBS = (OWN_JOB, "alert_forward")
 RUN_BUDGET_SECONDS = 15.0
 PER_CHECK_SECONDS = 5.0
 ADMIN_WINDOW_HOURS = 24
@@ -102,6 +108,11 @@ class Settings:
     event_max_age_days: int = 30
     snapshot_max_age_seconds: int = 120
     forbidden_roles: tuple = ()
+    app_snapshot_dir: Path | None = None
+
+    @property
+    def app_dir(self) -> Path:
+        return self.app_snapshot_dir or self.state_dir
 
 
 def _int(environ, name, default, low, high) -> int:
@@ -180,6 +191,11 @@ def load_settings(environ: Mapping, *, migrations_dir: Path | None = None) -> Se
         raise OpsConfigurationError("KALILLAC_OPS_DATABASE_URL must be a postgresql+psycopg:// URL.")
     if url and url == (environ.get("KALILLAC_DATABASE_URL", "") or "").strip():
         raise OpsConfigurationError("KALILLAC_OPS_DATABASE_URL must not be the application's login.")
+    app_dir = (environ.get("KALILLAC_OPS_APP_SNAPSHOT_DIR", "") or "").strip()
+    if app_dir and not os.path.isabs(app_dir):
+        raise OpsConfigurationError("KALILLAC_OPS_APP_SNAPSHOT_DIR must be an absolute path.")
+    if app_dir and os.path.normpath(app_dir) == os.path.normpath(state):
+        app_dir = ""
     head = (environ.get("KALILLAC_OPS_EXPECTED_HEAD", "") or "").strip()
     if head and not re.fullmatch(r"[A-Za-z0-9_]{1,64}", head):
         raise OpsConfigurationError("KALILLAC_OPS_EXPECTED_HEAD is not a revision id.")
@@ -204,7 +220,7 @@ def load_settings(environ: Mapping, *, migrations_dir: Path | None = None) -> Se
         event_keep=_int(environ, "KALILLAC_OPS_EVENT_KEEP", 5, 1, 50),
         event_max_age_days=_int(environ, "KALILLAC_OPS_EVENT_MAX_AGE_DAYS", 30, 1, 3650),
         snapshot_max_age_seconds=_int(environ, "KALILLAC_OPS_SNAPSHOT_MAX_AGE_SECONDS", 120, 30, 3600),
-        forbidden_roles=monitor_role.forbidden_roles(environ))
+        forbidden_roles=monitor_role.forbidden_roles(environ), app_snapshot_dir=Path(app_dir) if app_dir else None)
 
 
 # --- sources ------------------------------------------------------------------------------------------
@@ -358,6 +374,16 @@ def _default_engine(url: str):
                                                                 "application_name": "kalillac_ops_check"})
 
 
+class _AppJobs:
+    """Heartbeats of the application's jobs from its directory; monitoring's own jobs from its private one."""
+
+    def __init__(self, app_directory: Path, own: jobs.Heartbeats):
+        self.app, self.own = jobs.Heartbeats(app_directory), own
+
+    def read(self, job: str):
+        return (self.own if job in MONITORING_JOBS else self.app).read(job)
+
+
 def run(settings: Settings, *, clock: Callable[[], datetime] | None = None, engine_factory: Callable | None = None,
         probe: Callable | None = None, channel=None) -> RunResult:
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -381,7 +407,8 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
     now = clock()
     correlation = new_id()
     beats = jobs.Heartbeats(state_dir / HEARTBEATS)
-    snapshot, snapshot_result = read_snapshot(state_dir / metrics.SNAPSHOT_NAME, now,
+    job_beats = beats if settings.app_snapshot_dir is None else _AppJobs(settings.app_dir / HEARTBEATS, beats)
+    snapshot, snapshot_result = read_snapshot(settings.app_dir / metrics.SNAPSHOT_NAME, now,
                                               settings.snapshot_max_age_seconds)
     identity = dict((snapshot or {}).get("identity") or {})
     deployment, release = identity.get("deployment"), identity.get("release")
@@ -395,7 +422,7 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
     run_list = [health.Check("app", "app", probe or probe_health(settings.app_url)),
                 *database_checks,
                 health.Check("storage_host", "storage", checks.storage(settings.volumes)),
-                health.Check("jobs", "jobs", checks.jobs(beats, settings.expected_jobs, clock)),
+                health.Check("jobs", "jobs", checks.jobs(job_beats, settings.expected_jobs, clock)),
                 health.Check("backup", "backup", checks.backup(status, max_age_hours=settings.backup_max_age_hours,
                                                                verify_max_age_hours=settings.verify_max_age_hours,
                                                                clock=clock)),

@@ -332,8 +332,8 @@ def billing(environ: Mapping, credentials_directory: str | None = None):
 
 
 def finance_summary(anomalies: list) -> dict:
-    """Counts by kind and severity from kalillac_db.repositories.finance_admin.anomalies: never an account
-    id, an amount or a date (an operator reads those through the existing finance report)."""
+    """Counts by kind from kalillac_ops.finance_view.anomalies: never an account (that module reads no account
+    id at all), an amount or a date (an operator reads those through the existing finance report)."""
     counts: dict[str, int] = {}
     for item in anomalies:
         kind = item.get("kind")
@@ -349,14 +349,15 @@ FINANCE_CONCERNS = ("stale_reservation", "scope_near_ceiling", "provider_near_ce
 
 def finance(session_factory_provider: Callable, limits_provider: Callable | None = None,
             clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)):
-    """The financial safeguards, from the existing ledger reconciliation (finance_admin.anomalies) in one
-    REPEATABLE READ, READ ONLY snapshot. Ledger drift or an overrun: unsafe (exposure is not what the ledger
+    """The financial safeguards, from the ledger reconciliation without account identifiers
+    (kalillac_ops.finance_view.anomalies, finding F-3) in one REPEATABLE READ, READ ONLY snapshot. Ledger drift or an overrun: unsafe (exposure is not what the ledger
     says); a latch or the spending hold: degraded (paid calls are being refused, by design)."""
     def check():
         factory = session_factory_provider()
         if factory is None:
             return result("finance", DISABLED, "database_disabled")
         from kalillac_db.repositories import finance_admin
+        from . import finance_view
         limits = None
         if limits_provider is not None:
             try:
@@ -367,7 +368,7 @@ def finance(session_factory_provider: Callable, limits_provider: Callable | None
             with factory() as session, session.begin():
                 finance_admin.read_snapshot(session)
                 _bounded(session)
-                found = finance_admin.anomalies(session, clock(), limits)
+                found = finance_view.anomalies(session, clock(), limits)
         except Exception as error:
             if _sqlstate(error) == "42501":
                 return result("finance", UNKNOWN, "not_permitted")

@@ -4,7 +4,9 @@ Monitoring never uses the runtime role, the owner, the migration login or the ad
 its own login with exactly the reads below, nothing more:
 
     SELECT on kalillac.alembic_version                    schema compatibility (the runtime is denied it)
-    SELECT on the finance ledger tables (FINANCE_TABLES)  finance_admin.anomalies, reduced to counts
+    SELECT on the finance tables without an account key   kalillac_ops.finance_view.anomalies, reduced to counts
+    SELECT on every column of finance_reservations and finance_account_buckets EXCEPT account_id (finding F-3):
+                                                          the login can never read which account spent what
     SELECT (action, phase, outcome, occurred_at) on kalillac.admin_audit_events
                                                           counts of recent administrative actions;
                                                           never the actor, target, detail or operation id
@@ -12,17 +14,24 @@ its own login with exactly the reads below, nothing more:
 `verify(session)` runs as that login (ops_check runs it before every collection, and refuses to collect if
 it fails) and returns the problems it finds: any write privilege anywhere in the schema, any read beyond
 the allowlist, a forbidden audit column, a role attribute (superuser, createrole, createdb, replication,
-bypassrls), membership in an owner, runtime, migration or administration role, CREATE on the schema, or
-EXECUTE on a SECURITY DEFINER function. It is a check, not a grant: provisioning stays with the owner.
+bypassrls), membership in an owner, runtime, migration or administration role, CREATE on the schema,
+EXECUTE on a SECURITY DEFINER function, a table-level read or an `account_id` read on an account-keyed finance
+table, or a missing column grant there. It is a check, not a grant: provisioning stays with the owner.
 """
 from __future__ import annotations
 
 from typing import Iterable
 
 SCHEMA = "kalillac"
-FINANCE_TABLES = ("finance_ledger_buckets", "finance_provider_buckets", "finance_reservations",
-                  "finance_account_buckets", "finance_unsafe_latches", "finance_spending_holds")
+FINANCE_TABLES = ("finance_ledger_buckets", "finance_provider_buckets", "finance_unsafe_latches",
+                  "finance_spending_holds")
 READ_TABLES = ("alembic_version",) + FINANCE_TABLES
+# Column-level reads only (kalillac_ops.finance_view.ACCOUNT_KEYED): never account_id, never the whole table.
+COLUMN_TABLES = {"finance_reservations": ("id", "provider", "scope", "day", "month", "reserved_microusd", "state",
+                                          "charged_microusd", "overrun_microusd", "bound_exceeded", "basis",
+                                          "created_at", "resolved_at"),
+                 "finance_account_buckets": ("period_kind", "period_start", "scope", "reserved_microusd",
+                                             "settled_microusd", "overrun_microusd")}
 AUDIT_TABLE = "admin_audit_events"
 AUDIT_COLUMNS = ("action", "phase", "outcome", "occurred_at")
 WRITE_PRIVILEGES = ("INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
@@ -75,9 +84,22 @@ def verify(session, forbidden: Iterable[str] = ()) -> list:
             problems.append("write_privilege")
         if can_read and name not in READ_TABLES:
             problems.append("read_beyond_allowlist")
-    for name in READ_TABLES:
+    for name in (*READ_TABLES, *COLUMN_TABLES):
         if name not in present:
             problems.append("allowlisted_table_missing")
+    for name, allowed in COLUMN_TABLES.items():
+        if name not in present:
+            continue
+        readable = {column for column, can_read in session.execute(text(
+            "SELECT a.attname, has_column_privilege(current_user, a.attrelid, a.attnum, 'SELECT') "
+            "FROM pg_attribute a WHERE a.attrelid = to_regclass(:t) AND a.attnum > 0 AND NOT a.attisdropped"),
+            {"t": f"{SCHEMA}.{name}"}).all() if can_read}
+        if "account_id" in readable:
+            problems.append("account_identifier_readable")
+        if readable - set(allowed) - {"account_id"}:
+            problems.append("finance_column_beyond_allowlist")
+        if set(allowed) - readable:
+            problems.append("allowlisted_column_missing")
     if AUDIT_TABLE in present:
         columns = session.execute(text(
             "SELECT a.attname, has_column_privilege(current_user, a.attrelid, a.attnum, 'SELECT') "

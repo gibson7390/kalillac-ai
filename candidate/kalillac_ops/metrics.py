@@ -149,9 +149,12 @@ class SnapshotWriter:
 
     def __init__(self, path, registry: Registry | None = None, *, interval: float = 15.0,
                  pools: Mapping[str, Callable] | None = None, readiness: Callable | None = None,
-                 identity: Mapping | None = None):
+                 identity: Mapping | None = None, mode: int = 0o600):
         if interval < 1.0:
             raise ValueError("interval")
+        if mode not in storefile.MODES:
+            raise ValueError("mode")
+        self.mode = mode                     # 0o640: readable by the monitoring group (finding F-1).
         self.path, self.registry, self.interval = path, registry or REGISTRY, interval
         self.pools = dict(pools or {})
         self.readiness = readiness           # () -> health.Report: the in-process checks, for ops_check.
@@ -178,7 +181,7 @@ class SnapshotWriter:
                 snapshot["readiness"] = self.readiness().as_dict()
             except Exception:
                 snapshot["readiness"] = None
-        storefile.write_json(self.path, snapshot)
+        storefile.write_json(self.path, snapshot, mode=self.mode)
 
     def _run(self):
         delay = 1.0                              # First snapshot shortly after start, then every interval.

@@ -1,0 +1,15 @@
+# Kalillac alert forwarding timer. TEMPLATE: see kalillac-ops-forward.service.template. Enable only after
+# owner decision OPS-1. Add `alert_forward=600` to KALILLAC_OPS_EXPECTED_JOBS so a forwarder that stops
+# running, or keeps failing, is itself reported (it shows in the owner API even when no alert can be sent).
+
+[Unit]
+Description=Kalillac alert forwarding timer (<DEPLOYMENT_ID>)
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=1min
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

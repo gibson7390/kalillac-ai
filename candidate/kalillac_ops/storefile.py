@@ -1,7 +1,9 @@
 """Small private state files for operations: atomic JSON replace and bounded JSON-lines append.
 
 Operational state never needs a database write (the monitoring login has none). Files are created mode 0600
-inside an operator-chosen private directory; a symlinked path is refused. An interrupted append leaves at
+inside an operator-chosen private directory; a symlinked path is refused. The application's own outputs for
+monitoring (its metrics snapshot and job heartbeats) may instead be 0640 in a setgid directory of the
+monitoring group, so a separate monitoring user can read them (finding F-1); nothing else is ever 0640. An interrupted append leaves at
 most one partial last line, which readers skip; an interrupted replace leaves the previous file intact.
 """
 from __future__ import annotations
@@ -12,6 +14,7 @@ from pathlib import Path
 import tempfile
 
 MAX_STATE_BYTES = 1 << 20
+MODES = (0o600, 0o640)
 
 
 class StateError(Exception):
@@ -26,8 +29,10 @@ def _check_parent(path: Path) -> None:
         raise StateError("state path is a link")
 
 
-def write_json(path, value) -> None:
+def write_json(path, value, *, mode: int = 0o600) -> None:
     """Replace path with value as JSON, atomically (temporary file, fsync, os.replace)."""
+    if mode not in MODES:
+        raise ValueError("mode")
     path = Path(path)
     _check_parent(path)
     data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
@@ -39,7 +44,7 @@ def write_json(path, value) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
+        os.chmod(temporary, mode)
         os.replace(temporary, path)
     except BaseException:
         try:
