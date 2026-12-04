@@ -17351,3 +17351,11 @@ if os.getenv("KALILLAC_ACCOUNTS_ENABLED", "").strip().lower() in {
     # The account a request expects (X-Kalillac-Account), kept for that request only; the account checks
     # refuse a request that expects another account than its session's (kalillac_accounts/expected_account.py).
     api.add_middleware(ExpectedAccountMiddleware)
+
+
+# Operational monitoring (docs/OPERATIONS_MONITORING.md). Does nothing unless KALILLAC_OPS_METRICS_ENABLED or
+# KALILLAC_OPS_READINESS_ENABLED is on; then a pass-through metrics middleware (outermost) and/or GET /api/ready.
+# GET /api/health and every chat and response path are unchanged.
+from kalillac_ops.integration import install as _install_operational_monitoring
+
+_install_operational_monitoring(api)
