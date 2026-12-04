@@ -103,6 +103,7 @@ import uuid
 
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 
 from kalillac_db.models import AccountBilling, User
@@ -133,6 +134,7 @@ from .deadlines import (
     DeadlineGateway,
     bounded,
     is_timeout,
+    with_deadline,
 )
 from .gateway import (
     BillingGateway,
@@ -680,6 +682,7 @@ def _settle_unstored_attempt(user_id, *, gateway, session_factory, clock, author
         None, user_id, billing, attempt, finding, gateway, recover=False), authorize).result
 
 
+@with_deadline(CHECKOUT_DEADLINE_SECONDS)
 def start_checkout(
     user_id: uuid.UUID,
     *,
@@ -704,8 +707,8 @@ def start_checkout(
         return _start_checkout(user_id, gateway=gateway, session_factory=session_factory, price_id=price_id,
                                success_url=success_url, cancel_url=cancel_url, clock=clock,
                                authorize=authorize)
-    except DBAPIError as exc:
-        # A lock or statement timeout rolled its transaction back: nothing was written, and the attempt
+    except (DBAPIError, PoolTimeout) as exc:
+        # A lock or statement timeout rolled its transaction back (or no billing connection was free): nothing was written, and the attempt
         # (if any) is kept, so this is the same "retry later" as a provider failure.
         if is_timeout(exc):
             print("WARN: BILLING_CHECKOUT_BUSY")
@@ -1109,6 +1112,7 @@ def _unmatched(session: Session, event: WebhookEvent) -> WebhookOutcome:
     return WebhookOutcome("unmatched")
 
 
+@with_deadline(WEBHOOK_DEADLINE_SECONDS)
 def process_webhook(
     payload: bytes,
     signature: str,
@@ -1532,6 +1536,7 @@ def reconcile_account(
                               allowed_price_ids=allowed_price_ids, clock=clock)
 
 
+@with_deadline(RECONCILE_DEADLINE_SECONDS)
 def _reconcile_account(
     user_id: uuid.UUID,
     *,
@@ -1628,7 +1633,7 @@ def _reconcile_account(
                 billing.closure_backend_pid = backend
                 billing.closure_proof_id = proof
             return result
-    except DBAPIError as exc:
+    except (DBAPIError, PoolTimeout) as exc:
         # The transaction has already rolled back. Neither the driver's
         # message nor its SQL is carried on.
         if _is_operator_timeout(exc):
@@ -1687,6 +1692,7 @@ def _other_completions_ended(gateway, finding: _AttemptFinding, chosen: str) -> 
     return True
 
 
+@with_deadline(RECONCILE_DEADLINE_SECONDS)
 def resolve_checkout_attempt(
     user_id: uuid.UUID,
     evidence: AttemptEvidence,
@@ -1766,7 +1772,7 @@ def resolve_checkout_attempt(
             _store_session(attempt.attempt_id, checkout)(billing)
             print("WARN: BILLING_CHECKOUT_ATTEMPT_EVIDENCE_RECORDED")
             return _recover_from_checkout(session, user_id, billing, gateway, allowed_price_ids, checkout)
-    except DBAPIError as exc:
+    except (DBAPIError, PoolTimeout) as exc:
         if _is_operator_timeout(exc):
             raise ReconciliationBusy() from None
         raise
@@ -1847,6 +1853,7 @@ def _change_subscription(gateway, subscription_id, change, achieved):
     return state, achieved(state)
 
 
+@with_deadline(SUBSCRIPTION_CHANGE_DEADLINE_SECONDS)
 def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids,
                          action, authorize, operation_id, expected_subscription_id=None):
     """expected_subscription_id binds an operation to the subscription it was first issued for (an
@@ -1931,10 +1938,10 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
             access_until = (paid_entitlement_expiry(state)
                             if tier_for_subscription(state, allowed_price_ids) == TIER_PAID else None)
             return CancellationOutcome("scheduled", access_until)
-    except DBAPIError:
+    except (DBAPIError, PoolTimeout):
         if not attempted:
             # Rolled back before any change was sent (a lock or statement timeout, a lost
-            # connection): nothing changed anywhere.
+            # connection, no free billing connection): nothing changed anywhere.
             print("WARN: BILLING_SUBSCRIPTION_CHANGE_NOT_SENT")
             return CancellationOutcome("provider_unavailable")
         print("WARN: BILLING_SUBSCRIPTION_CHANGE_UNCONFIRMED")

@@ -15158,12 +15158,15 @@ if os.getenv("KALILLAC_BILLING_ENABLED", "").strip().lower() in {
 
     from kalillac_billing.config import load_billing_config
     from kalillac_billing.router import build_billing_router
+    from kalillac_db.engine import get_billing_session_factory
 
-    # Raises BillingConfigError naming the bad setting (never its value).
+    # Raises BillingConfigError naming the bad setting (never its value). Billing runs on its own pool, so a
+    # slow provider never takes the connections sign-in uses (docs/COMMERCIAL_LIFECYCLE_DESIGN.md, A4).
     api.include_router(
         build_billing_router(
             config=load_billing_config(),
             settings=_account_settings,
+            session_factory=get_billing_session_factory,
             v1_security=_v1_account_security,
             closure_state=api.state,
         )

@@ -49,7 +49,10 @@ def build(environ=os.environ):
     if billing_enabled():
         from kalillac_billing.config import load_billing_config
         from kalillac_billing.stripe_gateway import StripeGateway
+        from kalillac_billing.deadlines import install_statement_deadlines
         config = load_billing_config()
+        # Billing operations run from here are statement-bounded by their deadlines, as in the application.
+        install_statement_deadlines(engine)
         billing = BillingActions(gateway=StripeGateway(config), session_factory=factory,
                                  allowed_price_ids=config.allowed_price_ids)
 

@@ -18,9 +18,12 @@ import stripe
 
 from .config import BillingConfig
 from .deadlines import (
+    PROVIDER_CALL_BUDGET_SECONDS,
     STRIPE_CONNECT_TIMEOUT_SECONDS,
     STRIPE_MAX_NETWORK_RETRIES,
     STRIPE_READ_TIMEOUT_SECONDS,
+    ProviderCallAbandoned,
+    call_within,
 )
 from .gateway import (
     BillingOutcomeUnknown,
@@ -255,19 +258,64 @@ def dispute_state_from_stripe(dispute: Any) -> DisputeState:
     )
 
 
+# Client methods that never reach Stripe (signature verification is local).
+_LOCAL_CLIENT_METHODS = frozenset({"construct_event"})
+
+
+class _WallClockClient:
+    """The Stripe client with every request capped in elapsed time (kalillac_billing.deadlines.call_within).
+
+    The HTTP client's connect and read timeouts bound each socket wait, not a whole request: a response that
+    keeps trickling in can outlast them. Here the caller stops waiting after PROVIDER_CALL_BUDGET_SECONDS
+    whatever the request is doing, and the request is then treated exactly like a lost connection
+    (stripe.APIConnectionError, so every caller's existing mapping applies: outcome unknown for a change,
+    provider error for a read). A request that never started because PROVIDER_CALL_SLOTS were in flight raises
+    deadlines.ProviderCallsSaturated, a BillingRequestRefused: nothing was sent."""
+
+    def __init__(self, target: Any, seconds: float = PROVIDER_CALL_BUDGET_SECONDS) -> None:
+        object.__setattr__(self, "_target", target)
+        object.__setattr__(self, "_seconds", seconds)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Assignments reach the wrapped client (tests replace a client method this way).
+        setattr(self._target, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(self._target, name)
+
+    def __getattr__(self, name: str) -> Any:
+        attribute = getattr(self._target, name)
+        if name.startswith("_") or name in _LOCAL_CLIENT_METHODS:
+            return attribute
+        if not callable(attribute):
+            return _WallClockClient(attribute, self._seconds)
+
+        def capped(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return call_within(lambda: attribute(*args, **kwargs), self._seconds)
+            except ProviderCallAbandoned:
+                raise stripe.APIConnectionError("request abandoned at its elapsed-time cap") from None
+
+        return capped
+
+    def __repr__(self) -> str:
+        return "_WallClockClient()"
+
+
 class StripeGateway:
     def __init__(self, config: BillingConfig) -> None:
         self._config = config
         # Bounded calls (kalillac_billing.deadlines): a connect and a read timeout, and no automatic
         # network retry, so no call can sleep on a provider Retry-After while the caller holds the
         # account's billing gate. Callers retry under the same idempotency key.
-        self._client = stripe.StripeClient(
+        # Each request is also capped in elapsed time (_WallClockClient), which the socket timeouts are not.
+        self._client = _WallClockClient(stripe.StripeClient(
             config.secret_key,
             max_network_retries=STRIPE_MAX_NETWORK_RETRIES,
             http_client=stripe.RequestsClient(
                 timeout=(STRIPE_CONNECT_TIMEOUT_SECONDS, STRIPE_READ_TIMEOUT_SECONDS),
             ),
-        )
+        ))
 
     def create_checkout_session(
         self,

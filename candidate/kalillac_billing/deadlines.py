@@ -26,6 +26,10 @@ timeout rolls the transaction back; nothing partial is written.
 """
 from __future__ import annotations
 
+import contextvars
+from contextlib import contextmanager
+import functools
+import threading
 import time
 from typing import Callable
 
@@ -62,6 +66,19 @@ BILLING_TIMEOUT_STATEMENTS = (
 )
 # PostgreSQL SQLSTATEs for lock_not_available (lock_timeout) and query_canceled (statement_timeout).
 TIMEOUT_SQLSTATES = frozenset({"55P03", "57014"})
+
+# Genuine elapsed bounds (docs/COMMERCIAL_LIFECYCLE_DESIGN.md, A4). The client's connect and read timeouts
+# bound each socket wait, not a whole request (a response that trickles in can outlast them), so every Stripe
+# request also runs under a wall-clock cap: past PROVIDER_CALL_BUDGET_SECONDS the caller stops waiting and the
+# request's outcome is unknown (exactly as for a lost connection), whatever the abandoned request later does.
+# At most PROVIDER_CALL_SLOTS requests (running or abandoned) exist at once; past that a new request is not
+# sent at all (a refusal: nothing changed).
+PROVIDER_CALL_SLOTS = 16
+# Billing's own connection pool (kalillac_db.engine.get_billing_session_factory): a billing operation waiting on
+# Stripe holds one of these, never one of the connections authentication uses.
+BILLING_POOL_SIZE = 3
+BILLING_POOL_OVERFLOW = 0
+BILLING_POOL_TIMEOUT_SECONDS = 2
 
 
 class BillingDeadlineExceeded(BillingRequestRefused):
@@ -125,8 +142,132 @@ def bounded(gateway, seconds: float):
     return DeadlineGateway(gateway, BillingDeadline(seconds))
 
 
+class ProviderCallAbandoned(Exception):
+    """A provider request outlived its wall-clock cap; the caller stopped waiting. Its outcome is unknown."""
+
+
+class ProviderCallsSaturated(BillingRequestRefused):
+    """PROVIDER_CALL_SLOTS requests are already in flight; this one was not sent, so it changed nothing (a
+    refusal, like BillingDeadlineExceeded)."""
+
+
+_SLOTS = threading.BoundedSemaphore(PROVIDER_CALL_SLOTS)
+
+
+def call_within(fn: Callable, seconds: float = PROVIDER_CALL_BUDGET_SECONDS):
+    """fn() on its own daemon thread, waited for at most `seconds` (wall clock). Raises ProviderCallsSaturated
+    (nothing started) or ProviderCallAbandoned (started, outcome unknown); otherwise fn's result or error."""
+    if not _SLOTS.acquire(blocking=False):
+        print("WARN: BILLING_PROVIDER_CALLS_SATURATED")
+        raise ProviderCallsSaturated()
+    box: dict = {}
+    done = threading.Event()
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as error:        # Carried to the caller unchanged.
+            box["error"] = error
+        finally:
+            _SLOTS.release()
+            done.set()
+
+    threading.Thread(target=run, name="kalillac-provider-call", daemon=True).start()
+    if not done.wait(seconds):
+        print("WARN: BILLING_PROVIDER_CALL_ABANDONED")
+        raise ProviderCallAbandoned()
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+# The deadline of the billing operation running in this context (a request's thread, a tool's process), read
+# by the billing engine before every statement (install_statement_deadlines).
+_CURRENT_DEADLINE: contextvars.ContextVar = contextvars.ContextVar("kalillac_billing_deadline", default=None)
+# A statement never gets less than this (PostgreSQL treats 0 as "no limit"): past the deadline every statement
+# is cancelled at once.
+_MINIMUM_STATEMENT_MS = 1
+
+
+@contextmanager
+def deadline_scope(gateway):
+    """Run billing database work under the deadline of `gateway` (a DeadlineGateway), unless an outer scope
+    already set an earlier one."""
+    deadline = getattr(gateway, "deadline", None)
+    outer = _CURRENT_DEADLINE.get()
+    if deadline is None or (outer is not None and outer.remaining() <= deadline.remaining()):
+        yield
+        return
+    token = _CURRENT_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        _CURRENT_DEADLINE.reset(token)
+
+
+def with_deadline(seconds: float):
+    """Decorate a billing operation that takes a keyword `gateway`: it receives the gateway bounded by a
+    deadline of `seconds` (or the caller's, earlier one) and every database statement it runs is limited to that
+    deadline's remaining time."""
+
+    def decorate(fn):
+        @functools.wraps(fn)
+        def run(*args, **kwargs):
+            gateway = bounded(kwargs.get("gateway"), seconds)
+            if gateway is not None:
+                kwargs["gateway"] = gateway
+            with deadline_scope(gateway):
+                return fn(*args, **kwargs)
+
+        return run
+
+    return decorate
+
+
+def statement_limits(deadline) -> tuple[int, int]:
+    """(statement_timeout ms, lock_timeout ms) for the next statement: the fixed limits, shortened to the
+    operation's remaining time."""
+    statement = int(_seconds(BILLING_STATEMENT_TIMEOUT) * 1000)
+    lock = int(_seconds(BILLING_LOCK_TIMEOUT) * 1000)
+    if deadline is not None:
+        left = max(_MINIMUM_STATEMENT_MS, int(deadline.remaining() * 1000))
+        statement, lock = min(statement, left), min(lock, left)
+    return statement, lock
+
+
+def _seconds(value: str) -> float:
+    if not value.endswith("s"):
+        raise ValueError(value)
+    return float(value[:-1])
+
+
+def install_statement_deadlines(engine) -> None:
+    """On a PostgreSQL billing engine: before every statement run inside a deadline_scope, set this
+    transaction's statement_timeout and lock_timeout to what the operation has left, so no statement (and no
+    lock wait) can run past the operation's deadline. Outside a scope nothing is added."""
+    from sqlalchemy import event
+
+    if engine.dialect.name != "postgresql":
+        return
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _bound(conn, cursor, statement, parameters, context, executemany):
+        deadline = _CURRENT_DEADLINE.get()
+        if deadline is None or conn.in_transaction() is False:
+            return
+        statement_ms, lock_ms = statement_limits(deadline)
+        cursor.execute("SELECT pg_catalog.set_config('statement_timeout', %s, true),"
+                       " pg_catalog.set_config('lock_timeout', %s, true)",
+                       (f"{statement_ms}ms", f"{lock_ms}ms"))
+
+
 def is_timeout(error) -> bool:
-    """True for a database error raised by lock_timeout or statement_timeout."""
+    """True for a database error raised by lock_timeout or statement_timeout, and for billing's pool having no
+    free connection within BILLING_POOL_TIMEOUT_SECONDS (nothing ran: the same "busy, retry later")."""
+    from sqlalchemy.exc import TimeoutError as PoolTimeout
+
+    if isinstance(error, PoolTimeout):
+        return True
     original = getattr(error, "orig", None)
     sqlstate = getattr(original, "sqlstate", None) or getattr(original, "pgcode", None)
     return sqlstate in TIMEOUT_SQLSTATES

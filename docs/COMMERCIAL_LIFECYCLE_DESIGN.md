@@ -201,35 +201,57 @@ So billing resolution is not a moment. It is a condition that is re-checked from
 
 ## A4. Bounded billing work and database availability
 
-- **Isolation.** Billing transactions use their own engine and pool
-  (`kalillac_db.engine.get_billing_session_factory`, `application_name=kalillac-billing`). A
-  billing operation holding a connection while it waits on Stripe can never take one that
-  authentication needs. The billing pool's size and timeout bound its own queue. A billing request
-  that cannot get a connection fails fast, with "retry later" semantics.
-- **Genuine elapsed bound for provider calls.** Each Stripe HTTP request runs with a wall-clock cap
-  (`PROVIDER_CALL_BUDGET_SECONDS`). A request still running at the cap is abandoned. Its outcome is
-  reported as unknown (`BillingOutcomeUnknown`) and never as success or refusal. The number of
-  abandoned requests still in flight is capped. Past the cap, new provider calls are not started
-  (nothing sent). Before each call, the operation deadline still checks that a whole call fits.
-- **Genuine elapsed bound for database work.** Before every statement of a billing transaction,
-  the billing engine sets `statement_timeout` and `lock_timeout` to the smaller of the fixed limit
-  and the operation's remaining time. A statement can never run past the operation deadline. Once
-  the deadline has passed, no statement starts.
+Invariant: no billing operation can hold a database connection, a lock or a provider request longer than
+its fixed deadline (plus one statement's cancellation), and billing alone can never take the connections
+sign-in and the other account routes use. Unknown provider outcomes stay unknown.
+
+- **Isolation.** The application builds the billing router on its own pool
+  (`kalillac_db.engine.get_billing_session_factory`: the ordinary database and credentials, a separate
+  engine of `BILLING_POOL_SIZE` = 3 connections, no overflow, `application_name=kalillac-v31-billing`). A
+  billing operation stalled on Stripe holds one of those, never an ordinary one. A billing request that finds
+  none free fails after `BILLING_POOL_TIMEOUT_SECONDS` (2 s) as "busy": the pool timeout is treated like a
+  lock timeout (`deadlines.is_timeout`), so Checkout answers "retry later", cancel/resume
+  `provider_unavailable` (nothing was sent), reconciliation `ReconciliationBusy`, and a webhook is redelivered.
+  A non-PostgreSQL factory (test databases) is used as it is.
+- **Elapsed bound for provider requests.** The HTTP client's connect and read timeouts bound each socket
+  wait, not a whole request. `stripe_gateway._WallClockClient` runs every Stripe request through
+  `deadlines.call_within`: on its own thread, waited for at most `PROVIDER_CALL_BUDGET_SECONDS` (20 s). A
+  request still running at the cap is abandoned and raised as `stripe.APIConnectionError`, so every existing
+  mapping applies unchanged: a subscription change becomes `outcome_unknown` (read back, never assumed), a
+  read becomes a provider error, a Checkout create keeps its attempt and idempotency key. At most
+  `PROVIDER_CALL_SLOTS` (16) requests, running or abandoned, exist at once; past that a request is not
+  started (`ProviderCallsSaturated`, a `BillingRequestRefused`: nothing sent). The operation deadline still
+  starts a call only while a whole call fits. Signature verification (`construct_event`) stays local.
+- **Elapsed bound for database work.** Each billing operation (`start_checkout`, `process_webhook`,
+  `_reconcile_account`, `resolve_checkout_attempt`, `_mutate_subscription`) runs under
+  `deadlines.with_deadline`, which publishes its deadline in a context variable; a nested operation keeps
+  the outer, earlier one. On the billing engine (and the owner administration server's engine) a
+  `before_cursor_execute` listener sets, before every statement in a transaction,
+  `set_config('statement_timeout' / 'lock_timeout', …, true)` to the smaller of the fixed limit and the
+  remaining time (at least 1 ms, so once the deadline has passed every statement is cancelled at once).
+  The settings are transaction-local and nothing is added outside an operation. The fixed `SET LOCAL`
+  limits (5 s lock, 30 s statement, 180 s idle) stay as the outer bound.
 - **Coordination is kept.** The per-account gate and the account row lock are still held across the
-  provider calls that need them:
-  - the closure confirmation (KLB02 proves the gate is held);
-  - webhook reconciliation.
+  provider calls that need them (the closure confirmation, where KLB02 proves the gate is held; webhook
+  reconciliation; cancel/resume). They are now bounded by the genuine deadline, held on the isolated pool,
+  and lock only the one account. Releasing them would need an equivalent fence, which PostgreSQL cannot
+  provide against Stripe-side changes.
+- **After an interruption.** A rolled-back transaction leaves the durable obligations in place (the
+  attempt, the linked subscription, the unrecorded webhook event, which Stripe redelivers); the closure gate
+  is released and the guard then refuses the closure. Reconciliation settles them later.
 
-  These are now bounded by the genuine deadline, run in the isolated pool, and lock only the one
-  account. Releasing them would need an equivalent fencing mechanism, which PostgreSQL cannot
-  provide against Stripe.
-- **After an interruption.** A rolled-back transaction leaves the durable obligations in place:
-  - the attempt;
-  - the linked subscription;
-  - the webhook event not yet recorded, so Stripe redelivers it;
-  - the closure gate, which is released.
+Alternatives considered: (a) releasing the account lock around provider calls: rejected, it removes the
+coordination closure and webhooks rely on, with no equivalent fence; (b) per-request asyncio timeouts:
+the billing service is synchronous and runs in the threadpool, so a thread-based cap is the only one that
+bounds the caller; (c) a larger shared pool: does not isolate, only delays exhaustion.
 
-  Reconciliation settles them later.
+Residual limits: an abandoned request's thread keeps running until the HTTP client's own socket timeouts
+end it (it holds a slot meanwhile, which is what `PROVIDER_CALL_SLOTS` bounds). Each capped request runs on
+a fresh thread, so the client's per-thread HTTP session is not reused (a new TLS connection per call). The
+closure refresh's own `close` step (the V1 authority) runs outside the statement scope, under the fixed
+limits only, because it follows the refresh by design. Operator tools that build their own engines
+(`tools/v1_account_support.py`, the reconciliation tool) keep the fixed limits and the per-call deadline
+checks but not the per-statement listener.
 
 ## A5. Administrative external operations
 

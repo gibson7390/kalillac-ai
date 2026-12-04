@@ -16,6 +16,9 @@ from .config import load_database_config, load_database_url
 _ENGINE: Engine | None = None
 _SESSION_FACTORY: sessionmaker[Session] | None = None
 _ENGINE_LOCK = Lock()
+# (the ordinary engine it was derived from, billing's factory)
+_BILLING: tuple[Engine, sessionmaker[Session]] | None = None
+_BILLING_LOCK = Lock()
 
 
 def get_engine() -> Engine | None:
@@ -114,6 +117,54 @@ def get_session_factory() -> sessionmaker[Session] | None:
         return None
 
     return _SESSION_FACTORY
+
+
+def get_billing_session_factory() -> sessionmaker[Session] | None:
+    """Billing's own session factory, or None when DB support is disabled (docs/COMMERCIAL_LIFECYCLE_DESIGN.md,
+    A4).
+
+    The database and credentials of get_session_factory(), on a separate small pool: a billing operation keeps
+    its connection while it waits for Stripe, so billing alone can exhaust only these connections, never the
+    ones sign-in and every other account route use. A request that finds them all taken fails within
+    BILLING_POOL_TIMEOUT_SECONDS (billing's 503 "busy" answer). Every statement run inside a billing operation
+    is limited to the operation's remaining time (kalillac_billing.deadlines.install_statement_deadlines).
+    A non-PostgreSQL factory (test databases) is returned as it is. Nothing billing-specific is imported unless
+    billing asks for this factory."""
+
+    global _BILLING
+
+    ordinary = get_session_factory()
+    if ordinary is None:
+        return None
+    bind = ordinary.kw.get("bind")
+    if not isinstance(bind, Engine) or bind.dialect.name != "postgresql":
+        return ordinary
+    current = _BILLING
+    if current is not None and current[0] is bind:
+        return current[1]
+
+    from kalillac_billing import deadlines
+
+    with _BILLING_LOCK:
+        if _BILLING is None or _BILLING[0] is not bind:
+            engine = create_engine(
+                bind.url,
+                pool_size=deadlines.BILLING_POOL_SIZE,
+                max_overflow=deadlines.BILLING_POOL_OVERFLOW,
+                pool_timeout=deadlines.BILLING_POOL_TIMEOUT_SECONDS,
+                pool_pre_ping=True,
+                pool_recycle=1800,
+                echo=False,
+                hide_parameters=True,
+                connect_args={
+                    "connect_timeout": 3,
+                    "application_name": "kalillac-v31-billing",
+                },
+            )
+            deadlines.install_statement_deadlines(engine)
+            _BILLING = (bind, sessionmaker(bind=engine, expire_on_commit=False))
+
+    return _BILLING[1]
 
 
 def get_spaces_session_factory():

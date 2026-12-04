@@ -166,6 +166,15 @@ The invariants, the lifecycle states, the proofs and the alternatives considered
   ends a transaction whose worker stopped while holding the gate; a closure gate ended that way loses its
   locks, and the guard then refuses the closure.
 
+* Every Stripe request is also capped in elapsed time (20 s, on its own thread): one that is still running is
+  abandoned and treated as a lost connection (unknown outcome for a change). At most 16 requests may be in
+  flight; past that nothing is sent (a refusal).
+* Inside a billing operation every statement's `statement_timeout` and `lock_timeout` are lowered to the
+  operation's remaining time, so no statement or lock wait outlives the operation.
+* Billing has its own pool of 3 connections (`get_billing_session_factory`); a billing request that finds
+  none free answers "busy" within 2 s. Billing therefore can never take the connections sign-in uses.
+  Design and residual limits: `docs/COMMERCIAL_LIFECYCLE_DESIGN.md`, A4.
+
 Account-row lock duration. Webhooks, reconciliation and cancel/resume hold the gate and the users row
 while they call Stripe (bounded above). Every billing writer takes the gate first, so the users-row lock
 could be shortened to the final write, with Stripe read under the gate alone. That needs a second
