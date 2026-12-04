@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Kalillac AI release tooling: shared functions. Sourced by check.sh, stage.sh, activate.sh and
-# rollback.sh; never executed directly.
+# Kalillac AI release tooling: shared functions. Sourced by check.sh, stage.sh, activate.sh, window.sh
+# and rollback.sh; never executed directly.
 #
 # Principles (see README.md):
 #   * Git-tracked source is verified by content, not by stat caches: every tracked file is re-hashed
@@ -49,13 +49,14 @@ g() { local dir=$1; shift; gx -c safe.directory="$dir" --no-optional-locks -C "$
 
 # ---------------------------------------------------------------- configuration
 # KEY=VALUE files, parsed (never sourced). Unknown, duplicate or missing keys are refused, as are
-# CR characters and the shell metacharacters $ ` \ in values.
+# CR characters and the shell metacharacters $ ` \ in values. A key written ?KEY is optional: when the
+# file does not set it, it is set to the empty string.
 load_conf() {   # load_conf <file> <key>...
     local file=$1; shift
     expect_file "$file"
     local -A allowed=() seen=()
     local key value line n=0
-    for key in "$@"; do allowed[$key]=1; done
+    for key in "$@"; do allowed[${key#\?}]=1; done
     while IFS= read -r line || [[ -n $line ]]; do
         n=$((n + 1))
         [[ $line != *$'\r'* ]] || die "$file:$n: CR character (the file must use LF line endings)"
@@ -68,16 +69,23 @@ load_conf() {   # load_conf <file> <key>...
         seen[$key]=1
         printf -v "$key" '%s' "$value"
     done <"$file"
-    for key in "$@"; do [[ -n ${seen[$key]:-} ]] || die "$file: missing key $key"; done
+    for key in "$@"; do
+        if [[ $key == \?* ]]; then [[ -n ${seen[${key#\?}]:-} ]] || printf -v "${key#\?}" '%s' ""
+        else [[ -n ${seen[$key]:-} ]] || die "$file: missing key $key"; fi
+    done
 }
 
 readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV DROPIN_DIR ROLLBACK_PARENT
     LISTEN_HOST LISTEN_PORT HEALTH_PATH HEALTH_BODY HEALTH_TIMEOUT_SECONDS HEALTH_STABLE_CHECKS
     WEBROOT LAUNCHER_NAME LAUNCHER_OWNER LAUNCHER_MODE DEPLOY_ARTIFACTS PROCESS_ARGV LAUNCHER_ENV_VARS REQUIRED_UNITS
-    PUBLIC_BASE APP_PREFLIGHT DB_CHECK DB_OS_USER DB_NAME DB_SCHEMA)
+    PUBLIC_BASE APP_PREFLIGHT DB_CHECK DB_OS_USER DB_NAME DB_SCHEMA
+    ?WRITER_UNITS ?DB_FENCE_ROLES ?MIGRATION_DB_ROLE ?MIGRATION_OS_USER ?MIGRATION_ENV_FILE ?MIGRATION_LOCK_TIMEOUT
+    ?MIGRATION_STATEMENT_TIMEOUT ?RECOVERY_TOOL ?RECOVERY_COLLECTION ?RECOVERY_ALLOWED_SIGNERS ?RECOVERY_IDENTITY
+    ?RECOVERY_CUSTODY)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
-    FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES)
+    FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
+    ?PREVIOUS_DB_REVISION ?WEBROOT_POLICY)
 
 load_all_conf() {
     local env_file=${KALILLAC_DEPLOY_ENV:-$KD_DIR/production.env}
@@ -100,6 +108,26 @@ load_all_conf() {
     [[ $RELEASE_COMMIT =~ ^[0-9a-f]{40}$ && $PREVIOUS_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "release commits must be full SHAs"
     [[ $RELEASE_COMMIT == "$RELEASE_SHORT"* && $PREVIOUS_COMMIT == "$PREVIOUS_SHORT"* ]] || die "short names do not match the commits"
     [[ $LISTEN_PORT =~ ^[0-9]+$ && $HEALTH_TIMEOUT_SECONDS =~ ^[0-9]+$ && $HEALTH_STABLE_CHECKS =~ ^[1-9]$ ]] || die "bad numeric setting"
+    # Schema: the revision the previous release runs on (PREVIOUS_DB_REVISION, by default DB_REVISION) and the
+    # one this release runs on (DB_REVISION). When they differ the release migrates: only window.sh may
+    # activate it (writers stopped, logins fenced, a verified recovery point, then the migration).
+    PREVIOUS_DB_REVISION=${PREVIOUS_DB_REVISION:-$DB_REVISION}
+    [[ $DB_REVISION =~ ^[A-Za-z0-9_.-]{1,32}$ && $PREVIOUS_DB_REVISION =~ ^[A-Za-z0-9_.-]{1,32}$ ]] || die "bad database revision"
+    WEBROOT_POLICY=${WEBROOT_POLICY:-release}
+    [[ $WEBROOT_POLICY == release || $WEBROOT_POLICY == unchanged ]] || die "WEBROOT_POLICY must be release or unchanged"
+    local role unit
+    for role in $DB_FENCE_ROLES; do
+        [[ $role =~ ^[a-z_][a-z0-9_]{0,62}$ && $role != pg_* && $role != "$DB_OS_USER" ]] || die "DB_FENCE_ROLES: invalid role $role"
+    done
+    for unit in $WRITER_UNITS; do
+        [[ $unit =~ ^[A-Za-z0-9@_.:-]+\.(service|timer)$ && $unit != "$SERVICE" ]] || die "WRITER_UNITS: invalid unit $unit"
+    done
+    [[ -z $MIGRATION_DB_ROLE || ( $MIGRATION_DB_ROLE =~ ^[a-z_][a-z0-9_]{0,62}$ && " $DB_FENCE_ROLES " != *" $MIGRATION_DB_ROLE "* ) ]] \
+        || die "MIGRATION_DB_ROLE must be a role name that is not fenced"
+    MIGRATION_LOCK_TIMEOUT=${MIGRATION_LOCK_TIMEOUT:-30s}
+    MIGRATION_STATEMENT_TIMEOUT=${MIGRATION_STATEMENT_TIMEOUT:-0}
+    [[ $MIGRATION_LOCK_TIMEOUT =~ ^[1-9][0-9]*(ms|s|min)$ && $MIGRATION_STATEMENT_TIMEOUT =~ ^(0|[1-9][0-9]*(ms|s|min))$ ]] \
+        || die "MIGRATION_LOCK_TIMEOUT must be a positive duration, MIGRATION_STATEMENT_TIMEOUT 0 or a positive duration"
     VENV_PYTHON=$VENV/bin/python3
     # The approved server process: the launcher replaces itself (exec) with exactly this argv. It
     # must start with the venv interpreter and bind exactly LISTEN_HOST and LISTEN_PORT.
@@ -436,6 +464,14 @@ flag_report() {   # flag_report <pid>: names with on/off, and the allowlisted no
 }
 
 webroot_hash() { (cd "$WEBROOT" && find . -type f -exec sha256sum {} + | LC_ALL=C sort -k2 | sha256sum | cut -d' ' -f1); }
+# The web root is never written by this tooling. WEBROOT_POLICY=release: the live /app/ must already be
+# this release's frontend/ (the operator published it beforehand). WEBROOT_POLICY=unchanged: the release
+# runs behind the web root that is live now (its frontend/ may differ, for example while the redesign is
+# a separate workstream); it is only fingerprinted and must stay byte-identical throughout.
+verify_webroot_policy() {   # verify_webroot_policy <release dir>
+    if [[ $WEBROOT_POLICY == unchanged ]]; then log "web root: kept as it is (WEBROOT_POLICY=unchanged); fingerprint $(webroot_hash)"
+    else verify_webroot_app "$1"; log "live /app/ equals frontend/ at $RELEASE_SHORT"; fi
+}
 verify_webroot_app() {   # /app/ is the release's frontend/, byte for byte
     local entry
     expect_dir "$WEBROOT/app"
@@ -457,21 +493,41 @@ app_preflight() {   # app_preflight <live pid> <release dir>
     log "$(tail -n 1 <<<"$out")"
 }
 
-# Read-only database facts through a local peer-authenticated psql session as the database OS
-# user: no password is read, passed or printed. Revision exact; Financial Safeguards tables empty.
-db_check() {
+# Database sessions through local peer authentication as the database OS user: no password is read,
+# passed or printed. psql_ro runs read-only; psql_admin is used only by the migration window's login
+# fence (window.sh).
+psql_ro() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" \
+    -c 'SET default_transaction_read_only = on' -c "$1" 2>/dev/null; }
+psql_admin() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" -c "$1"; }
+
+# The database's recorded revision (read-only; several heads are joined with commas).
+db_revision() {
+    psql_ro "SELECT string_agg(version_num, ',') FROM $DB_SCHEMA.alembic_version" \
+        || die "cannot read $DB_SCHEMA.alembic_version (read-only psql as $DB_OS_USER)"
+}
+
+# Read-only database facts. Revision exact: DB_REVISION, or the revision given (a migrating release is
+# staged while the database is still at PREVIOUS_DB_REVISION). Financial Safeguards tables empty.
+db_check() {   # db_check [expected revision]
     if [[ $DB_CHECK == none ]]; then log "database check SKIPPED (disposable test environment)"; return 0; fi
-    local rev table n
-    psql_ro() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" \
-        -c 'SET default_transaction_read_only = on' -c "$1" 2>/dev/null; }
-    rev=$(psql_ro "SELECT string_agg(version_num, ',') FROM $DB_SCHEMA.alembic_version") || die "cannot read $DB_SCHEMA.alembic_version (read-only psql as $DB_OS_USER)"
-    [[ $rev == "$DB_REVISION" ]] || die "database revision is '$rev', expected $DB_REVISION"
+    local expected=${1:-$DB_REVISION} rev table n
+    rev=$(db_revision)
+    [[ $rev == "$expected" ]] || die "database revision is '$rev', expected $expected"
     for table in $EMPTY_TABLES; do
+        n=$(psql_ro "SELECT to_regclass('$DB_SCHEMA.$table') IS NULL") || die "cannot read the catalog for $DB_SCHEMA.$table"
+        # A migrating release names tables its migration creates: absent before the migration counts as empty.
+        if [[ $n == t ]]; then
+            [[ $expected != "$DB_REVISION" ]] || die "$DB_SCHEMA.$table does not exist at $DB_REVISION"
+            continue
+        fi
         n=$(psql_ro "SELECT count(*) FROM $DB_SCHEMA.$table") || die "cannot read $DB_SCHEMA.$table"
         [[ $n == 0 ]] || die "$DB_SCHEMA.$table has $n rows (expected 0 while Financial Safeguards are off)"
     done
-    log "database: revision $rev; $(echo $EMPTY_TABLES | wc -w) Financial Safeguards tables empty (read-only check)"
+    log "database: revision $rev; Financial Safeguards tables empty or not yet created (read-only check)"
 }
+
+# migrating_release: true when this release moves the schema (only window.sh may activate it).
+migrating_release() { [[ $DB_REVISION != "$PREVIOUS_DB_REVISION" ]]; }
 
 # Inactive routes must not be mounted (loopback only).
 verify_inactive_routes() {
@@ -624,6 +680,120 @@ rollback_to_previous() {
     if ((ok)) && listener_owned_by "$pid" && health_ok; then log "ROLLBACK: local health $HEALTH_BODY from pid $pid"; else ok=0; fi
     if [[ "$(webroot_hash)" == "$OLD_WEBROOT_HASH" ]]; then log "ROLLBACK: web root unchanged"; else log "ROLLBACK: web root differs"; ok=0; fi
     ((ok))
+}
+
+# ---------------------------------------------------------------- the pointer swap (activate.sh, window.sh)
+names_in_order() { local p; for p in "$@"; do basename "$p"; done; }
+
+# plan_pointer_swap: from LIVE_POINTER (identify_live), OLD_PID, TS and ROLLBACK_DIR, sets OLD_POINTER,
+# DROPINS, NEW_POINTER, EXPECTED_DROPINS, POINTER_TMP, BEFORE_DROPINS, BEFORE_UNIT_FP and OLD_CEILING_HASH.
+# Changes nothing.
+plan_pointer_swap() {
+    # The effective release pointer (identify_live: the last drop-in assigning WorkingDirectory or
+    # ExecStart, recognised exactly). Drop-ins loaded after it, such as provider-ceilings.conf, assign
+    # neither key; they are kept byte-for-byte and must still load after the new pointer.
+    OLD_POINTER=$LIVE_POINTER
+    mapfile -t DROPINS < <(dropin_paths)
+    idx=-1
+    local i path old_base zs
+    for i in "${!DROPINS[@]}"; do [[ ${DROPINS[$i]} == "$OLD_POINTER" ]] && idx=$i; done
+    ((idx >= 0)) || die "the effective pointer is not among the loaded drop-ins"
+    for path in "${DROPINS[@]:idx+1}"; do
+        ! dropin_sets_exec "$path" || die "$path assigns WorkingDirectory/ExecStart after the pointer"
+        log "later drop-in kept byte-for-byte and still loaded after the pointer: $(basename "$path") (assigns: $(dropin_keys "$path"))"
+    done
+    # Stable pointer name at exactly the old pointer's place in the load order: same z prefix, fixed
+    # suffix. Later releases rewrite it in place, so no per-release override accumulates.
+    old_base=$(basename "$OLD_POINTER")
+    if [[ $old_base =~ ^z+${POINTER_SUFFIX//./\\.}$ ]]; then
+        NEW_POINTER=$OLD_POINTER
+    else
+        zs=${old_base%%[!z]*}
+        ((${#zs} > 0)) || die "the current pointer name $old_base has no z prefix; no stable name can take its place"
+        NEW_POINTER=$DROPIN_DIR/$zs$POINTER_SUFFIX
+        [[ ! -e $NEW_POINTER ]] || die "$NEW_POINTER already exists but is not the effective pointer"
+        for path in "${DROPINS[@]}"; do [[ $(basename "$path") != "$(basename "$NEW_POINTER")" ]] || die "a drop-in named $(basename "$NEW_POINTER") is already loaded"; done
+    fi
+    EXPECTED_DROPINS=("${DROPINS[@]}")
+    EXPECTED_DROPINS[idx]=$NEW_POINTER
+    # systemd applies drop-ins in file-name order. Refuse unless the current order is plain byte order
+    # and the new name keeps every drop-in where it was (verified again from systemd after the reload).
+    [[ "$(names_in_order "${DROPINS[@]}")" == "$(names_in_order "${DROPINS[@]}" | LC_ALL=C sort)" ]] \
+        || die "the loaded drop-ins are not in byte order of their names; cannot predict where a new pointer would load"
+    [[ "$(names_in_order "${EXPECTED_DROPINS[@]}")" == "$(names_in_order "${EXPECTED_DROPINS[@]}" | LC_ALL=C sort)" ]] \
+        || die "the stable pointer name $(basename "$NEW_POINTER") would not take the current pointer's place in the load order"
+    POINTER_TMP=$DROPIN_DIR/.kalillac-active-release-$TS.tmp
+    BEFORE_DROPINS=$(dropin_snapshot)
+    BEFORE_UNIT_FP=$(unit_fingerprint)
+    OLD_CEILING_HASH=$(ceiling_hash "$OLD_PID")
+    [[ ! -e $ROLLBACK_DIR && ! -e $POINTER_TMP ]] || die "a target path already exists"
+    log "effective pointer: $OLD_POINTER -> $OLD_RELEASE (drop-in $((idx + 1)) of ${#DROPINS[@]})"
+    log "new pointer:       $NEW_POINTER -> $NEW_RELEASE, same position ($([[ $NEW_POINTER == "$OLD_POINTER" ]] && echo 'rewritten in place' || echo 'replaces the legacy per-release pointer; drop-in count unchanged'))"
+}
+
+# write_activation_state: the rollback directory (drop-in copies, state.txt, the new pointer, the approved
+# next-start configuration). No production change. Needs everything plan_pointer_swap sets, and the OLD_*
+# facts and NEW_RELEASE.
+write_activation_state() {
+    install -d -m 700 "$ROLLBACK_PARENT"
+    install -d -m 700 "$ROLLBACK_DIR" "$ROLLBACK_DIR/systemd" "$ROLLBACK_DIR/systemd/all" "$ROLLBACK_DIR/state"
+    local i=0 path
+    for path in "${DROPINS[@]}"; do i=$((i + 1)); cp -p -- "$path" "$ROLLBACK_DIR/systemd/all/$(printf '%02d' $i)-$(basename "$path")"; done
+    cp -p -- "$OLD_POINTER" "$ROLLBACK_DIR/systemd/old-pointer.conf"
+    printf '%s\n' "$BEFORE_DROPINS" >"$ROLLBACK_DIR/state/dropins.before"
+    {
+        echo "timestamp=$TS"
+        echo "service=$SERVICE"
+        echo "release_commit=$RELEASE_COMMIT"
+        echo "previous_commit=$PREVIOUS_COMMIT"
+        echo "old_pid=$OLD_PID"
+        echo "old_release=$OLD_RELEASE"
+        echo "old_launcher_sha256=$OLD_LAUNCHER_SHA"
+        echo "old_config_sha256=$OLD_CONFIG_HASH"
+        echo "old_ceiling_sha256=$OLD_CEILING_HASH"
+        echo "old_webroot_sha256=$OLD_WEBROOT_HASH"
+        echo "old_pointer=$OLD_POINTER"
+        echo "new_pointer=$NEW_POINTER"
+        echo "new_release=$NEW_RELEASE"
+        echo "unit_fingerprint=$BEFORE_UNIT_FP"
+    } >"$ROLLBACK_DIR/state/state.txt"
+    {
+        printf '# Kalillac AI active release pointer. Managed by deploy/release/activate.sh; do not edit by hand.\n'
+        printf '# release=%s previous=%s activated=%s\n' "$RELEASE_COMMIT" "$PREVIOUS_COMMIT" "$TS"
+        pointer_body "$NEW_RELEASE"
+    } >"$ROLLBACK_DIR/systemd/new-pointer.conf"
+    # The approved next-start configuration (names and per-variable hashes; no value): rollback
+    # restarts and post-restart checks are compared with it.
+    env_check "$OLD_PID" "" "$ROLLBACK_DIR/state/env.approved"
+}
+
+# install_pointer: the first production change; the new pointer replaces the old one in place.
+install_pointer() {
+    cp -- "$ROLLBACK_DIR/systemd/new-pointer.conf" "$POINTER_TMP"
+    chown --reference="$OLD_POINTER" -- "$POINTER_TMP"
+    chmod --reference="$OLD_POINTER" -- "$POINTER_TMP"
+    if [[ $NEW_POINTER != "$OLD_POINTER" ]]; then
+        install -d -m 700 "$ROLLBACK_DIR/systemd/displaced"
+        mv -T -- "$OLD_POINTER" "$ROLLBACK_DIR/systemd/displaced/$(basename "$OLD_POINTER")"
+    fi
+    mv -T -- "$POINTER_TMP" "$NEW_POINTER"
+    cmp -s -- "$ROLLBACK_DIR/systemd/new-pointer.conf" "$NEW_POINTER" || die "installed pointer differs"
+    log "pointer installed: $NEW_POINTER"
+}
+
+# verify_pointer_reloaded: after daemon-reload, systemd loads exactly the planned drop-ins, the new
+# pointer is effective and nothing else changed. The running process (if any) is not touched.
+verify_pointer_reloaded() {   # verify_pointer_reloaded [expected main pid]
+    verify_effective_unit "$NEW_RELEASE"
+    [[ "$(dropin_paths)" == "$(printf '%s\n' "${EXPECTED_DROPINS[@]}")" ]] \
+        || die "systemd's loaded drop-ins are not exactly the previous ones with the pointer replaced in place"
+    [[ "$(effective_pointer)" == "$NEW_POINTER" ]] || die "the effective pointer is not $NEW_POINTER"
+    [[ "$(dropin_snapshot | grep -vF "  $NEW_POINTER" || true)" == "$(printf '%s\n' "$BEFORE_DROPINS" | grep -vF "  $OLD_POINTER" || true)" ]] \
+        || die "drop-ins other than the pointer changed"
+    [[ "$(unit_fingerprint)" == "$BEFORE_UNIT_FP" ]] || die "unit settings other than WorkingDirectory/ExecStart changed"
+    [[ "$(main_pid)" == "${1:-$OLD_PID}" ]] || die "the main process changed during reload"
+    log "effective unit verified BEFORE restart: WorkingDirectory=$NEW_CWD; ExecStart=$(launch_cmd "$NEW_RELEASE") (single entry);"
+    log "  all other drop-ins byte-identical and in the same order; other unit settings unchanged"
 }
 
 # ---------------------------------------------------------------- the stage marker

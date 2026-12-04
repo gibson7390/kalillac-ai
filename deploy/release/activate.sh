@@ -20,7 +20,8 @@
 # the approved argv (PROCESS_ARGV) from the release directory, hold the port, and keep the flags and
 # provider ceilings it had before.
 # The web root, Nginx, the database and its schema are not touched; the previous release directory is
-# kept and verified as the rollback target.
+# kept and verified as the rollback target. A release that moves the schema (DB_REVISION differs from
+# PREVIOUS_DB_REVISION) is refused here: only window.sh activates it.
 #
 # Failure handling by phase:
 #   preflight/backup  -> nothing in production changed: no reload, no restart, nothing to undo.
@@ -74,6 +75,7 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 # ================================================================ preflight (read-only)
 log "Preflight"
 require_root_and_tools
+! migrating_release || die "this release migrates the database ($PREVIOUS_DB_REVISION -> $DB_REVISION): activate it with window.sh, never here"
 acquire_deploy_lock
 identify_live "$OLD_RELEASE_EXPECTED" "$PREVIOUS_COMMIT" "$PREVIOUS_APP_BLOB"
 OLD_PID=$LIVE_PID
@@ -88,113 +90,27 @@ verify_staged "$NEW_RELEASE" "$OLD_LAUNCHER_SHA"
 [[ "$(stat -c '%U:%G' "$NEW_CWD")" == "$(stat -c '%U:%G' "$OLD_RELEASE/candidate")" ]] || die "staged release ownership differs from the previous release"
 [[ "$(g "$NEW_RELEASE" rev-parse "$RELEASE_COMMIT:candidate/app_fastapi_candidate.py")" == "$APP_BLOB" ]] || die "staged application blob is not $APP_BLOB"
 g "$NEW_RELEASE" diff --quiet "$PREVIOUS_COMMIT" "$RELEASE_COMMIT" -- $IDENTICAL_PATHS || die "unchanged paths differ: $IDENTICAL_PATHS"
-verify_webroot_app "$NEW_RELEASE"
+verify_webroot_policy "$NEW_RELEASE"
 OLD_WEBROOT_HASH=$(webroot_hash)
 log "staged: $NEW_RELEASE at $RELEASE_COMMIT verified by content; launcher identical to the running one"
 app_preflight "$OLD_PID" "$NEW_RELEASE"
 db_check
 
-# The effective release pointer (identify_live: the last drop-in assigning WorkingDirectory or
-# ExecStart, recognised exactly). Drop-ins loaded after it, such as provider-ceilings.conf, assign
-# neither key; they are kept byte-for-byte and must still load after the new pointer.
-OLD_POINTER=$LIVE_POINTER
-mapfile -t DROPINS < <(dropin_paths)
-idx=-1
-for i in "${!DROPINS[@]}"; do [[ ${DROPINS[$i]} == "$OLD_POINTER" ]] && idx=$i; done
-((idx >= 0)) || die "the effective pointer is not among the loaded drop-ins"
-for path in "${DROPINS[@]:idx+1}"; do
-    ! dropin_sets_exec "$path" || die "$path assigns WorkingDirectory/ExecStart after the pointer"
-    log "later drop-in kept byte-for-byte and still loaded after the pointer: $(basename "$path") (assigns: $(dropin_keys "$path"))"
-done
-# Stable pointer name at exactly the old pointer's place in the load order: same z prefix, fixed
-# suffix. Later releases rewrite it in place, so no per-release override accumulates.
-old_base=$(basename "$OLD_POINTER")
-if [[ $old_base =~ ^z+${POINTER_SUFFIX//./\\.}$ ]]; then
-    NEW_POINTER=$OLD_POINTER
-else
-    zs=${old_base%%[!z]*}
-    ((${#zs} > 0)) || die "the current pointer name $old_base has no z prefix; no stable name can take its place"
-    NEW_POINTER=$DROPIN_DIR/$zs$POINTER_SUFFIX
-    [[ ! -e $NEW_POINTER ]] || die "$NEW_POINTER already exists but is not the effective pointer"
-    for path in "${DROPINS[@]}"; do [[ $(basename "$path") != "$(basename "$NEW_POINTER")" ]] || die "a drop-in named $(basename "$NEW_POINTER") is already loaded"; done
-fi
-EXPECTED_DROPINS=("${DROPINS[@]}")
-EXPECTED_DROPINS[idx]=$NEW_POINTER
-# systemd applies drop-ins in file-name order. Refuse unless the current order is plain byte order
-# and the new name keeps every drop-in where it was (verified again from systemd after the reload).
-names_in_order() { local p; for p in "$@"; do basename "$p"; done; }
-[[ "$(names_in_order "${DROPINS[@]}")" == "$(names_in_order "${DROPINS[@]}" | LC_ALL=C sort)" ]] \
-    || die "the loaded drop-ins are not in byte order of their names; cannot predict where a new pointer would load"
-[[ "$(names_in_order "${EXPECTED_DROPINS[@]}")" == "$(names_in_order "${EXPECTED_DROPINS[@]}" | LC_ALL=C sort)" ]] \
-    || die "the stable pointer name $(basename "$NEW_POINTER") would not take the current pointer's place in the load order"
-POINTER_TMP=$DROPIN_DIR/.kalillac-active-release-$TS.tmp
-BEFORE_DROPINS=$(dropin_snapshot)
-BEFORE_UNIT_FP=$(unit_fingerprint)
-OLD_CEILING_HASH=$(ceiling_hash "$OLD_PID")
-[[ ! -e $ROLLBACK_DIR && ! -e $POINTER_TMP ]] || die "a target path already exists"
-log "effective pointer: $OLD_POINTER -> $OLD_RELEASE (drop-in $((idx + 1)) of ${#DROPINS[@]})"
-log "new pointer:       $NEW_POINTER -> $NEW_RELEASE, same position ($([[ $NEW_POINTER == "$OLD_POINTER" ]] && echo 'rewritten in place' || echo 'replaces the legacy per-release pointer; drop-in count unchanged'))"
+plan_pointer_swap
 log "Preflight passed: $OLD_RELEASE ($PREVIOUS_SHORT) -> $NEW_RELEASE ($RELEASE_SHORT)"
 
 # ================================================================ backups (no production change)
 PHASE=backup
-install -d -m 700 "$ROLLBACK_PARENT"
-install -d -m 700 "$ROLLBACK_DIR" "$ROLLBACK_DIR/systemd" "$ROLLBACK_DIR/systemd/all" "$ROLLBACK_DIR/state"
-i=0
-for path in "${DROPINS[@]}"; do i=$((i + 1)); cp -p -- "$path" "$ROLLBACK_DIR/systemd/all/$(printf '%02d' $i)-$(basename "$path")"; done
-cp -p -- "$OLD_POINTER" "$ROLLBACK_DIR/systemd/old-pointer.conf"
-printf '%s\n' "$BEFORE_DROPINS" >"$ROLLBACK_DIR/state/dropins.before"
-{
-    echo "timestamp=$TS"
-    echo "service=$SERVICE"
-    echo "release_commit=$RELEASE_COMMIT"
-    echo "previous_commit=$PREVIOUS_COMMIT"
-    echo "old_pid=$OLD_PID"
-    echo "old_release=$OLD_RELEASE"
-    echo "old_launcher_sha256=$OLD_LAUNCHER_SHA"
-    echo "old_config_sha256=$OLD_CONFIG_HASH"
-    echo "old_ceiling_sha256=$OLD_CEILING_HASH"
-    echo "old_webroot_sha256=$OLD_WEBROOT_HASH"
-    echo "old_pointer=$OLD_POINTER"
-    echo "new_pointer=$NEW_POINTER"
-    echo "new_release=$NEW_RELEASE"
-    echo "unit_fingerprint=$BEFORE_UNIT_FP"
-} >"$ROLLBACK_DIR/state/state.txt"
-{
-    printf '# Kalillac AI active release pointer. Managed by deploy/release/activate.sh; do not edit by hand.\n'
-    printf '# release=%s previous=%s activated=%s\n' "$RELEASE_COMMIT" "$PREVIOUS_COMMIT" "$TS"
-    pointer_body "$NEW_RELEASE"
-} >"$ROLLBACK_DIR/systemd/new-pointer.conf"
-# The approved next-start configuration (names and per-variable hashes; no value): rollback
-# restarts and post-restart checks are compared with it.
-env_check "$OLD_PID" "" "$ROLLBACK_DIR/state/env.approved"
+write_activation_state
 log "backups and state written to $ROLLBACK_DIR"
 
 # ================================================================ pointer swap (first production change)
 PHASE=pointer
-cp -- "$ROLLBACK_DIR/systemd/new-pointer.conf" "$POINTER_TMP"
-chown --reference="$OLD_POINTER" -- "$POINTER_TMP"
-chmod --reference="$OLD_POINTER" -- "$POINTER_TMP"
-if [[ $NEW_POINTER != "$OLD_POINTER" ]]; then
-    install -d -m 700 "$ROLLBACK_DIR/systemd/displaced"
-    mv -T -- "$OLD_POINTER" "$ROLLBACK_DIR/systemd/displaced/$(basename "$OLD_POINTER")"
-fi
-mv -T -- "$POINTER_TMP" "$NEW_POINTER"
-cmp -s -- "$ROLLBACK_DIR/systemd/new-pointer.conf" "$NEW_POINTER" || die "installed pointer differs"
-log "pointer installed: $NEW_POINTER"
+install_pointer
 
 PHASE=reloaded
 systemctl daemon-reload
-verify_effective_unit "$NEW_RELEASE"
-[[ "$(dropin_paths)" == "$(printf '%s\n' "${EXPECTED_DROPINS[@]}")" ]] \
-    || die "systemd's loaded drop-ins are not exactly the previous ones with the pointer replaced in place"
-[[ "$(effective_pointer)" == "$NEW_POINTER" ]] || die "the effective pointer is not $NEW_POINTER"
-[[ "$(dropin_snapshot | grep -vF "  $NEW_POINTER" || true)" == "$(printf '%s\n' "$BEFORE_DROPINS" | grep -vF "  $OLD_POINTER" || true)" ]] \
-    || die "drop-ins other than the pointer changed"
-[[ "$(unit_fingerprint)" == "$BEFORE_UNIT_FP" ]] || die "unit settings other than WorkingDirectory/ExecStart changed"
-[[ "$(main_pid)" == "$OLD_PID" ]] || die "the main process changed during reload"
-log "effective unit verified BEFORE restart: WorkingDirectory=$NEW_CWD; ExecStart=$(launch_cmd "$NEW_RELEASE") (single entry);"
-log "  all other drop-ins byte-identical and in the same order; other unit settings unchanged"
+verify_pointer_reloaded
 # Immediately before the restart: the release (tracked files, artifacts, bytecode, permissions)
 # and the configuration the restart will use, again.
 verify_release_tree "$NEW_RELEASE" "$RELEASE_COMMIT"

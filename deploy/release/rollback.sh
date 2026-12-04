@@ -12,6 +12,11 @@
 # Git HEAD and every tracked file, launcher, configuration hash, flags, listener and health.
 # Prints ROLLED_BACK_TO_<previous> only when all of that holds. Deletes nothing: both release
 # directories and every rollback directory stay in place.
+#
+# Refused unless the database is at PREVIOUS_DB_REVISION, the revision the previous release runs on (T-1).
+# After a migration window the database is at DB_REVISION and the previous release must not run against
+# it: returning to it then means restoring the recovery point taken in the window (owner decision D-27),
+# which this script never does.
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 load_all_conf
 banner rollback
@@ -33,6 +38,13 @@ OLD_POINTER=$(state_get old_pointer); NEW_POINTER=$(state_get new_pointer)
 [[ $OLD_POINTER == "$DROPIN_DIR"/* && $NEW_POINTER == "$DROPIN_DIR"/* ]] || die "state names pointers outside $DROPIN_DIR"
 
 log "Preflight (read-only)"
+if [[ $DB_CHECK == none ]]; then log "database revision check SKIPPED (disposable test environment)"
+else
+    rev=$(db_revision)
+    [[ $rev == "$PREVIOUS_DB_REVISION" ]] \
+        || die "the database is at '$rev'; $PREVIOUS_SHORT runs on $PREVIOUS_DB_REVISION. Refused: the previous release must never run on another schema (restore decision D-27)"
+    log "database revision $rev: the previous release's schema"
+fi
 [[ $(need_reload) == no ]] || die "NeedDaemonReload=yes: unit files changed on disk since the last reload; investigate first"
 is_pointer_for "$NEW_POINTER" "$NEW_RELEASE" || die "$NEW_POINTER is not the pointer to $NEW_RELEASE; this rollback directory does not describe the current state"
 [[ "$(effective_pointer)" == "$NEW_POINTER" ]] || die "$NEW_POINTER is not the effective release pointer (the last drop-in assigning WorkingDirectory/ExecStart)"

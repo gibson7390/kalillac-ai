@@ -13,7 +13,9 @@
 #      (root:root 600, sha256 equal to LAUNCHER_SHA256 and to the running launcher);
 #   3. verified again: tracked files exact, untracked files exactly [launcher], nothing ignored.
 # Then the new application is imported with the live environment (preflight; no port, no request)
-# and the database revision is read read-only. On failure it removes only what this run created.
+# and the database revision is read read-only: PREVIOUS_DB_REVISION, the revision the running release
+# uses (for a migrating release the migration happens later, in window.sh). On failure it removes only
+# what this run created.
 #
 # A release directory that already exists (for example from a failed attempt) is refused. With
 # QUARANTINE_EXISTING=1 it is moved, never deleted, to <ROLLBACK_PARENT>/quarantine/ after proving
@@ -113,13 +115,13 @@ verify_release_tree "$NEW_RELEASE" "$RELEASE_COMMIT"
 log "release verified: tracked files exact; untracked exactly [$DEPLOY_ARTIFACTS] ($LAUNCHER_OWNER $LAUNCHER_MODE, sha256 matches)"
 
 log "Web root (kept unchanged)"
-verify_webroot_app "$NEW_RELEASE"
-log "live /app/ already equals frontend/ at $RELEASE_SHORT"
+verify_webroot_policy "$NEW_RELEASE"
 
 log "Preflight"
 app_preflight "$LIVE_PID" "$NEW_RELEASE"
 verify_release_tree "$NEW_RELEASE" "$RELEASE_COMMIT"
-db_check
+db_check "$PREVIOUS_DB_REVISION"
+! migrating_release || log "this release migrates $PREVIOUS_DB_REVISION -> $DB_REVISION: activate it only with window.sh"
 
 # Marker inside .git (outside the worktree, so the content checks are unaffected): activate.sh only
 # accepts a release directory produced and verified by this script.

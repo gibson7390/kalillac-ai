@@ -6,7 +6,8 @@ the production host. It keeps the existing architecture: immutable release direc
 `/opt/kalillac-venv-440924a9`, the root-only production launcher `launch-production.py`, and the
 systemd service `kalillac-ai-fastapi-staging.service` pointed at a release by a drop-in.
 
-It never migrates the database, edits a unit file, environment file, flag, Nginx, Cloudflare or the
+Only `window.sh` migrates the database, and only inside a fenced window after a verified recovery point
+(below). Nothing here edits a unit file, environment file, flag, Nginx, Cloudflare or the
 web root, and never deletes a release or rollback directory.
 
 ## Files
@@ -16,17 +17,21 @@ web root, and never deletes a release or rollback directory.
 | `check.sh` | Read-only status. Identifies the running release from its process and Git content, prints the launcher sha256, flag states (on/off only), database revision. Ends with `READY_TO_STAGE`, `READY_TO_ACTIVATE`, `ACTIVE_<short>` or `NOT_READY`. |
 | `stage.sh` | Creates the new release directory beside production. No effect on the service. |
 | `activate.sh` | Points the service at the staged release, restarts once, verifies, and rolls back automatically on failure. |
-| `rollback.sh` | Manual rollback after a successful activation. |
+| `rollback.sh` | Manual rollback after a successful activation; refused when the database is not at the previous release's revision. |
+| `window.sh` | Activates a release that migrates the database: fence, recovery point, migration, activation. |
+| `recoverycheck.py` | Checks the DR tool's inspection of the window's recovery point. |
+| `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
 | `lib.sh` | Shared checks (sourced). |
 | `preflight.py` | Imports the staged application with the live environment, in a separate process, and checks the resulting objects. |
 | `envcheck.py` | Composes the environment systemd will give the **next** start and checks it against the running process, an approved snapshot and the flag/ceiling policy. |
 | `bytecheck.py` | Proves every `.pyc` in a release is its source compiled by the service's interpreter. |
 | `production.env` | Production environment facts (paths, service, port). No secrets. |
-| `releases/<short>.env` | Release facts: commits, reviewed blob, unchanged paths, migration head, required flag state. Packaged as `release.env`. |
+| `releases/<short>.env` | Release facts: commits, reviewed blob, unchanged paths, migration head, database revisions, web root policy, required flag state. Packaged as `release.env`. `releases/N1-0034.env.template` is the launch release, to be pinned to the accepted commit. |
 | `package.sh` | Builds the upload package from Git on a workstation. |
 | `tests/` | Disposable-environment tests (real systemd), Git provenance test, verifier unit tests and preflight tests (real application). |
 
-Configuration files are `KEY=VALUE`, parsed, never sourced; unknown, duplicate or missing keys are refused.
+Configuration files are `KEY=VALUE`, parsed, never sourced; unknown, duplicate or missing keys are refused
+(the migration-window keys and `PREVIOUS_DB_REVISION` / `WEBROOT_POLICY` are optional).
 
 ## How Git-tracked integrity and the launcher are handled
 
@@ -99,7 +104,7 @@ tooling scripts or the release tree in the package.
 
 ## Mutual exclusion
 
-`stage.sh`, `activate.sh` and `rollback.sh` take an exclusive, non-blocking `flock` on
+`stage.sh`, `activate.sh`, `window.sh` and `rollback.sh` take an exclusive, non-blocking `flock` on
 `<ROLLBACK_PARENT>/.deploy.lock` (root-only directory) before anything else; a second invocation fails
 before changing anything. The kernel releases the lock when the process and any child holding it
 exit, including after SIGKILL. The release directory is reserved with an atomic `mkdir` (the only
@@ -161,6 +166,72 @@ Health after a restart means: unit active, a new main PID whose cwd is the relea
 that PID, and `{"status":"ok"}` for 3 consecutive checks 2 s apart, within `HEALTH_TIMEOUT_SECONDS`
 (120 s). A unit that enters `failed` fails immediately instead of waiting.
 
+## Releases that migrate the database (`window.sh`)
+
+A release whose `DB_REVISION` differs from `PREVIOUS_DB_REVISION` (in `release.env`; when unset it equals
+`DB_REVISION`) moves the schema. The previous release checks no schema version, so it must never run on
+the new schema, and nothing may be rolled: the whole application stops for the window (B-5, D-7).
+
+| Script | On a migrating release |
+|---|---|
+| `stage.sh` | Stages as usual; the database must be at `PREVIOUS_DB_REVISION`. Tables in `EMPTY_TABLES` that the migration will create may be absent. |
+| `check.sh` | Expects `PREVIOUS_DB_REVISION` while the previous release runs and `DB_REVISION` once the new one runs; ends `READY_FOR_WINDOW` when staged. |
+| `activate.sh` | Refuses before any check. |
+| `window.sh` | The only way to activate it (below). |
+| `rollback.sh` | Refuses whenever the database is not at the previous release's revision (T-1): after a window, going back means restoring the recovery point (owner decision D-27), which no script here does. |
+
+`window.sh`, as root, interactively (it reads the recovery point from the terminal), holds the deploy lock
+throughout:
+
+1. **Preflight**, read-only: everything `activate.sh` checks, plus the migration head equal to
+   `DB_REVISION`, the venv importing alembic, SQLAlchemy and psycopg, the migration environment file
+   (root, mode 600; checked for names only: a database setting and `KALILLAC_V1_SECURITY_OPERATOR_ROLE`,
+   and no `PGOPTIONS`), the DR tool and its custody files, and the roles to fence: `DB_FENCE_ROLES`
+   expanded to every non-superuser login role that is a member of one (MD7). The migration login
+   (`MIGRATION_DB_ROLE`) must not be among them.
+2. **Fence**: the running `WRITER_UNITS` and the service are stopped; no process may remain inside either
+   release directory; the fenced roles are set `NOLOGIN` and their sessions terminated; no session of any
+   non-superuser role may remain in the database. The migration program then reads the revision while the
+   fence holds. `WINDOW_FENCED`.
+3. **Recovery point and cutover authorization**: the operator takes a backup with the DR tool and types
+   `MIGRATE <point>`. The point is inspected with the operator's identity and custody and must be
+   `contents_verified`, from `PREVIOUS_COMMIT` at `PREVIOUS_DB_REVISION`, PostgreSQL 16, created after the
+   fence (`recoverycheck.py`). `ABORT` restores the previous release.
+4. **Migration**: `alembic upgrade DB_REVISION` from the staged release in a transient systemd unit, as
+   `MIGRATION_OS_USER` with `MIGRATION_ENV_FILE`, with `lock_timeout` and `statement_timeout`
+   (`MIGRATION_LOCK_TIMEOUT`, default 30s; `MIGRATION_STATEMENT_TIMEOUT`, default none) set through
+   `PGOPTIONS` (MD5). Alembic runs all revisions in one transaction: a failure leaves the database at
+   `PREVIOUS_DB_REVISION`, and the previous release is restored.
+5. **Activation**: the pointer swap of `activate.sh` (the service is stopped, so the previous release is
+   never restarted), the fence lifted, the new release started and verified as `activate.sh` verifies it,
+   the database at `DB_REVISION` with `EMPTY_TABLES` empty, and the writer units restarted (one that
+   references the previous release directory stays stopped). `KALILLAC_RELEASE_<SHORT>_ACTIVATED_MIGRATED`.
+
+| Failure | What happens |
+|---|---|
+| Preflight or state | `FAILED_BEFORE_PRODUCTION_CHANGE`. |
+| Fence, recovery point, `ABORT`, or a migration that did not commit | Fence lifted, previous release started and verified by content and configuration, writers restarted: `WINDOW_ABORTED_RECOVERED`, else `WINDOW_ABORT_INCOMPLETE`. |
+| After the migration committed | Service stopped, fence put back, writers left stopped: `WINDOW_HALTED_AFTER_MIGRATION`, naming the recovery point. The previous release is never started on the new schema. |
+
+The window keys in `production.env` are empty until the read-only production inventory and the custody
+decisions record them; `window.sh` refuses while any is empty.
+
+### Roles an existing database needs before 0022 (`provision_roles.py`)
+
+Production was provisioned at 0015. Migration 0022 requires the V1 operator role P and verifies its exact
+shape, and 0032 grants the owner administration privileges to `KALILLAC_ADMIN_ROLE` when that is set; no
+migration creates a role. `provision_roles.py plan|apply --db-os-user postgres --database kalillac
+--operator-role P [--admin-role D]` reports or creates exactly those roles (NOLOGIN, NOINHERIT, no
+attribute, no membership), in one transaction, and refuses any existing role of the wrong shape without
+altering it. Run `plan` in the inventory and `apply` before the window; `KALILLAC_V1_SECURITY_OPERATOR_ROLE`
+(and `KALILLAC_ADMIN_ROLE`) in the migration environment file must name them.
+
+### Launch release N1
+
+`releases/N1-0034.env.template` holds the facts for 54e38ecf (0015) → the accepted commit of
+`release/launch-0034` (0034): the venv is kept (identical requirement files), the web root is kept
+(`WEBROOT_POLICY=unchanged`), and every capability added since 54e38ecf is checked off.
+
 ## Production procedure (release 54e38ecf)
 
 On a workstation, from the reviewed tooling commit:
@@ -205,7 +276,7 @@ sudo bash deploy/release/tests/disposable-systemd.sh /tmp/pkg /tmp/evidence
 # Packaging under Git replacement objects (no root):
 bash deploy/release/tests/git-provenance.sh "$PWD" "$(git rev-parse HEAD)"
 # Verifier unit tests, and the preflight against the real application (pinned dependencies installed):
-python -m pytest deploy/release/tests/test_verifiers.py deploy/release/tests/test_preflight.py -v
+python -m pytest deploy/release/tests/test_verifiers.py deploy/release/tests/test_preflight.py deploy/release/tests/test_window_helpers.py -v
 ```
 
 The disposable test uses a uniquely named transient unit (`/run/systemd/system/kalillac-deploytest-<id>.service`),

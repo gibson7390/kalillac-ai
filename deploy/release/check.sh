@@ -4,7 +4,8 @@
 # database URL: only flag names with on/off and the allowlisted non-secret FLAG_VALUES.
 #
 # Usage (as root):  bash check.sh
-# Ends with exactly one of: READY_TO_STAGE, READY_TO_ACTIVATE, ACTIVE_<short>, NOT_READY.
+# Ends with exactly one of: READY_TO_STAGE, READY_TO_ACTIVATE, READY_FOR_WINDOW (a staged release that
+# migrates: window.sh), ACTIVE_<short>, NOT_READY.
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 set +e +o pipefail
 trap - ERR
@@ -75,7 +76,10 @@ else
 fi
 
 echo "== database (read-only)"
-try db_check || note "database check failed"
+# The previous release runs on PREVIOUS_DB_REVISION, this one on DB_REVISION (equal unless it migrates).
+if [[ $running == "$NEW_RELEASE" ]]; then expect_rev=$DB_REVISION; else expect_rev=$PREVIOUS_DB_REVISION; fi
+try db_check "$expect_rev" || note "database check failed (expected revision $expect_rev for the running release)"
+migrating_release && echo "  this release migrates $PREVIOUS_DB_REVISION -> $DB_REVISION: it is activated only by window.sh"
 
 echo "== staged release $NEW_RELEASE"
 staged=absent
@@ -100,7 +104,7 @@ for w in "$RELEASE_PARENT"/.kalillac-stage-*; do
     [[ -e $w ]] && echo "  leftover private staging directory (from an interrupted stage; inspect and remove by hand): $w"
 done
 echo "== rollback directories (latest 5)"
-ls -1dt "$ROLLBACK_PARENT"/release-* 2>/dev/null | head -n 5 | sed 's/^/  /'
+ls -1dt "$ROLLBACK_PARENT"/release-* "$ROLLBACK_PARENT"/window-* 2>/dev/null | head -n 5 | sed 's/^/  /'
 ls -1dt "$ROLLBACK_PARENT"/quarantine/* 2>/dev/null | head -n 5 | sed 's/^/  quarantine: /'
 
 echo
@@ -108,6 +112,8 @@ if ((${#problems[@]})); then
     echo "NOT_READY (${#problems[@]} problem(s) above)"; exit 1
 elif [[ $running == "$NEW_RELEASE" ]]; then
     echo "ACTIVE_$RELEASE_SHORT"
+elif [[ $staged == verified ]] && migrating_release; then
+    echo "READY_FOR_WINDOW"
 elif [[ $staged == verified ]]; then
     echo "READY_TO_ACTIVATE"
 elif [[ $staged == absent ]]; then
