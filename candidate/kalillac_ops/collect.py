@@ -290,26 +290,43 @@ class RunBusy(Exception):
     pass
 
 
+def _fixed(name, component, status, code_):
+    return health.Check(name, component, lambda: model.result(component, status, code_))
+
+
 def _database_checks(settings: Settings, engine_factory: Callable, clock):
-    """(checks, role problems, admin activity) using the monitoring login, or disabled results without one."""
+    """(checks, extra results, admin activity) through the monitoring login only.
+
+    The login is verified first (bounded: connect timeout 3 s, statement and lock timeouts). Over-privileged:
+    `monitoring` unsafe, and only the connectivity probe (SELECT 1, reads nothing) runs with it. Not verifiable
+    because the database cannot be reached: that is a database problem, not a configuration one, so the
+    connectivity probe reports it and `monitoring` is only degraded."""
     if settings.database_url is None:
-        return ([health.Check("database", "database", lambda: model.result("database", model.DISABLED,
-                                                                            "monitoring_login_not_configured")),
-                 health.Check("schema", "schema", lambda: model.result("schema", model.UNKNOWN,
-                                                                        "monitoring_login_not_configured"))],
-                None, {"unavailable": "monitoring_login_not_configured"})
-    engine = engine_factory(str(settings.database_url))
-    from sqlalchemy.orm import sessionmaker
-    factory = sessionmaker(bind=engine)
+        return ([_fixed("database", "database", model.DISABLED, "monitoring_login_not_configured"),
+                 _fixed("schema", "schema", model.UNKNOWN, "monitoring_login_not_configured")],
+                [], {"unavailable": "monitoring_login_not_configured"})
+    try:
+        engine = engine_factory(str(settings.database_url))
+        from sqlalchemy.orm import sessionmaker
+        factory = sessionmaker(bind=engine)
+    except Exception:
+        return ([_fixed("database", "database", model.UNKNOWN, "monitoring_login_unusable"),
+                 _fixed("schema", "schema", model.UNKNOWN, "monitoring_login_unusable")],
+                [model.result("monitoring", model.DEGRADED, "monitoring_login_unusable")],
+                {"unavailable": "monitoring_login_unusable"})
+    connectivity = health.Check("database", "database", checks.database(lambda: factory))
     try:
         with factory() as session, session.begin():
             checks._bounded(session)
             problems = monitor_role.verify(session, settings.forbidden_roles)
     except Exception:
-        return ([health.Check("database", "database", checks.database(lambda: factory))],
-                ["role_unverifiable"], {"unavailable": "role_unverifiable"})
+        return ([connectivity, _fixed("schema", "schema", model.UNKNOWN, "monitoring_login_unverified")],
+                [model.result("monitoring", model.DEGRADED, "monitoring_login_unverified")],
+                {"unavailable": "monitoring_login_unverified"})
     if problems:
-        return ([health.Check("database", "database", checks.database(lambda: factory))], problems,
+        return ([connectivity, _fixed("schema", "schema", model.UNKNOWN, "monitoring_login_refused")],
+                [model.result("monitoring", model.UNSAFE, "monitoring_login_refused",
+                              problems=tuple(problems)[:model.MAX_SEQUENCE])],
                 {"unavailable": "monitoring_login_refused"})
     activity = {"unavailable": "not_readable"}
     try:
@@ -319,14 +336,12 @@ def _database_checks(settings: Settings, engine_factory: Callable, clock):
             activity = {"window_hours": ADMIN_WINDOW_HOURS, "by_action": monitor_role.admin_activity(session, since)}
     except Exception as error:
         activity = {"unavailable": "not_permitted" if checks._sqlstate(error) == "42501" else "not_readable"}
-    found = [health.Check("database", "database", checks.database(lambda: factory)),
-             health.Check("finance", "finance", checks.finance(lambda: factory, _limits, clock))]
+    found = [connectivity, health.Check("finance", "finance", checks.finance(lambda: factory, _limits, clock))]
     if settings.expected_head:
         found.append(health.Check("schema", "schema", checks.schema(lambda: factory, settings.expected_head)))
     else:
-        found.append(health.Check("schema", "schema",
-                                  lambda: model.result("schema", model.UNKNOWN, "expected_head_unknown")))
-    return found, problems, activity
+        found.append(_fixed("schema", "schema", model.UNKNOWN, "expected_head_unknown"))
+    return found, [model.result("monitoring", model.OK, "monitoring_login_verified")], activity
 
 
 def _limits():
@@ -376,7 +391,7 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
                       max_age_days=settings.event_max_age_days, deployment=deployment, release=release)
     ledger = state_dir / LEDGER_NAME if settings.backup_monitoring else None
     status = (lambda: recovery_status.read_status(ledger))
-    database_checks, role_problems, activity = _database_checks(settings, engine_factory, clock)
+    database_checks, login_results, activity = _database_checks(settings, engine_factory, clock)
     run_list = [health.Check("app", "app", probe or probe_health(settings.app_url)),
                 *database_checks,
                 health.Check("storage_host", "storage", checks.storage(settings.volumes)),
@@ -388,10 +403,7 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
                              checks.recovery(status, rehearsal_max_age_days=settings.rehearsal_max_age_days,
                                              clock=clock))]
     report = health.run_checks(run_list, budget=RUN_BUDGET_SECONDS, per_check=PER_CHECK_SECONDS)
-    results = list(report.results) + app_components(snapshot) + [snapshot_result]
-    if role_problems:
-        results.append(model.result("monitoring", model.UNSAFE, "monitoring_login_refused",
-                                    problems=tuple(sorted(set(role_problems)))[:model.MAX_SEQUENCE]))
+    results = list(report.results) + app_components(snapshot) + [snapshot_result] + login_results
     overall, ready = health.classify(results)
     combined = worst_by_component(results)
 
