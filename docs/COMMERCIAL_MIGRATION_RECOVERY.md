@@ -274,8 +274,13 @@ an assumption is wrong, the fingerprint classifies the head as `unknown`. The pr
 * 0034's escalation check renders as
   `CHECK (((checkout_escalation IS NULL) OR ((checkout_escalation)::text = ANY ((ARRAY[…])::text[]))))`.
   0017's original kind check renders like 0030's downgrade.
-* Identity columns have `atthasdef = false`. Comparing `proargtypes::oid[]` with a `regtype` array
-  identifies the hold routine.
+* Identity columns have `atthasdef = false`.
+* The hold routine's argument types: corrected after hosted run 47521666710. That run refused the head
+  with no reason shown. Its routine step had resolved `to_regprocedure('…(boolean,bigint,timestamptz)')`,
+  so the migration installed the reviewed signature. The expectation was wrong: `proargtypes` is an
+  `oidvector` subscripted from 0, the `oid[]` cast keeps that lower bound, and array equality compares
+  lower bounds, so it never equalled `ARRAY[…]`. The count and each position are compared now.
+  Confirmation is the next hosted run.
 * The fingerprint requires exactly one runtime grantee on the 0031 and 0032 tables. An environment that
   granted them to extra roles is classified `unknown`. This is stricter than before, and deliberate.
 * The repair records 0030's column list by running the corrected `upgrade()` against a recording

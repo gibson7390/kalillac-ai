@@ -412,3 +412,24 @@ def test_the_diagnostic_line_is_bounded():
                                 catalog.UNKNOWN_STATE, None, ("c0032_unknown",), details)
     line = catalog.diagnostic(found, limit=3)
     assert line.endswith(f" details_omitted={len(details) - 3}") and details[2] in line and details[3] not in line
+
+
+def test_the_hold_routine_arguments_are_compared_by_position():
+    # The fingerprint compared `proargtypes::oid[]` with ARRAY[...]::oid[]. proargtypes is an oidvector, subscripted
+    # from 0; the cast keeps that lower bound and array equality compares lower bounds, so the reviewed routine
+    # (whose exact signature the preflight resolves with to_regprocedure) was never recognized. The count and each
+    # position are compared now: still exactly (boolean, bigint, timestamptz), and nothing else.
+    seen = []
+
+    def rows(sql):
+        seen.append(sql)
+        return []
+    catalog._facts(rows)
+    query = next(sql for sql in seen if "pg_get_function_identity_arguments" in sql)
+    assert "::pg_catalog.oid[]" not in query and "p.pronargs = 3 AND " in query
+    for position, name in enumerate(("boolean", "bigint", "timestamp with time zone")):
+        assert f"p.proargtypes[{position}] = '{name}'::pg_catalog.regtype::pg_catalog.oid" in query
+    assert catalog.migration(R32).HOLD_FUNCTION_BODY.lstrip().startswith(
+        "CREATE FUNCTION kalillac.commercial_change_spending_hold(p_paused boolean, p_revision bigint,"
+        " p_now timestamptz)")
+    assert catalog.HOLD_NAME + "(boolean,bigint,timestamptz)" in catalog.migration(R34).HOLD_FUNCTION

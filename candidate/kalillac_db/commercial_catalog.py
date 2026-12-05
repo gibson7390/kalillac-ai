@@ -275,6 +275,14 @@ def read_revisions(db) -> list:
 
 
 _NS = "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'kalillac'"
+# The hold routine takes exactly (boolean, bigint, timestamptz): 0032's CREATE FUNCTION and HOLD_FUNCTION. proargtypes
+# is an oidvector, subscripted from 0, and casting it to oid[] keeps that lower bound, while PostgreSQL's array
+# equality also compares lower bounds: it never equals an ARRAY[...] (subscripted from 1), whatever the types. So the
+# count and each position are compared instead.
+HOLD_ARGUMENT_TYPES = ("boolean", "bigint", "timestamp with time zone")
+HOLD_ARGUMENTS = (f"(p.pronargs = {len(HOLD_ARGUMENT_TYPES)} AND " + " AND ".join(
+    f"p.proargtypes[{position}] = '{name}'::pg_catalog.regtype::pg_catalog.oid"
+    for position, name in enumerate(HOLD_ARGUMENT_TYPES)) + ")")
 _ALL = FINANCE_TABLES + SUPPORT_TABLES
 
 
@@ -323,8 +331,7 @@ def _facts(rows) -> dict:
                pg_catalog.pg_get_function_result(p.oid), l.lanname, p.provolatile::text, p.proisstrict,
                p.proleakproof, p.proparallel::text, p.prokind::text, p.prosecdef, p.proconfig, p.prosrc,
                pg_catalog.pg_get_userbyid(p.proowner), p.proacl IS NULL,
-               p.proargtypes::pg_catalog.oid[] = ARRAY['boolean'::pg_catalog.regtype, 'bigint'::pg_catalog.regtype,
-                                                       'timestamp with time zone'::pg_catalog.regtype]::pg_catalog.oid[]
+               {HOLD_ARGUMENTS}
           FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
           JOIN pg_catalog.pg_language l ON l.oid = p.prolang
          WHERE n.nspname = 'kalillac' AND p.proname IN ({_names((GUARD, HOLD_NAME))})"""):
