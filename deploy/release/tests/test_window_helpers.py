@@ -278,6 +278,9 @@ def trusted(data, signature, signers):
     return True
 
 
+IDENTITY = "7311234567890123456:16384"      # <cluster system identifier>:<database oid>
+
+
 class FakeCatalog:
     """Answers each qualification query by the check it belongs to; refuses SQL naming a table the schema lacks."""
 
@@ -313,6 +316,8 @@ class FakeCatalog:
             return self.values.get(check, str(len(self.args.fenced_role)))
         if check == "v1_latch":
             return self.values.get(check, "prepared")
+        if check == "target_identity":
+            return self.values.get(check, IDENTITY)
         return self.values.get(check, "0")
 
 
@@ -623,3 +628,157 @@ def test_the_last_json_line_is_the_point_bound_outcome_monitoring_records(tmp_pa
     assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog(usable_sessions="1")) == 2
     lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert json.loads(lines[-1])["status"] == "restore_refused"
+
+
+# --- B3: restore recovery authority (restorecheck.py target_identity and --fence; restore_binding.py) ------------
+
+restore_binding = load("restore_binding")
+
+
+def qualification_output(tmp_path, capsys, revision=R0034, **values):
+    catalog = FakeCatalog(**{"v1_latch": "active", **values})
+    code = qualify_with(qualify_args(revision, write_evidence(tmp_path)), catalog)
+    return code, capsys.readouterr().out
+
+
+def judge_qualified(text, point=POINT, database=DATABASE, revision=R0034):
+    return restore_binding.qualified(text, point=point, database=database, revision=revision)
+
+
+def test_a_live_qualification_binds_its_target_identity(tmp_path, capsys):
+    code, out = qualification_output(tmp_path, capsys)
+    assert code == 0 and '"check": "target_identity"' in out
+    assert judge_qualified(out) == IDENTITY
+
+
+def test_the_handoff_relies_only_on_checks_restorecheck_reports():
+    args = restorecheck.argparse.Namespace(fenced_role=["kalillac_app"], empty_table=[])
+    reported = {"revision", "schema_tables", "billing_obligations", "recovery_evidence"}
+    reported |= {check for check, _, _ in restorecheck.catalog_checks(args)}
+    reported |= {check for check, *_ in restorecheck.relation_checks(args, restorecheck.REVISIONS[R0034], None)}
+    assert set(restore_binding.QUALIFICATION_CHECKS) <= reported
+    assert set(restore_binding.FENCE_CHECKS) <= reported
+
+
+@pytest.mark.parametrize("case", [
+    "success_line_alone", "another_point", "another_database", "another_revision", "a_check_failed",
+    "a_check_missing", "a_check_reported_twice", "two_outcomes", "refused_line_too", "latch_not_active",
+    "evidence_not_verified", "billing_unreconciled", "no_identity", "malformed_identity",
+])
+def test_a_qualification_is_judged_whole_never_by_one_line(case, tmp_path, capsys):
+    code, out = qualification_output(tmp_path, capsys)
+    assert code == 0
+    lines = out.splitlines()
+
+    def replace_check(name, **fields):
+        return [json.dumps({**json.loads(l), **fields}, sort_keys=True) if f'"check": "{name}"' in l else l
+                for l in lines]
+    kwargs = {}
+    if case == "success_line_alone":
+        lines = ["RESTORE_QUALIFIED"]
+    elif case == "another_point":
+        kwargs = {"point": "f" * 32}
+    elif case == "another_database":
+        kwargs = {"database": "kalillac_dr_ffffffffffffffff"}
+    elif case == "another_revision":
+        kwargs = {"revision": R0015}
+    elif case == "a_check_failed":
+        lines = replace_check("usable_sessions", ok=False, value="3")
+    elif case == "a_check_missing":
+        lines = [l for l in lines if '"check": "application_sessions_open"' not in l]
+    elif case == "a_check_reported_twice":
+        lines = [l for l in lines if '"check": "revision"' in l] + lines
+    elif case == "two_outcomes":
+        lines = lines + [l for l in lines if '"status": "restore_qualified"' in l]
+    elif case == "refused_line_too":
+        lines = lines + ["RESTORE_REFUSED usable_sessions"]
+    elif case == "latch_not_active":
+        lines = replace_check("v1_latch", value="prepared")
+    elif case == "evidence_not_verified":
+        lines = replace_check("recovery_evidence", value="refused: stale or future-dated")
+    elif case == "billing_unreconciled":
+        lines = replace_check("billing_obligations", value="unreconciled")
+    elif case == "no_identity":
+        lines = [l for l in lines if '"check": "target_identity"' not in l]
+    elif case == "malformed_identity":
+        lines = replace_check("target_identity", value="0")
+    with pytest.raises(restore_binding.Refused):
+        judge_qualified("\n".join(lines) + "\n", **kwargs)
+
+
+def test_restorecheck_fence_reads_only_the_catalog_fence_and_names_the_target(capsys):
+    catalog = FakeCatalog()
+    argv = ["--socket", "/run/dr/socket", "--database", DATABASE, "--revision", R0034, "--fence"]
+    assert restorecheck.main(argv + ["--fenced-role", "kalillac_app"], psql_factory=catalog) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "FENCE_HOLDS"
+    assert not any("kalillac.users" in sql or "account_sessions" in sql for sql in catalog.sql)   # catalog only
+    restore_binding.fence(out, database=DATABASE, revision=R0034, identity=IDENTITY)
+    assert restorecheck.main(argv, psql_factory=FakeCatalog()) == 0            # S and P only: no runtime role named
+    restore_binding.fence(capsys.readouterr().out, database=DATABASE, revision=R0034, identity=IDENTITY)
+    # Evidence does not belong to a fence read.
+    assert restorecheck.main(argv + ["--point", POINT], psql_factory=FakeCatalog()) == 2
+    assert capsys.readouterr().out.splitlines()[-1] == "FENCE_BROKEN"
+
+
+@pytest.mark.parametrize("values, broken", [
+    ({"fenced_roles_that_can_log_in": "1"}, "fenced_roles_that_can_log_in"),
+    ({"v1_authority_logins": "1"}, "v1_authority_logins"),
+    ({"application_sessions_open": "2"}, "application_sessions_open"),
+    ({"prepared_transactions": "1"}, "prepared_transactions"),
+    ({"revision": R0015}, "revision"),
+])
+def test_a_broken_fence_is_never_taken_for_a_holding_one(values, broken, capsys):
+    argv = ["--socket", "/run/dr/socket", "--database", DATABASE, "--revision", R0034, "--fence",
+            "--fenced-role", "kalillac_app"]
+    assert restorecheck.main(argv, psql_factory=FakeCatalog(**values)) == 2
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1].startswith("FENCE_BROKEN") and broken in out.splitlines()[-1]
+    with pytest.raises(restore_binding.Refused):
+        restore_binding.fence(out, database=DATABASE, revision=R0034, identity=IDENTITY)
+
+
+@pytest.mark.parametrize("change", ["another_cluster_or_database", "another_database_name", "another_revision"])
+def test_a_fence_of_another_target_is_refused(change, capsys):
+    argv = ["--socket", "/run/dr/socket", "--database", DATABASE, "--revision", R0034, "--fence"]
+    assert restorecheck.main(argv, psql_factory=FakeCatalog(
+        **({"target_identity": "7311234567890123456:16999"} if change == "another_cluster_or_database" else {}))) == 0
+    out = capsys.readouterr().out
+    expected = {"database": "kalillac_dr_ffffffffffffffff" if change == "another_database_name" else DATABASE,
+                "revision": R0015 if change == "another_revision" else R0034}
+    with pytest.raises(restore_binding.Refused):
+        restore_binding.fence(out, identity=IDENTITY, **expected)
+
+
+A1, A2 = "11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666"
+DRY = f"{A1} checkout_pending\n{A2} active\ndry run: 2 accounts need attention; add --apply --expect-stripe-mode <mode> to reconcile\n"
+
+
+def test_a_reconciliation_is_accepted_only_per_account():
+    applied = f"WARN: STRIPE_BILLING_CASE x\n{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\nsummary: reconciled 1, unchanged 1\n"
+    assert restore_binding.reconciled(DRY, applied) == 2
+
+
+@pytest.mark.parametrize("applied", [
+    f"{A1} pending (checkout_pending)\n{A2} unchanged (active)\nsummary: pending 1, unchanged 1\n",
+    f"{A1} escalated (checkout_pending)\n{A2} unchanged (active)\nsummary: escalated 1, unchanged 1\n",
+    f"{A1} outcome_unknown (checkout_pending)\n{A2} unchanged (active)\nsummary: outcome_unknown 1, unchanged 1\n",
+    f"{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\n",                       # no summary: interrupted
+    f"{A1} reconciled (checkout_pending)\nsummary: reconciled 1\n",                           # an account missing
+    f"{A1} reconciled (checkout_pending)\n{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\nsummary: x\n",
+    "summary: nothing to do\n",
+    "",
+])
+def test_a_held_or_incomplete_reconciliation_is_never_accepted(applied):
+    with pytest.raises(restore_binding.Refused):
+        restore_binding.reconciled(DRY, applied)
+
+
+def test_the_judge_command_line_never_accepts_unreadable_or_mismatched_input(tmp_path, capsys):
+    out = tmp_path / "q.txt"
+    out.write_text("RESTORE_QUALIFIED\n")
+    assert restore_binding.main(["qualified", str(out), "--point", POINT, "--database", DATABASE,
+                                 "--revision", R0034]) == 2
+    assert capsys.readouterr().out.startswith("refused: ")
+    assert restore_binding.main(["fence", str(tmp_path / "missing"), "--database", DATABASE, "--revision", R0034,
+                                 "--identity", IDENTITY]) == 1

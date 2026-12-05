@@ -358,13 +358,18 @@ def test_the_restore_handoff_order_fenced_until_verified():
     source = text("restore-handoff.sh")
     body = source[source.index("# ================================================================ 0. preflight"):]
     ordered(body, [
-        'grep -qx RESTORE_QUALIFIED', 'db_revision', 'verify_effective_unit "$NEW_RELEASE"',
+        'db_revision', 'verify_effective_unit "$NEW_RELEASE"',
         "runtime_credential_loaders_stopped", "runtime_credentials_ok", "e2_inputs_ok", "service_context",
         "v1_latch", "acquire_deploy_lock",
+        'restorecheck "${fenced[@]}"', "restore_binding qualified",      # the live qualification, judged whole
         "traffic_fence_on",                                              # 1. nothing public from here
+        "restore_fence_holds rotation $POST_MIGRATION_LOGIN_ROLES",       # the actual fence, before any change
         "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",
+        "restore_fence_holds rebind",
         "e2 rebind-dry rebind", "e2 rebind rebind", "e2_settle", '"active $DEPLOYMENT_ID $RELEASE_COMMIT"',
         "reconcile list --include-active", "reconcile apply --apply --expect-stripe-mode",
+        "restore_binding reconciled",                                    # per account, not the exit code
+        '[[ $(restore_identity) == "$IDENTITY" ]]',                     # still the qualified target
         'systemctl start "$SERVICE"', "wait_healthy", 'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID"',
         "verify_running", "verify_flags", "verify_process_isolation", "db_check",
         "traffic_fence_off",                                             # 6. exposure only after all of it
@@ -375,7 +380,31 @@ def test_the_restore_handoff_order_fenced_until_verified():
 def test_a_halted_restore_handoff_stays_fenced():
     source = text("restore-handoff.sh")
     halt = _function(source, "halt_fenced")
-    ordered(halt, ['systemctl stop "$SERVICE"', "e2_settle", "NOLOGIN", "pg_terminate_backend", "traffic_fence_on"])
+    ordered(halt, ['systemctl stop "$SERVICE"', "e2_settle",
+                   '[[ $(v1_latch 2>/dev/null) == "active $DEPLOYMENT_ID "* ]]', "e2 refence refence --apply",
+                   "NOLOGIN", "pg_terminate_backend", "traffic_fence_on"])
     assert "traffic_fence_off" not in halt
     on_exit = _function(source, "on_exit")
     ordered(on_exit, ["if ((DONE)); then exit 0; fi", "RESTORE_HANDOFF_HALTED", "trap '' INT TERM HUP", "halt_fenced"])
+
+
+def test_the_restore_handoff_takes_no_receipt_as_recovery_authority():
+    """B3: no success line, revision grep, file age or exit code alone. The qualification is run live and judged
+    whole; a rerun continues only exactly the recorded binding; the fence is read live before each change."""
+    source = text("restore-handoff.sh")
+    body = source[source.index("# ================================================================ 0. preflight"):]
+    for trusted in ("RESTORE_RECEIPT", "stat -c %Y", "grep -qx RESTORE_QUALIFIED", "RECEIPT_MAX_AGE"):
+        assert trusted not in source, trusted
+    binding = _function(source, "qualification_binding")
+    for field in ("point=", "identity=", "database=", "revision=", "deployment=", "release=",
+                  "$RESTORE_POINT", "$DB_NAME", "$DB_REVISION", "$DEPLOYMENT_ID", "$RELEASE_COMMIT"):
+        assert field in binding, field
+    assert '[[ $recorded == "$(qualification_binding "$IDENTITY")" ]]' in body
+    assert 'restorecheck --fence "${fenced[@]}"' in _function(source, "restore_fence_holds")
+    assert 'restore_binding fence "$out"' in _function(source, "restore_fence_holds")
+    assert '--identity "$IDENTITY"' in _function(source, "restore_fence_holds")
+    # restorecheck's target_identity and the handoff's own reading are the same expression.
+    restorecheck = text("restorecheck.py")
+    assert "system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text" in restorecheck
+    assert "system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text" in _function(
+        source, "restore_identity")

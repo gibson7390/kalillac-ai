@@ -357,19 +357,30 @@ membership, inherited or `SET ROLE` only (a login with `INHERIT FALSE, SET TRUE`
 `has_function_privilege`, yet can `SET ROLE` and call the function), or that reaches the owner role other than as
 the schema's owner.
 
-**The restore handoff** (`restore-handoff.sh <restorecheck output> <live|test>`, as root, on the recovery host,
-with the service stopped) is the only path from a qualified restore to public traffic. It runs these steps in order,
-and any failure before the last one halts fenced (`RESTORE_HANDOFF_HALTED`). Running it again continues a halted
-handoff, including a committed rebind.
+**The restore handoff** (`restore-handoff.sh <point> <reconciliation.json> <operator signers> <live|test>`, as
+root, on the recovery host, with the service stopped) is the only path from a qualified restore to public traffic.
+It runs these steps in order, and any failure before the last one halts fenced (`RESTORE_HANDOFF_HALTED`).
+
+Its recovery authority is never a success line, a revision, a file's age or an exit code alone
+(`restore_binding.py`). It runs `restorecheck.py` itself, live, with the point, the signed evidence, `DB_NAME`,
+`DB_REVISION` and `POST_MIGRATION_LOGIN_ROLES`, and judges every check line, the exact outcome line and the restore
+target's identity (`target_identity`: the cluster's system identifier and the database's oid). It records that
+binding with the point, the database, the revision, `DEPLOYMENT_ID` and `RELEASE_COMMIT` in
+`$ROLLBACK_PARENT/restore-qualification-$DB_NAME` (root 600). Running it again continues a halted handoff only for
+exactly that binding; anything else is refused. A halt after this deployment's rebind committed fences S and P again
+(`v1_security_transition.py refence`, which refuses any other latch so restored verifiers are never erased), and the
+next run redoes the rebind with the same release, target and credential files.
 
 1. Traffic fence on.
-2. Runtime credentials rotated (`rotate_runtime_credentials`: the stored verifier accepts the new password and
-   refuses the old one), then `LOGIN`.
-3. `rebind` in the service's context.
+2. The live restore fence holds for the qualified target (`restorecheck.py --fence`: every
+   `POST_MIGRATION_LOGIN_ROLE`, S and P `NOLOGIN`, no application session). Then the runtime credentials are rotated
+   (`rotate_runtime_credentials`: the stored verifier accepts the new password and refuses the old one), then `LOGIN`.
+3. The live V1 fence holds (S and P `NOLOGIN`, no application session). Then `rebind` in the service's context.
 4. Outstanding payments: `billing_reconcile_all.py --include-active`, the dry run, then
-   `--apply --expect-stripe-mode`. Every account must end reconciled or unchanged.
-5. Qualified startup: health, `runtime_credentials_consumed` (typed configuration, actual authentication, old
-   passwords refused), the effective unit and process, the revision and the latch binding.
+   `--apply --expect-stripe-mode`. Every listed account must end reconciled or unchanged, judged per account:
+   `pending`, `escalated` or `outcome_unknown` halts fenced.
+5. Qualified startup, on the same restore target: health, `runtime_credentials_consumed` (typed configuration,
+   actual authentication, old passwords refused), the effective unit and process, the revision and the latch binding.
 6. The fence lifted. Prints `KALILLAC_RESTORE_HANDOFF_COMPLETE`.
 
 **Customer-account recovery after a restore** is restricted and audited. A recoverable account comes back only by

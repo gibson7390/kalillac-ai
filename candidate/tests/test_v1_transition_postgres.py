@@ -561,3 +561,38 @@ def test_the_restored_binding_is_never_taken_for_an_interrupted_rebind(restored,
     assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides={}) == 2
     assert "still carry a password" in capsys.readouterr().out
     assert (privileges(w), latch(w), logins(w)) == before
+
+
+# --- refence: a halted restore handoff fences S and P of its own committed rebind (B3) ---------------------------
+
+
+def stored_verifiers(w):
+    with w.admin_engine.connect() as c:
+        return dict(c.execute(text("SELECT rolname, rolpassword FROM pg_authid WHERE rolname = ANY(:r)"),
+                              {"r": [w.names["service"], w.names["operator"]]}).all())
+
+
+def test_refence_never_erases_the_verifiers_restored_with_s_and_p(restored, capsys):
+    # The latch is still the restored binding: refence refuses, so rebind can still compare new passwords against
+    # the restored verifiers (a restored password is never accepted as a new one).
+    w = restored
+    before = (latch(w), logins(w), stored_verifiers(w))
+    assert all(before[2].values())
+    assert run(w, "refence", "--apply") == 2
+    assert "latch is not bound to it" in capsys.readouterr().out
+    assert (latch(w), logins(w), stored_verifiers(w)) == before
+    assert json.loads(w.record.read_text().splitlines()[-1])["outcome"] == "refused"
+
+
+def test_refence_fences_this_deployments_committed_rebind(restored, capsys):
+    w = restored
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w)) == 0
+    assert run(w, "refence") == 0                                                   # dry run: nothing changes
+    assert logins(w)[w.names["service"]] and logins(w)[w.names["operator"]]
+    assert run(w, "refence", "--apply") == 0
+    assert not any(logins(w).values()) and not any(stored_verifiers(w).values())
+    for role in ("service", "operator"):
+        assert not can_log_in(w, role, w.passwords[role])
+    with pytest.raises(Exception, match="inconsistent_schema"):                    # nothing V1 can start
+        classify(w.owner_factory)
+    assert latch(w) == ("active", v1_schema.AUTHORITY_VERSION, RECOVERY, RECOVERED_RELEASE)

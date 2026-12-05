@@ -5,6 +5,7 @@ Usage (from candidate/, with the application's settings, during a maintenance wi
     python tools/v1_security_transition.py activate --release-sha <40 hex> [--apply]
     python tools/v1_security_transition.py rollback [--apply]
     python tools/v1_security_transition.py rebind --release-sha <40 hex> [--apply]    (a restored database only)
+    python tools/v1_security_transition.py refence [--apply]    (a rebind of THIS deployment, fenced again)
 
 activate, in ONE transaction on the operator's administrative connection:
   1. the database is at this release's head and the classifier accepts it as `prepared` (exact catalog,
@@ -29,6 +30,11 @@ the fence, S and P NOLOGIN): S and P get new logins from the recovery deployment
 the restored ones, and the latch is bound to that deployment and release, verified the same way (see rebind()).
 If S then cannot log in through the application path, S and P are NOLOGIN again and nothing V1 can start. A V1-off or older binary refuses to start against an
 active latch, so redeploying an older application is never a rollback: this command is.
+
+refence puts S and P back to NOLOGIN without passwords, only when the latch is bound to THIS deployment (a rebind of
+it committed): a halted restore handoff (deploy/release/restore-handoff.sh) leaves nothing V1 able to log in, and
+the next run redoes the rebind with the same deployment's credential files. It refuses on any other latch, so the
+verifiers restored with S and P (which rebind compares the new passwords against) are never erased.
 
 Settings: KALILLAC_V1_TRANSITION_ADMIN_URL_FILE (a protected file holding the operator's administrative
 database URL: superuser, or CREATEROLE with ADMIN OPTION on S and P and SET on the owner role),
@@ -157,13 +163,34 @@ def _verifier_accepts(password, verifier, role):
     return hmac.compare_digest(scram_verifier(password, int(match.group(1)), salt), verifier)
 
 
-def refence(connection):
+def refence(connection, *, deployment=None, apply=True):
     """S and P back to NOLOGIN without passwords (a failed rebind's fail-closed state: the classifier then refuses
-    the active latch again, so nothing that needs V1 can start)."""
+    the active latch again, so nothing that needs V1 can start). With deployment (the refence command): only if
+    the latch is active and bound to that deployment, else Refused with nothing changed; without apply, rolled
+    back. Ends every session of S and P."""
+    from sqlalchemy import text
     roles = _roles()
-    with connection.begin():
+    transaction = connection.begin()
+    try:
+        if deployment is not None:
+            bound = connection.execute(text("SELECT state, deployment_id FROM kalillac.account_security_activation"
+                                            " WHERE singleton_id = 1 FOR UPDATE")).one_or_none()
+            if not deployment or bound is None or tuple(bound) != ("active", deployment):
+                raise Refused("refence fences only a rebind of this deployment (the latch is not bound to it)")
         for role in (roles["service"], roles["operator"]):
             connection.exec_driver_sql(f"ALTER ROLE {role} NOLOGIN PASSWORD NULL")
+        connection.execute(text("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity"
+                                " WHERE usename = ANY(:r) AND pid <> pg_catalog.pg_backend_pid()"),
+                           {"r": [roles["service"], roles["operator"]]})
+        if apply:
+            transaction.commit()
+        else:
+            transaction.rollback()
+        return {"command": "refence", "to": "fenced", "applied": bool(apply)}
+    except BaseException:
+        if transaction.is_active:
+            transaction.rollback()
+        raise
 
 
 def rebind(connection, *, environ, read_file, release_sha=None, apply=False, resumable=False):
@@ -305,6 +332,8 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
     if command == "rebind":
         return rebind(connection, environ=environ, read_file=read_file, release_sha=release_sha, apply=apply,
                       resumable=resumable)
+    if command == "refence":
+        return refence(connection, deployment=environ.get("KALILLAC_DEPLOYMENT_ID", ""), apply=apply)
     roles = _roles()
     deployment = environ.get("KALILLAC_DEPLOYMENT_ID", "")
     if command == "activate" and (not release_sha or not _SHA.fullmatch(release_sha)):
@@ -412,6 +441,7 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     restored = commands.add_parser("rebind")
     restored.add_argument("--release-sha", required=True)
     restored.add_argument("--apply", action="store_true")
+    commands.add_parser("refence").add_argument("--apply", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:

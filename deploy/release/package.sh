@@ -26,7 +26,7 @@ repo=$(git rev-parse --show-toplevel)
 cd "$repo"
 # Every script the operator runs and every helper they call through $KD_DIR (lib.sh resolves them beside itself).
 readonly FILES=(lib.sh check.sh stage.sh activate.sh rollback.sh window.sh reconfigure.sh backup-window.sh restore-handoff.sh
-    preflight.py envcheck.py bytecheck.py volumecheck.py recoverycheck.py rehearsalcheck.py restorecheck.py credential_probe.py
+    preflight.py envcheck.py bytecheck.py volumecheck.py recoverycheck.py rehearsalcheck.py restorecheck.py restore_binding.py credential_probe.py
     migrationcheck.py commercialcheck.py provision_roles.py production.env README.md)
 # Configuration profile templates for reconfigure.sh, packaged flat beside the scripts.
 readonly PROFILES=(C1-commercial.env.template C2-billing.env.template C3-recovery.env.template F1-files.env.template)

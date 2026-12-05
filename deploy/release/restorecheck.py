@@ -65,6 +65,15 @@ What must hold, every check required:
    was prepared no more than 72 hours ago and not in the future.
 8. Optionally, named tables are empty (--empty-table, for the dormant N1 state); a table the revision does not have
    is `n/a`.
+9. The restore target is named (`target_identity`: the cluster's system identifier and the database's oid,
+   `<system identifier>:<oid>`), so a qualification binds to exactly this cluster and database: another cluster, or
+   the same name restored again, is another target (deploy/release/restore-handoff.sh rechecks it before every
+   step that changes the restore).
+
+--fence (read-only, no evidence): only the target identity, the revision and the catalog fence of 2 (with or
+without --fenced-role), for a step that is about to change a qualified restore: one line per check, the outcome
+line `{"identity": ..., "revision": ..., "status": "fence_holds" | "fence_broken", "target": ...}`, then
+FENCE_HOLDS or FENCE_BROKEN <checks>. Exit codes: 0 holds; 2 broken or refused; 1 the check itself failed.
 
 The reconciliation evidence (JSON, at most 4 MiB):
 
@@ -105,6 +114,7 @@ import sys
 NAME = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 REVISION = re.compile(r"[A-Za-z0-9_.-]{1,32}")
 POINT = re.compile(r"[0-9a-f]{32}")
+IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,10}")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 INSTANT = "%Y-%m-%dT%H:%M:%SZ"
 SCHEMA = "kalillac"
@@ -199,9 +209,14 @@ def uuid_array(values):
     return "ARRAY[" + ",".join(f"'{v}'" for v in values) + "]::uuid[]" if values else "ARRAY[]::uuid[]"
 
 
+IDENTITY_SQL = ("SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text"
+                " FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
+
+
 def catalog_checks(args):
     """(check, sql, expectation): catalog only, valid at every revision."""
     fenced = array(args.fenced_role)
+    yield ("target_identity", IDENTITY_SQL, lambda v: bool(IDENTITY.fullmatch(v)))
     yield ("prepared_transactions", "SELECT count(*) FROM pg_catalog.pg_prepared_xacts"
                                     " WHERE database = pg_catalog.current_database()", lambda v: v == "0")
     yield ("fenced_roles_present", f"SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = ANY ({fenced})",
@@ -411,8 +426,21 @@ def qualify(args, psql, evidence, evidence_problem):
     return results, refused
 
 
+def fence(args, psql):
+    """--fence: the target identity, the revision and the catalog fence only. Returns (results, refused)."""
+    results, refused = [], []
+    revision = psql.value(REVISION_SQL)
+    for check, value, passed in [("revision", revision, revision == args.revision)] + [
+            (check, value, ok(value)) for check, sql, ok in catalog_checks(args) for value in [psql.value(sql)]]:
+        results.append({"check": check, "value": value, "ok": passed})
+        if not passed:
+            refused.append(check)
+    return results, refused
+
+
 def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--fence", action="store_true")
     parser.add_argument("--database", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--fenced-role", action="append", default=[])
@@ -438,7 +466,9 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
             raise Refused("--revision: not a schema this check qualifies (" + ", ".join(REVISIONS) + ")")
         if args.point is not None and not POINT.fullmatch(args.point):
             raise Refused("--point: 32 lowercase hex characters")
-        if not args.fenced_role:
+        if args.fence and (args.point or args.reconciliation or args.reconciliation_signature or args.empty_table):
+            raise Refused("--fence reads the catalog fence only: no evidence and no --empty-table")
+        if not args.fenced_role and not args.fence:
             raise Refused("name the application's login roles with --fenced-role")
         for role in args.fenced_role:
             name(role, "--fenced-role")
@@ -446,15 +476,26 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
             name(table, "--empty-table")
             if table not in TABLES_SINCE or table == "alembic_version":
                 raise Refused(f"--empty-table {table}: not a table this check knows")
-        try:
-            evidence, problem = load_evidence(args, verify=verify, now=now), None
-        except Refused as error:
-            evidence, problem = None, "refused: " + str(error)
-        results, refused = qualify(args, psql_factory(args), evidence, problem)
+        if args.fence:
+            results, refused = fence(args, psql_factory(args))
+        else:
+            try:
+                evidence, problem = load_evidence(args, verify=verify, now=now), None
+            except Refused as error:
+                evidence, problem = None, "refused: " + str(error)
+            results, refused = qualify(args, psql_factory(args), evidence, problem)
     except Refused as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
-        print("RESTORE_REFUSED")
+        print("FENCE_BROKEN" if args.fence else "RESTORE_REFUSED")
         return 2
+    if args.fence:
+        for result in results:
+            print(json.dumps(result, sort_keys=True))
+        identity = next(r["value"] for r in results if r["check"] == "target_identity")
+        print(json.dumps({"status": "fence_broken" if refused else "fence_holds", "identity": identity,
+                          "target": args.database, "revision": args.revision}, sort_keys=True))
+        print("FENCE_BROKEN " + " ".join(refused) if refused else "FENCE_HOLDS")
+        return 2 if refused else 0
     for result in results:
         print(json.dumps(result, sort_keys=True))
     # The outcome line monitoring records (tools/ops_record_recovery.py qualify): the last JSON line, naming the
