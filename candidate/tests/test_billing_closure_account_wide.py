@@ -248,6 +248,66 @@ def test_the_accounts_own_open_session_is_expired_and_cleared(file_db):
         assert (row.stripe_checkout_session_id, row.checkout_attempt_id) == (None, None)
 
 
+def _expired_checkout_only(db, gateway, reported_customer, linked_customer=None):
+    """The regression: an account whose only evidence of a Stripe relationship is its stored Checkout Session.
+    Stripe created a customer for it (Checkout does so on the first payment attempt) and the session then
+    expired; no webhook linked the customer."""
+    user_id = _user(db)
+    _link(db, user_id, stripe_customer_id=linked_customer, stripe_subscription_id=None,
+          checkout_attempt_id=uuid.uuid4(), stripe_checkout_session_id="cs_exp")
+    gateway.sessions_by_id["cs_exp"] = CheckoutSessionState("cs_exp", "expired", None, None, None,
+                                                            customer_id=reported_customer)
+    return user_id
+
+
+def _stored(db, user_id):
+    with db() as session:
+        row = session.get(AccountBilling, user_id)
+        return row.stripe_customer_id, row.stripe_checkout_session_id
+
+
+def test_an_expired_checkout_keeps_the_customer_it_created_and_its_debt_refuses_the_closure(file_db):
+    """Discarding the expired session must not erase the only evidence of the customer: it is kept on the
+    account, the whole customer is read, and what it still owes refuses the closure."""
+    gateway = Listing()
+    user_id = _expired_checkout_only(file_db, gateway, "cus_new")
+    gateway.invoices.append(InvoiceState("in_1", "cus_new", "open", 1200))
+    _refused(file_db, gateway, user_id, "customer_invoice_outstanding")
+    assert _stored(file_db, user_id)[0] == "cus_new"
+    assert {customer for _, customer, _ in gateway.listings} == {"cus_new"}
+
+
+def test_an_expired_checkout_customer_with_nothing_owed_is_read_and_then_closed(file_db):
+    gateway = Listing()
+    user_id = _expired_checkout_only(file_db, gateway, "cus_new")
+    code, result, calls = _close(file_db, gateway, user_id)
+    assert result == "closed" and calls == [1]
+    assert [kind for kind, _, _ in gateway.listings] == ["sessions", "subscriptions", "invoices", "payment_intents"]
+    assert {customer for _, customer, _ in gateway.listings} == {"cus_new"}
+    assert _stored(file_db, user_id) == ("cus_new", None)
+
+
+def test_an_expired_checkout_naming_another_customer_keeps_its_evidence_and_refuses(file_db):
+    """The session reports a customer other than the account's: identity is not resolved, so nothing is
+    discarded and the closure is refused."""
+    gateway = Listing()
+    user_id = _expired_checkout_only(file_db, gateway, "cus_other", linked_customer="cus_1")
+    code, result, calls = _close(file_db, gateway, user_id)
+    assert result is None and calls == [] and code is not None
+    assert _confirmation(file_db, user_id) is None
+    assert _stored(file_db, user_id) == ("cus_1", "cs_exp")
+
+
+def test_an_expired_checkout_whose_customer_belongs_to_another_account_refuses(file_db):
+    gateway = Listing()
+    other = _user(file_db)
+    _link(file_db, other, stripe_customer_id="cus_new", stripe_subscription_id=None)
+    user_id = _expired_checkout_only(file_db, gateway, "cus_new")
+    code, result, calls = _close(file_db, gateway, user_id)
+    assert result is None and calls == [] and code is not None
+    assert _stored(file_db, user_id) == (None, "cs_exp")
+
+
 # --- only complete evidence counts ------------------------------------------------------------------------
 
 

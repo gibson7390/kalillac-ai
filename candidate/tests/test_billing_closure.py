@@ -1176,6 +1176,39 @@ def test_one_expired_session_never_clears_an_old_unfenced_attempt(db, stripe, mo
     assert deliver("evt_match", attempt).result == "duplicate"
 
 
+@pytest.mark.parametrize("linked,reported,kept", [
+    (None, "cus_new", True),            # The only evidence of the customer Stripe created: kept, session cleared.
+    ("cus_1", "cus_other", False),      # Not this account's customer: nothing discarded, nothing relinked.
+])
+def test_an_expired_checkout_webhook_never_erases_the_customer_it_created(db, stripe, monkeypatch, linked,
+                                                                           reported, kept):
+    from kalillac_billing.gateway import CheckoutSessionState, WebhookEvent
+
+    user = account(db)
+    attempt = uuid.uuid4()
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=user, stripe_customer_id=linked, checkout_attempt_id=attempt,
+                                   checkout_reference=attempt, checkout_attempt_created_at=NOW,
+                                   stripe_checkout_session_id="cs_exp"))
+    stripe.sessions["cs_exp"] = CheckoutSessionState("cs_exp", "expired", None, None, None, str(attempt),
+                                                     customer_id=reported)
+    monkeypatch.setattr(stripe, "parse_webhook", lambda *_: WebhookEvent(
+        "evt_expired", "checkout.session.expired", None, reported, str(user), False, "cs_exp", str(attempt)))
+    try:
+        outcome = service.process_webhook(bytes(), "signed", gateway=stripe, session_factory=db,
+                                          allowed_price_ids=ALLOWED, livemode=False).result
+    except service.ReconciliationRefused:  # Refused like any unrecognized Checkout state: Stripe redelivers.
+        outcome = "refused"
+    assert outcome == ("processed" if kept else "refused")
+    row = billing(db, user)
+    if kept:
+        assert (row.stripe_customer_id, row.stripe_checkout_session_id) == ("cus_new", None)
+    else:
+        assert (row.stripe_customer_id, row.stripe_checkout_session_id) == ("cus_1", "cs_exp")
+    with db() as session:                # Either way the account still carries billing evidence for a closure.
+        assert closure.billing_evidence(session.get(AccountBilling, user))
+
+
 # --- closure without a Stripe adapter (close_without_provider) ------------------------------------------------
 
 
