@@ -132,6 +132,32 @@ def _state(session, roles):
     return version, state, receipt["registration_role"], instance
 
 
+def _named(refused):
+    """The unmet requirements a classifier refusal names (fixed identifiers only), for the refusal's message."""
+    from kalillac_accounts.v1_schema import mismatches
+    return " mismatches=" + mismatches(refused) if getattr(refused, "details", ()) else ""
+
+
+REBIND_SAVEPOINT = "kalillac_v1_rebind"
+
+
+def _restored(connection, session, roles):
+    """What the classifier finds in the restored state a refused rebind started from: the rebind's own changes undone
+    (rolled back to the savepoint taken before them; the whole transaction is rolled back afterwards), classified as
+    the owner. `accepted`, or the refusal and its unmet requirements: those also named for the rebound state were
+    already in the restored database, any other was introduced by the rebind. Reads only."""
+    from kalillac_accounts.v1_schema import V1SchemaRefused, classify, mismatches
+    try:
+        connection.exec_driver_sql("ROLLBACK TO SAVEPOINT " + REBIND_SAVEPOINT)
+        connection.exec_driver_sql("SET LOCAL ROLE " + roles["owner"])
+        classify(session)
+        return "accepted"
+    except V1SchemaRefused as refused:
+        return refused.reason + ":" + mismatches(refused)
+    except Exception:
+        return "unreadable"
+
+
 def _ingress_closed(session, logins):
     from sqlalchemy import text
     return session.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
@@ -301,7 +327,8 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False, res
             try:
                 after = classify(session)
             except V1SchemaRefused as refused:
-                raise Failed(f"the classifier refused the interrupted rebind ({refused.reason})") from None
+                raise Failed(f"the classifier refused the interrupted rebind ({refused.reason})"
+                             + _named(refused)) from None
             if after != ACTIVE:
                 raise Failed("the interrupted rebind did not verify")
             transaction.rollback()
@@ -319,6 +346,9 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False, res
             for other in (roles["service"], roles["operator"]):
                 if _verifier_accepts(password, stored.get(other), other):
                     raise Refused("an S or P credential is the one restored with the database: issue new ones")
+        # Every change below is undone on any failure; on a refusal, rolling back to here first shows what the
+        # classifier finds in the restored state itself (_restored), to tell it from what the rebind introduced.
+        connection.exec_driver_sql("SAVEPOINT " + REBIND_SAVEPOINT)
         for role, password in ((roles["service"], service), (roles["operator"], operator)):
             # The verifier is base64 and '$'/':' only: it cannot end the literal.
             connection.exec_driver_sql(f"ALTER ROLE {role} LOGIN PASSWORD '{scram_verifier(password)}'")
@@ -334,7 +364,9 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False, res
         try:
             after = classify(session)
         except V1SchemaRefused as refused:
-            raise Failed(f"the classifier refused the result ({refused.reason})") from None
+            from kalillac_accounts.v1_schema import mismatches
+            raise Failed(f"the classifier refused the result ({refused.reason}) rebound={mismatches(refused)}"
+                         f" restored={_restored(connection, session, roles)}") from None
         if after != ACTIVE or _binding(session) != (ACTIVE, AUTHORITY_VERSION, deployment, release_sha):
             raise Failed("the result did not verify")
         summary = {"command": "rebind", "from": "active_rebound_fenced" if resuming else "active_restored_fenced",
@@ -376,7 +408,7 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
         try:
             version, state, registration, instance = _state(session, roles)
         except V1SchemaRefused as refused:
-            raise Refused(f"the classifier refuses the catalog ({refused.reason})") from None
+            raise Refused(f"the classifier refuses the catalog ({refused.reason})" + _named(refused)) from None
         connection.execute(text("SELECT 1 FROM kalillac.account_security_activation WHERE singleton_id = 1"
                                 " FOR UPDATE"))
         if version != HEAD:
@@ -421,7 +453,7 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
         try:
             after = _state(session, roles)[1]
         except V1SchemaRefused as refused:
-            raise Failed(f"the classifier refused the result ({refused.reason})") from None
+            raise Failed(f"the classifier refused the result ({refused.reason})" + _named(refused)) from None
         binding = _binding(session)
         wanted = (ACTIVE, AUTHORITY_VERSION, deployment, release_sha) if command == "activate" else (
             PREPARED, None, None, None)

@@ -293,11 +293,14 @@ ROW_LOCK_ANCHOR_CONSTRAINT = "ck_users_row_lock_anchor_null"
 
 
 class V1SchemaRefused(RuntimeError):
-    """A fixed, non-secret refusal reason."""
+    """A fixed, non-secret refusal reason. With inconsistent_schema, details names every unmet requirement found,
+    as fixed identifiers from the classifier's own vocabulary (mismatches() renders them): never a name or a value
+    the database holds."""
 
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, details=()):
         super().__init__(reason)
         self.reason = reason
+        self.details = tuple(details)
 
 
 def _rows(session, sql, **params):
@@ -305,9 +308,120 @@ def _rows(session, sql, **params):
     return session.execute(text(sql), params).all()
 
 
-def _require(condition):
-    if not condition:
-        raise V1SchemaRefused("inconsistent_schema")
+# ---- diagnostics -------------------------------------------------------------------------------------------------
+# classify() judges every requirement even after one is unmet, so a refusal names all of them together. It decides
+# nothing differently: any unmet requirement is inconsistent_schema, as before, and a refusal for another reason
+# keeps that reason only when every requirement judged before it was met (as when the first unmet one stopped
+# everything). The reads after the first unmet requirement follow a savepoint that is rolled back before the
+# refusal, so one that errors on an inconsistent catalog leaves the caller's transaction as a fail-fast refusal did.
+_NOTES = __import__("contextvars").ContextVar("kalillac_v1_schema_notes", default=None)
+_SAVEPOINT = "kalillac_v1_diagnosis"
+DETAIL_LIMIT = 60
+ROLE_KINDS = ("service", "executor", "operator")
+ROLE_ATTRIBUTES = ("inherit", "superuser", "createdb", "createrole", "replication", "bypassrls")
+CATALOGS = ("pg_namespace", "pg_proc", "pg_class", "pg_database", "pg_type", "pg_default_acl", "pg_auth_members",
+            "pg_tablespace", "pg_largeobject_metadata", "pg_foreign_server", "pg_foreign_data_wrapper",
+            "pg_parameter_acl", "pg_subscription", "pg_event_trigger", "pg_policy")
+DEPENDENCY_TYPES = {"o": "owner", "a": "acl", "r": "policy", "i": "initial_acl", "t": "tablespace"}
+# registration_startup.effective_privileges: the boundary check that refused (RegistrationUnavailable.check).
+REGISTRATION_CHECKS = (
+    "roles_missing", "registration_attributes", "runtime_attributes", "registration_not_login",
+    "registration_inherits", "owner_login", "memberships", "schema_create", "definer_functions", "table_rights",
+    "column_rights", "guards_count", "guard_definition", "guard_execute", "table_read_delete",
+    "registration_table_rights", "runtime_users_select", "foreign_servers", "credential_catalogs",
+    "server_file_functions", "function_grant_option", "table_grant_option", "security_definitions")
+WORDS = frozenset({
+    "aborted", "schema", "tables", "user_columns", "authorities", "order", "pairs", "latch", "rows",
+    "active_before_head", "anchor", "before_head", "column", "check", "identity_guard", "count", "version",
+    "runtime_grants", "invalid", "tables_disagree", "latch_pairing", "catalog", "relations", "owners", "kind",
+    "columns", "constraints", "index", "index_unexpected", "spending_hold", "billing_guard", "activation_guard",
+    "triggers", "functions", "missing", "unexpected", "rules", "event_triggers", "attributes", "owner", "acl",
+    "signature", "body", "trigger", "bridges", "definers", "settings", "runtime_role", "table_grants", "authority",
+    "receipt", "owner_setting", "roles_distinct", "registration_boundary", "error", "reach", "rights",
+    "sequences", "owned_objects", "owned_database", "default_privileges", "principals", "distinct", "early",
+    "login", "membership", "dependencies", "function", "definition", "dependency_missing",
+    "dependency_unexpected", "this_database", "other_database", "grant_missing", "grant_unexpected", "table",
+    "users", "account_sessions", "account_recovery_tokens", *ROLE_KINDS, *ROLE_ATTRIBUTES, *CATALOGS, *DEPENDENCY_TYPES.values(), *REGISTRATION_CHECKS})
+
+
+@__import__("functools").lru_cache(maxsize=1)
+def vocabulary():
+    """Every part a detail may have: the fixed words and the expectation's own table, column, index, function and
+    trigger names (lower-case identifiers all)."""
+    from kalillac_billing.closure import GUARD_FUNCTION, GUARD_TRIGGER
+    from kalillac_db.admin_privileges import HOLD_NAME
+    return frozenset(WORDS | set(TABLES) | set(USER_COLUMNS) | set(INDEXES) | set(FUNCTIONS) | set(TRIGGERS) | {
+        REVOCATION_FUNCTION, ISSUANCE_FUNCTION, END_SESSION_FUNCTION, RESET_PASSWORD_FUNCTION,
+        CHANGE_PASSWORD_FUNCTION, QUARANTINE_FUNCTION, REINSTATE_FUNCTION, DELETION_REQUEST_FUNCTION,
+        OWN_DELETION_FUNCTION, ISSUE_RESET_FUNCTION, CREDENTIAL_FUNCTION, ACTIVATION_GUARD_FUNCTION,
+        ACTIVATION_GUARD_TRIGGER, GUARD_FUNCTION, GUARD_TRIGGER, HOLD_NAME})
+
+
+def _detail(*parts):
+    words = vocabulary()
+    return ".".join(part if isinstance(part, str) and part in words else "unlisted" for part in parts)
+
+
+def listed(detail):
+    """Whether a detail is made of the vocabulary's parts alone."""
+    words = vocabulary()
+    return isinstance(detail, str) and all(part in words for part in detail.split("."))
+
+
+def mismatches(refused, limit=DETAIL_LIMIT):
+    """A refusal's details for an operator: every unmet requirement, comma-separated, at most limit of them, each
+    part a vocabulary word (anything else is shown as `unlisted`); `none` when it names none."""
+    words = vocabulary()
+    details = list(dict.fromkeys(
+        ".".join(part if part in words else "unlisted" for part in detail.split(".")) if isinstance(detail, str)
+        else "unlisted" for detail in getattr(refused, "details", ())))
+    shown = ",".join(details[:limit]) or "none"
+    return shown + (f" (+{len(details) - limit} more)" if len(details) > limit else "")
+
+
+class _Notes:
+    """The unmet requirements of one classify() run, in order."""
+
+    def __init__(self, session):
+        self.session, self.failed, self.savepoint = session, [], False
+
+    def fail(self, detail):
+        if detail in self.failed:
+            return
+        self.failed.append(detail)
+        if len(self.failed) == 1:
+            from sqlalchemy import text
+            try:
+                self.session.execute(text("SAVEPOINT " + _SAVEPOINT))
+            except Exception:
+                raise V1SchemaRefused("inconsistent_schema", self.failed) from None   # judged no further
+            self.savepoint = True
+
+    def close(self):
+        if self.savepoint:
+            from sqlalchemy import text
+            try:
+                self.session.execute(text("ROLLBACK TO SAVEPOINT " + _SAVEPOINT))
+                self.session.execute(text("RELEASE SAVEPOINT " + _SAVEPOINT))
+            except Exception:
+                pass
+
+
+def _require(condition, *detail):
+    """An exact requirement, named by detail (vocabulary parts). Unmet: recorded while classify() runs, which goes on
+    judging; refused at once otherwise."""
+    if condition:
+        return
+    notes = _NOTES.get()
+    if notes is None:
+        raise V1SchemaRefused("inconsistent_schema", (_detail(*detail),))
+    notes.fail(_detail(*detail))
+
+
+def _refusal(*detail):
+    """An unmet requirement after which nothing further can be read: the refusal, with everything found so far."""
+    notes = _NOTES.get()
+    return V1SchemaRefused("inconsistent_schema", dict.fromkeys((*(notes.failed if notes else ()), _detail(*detail))))
 
 
 def _expected_constraint(name, kind, definition):
@@ -321,7 +435,29 @@ def _expected_index(table, unique, primary, keys):
 
 
 def classify(session) -> str:
-    """Classify a fresh transaction's database; raises V1SchemaRefused."""
+    """Classify a fresh transaction's database; raises V1SchemaRefused. Every requirement is judged, and a refusal
+    for unmet ones names them all (V1SchemaRefused.details); what is accepted or refused is exactly as before."""
+    notes = _Notes(session)
+    token = _NOTES.set(notes)
+    try:
+        state = _classify(session)
+        if notes.failed:
+            raise V1SchemaRefused("inconsistent_schema", notes.failed)
+        return state
+    except V1SchemaRefused as refused:
+        if not notes.failed or refused.details == tuple(notes.failed):
+            raise
+        raise V1SchemaRefused("inconsistent_schema", dict.fromkeys((*notes.failed, *refused.details))) from None
+    except Exception:
+        if not notes.failed:
+            raise
+        raise V1SchemaRefused("inconsistent_schema", (*notes.failed, "aborted")) from None
+    finally:
+        _NOTES.reset(token)
+        notes.close()
+
+
+def _classify(session) -> str:
     from sqlalchemy import text
     if session.get_bind().dialect.name != "postgresql":
         raise V1SchemaRefused("unsupported_database")
@@ -334,7 +470,10 @@ def classify(session) -> str:
         AND a.attnum>0 AND NOT a.attisdropped AND a.attname=ANY(:c)""", c=list(USER_COLUMNS))}
     if not tables and not added:
         return LEGACY
-    _require(tables == set(TABLES) and added == USER_COLUMNS)
+    _require(tables == set(TABLES), "schema", "tables")
+    _require(added == USER_COLUMNS, "schema", "user_columns")
+    if tables != set(TABLES):
+        raise _refusal("schema", "tables")          # nothing further can be read
     roles = _security_roles()
     installed = {r[0] for r in _rows(session, """SELECT p.proname FROM pg_proc p JOIN pg_namespace n
         ON n.oid=p.pronamespace WHERE n.nspname='kalillac' AND p.proname=ANY(:f)""",
@@ -347,11 +486,11 @@ def classify(session) -> str:
     quarantining = QUARANTINE_FUNCTION in installed
     deleting = DELETION_REQUEST_FUNCTION in installed
     crediting = ISSUE_RESET_FUNCTION in installed
-    _require((deleting or not crediting) and (CREDENTIAL_FUNCTION in installed) == crediting)
     _require((revocation or not issuance) and (issuance or not ending) and (ending or not resetting)
-             and (resetting or not changing) and (changing or not quarantining)
-             and (REINSTATE_FUNCTION in installed) == quarantining
-             and (quarantining or not deleting) and (OWN_DELETION_FUNCTION in installed) == deleting)
+             and (resetting or not changing) and (changing or not quarantining) and (quarantining or not deleting)
+             and (deleting or not crediting), "authorities", "order")
+    _require((CREDENTIAL_FUNCTION in installed) == crediting and (REINSTATE_FUNCTION in installed) == quarantining
+             and (OWN_DELETION_FUNCTION in installed) == deleting, "authorities", "pairs")
     owner = _catalog(session, roles, revocation, issuance, ending, resetting, changing, quarantining, deleting,
                      crediting)
     *principals, runtime_state = _authority(session, owner)
@@ -361,20 +500,21 @@ def classify(session) -> str:
     readable = _rows(session, "SELECT has_table_privilege('kalillac.account_security_activation','SELECT')")[0][0]
     latch = _rows(session, "SELECT state FROM kalillac.account_security_activation") if readable else None
     if latch is not None and (len(latch) != 1 or latch[0][0] not in (PREPARED, ACTIVE)):
-        raise V1SchemaRefused("inconsistent_schema")
+        raise _refusal("latch", "rows")
     active = latch is not None and latch[0][0] == ACTIVE
     # Only the transition (E2) activates, and only at this release's head.
-    _require(not active or crediting)
+    _require(not active or crediting, "latch", "active_before_head")
     _security_principals(session, owner, roles, principals, revocation, issuance, ending, resetting, changing,
                          quarantining, deleting, crediting, active=active)
     anchored = _row_lock_anchor(session)
-    _require(crediting or not anchored)
+    _require(crediting or not anchored, "anchor", "before_head")
     # _authority accepted the identity guard as exactly v1 or v2; v2 belongs to 0014 alone.
     from .registration_schema import EPOCH_ADVANCE, QUARANTINE
     guard = _rows(session, """SELECT p.prosrc FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
         WHERE n.nspname='kalillac' AND p.proname='registration_user_identity_guard'""")
-    _require(len(guard) == 1 and (EPOCH_ADVANCE in guard[0][0]) == issuance
-             and (QUARANTINE in guard[0][0]) == quarantining)
+    _require(len(guard) == 1, "identity_guard", "count")
+    _require(len(guard) != 1 or ((EPOCH_ADVANCE in guard[0][0]) == issuance
+                                 and (QUARANTINE in guard[0][0]) == quarantining), "identity_guard", "version")
     if not readable:
         raise V1SchemaRefused("authority_state_unreadable")
     # The runtime login's account grants pair with the latch: prepared with the legacy grants, active
@@ -383,10 +523,12 @@ def classify(session) -> str:
     try:
         tables_state = grants.runtime_account_state(session, principals[0])
     except grants.GrantStateInvalid:
-        raise V1SchemaRefused("inconsistent_schema") from None
-    _require(tables_state == runtime_state
-             and runtime_state == (grants.FINAL if latch[0][0] == ACTIVE else grants.LEGACY)
-             and (anchored or runtime_state == grants.LEGACY))
+        raise _refusal("runtime_grants", "invalid") from None
+    if runtime_state is not None:       # None only once the registration boundary was found unmet
+        _require(tables_state == runtime_state, "runtime_grants", "tables_disagree")
+        _require(runtime_state == (grants.FINAL if latch[0][0] == ACTIVE else grants.LEGACY),
+                 "runtime_grants", "latch_pairing")
+        _require(anchored or runtime_state == grants.LEGACY, "runtime_grants", "anchor")
     return latch[0][0]
 
 
@@ -403,9 +545,9 @@ def _row_lock_anchor(session) -> bool:
         pg_get_constraintdef(c.oid, false) FROM pg_constraint c
         WHERE c.conrelid = 'kalillac.users'::regclass AND c.conkey @> ARRAY[(SELECT a.attnum FROM pg_attribute a
               WHERE a.attrelid = 'kalillac.users'::regclass AND a.attname = 'row_lock_anchor')]::smallint[]""")
-    _require(tuple(found[0]) == ("smallint", False, False, "", "", 0)
-             and [tuple(c) for c in checks] == [(ROW_LOCK_ANCHOR_CONSTRAINT, "c", True, False,
-                                                 "CHECK ((row_lock_anchor IS NULL))")])
+    _require(tuple(found[0]) == ("smallint", False, False, "", "", 0), "anchor", "column")
+    _require([tuple(c) for c in checks] == [(ROW_LOCK_ANCHOR_CONSTRAINT, "c", True, False,
+                                             "CHECK ((row_lock_anchor IS NULL))")], "anchor", "check")
     return True
 
 
@@ -438,8 +580,10 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         pg_get_userbyid(c.relowner) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='kalillac' AND c.relname=ANY(:t)""", t=[*TABLES, "users"])]
     owners = {r[5] for r in relations}
-    _require(len(relations) == len(TABLES) + 1 and len(owners) == 1
-             and all(r[1:5] == ("r", "p", False, False) for r in relations))
+    _require(len(relations) == len(TABLES) + 1, "catalog", "relations")
+    _require(len(owners) == 1, "catalog", "owners")
+    for relation in relations:
+        _require(relation[1:5] == ("r", "p", False, False), "catalog", relation[0], "kind")
     # Columns in exact order with no dropped slot, type, nullability, default,
     # identity/generation, collation and no column-level grant.
     columns = {}
@@ -450,10 +594,12 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
         WHERE n.nspname='kalillac' AND c.relname=ANY(:t) AND a.attnum>0 ORDER BY 1,2""", t=list(TABLES)):
         columns.setdefault(table, []).append(tuple(column))
-    _require(columns == {table: [(number, name, kind, not_null, None, "", "",
-                                  '"default"' if kind.startswith("character varying") else None, False)
-                                 for number, (name, (kind, not_null)) in enumerate(spec.items(), 1)]
-                         for table, spec in COLUMNS.items()})
+    wanted_columns = {table: [(number, name, kind, not_null, None, "", "",
+                               '"default"' if kind.startswith("character varying") else None, False)
+                              for number, (name, (kind, not_null)) in enumerate(spec.items(), 1)]
+                      for table, spec in COLUMNS.items()}
+    for table in sorted(set(columns) | set(wanted_columns)):
+        _require(columns.get(table) == wanted_columns.get(table), "catalog", table, "columns")
     users = {r[0]: tuple(r[1:]) for r in _rows(session, """SELECT a.attname,format_type(a.atttypid,a.atttypmod),
         a.attnotnull,pg_get_expr(d.adbin,d.adrelid),a.attidentity::text,a.attgenerated::text,a.attcollation<>0,
         a.attacl IS NOT NULL FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
@@ -461,9 +607,11 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         c=list(USER_COLUMNS))}
     # 0013 grants E SELECT on deletion_requested_at, 0014 also on
     # password_reset_required (compared exactly later).
-    _require(users == {name: (*spec, "", "", False, revocation and name == "deletion_requested_at"
-                              or issuance and name == "password_reset_required")
-                       for name, spec in USER_COLUMNS.items()})
+    wanted_users = {name: (*spec, "", "", False, revocation and name == "deletion_requested_at"
+                           or issuance and name == "password_reset_required")
+                    for name, spec in USER_COLUMNS.items()}
+    for name in sorted(set(users) | set(wanted_users)):
+        _require(users.get(name) == wanted_users.get(name), "catalog", "users", name)
     # Every primary, unique, foreign and check constraint on, or referencing, a
     # V1 table: exact definition, validated, immediate, and its backing index.
     constraints = {}
@@ -481,8 +629,10 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         expected_constraints["account_security_events"]["ck_account_security_events_type"] = (
             "c", _among("event_type", EVENT_TYPES_V4 if deleting else EVENT_TYPES_V3 if quarantining
                         else EVENT_TYPES_V2))
-    _require(constraints == {table: {name: _expected_constraint(name, *spec) for name, spec in specs.items()}
-                             for table, specs in expected_constraints.items()})
+    wanted_constraints = {table: {name: _expected_constraint(name, *spec) for name, spec in specs.items()}
+                          for table, specs in expected_constraints.items()}
+    for table in sorted(set(constraints) | set(wanted_constraints)):
+        _require(constraints.get(table) == wanted_constraints.get(table), "catalog", table, "constraints")
     # Every index: method, key columns and order, no expression or predicate,
     # validity and readiness, and PostgreSQL's own rendering of the remainder.
     indexes = {}
@@ -496,7 +646,10 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         JOIN pg_am a ON a.oid=i.relam JOIN pg_namespace n ON n.oid=t.relnamespace
         WHERE n.nspname='kalillac' AND t.relname=ANY(:t)""", t=list(TABLES)):
         indexes[name] = tuple(index)
-    _require(indexes == {name: _expected_index(*spec) for name, spec in INDEXES.items()})
+    wanted_indexes = {name: _expected_index(*spec) for name, spec in INDEXES.items()}
+    for name in sorted(wanted_indexes):
+        _require(indexes.get(name) == wanted_indexes[name], "catalog", "index", name)
+    _require(set(indexes) <= set(wanted_indexes), "catalog", "index_unexpected")
     # No writer: the trigger/function inventory is exactly 0011's (the trusted
     # definitions are compared in _authority), no rule and no event trigger.
     triggers = {r[0] for r in _rows(session, """SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
@@ -514,22 +667,28 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
     from kalillac_db.admin_privileges import HOLD_FUNCTION, HOLD_NAME, hold_function_verified
     billing_guard = GUARD_FUNCTION in functions
     spending_hold = HOLD_NAME in functions
-    _require(not spending_hold or hold_function_verified(session))
-    _require(not billing_guard or (deleting and billing_guard_verified(session)))
-    _require(changing or not activation_guard)
-    _require(triggers == TRIGGERS | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
-             | ({GUARD_TRIGGER} if billing_guard else set())
-             and functions == FUNCTIONS | ({REVOCATION_FUNCTION} if revocation else set())
-             | ({ISSUANCE_FUNCTION} if issuance else set()) | ({END_SESSION_FUNCTION} if ending else set())
-             | ({RESET_PASSWORD_FUNCTION} if resetting else set())
-             | ({CHANGE_PASSWORD_FUNCTION} if changing else set())
-             | ({ACTIVATION_GUARD_FUNCTION} if activation_guard else set())
-             | ({QUARANTINE_FUNCTION, REINSTATE_FUNCTION} if quarantining else set())
-             | ({DELETION_REQUEST_FUNCTION, OWN_DELETION_FUNCTION} if deleting else set())
-             | ({ISSUE_RESET_FUNCTION, CREDENTIAL_FUNCTION} if crediting else set())
-             | ({GUARD_FUNCTION} if billing_guard else set())
-             | ({HOLD_NAME} if spending_hold else set())
-             and not rules and not events)
+    _require(not spending_hold or hold_function_verified(session), "catalog", "spending_hold")
+    _require(not billing_guard or deleting, "catalog", "billing_guard", "order")
+    _require(not billing_guard or billing_guard_verified(session), "catalog", "billing_guard")
+    _require(changing or not activation_guard, "catalog", "activation_guard", "order")
+    wanted_triggers = (TRIGGERS | ({ACTIVATION_GUARD_TRIGGER} if activation_guard else set())
+                       | ({GUARD_TRIGGER} if billing_guard else set()))
+    wanted_functions = (FUNCTIONS | ({REVOCATION_FUNCTION} if revocation else set())
+                        | ({ISSUANCE_FUNCTION} if issuance else set()) | ({END_SESSION_FUNCTION} if ending else set())
+                        | ({RESET_PASSWORD_FUNCTION} if resetting else set())
+                        | ({CHANGE_PASSWORD_FUNCTION} if changing else set())
+                        | ({ACTIVATION_GUARD_FUNCTION} if activation_guard else set())
+                        | ({QUARANTINE_FUNCTION, REINSTATE_FUNCTION} if quarantining else set())
+                        | ({DELETION_REQUEST_FUNCTION, OWN_DELETION_FUNCTION} if deleting else set())
+                        | ({ISSUE_RESET_FUNCTION, CREDENTIAL_FUNCTION} if crediting else set())
+                        | ({GUARD_FUNCTION} if billing_guard else set())
+                        | ({HOLD_NAME} if spending_hold else set()))
+    _require(triggers <= wanted_triggers, "catalog", "triggers", "unexpected")
+    _require(wanted_triggers <= triggers, "catalog", "triggers", "missing")
+    _require(functions <= wanted_functions, "catalog", "functions", "unexpected")
+    _require(wanted_functions <= functions, "catalog", "functions", "missing")
+    _require(not rules, "catalog", "rules")
+    _require(not events, "catalog", "event_triggers")
     if activation_guard:
         import hashlib
         guard = _rows(session, """SELECT p.prosecdef,p.proconfig,p.prosrc,p.proowner=c.relowner,
@@ -538,17 +697,22 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace,
             pg_class c WHERE n.nspname='kalillac' AND p.proname=:f
             AND c.oid='kalillac.account_registration_activation'::regclass""", f=ACTIVATION_GUARD_FUNCTION)
-        _require(len(guard) == 1)
-        definer, config, source, owned, private, arguments, result = guard[0]
-        _require(definer is False and list(config or []) == ["search_path=pg_catalog, pg_temp"] and owned
-                 and private and arguments == "" and result == "trigger"
-                 and hashlib.sha256(source.encode()).hexdigest() == ACTIVATION_GUARD_SOURCE_SHA256)
+        _require(len(guard) == 1, "catalog", "activation_guard", "count")
+        if len(guard) == 1:
+            definer, config, source, owned, private, arguments, result = guard[0]
+            _require(definer is False and list(config or []) == ["search_path=pg_catalog, pg_temp"],
+                     "catalog", "activation_guard", "attributes")
+            _require(owned, "catalog", "activation_guard", "owner")
+            _require(private, "catalog", "activation_guard", "acl")
+            _require(arguments == "" and result == "trigger", "catalog", "activation_guard", "signature")
+            _require(hashlib.sha256(source.encode()).hexdigest() == ACTIVATION_GUARD_SOURCE_SHA256,
+                     "catalog", "activation_guard", "body")
         bound = _rows(session, """SELECT substr(pg_get_triggerdef(t.oid,false),strpos(pg_get_triggerdef(t.oid,false),' BEFORE ')+1),
             t.tgenabled::text,p.proname,t.tgname
             FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
             WHERE t.tgrelid='kalillac.account_registration_activation'::regclass AND NOT t.tgisinternal""")
         _require([tuple(r) for r in bound] == [(ACTIVATION_GUARD_TRIGGER_DEFINITION, "O", ACTIVATION_GUARD_FUNCTION,
-                                                 ACTIVATION_GUARD_TRIGGER)])
+                                                 ACTIVATION_GUARD_TRIGGER)], "catalog", "activation_guard", "trigger")
     # No bridge, in any schema. A view runs with its owner's rights and a rule
     # action with its table owner's, so a view or rule over protected state
     # can hand it to R, A or PUBLIC whatever the tables' own grants say. None is
@@ -608,7 +772,8 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
            *([ISSUE_RESET_SIGNATURE, CREDENTIAL_SIGNATURE] if crediting else [])],
         t=list(TABLES),
         w=list(WRITE_RIGHTS), c=list(USER_COLUMNS))
-    _require(not bridges and not definers)
+    _require(not bridges, "catalog", "bridges")
+    _require(not definers, "catalog", "definers")
     # Owner-only: no grantee but the owner (and, after 0013, E's exact grants)
     # on any V1 table, and nobody but the owner may insert/update users at
     # table level.
@@ -626,8 +791,9 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
     try:
         latch_reader = {("account_security_activation", migration_app_role(), "SELECT", False, owner)}
     except ValueError:
-        raise V1SchemaRefused("inconsistent_schema") from None
-    _require(expected <= exposed <= expected | latch_reader)
+        raise _refusal("settings", "runtime_role") from None
+    _require(expected <= exposed, "catalog", "table_grants", "missing")
+    _require(exposed <= expected | latch_reader, "catalog", "table_grants", "unexpected")
     return owner
 
 
@@ -653,10 +819,20 @@ def _authority(session, owner) -> None:
                                             "'kalillac.account_registration_activation'::regclass,'pg_class')")[0][0])
         registration = validate_role_name(receipt["registration_role"], "registration role")
         runtime = migration_app_role()
-        _require(migration_owner_role() == owner and len({registration, runtime, owner}) == 3)
+        configured_owner = migration_owner_role()
+    except (ValueError, TypeError, KeyError):
+        raise _refusal("authority", "receipt") from None
+    _require(configured_owner == owner, "authority", "owner_setting")
+    _require(len({registration, runtime, owner}) == 3, "authority", "roles_distinct")
+    check = None
+    try:
         runtime_state = effective_privileges(session, registration, runtime, owner)
-    except (RegistrationUnavailable, ValueError, TypeError, KeyError):
-        raise V1SchemaRefused("inconsistent_schema") from None
+    except (RegistrationUnavailable, ValueError, TypeError, KeyError) as refused:
+        # The 0011 boundary stops at its first unmet check, which it names (registration_startup._unavailable).
+        check = (getattr(refused, "check", None) or "security_definitions") if isinstance(
+            refused, RegistrationUnavailable) else "error"
+        runtime_state = None
+    _require(check is None, "authority", "registration_boundary", check)
     principals = [runtime, registration, "public"]
     reach = _rows(session, """SELECT 1 FROM unnest(CAST(:p AS text[])) p WHERE pg_has_role(p::name,:o,'MEMBER')
         OR pg_has_role(p::name,:o,'USAGE') OR pg_has_role(p::name,:o,'SET')""", p=principals[:2], o=owner)
@@ -677,13 +853,17 @@ def _authority(session, owner) -> None:
     # R or A owning anything in the schema, or the database, would be owner authority.
     owned = _rows(session, """SELECT 1 FROM (SELECT relowner,relnamespace FROM pg_class
         UNION ALL SELECT proowner,pronamespace FROM pg_proc UNION ALL SELECT typowner,typnamespace FROM pg_type) x(o,s)
-        JOIN pg_namespace n ON n.oid=x.s WHERE n.nspname='kalillac' AND pg_get_userbyid(x.o)=ANY(:p)
-        UNION ALL SELECT 1 FROM pg_database WHERE datname=current_database() AND pg_get_userbyid(datdba)=ANY(:p)""",
+        JOIN pg_namespace n ON n.oid=x.s WHERE n.nspname='kalillac' AND pg_get_userbyid(x.o)=ANY(:p)""",
         p=principals[:2])
+    owned_database = _rows(session, """SELECT 1 FROM pg_database WHERE datname=current_database()
+        AND pg_get_userbyid(datdba)=ANY(:p)""", p=principals[:2])
     # Owner default privileges would hand later objects to someone else.
     defaults = _rows(session, """SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
         WHERE pg_get_userbyid(d.defaclrole)=:o AND a.grantee<>d.defaclrole""", o=owner)
-    _require(not (reach or rights or user_columns or sequences or schema or owned or defaults))
+    for name, found in (("reach", reach), ("rights", rights), ("user_columns", user_columns),
+                        ("sequences", sequences), ("schema", schema), ("owned_objects", owned),
+                        ("owned_database", owned_database), ("default_privileges", defaults)):
+        _require(not found, "authority", name)
     return runtime, registration, runtime_state
 
 
@@ -704,19 +884,29 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
     service, executor = roles
     operator = _operator_role() if quarantining else None
     roles_checked = [service, executor] + ([operator] if operator else [])
-    _require(len({*roles_checked, owner, *principals}) == len(roles_checked) + 3)
+    _require(len({*roles_checked, owner, *principals}) == len(roles_checked) + 3, "principals", "distinct")
+    kinds = {service: "service", executor: "executor", **({operator: "operator"} if operator else {})}
     present = {r[0]: tuple(r[1:]) for r in _rows(session, """SELECT rolname,rolcanlogin,rolinherit,rolsuper,
         rolcreatedb,rolcreaterole,rolreplication,rolbypassrls FROM pg_roles WHERE rolname=ANY(:r)""",
         r=roles_checked)}
-    _require(set(present) == set(roles_checked) if revocation else set(present) <= {service, executor})
+    if revocation:
+        for role in roles_checked:
+            _require(role in present, "principals", kinds.get(role), "missing")
+    else:
+        _require(set(present) <= {service, executor}, "principals", "operator", "early")
     # E is never a login. S and P are NOLOGIN until the transition (E2) gives them their logins, and logins
     # exactly while the latch is active; no other attribute, ever.
-    _require(all(flags == ((active and name != executor),) + (False,) * 6 for name, flags in present.items()))
+    for name, flags in present.items():
+        _require(flags[0] == (active and name != executor), "principals", kinds.get(name), "login")
+        for attribute, value in zip(ROLE_ATTRIBUTES, flags[1:]):
+            _require(value == False, "principals", kinds.get(name), attribute)   # noqa: E712 (exactly false)
     edges = {tuple(r) for r in _rows(session, """SELECT pg_get_userbyid(m.roleid),pg_get_userbyid(m.member),
         m.admin_option,m.inherit_option,m.set_option FROM pg_auth_members m
         WHERE pg_get_userbyid(m.roleid)=ANY(:r) OR pg_get_userbyid(m.member)=ANY(:r)""", r=roles_checked)}
     edge = (executor, owner, False, False, True)
-    _require(edges == {edge} if revocation else edges <= ({edge} if executor in present else set()))
+    _require(edge in edges or not revocation, "principals", "executor", "membership", "missing")
+    for found in sorted(edges - ({edge} if revocation or executor in present else set()), key=str):
+        _require(False, "principals", kinds.get(found[0]) or kinds.get(found[1]), "membership", "unexpected")
     defaults = _rows(session, """SELECT 1 FROM pg_default_acl d WHERE pg_get_userbyid(d.defaclrole)=ANY(:r)
         OR EXISTS (SELECT 1 FROM aclexplode(d.defaclacl) a WHERE pg_get_userbyid(a.grantee)=ANY(:r))""",
         r=roles_checked)
@@ -724,9 +914,10 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
         d.objid,d.deptype::text FROM pg_shdepend d WHERE d.refclassid='pg_authid'::regclass
         AND pg_get_userbyid(d.refobjid)=ANY(:r)
         AND d.dbid IN (0,(SELECT oid FROM pg_database WHERE datname=current_database()))""", r=roles_checked)}
-    _require(not defaults)
+    _require(not defaults, "principals", "default_privileges")
     if not revocation:
-        _require(not dependencies)
+        for found in sorted(dependencies, key=str):
+            _require(False, *_dependency(found, kinds, None, "dependency_unexpected"))
         return
     # The exact functions: definition, body digest, owner E, ACL E and S only.
     expected = {REVOCATION_FUNCTION: (REVOCATION_DEFINITION,
@@ -762,12 +953,16 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
                                pg_get_userbyid(a.grantor)] FROM aclexplode(p.proacl) a ORDER BY 1)
             FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
             WHERE n.nspname='kalillac' AND p.proname=:f""", f=name)
-        _require(len(definition) == 1)
+        _require(len(definition) == 1, "principals", "function", name, "count")
+        if len(definition) != 1:
+            continue
         function, *attributes, source, function_owner, acl = definition[0]
-        _require(tuple(attributes) == declared and function_owner == executor
-                 and hashlib.sha256(source.encode()).hexdigest() == digest
-                 and sorted(acl) == sorted([[executor, "EXECUTE", "false", executor],
-                                            [callers[name], "EXECUTE", "false", executor]]))
+        _require(tuple(attributes) == declared, "principals", "function", name, "definition")
+        _require(function_owner == executor, "principals", "function", name, "owner")
+        _require(hashlib.sha256(source.encode()).hexdigest() == digest, "principals", "function", name, "body")
+        _require(sorted(acl) == sorted([[executor, "EXECUTE", "false", executor],
+                                        [callers[name], "EXECUTE", "false", executor]]),
+                 "principals", "function", name, "acl")
         functions.append((function, callers[name]))
     relations = {r[0]: r[1] for r in _rows(session, """SELECT c.relname,c.oid FROM pg_class c
         JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='kalillac' AND c.relname=ANY(:t)""",
@@ -782,7 +977,10 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
     # Active only: a CONNECT grant on this database for S and P, when the transition had to make one.
     here = _rows(session, "SELECT oid FROM pg_database WHERE datname=current_database()")[0][0]
     optional = {(role, "pg_database", here, "a") for role in (service, operator) if role and active}
-    _require(expected_dependencies <= dependencies <= expected_dependencies | optional)
+    for found in sorted(expected_dependencies - dependencies, key=str):
+        _require(False, *_dependency(found, kinds, here, "dependency_missing"))
+    for found in sorted(dependencies - expected_dependencies - optional, key=str):
+        _require(False, *_dependency(found, kinds, here, "dependency_unexpected"))
     # Exact grants on those objects: schema USAGE (never CREATE) for both,
     # E's table and column privileges, nothing for S.
     granted = {tuple(r) for r in _rows(session, """SELECT 'schema',NULL::text,pg_get_userbyid(a.grantee),
@@ -799,12 +997,32 @@ def _security_principals(session, owner, roles, principals, revocation, issuance
                        else EXECUTOR_COLUMN_GRANTS_V5 if deleting else EXECUTOR_COLUMN_GRANTS_V4 if quarantining
                        else EXECUTOR_COLUMN_GRANTS_V3 if resetting
                        else EXECUTOR_COLUMN_GRANTS_V2 if issuance else EXECUTOR_COLUMN_GRANTS)
-    _require(granted == {("schema", None, executor, "USAGE", False, owner), ("schema", None, service, "USAGE", False, owner),
-                         *([("schema", None, operator, "USAGE", False, owner)] if operator else []),
-                         *((table, None, executor, right, False, owner)
-                           for table, rights in EXECUTOR_TABLE_GRANTS.items() for right in rights),
-                         *((table, column, executor, right, False, owner)
-                           for (table, right), columns in columns_granted.items() for column in columns)})
+    wanted = {("schema", None, executor, "USAGE", False, owner), ("schema", None, service, "USAGE", False, owner),
+              *([("schema", None, operator, "USAGE", False, owner)] if operator else []),
+              *((table, None, executor, right, False, owner)
+                for table, rights in EXECUTOR_TABLE_GRANTS.items() for right in rights),
+              *((table, column, executor, right, False, owner)
+                for (table, right), columns in columns_granted.items() for column in columns)}
+    for found in sorted(wanted - granted, key=str):
+        _require(False, *_grant(found, kinds, "grant_missing"))
+    for found in sorted(granted - wanted, key=str):
+        _require(False, *_grant(found, kinds, "grant_unexpected"))
+
+
+def _dependency(found, kinds, here, what):
+    """The parts naming one pg_shdepend row of S, E or P: whose, on what kind of object (for a database, this one or
+    another one) and how (owner, ACL, ...). Never the object's name or oid."""
+    role, catalog, objid, deptype = found
+    where = (catalog,) if catalog != "pg_database" or here is None else (
+        catalog, "this_database" if objid == here else "other_database")
+    return ("principals", kinds.get(role), what, *where, DEPENDENCY_TYPES.get(deptype))
+
+
+def _grant(found, kinds, what):
+    """The parts naming one grant to S, E or P: whose, and on what (the schema, or a table, or a column of it)."""
+    relation, column, grantee = found[:3]
+    return ("principals", kinds.get(grantee), what,
+            *(("schema",) if relation == "schema" else (relation, "column" if column else "table")))
 
 
 AUTHORITY_VERSION = 1           # The authority catalog this release qualifies: 0013 to 0025 with E1a.

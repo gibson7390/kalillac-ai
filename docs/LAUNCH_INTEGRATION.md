@@ -166,6 +166,29 @@ minutes, and no evidence was produced. Each correction below is its own local co
 
 Manifests: additions only (`manifest.py check`, digest `0b224bda`).
 
+## 0f. V1 rebind diagnostics (after `d03865d`)
+
+Hosted run 47550018784 at `d03865d` accepted the commercial catalog and qualified both restores. It then failed at
+step 7: the dry-run `rebind` on the restored, activated 0039 database returned only
+`the classifier refused the result (inconsistent_schema)`. That reason stands for about forty separate checks.
+
+**Source inspection.** Every requirement was traced against the steps that lead to the rebind: the source setup,
+`pg_dumpall --roles-only`, `pg_dump --schema=kalillac` / `pg_restore`, the fence, the R and A rotation and the rebind
+itself. No requirement is conclusively broken by a correct restore, so no correction is made. The restore target
+does differ from the source in two places, and the classifier permits both: the OS superuser owns the target
+database, and PUBLIC keeps its default CONNECT. The probe role from the SET ROLE negative control is dropped before
+the rebind. The cause therefore needs the hosted evidence below.
+
+| Id | Source files | Change | Local tests |
+| --- | --- | --- | --- |
+| D1 Classifier diagnostics | `candidate/kalillac_accounts/v1_schema.py` | Every requirement has a fixed identifier, and compound ones are split into their parts. `classify()` keeps judging after the first unmet requirement and refuses with all of them in `V1SchemaRefused.details`. Those reads run after a savepoint, which is rolled back before the refusal. Accept and refuse decisions and refusal reasons are unchanged. `mismatches()` renders the details from the classifier's own vocabulary, and shows anything else as `unlisted`. | `tests/test_v1_schema_diagnostics.py` (new) |
+| D2 Registration boundary | `candidate/kalillac_accounts/registration_startup.py` | `effective_privileges` names the check that refused (`RegistrationUnavailable.check`), for example `registration_not_login`. The exception class, its message and the control flow are unchanged. | same |
+| D3 Restored or introduced | `candidate/tools/v1_security_transition.py` | Each refusal appends `mismatches=…`. A refused rebind rolls back to a savepoint taken before its own changes, then classifies the restored state again: `rebound=…` and `restored=…`. Anything in `restored` was already present after the restore; anything only in `rebound` was introduced by the rebind. The whole transaction is still rolled back. | same; `tests/test_v1_transition.py` still passes |
+| D4 Stages | `deploy/release/tests/launch-schema-rehearsal.sh` | The `check` command records what the classifier finds before the backup, after the restore and after the rotation (`v1-stage-*.txt`). These records never gate the rehearsal. | `bash -n` only (the rehearsal runs hosted) |
+
+Expected by design: on an active latch, the restored, fenced state lists `principals.service.login` and
+`principals.operator.login`, and it lists `authority.registration_boundary.registration_not_login` while A is fenced.
+
 ## 1. What was integrated
 
 | Commit | What | Notes |
@@ -428,6 +451,7 @@ otherwise.
 | --- | --- | --- |
 | B-15 | No hosted run at the candidate | Owner authorization of V1–V3 (§6) |
 | LS-1 | The launch-schema timeout at `a224f25`: root cause not established (§0c R1). The step 7 additions (SET ROLE-only refusal, interrupted rebind, dry-run reconciliation, customer reset) have never run hosted. | An authorized launch-schema run at the corrected checkpoint; its `progress.txt` and `failure/` evidence on any failure |
+| LS-2 | Cause of the restored rebind's `inconsistent_schema` (run 47550018784): not established by source inspection (§0f) | The next authorized launch-schema run's `v1-stage-*.txt` and `rebound=` / `restored=` identifiers |
 | RH-1 | `restore-handoff.sh` (§0d B3) and C2/C3 never ran on a host: the live qualification and fence, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
 | CB-1 | The §0d and §0e PostgreSQL and Linux-only cases were collected, never run (B1, B3 `refence`, B4; §0e R1–R3) | An authorized hosted commercial run (V2) |
 | WF-1 | The corrected launch-schema workflow (§0e W1) has not been checked by actionlint; GitHub's own validation runs only on a push | actionlint in an approved environment, then the authorized launch-schema run |

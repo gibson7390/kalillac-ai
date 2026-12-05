@@ -102,6 +102,7 @@ COMMERCIAL_UNIT_FILES = (
     "tests/test_support_requests.py", "tests/test_unsafe_request_guard.py", "tests/test_usage_enforcement.py",
     "tests/test_usage_limits.py", "tests/test_usage_metering.py", "tests/test_v1_account_support.py",
     "tests/test_v1_deletion_request.py", "tests/test_v1_schema.py",
+    "tests/test_v1_schema_diagnostics.py",
 )
 
 FIXED_PG = {

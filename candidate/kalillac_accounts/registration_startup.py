@@ -153,6 +153,12 @@ def _check_credential(raw,role,instance,deployment,ordinary_password,ring):
     if decoded in forbidden:raise RegistrationUnavailable()
     return password
 
+def _unavailable(check):
+    """RegistrationUnavailable, as raised before, naming the boundary check that refused (a fixed identifier,
+    read only by the V1 classifier's diagnostics: kalillac_accounts.v1_schema.REGISTRATION_CHECKS)."""
+    error=RegistrationUnavailable()
+    error.check=check
+    return error
 def effective_privileges(session,role,runtime,owner):
     """Inspect effective grants, memberships, exposed definer functions and guards.
 
@@ -163,17 +169,21 @@ def effective_privileges(session,role,runtime,owner):
     names=[role,runtime,owner]
     rows=session.execute(text("SELECT rolname,rolsuper,rolcreatedb,rolcreaterole,rolreplication,rolbypassrls,rolcanlogin,rolinherit FROM pg_catalog.pg_roles WHERE rolname=ANY(:names)"),{"names":names}).all()
     by={r[0]:r for r in rows}
-    if set(by)!=set(names):raise RegistrationUnavailable()
-    if any(any(by[n][1:6]) for n in (role,runtime)) or not by[role][6] or by[role][7] or by[owner][6]:raise RegistrationUnavailable()
+    if set(by)!=set(names):raise _unavailable("roles_missing")
+    if any(by[role][1:6]):raise _unavailable("registration_attributes")
+    if any(by[runtime][1:6]):raise _unavailable("runtime_attributes")
+    if not by[role][6]:raise _unavailable("registration_not_login")
+    if by[role][7]:raise _unavailable("registration_inherits")
+    if by[owner][6]:raise _unavailable("owner_login")
     for principal in [runtime,role]:
         memberships=session.execute(text("SELECT rolname FROM pg_catalog.pg_roles WHERE oid<>(SELECT oid FROM pg_catalog.pg_roles WHERE rolname=:p) AND pg_catalog.pg_has_role(:p,oid,'MEMBER')"),{"p":principal}).scalars().all()
-        if memberships:raise RegistrationUnavailable()
-        if session.execute(text("SELECT pg_catalog.has_schema_privilege(:p,'kalillac','CREATE')"),{"p":principal}).scalar_one():raise RegistrationUnavailable()
+        if memberships:raise _unavailable("memberships")
+        if session.execute(text("SELECT pg_catalog.has_schema_privilege(:p,'kalillac','CREATE')"),{"p":principal}).scalar_one():raise _unavailable("schema_create")
         functions=session.execute(text("SELECT p.oid,n.nspname,p.proname,p.prosecdef,p.proowner,p.proconfig FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND pg_catalog.has_function_privilege(:p,p.oid,'EXECUTE')"),{"p":principal}).all()
-        if any(f[3] and (f[1],f[2])!=("kalillac","registration_control_lock") for f in functions):raise RegistrationUnavailable()
+        if any(f[3] and (f[1],f[2])!=("kalillac","registration_control_lock") for f in functions):raise _unavailable("definer_functions")
         for table in ["account_registration_activation","account_registration_intents","users"]:
             for right in ["TRUNCATE","TRIGGER","REFERENCES"]:
-                if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise RegistrationUnavailable()
+                if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise _unavailable("table_rights")
     # Exact privilege lists, independent of SQL text in migrations.
     intent_insert=set("id,address_id,generation,purpose,format_version,address_lookup_key_version,address_lookup_digest,token_digest,email_ciphertext,email_nonce,email_key_version,is_current,state,created_at,expires_at,consumed_at,superseded_at,expired_at".split(","))
     intent_update=set("email_ciphertext,email_nonce,email_key_version,is_current,state,consumed_at,superseded_at,expired_at".split(","))
@@ -190,12 +200,12 @@ def effective_privileges(session,role,runtime,owner):
                 if table=="account_entitlements":expected=set(columns) if principal==runtime or right=="INSERT" else set()
                 for col in columns:
                     has=session.execute(text("SELECT pg_catalog.has_column_privilege(:p,:t,:c,:r)"),{"p":principal,"t":"kalillac."+table,"c":col,"r":right}).scalar_one()
-                    if has!=(col in expected):raise RegistrationUnavailable()
+                    if has!=(col in expected):raise _unavailable("column_rights")
     guards=session.execute(text("SELECT p.proname,p.prosecdef,pg_catalog.pg_get_userbyid(p.proowner),p.proconfig,pg_catalog.has_function_privilege(:r,p.oid,'EXECUTE'),pg_catalog.has_function_privilege(:a,p.oid,'EXECUTE') FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='kalillac' AND p.proname IN ('registration_intent_lifecycle_guard','registration_user_insert_guard','registration_user_identity_guard','registration_control_lock')"),{"r":runtime,"a":role}).all()
-    if len(guards)!=4:raise RegistrationUnavailable()
+    if len(guards)!=4:raise _unavailable("guards_count")
     for name,definer,function_owner,config,r_exec,a_exec in guards:
-        if not definer or function_owner!=owner or "search_path=pg_catalog, pg_temp" not in (config or []):raise RegistrationUnavailable()
-        if bool(r_exec)!=(name=="registration_control_lock") or bool(a_exec)!=(name=="registration_control_lock"):raise RegistrationUnavailable()
+        if not definer or function_owner!=owner or "search_path=pg_catalog, pg_temp" not in (config or []):raise _unavailable("guard_definition")
+        if bool(r_exec)!=(name=="registration_control_lock") or bool(a_exec)!=(name=="registration_control_lock"):raise _unavailable("guard_execute")
 
 
     # SELECT/DELETE and all unaffected-table privileges are part of the boundary,
@@ -208,29 +218,29 @@ def effective_privileges(session,role,runtime,owner):
                 expected = table in ("users","account_registration_intents","account_registration_activation","account_entitlements") if right=="SELECT" else (table=="account_registration_intents" if principal==role else table=="users")
                 if final and principal==runtime and table=="users":expected=False   # Column SELECT only; no DELETE.
                 actual=session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one()
-                if bool(actual)!=expected:raise RegistrationUnavailable()
+                if bool(actual)!=expected:raise _unavailable("table_read_delete")
             if principal==role and table not in ("users","account_registration_intents","account_registration_activation","account_entitlements"):
                 for right in ["INSERT","UPDATE","TRUNCATE","REFERENCES","TRIGGER"]:
-                    if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise RegistrationUnavailable()
+                    if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise _unavailable("registration_table_rights")
                 for right in ["SELECT","INSERT","UPDATE","REFERENCES"]:
-                    if session.execute(text("SELECT pg_catalog.has_any_column_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise RegistrationUnavailable()
+                    if session.execute(text("SELECT pg_catalog.has_any_column_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right}).scalar_one():raise _unavailable("registration_table_rights")
     if final:
         # E1a: R reads every users column but the password hash.
         for col in session.execute(text("SELECT a.attname FROM pg_catalog.pg_attribute a WHERE a.attrelid=CAST('kalillac.users' AS regclass) AND a.attnum>0 AND NOT a.attisdropped")).scalars():
-            if session.execute(text("SELECT pg_catalog.has_column_privilege(:p,'kalillac.users',:c,'SELECT')"),{"p":runtime,"c":col}).scalar_one()!=(col!="password_hash"):raise RegistrationUnavailable()
+            if session.execute(text("SELECT pg_catalog.has_column_privilege(:p,'kalillac.users',:c,'SELECT')"),{"p":runtime,"c":col}).scalar_one()!=(col!="password_hash"):raise _unavailable("runtime_users_select")
     for principal in [role,runtime]:
-        if session.execute(text("SELECT count(*) FROM pg_catalog.pg_foreign_server WHERE pg_catalog.has_server_privilege(:p,oid,'USAGE')"),{"p":principal}).scalar_one():raise RegistrationUnavailable()
+        if session.execute(text("SELECT count(*) FROM pg_catalog.pg_foreign_server WHERE pg_catalog.has_server_privilege(:p,oid,'USAGE')"),{"p":principal}).scalar_one():raise _unavailable("foreign_servers")
     # Explicit grants can bypass role-membership checks; inspect credential
     # catalogs, server-file functions and effective grant options as well.
     for principal in (role,runtime):
         for catalog in ("pg_catalog.pg_authid","pg_catalog.pg_shadow"):
-            if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,'SELECT') OR pg_catalog.has_any_column_privilege(:p,:t,'SELECT')"),{"p":principal,"t":catalog}).scalar_one():raise RegistrationUnavailable()
-        if session.execute(text("SELECT count(*) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pg_catalog' AND p.proname IN ('pg_read_file','pg_read_binary_file','pg_ls_dir','pg_stat_file','lo_import','lo_export') AND pg_catalog.has_function_privilege(:p,p.oid,'EXECUTE')"),{"p":principal}).scalar_one():raise RegistrationUnavailable()
-        if session.execute(text("SELECT count(*) FROM pg_catalog.pg_proc WHERE pg_catalog.has_function_privilege(:p,oid,'EXECUTE WITH GRANT OPTION')"),{"p":principal}).scalar_one():raise RegistrationUnavailable()
+            if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,'SELECT') OR pg_catalog.has_any_column_privilege(:p,:t,'SELECT')"),{"p":principal,"t":catalog}).scalar_one():raise _unavailable("credential_catalogs")
+        if session.execute(text("SELECT count(*) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pg_catalog' AND p.proname IN ('pg_read_file','pg_read_binary_file','pg_ls_dir','pg_stat_file','lo_import','lo_export') AND pg_catalog.has_function_privilege(:p,p.oid,'EXECUTE')"),{"p":principal}).scalar_one():raise _unavailable("server_file_functions")
+        if session.execute(text("SELECT count(*) FROM pg_catalog.pg_proc WHERE pg_catalog.has_function_privilege(:p,oid,'EXECUTE WITH GRANT OPTION')"),{"p":principal}).scalar_one():raise _unavailable("function_grant_option")
         for table in tables:
             for right in ("SELECT","INSERT","UPDATE","DELETE","TRUNCATE","REFERENCES","TRIGGER"):
-                if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right+" WITH GRANT OPTION"}).scalar_one():raise RegistrationUnavailable()
-                if right in ("SELECT","INSERT","UPDATE","REFERENCES") and session.execute(text("SELECT pg_catalog.has_any_column_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right+" WITH GRANT OPTION"}).scalar_one():raise RegistrationUnavailable()
+                if session.execute(text("SELECT pg_catalog.has_table_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right+" WITH GRANT OPTION"}).scalar_one():raise _unavailable("table_grant_option")
+                if right in ("SELECT","INSERT","UPDATE","REFERENCES") and session.execute(text("SELECT pg_catalog.has_any_column_privilege(:p,:t,:r)"),{"p":principal,"t":"kalillac."+table,"r":right+" WITH GRANT OPTION"}).scalar_one():raise _unavailable("table_grant_option")
     from .registration_schema import validate_security_definitions
     validate_security_definitions(session,role,runtime,owner)
     return "final" if final else "legacy"

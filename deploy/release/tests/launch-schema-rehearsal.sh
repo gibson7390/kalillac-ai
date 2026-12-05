@@ -33,6 +33,9 @@
 #      no Stripe call), P reinstating the changed customer over its new login (the closed one refused), then S
 #      resetting its password once (C3: the restore gate holds until then; the closed customer gets no token) and
 #      issuing a session with the new credential only; every restored credential (R, S, P) refused.
+#      What the V1 classifier finds is recorded, never gated on, before the backup, after the restore and after
+#      the rotation (v1-stage-*.txt: the check command, its unmet requirements as fixed identifiers); a refused
+#      rebind names both the restored state's and the rebound state's.
 #   8. runtime access bound to the release: lib.sh rotate_runtime_credentials (as window.sh runs it) gives each
 #      post-migration role a new password in its own credential file and only its SCRAM verifier to the server;
 #      per role, the new password logs in over TCP (libpq and psycopg), the previous one is refused on both, the
@@ -495,6 +498,10 @@ v1_transition() {   # <admin url file> <S file> <P file> <deployment> <runtime u
         KALILLAC_DEPLOYMENT_ID="$deployment" KALILLAC_V1_OPERATOR_RECORD_FILE="$work/v1-record.jsonl" \
         "$(command -v python)" -B tools/v1_security_transition.py "$@")
 }
+v1_stage() {   # <admin url file> <stage>: what the classifier finds at this stage (the check command; recorded only)
+    v1_transition "$1" "$conf/unused" "$conf/unused" "$deployment" "postgresql+psycopg://unused@127.0.0.1:1/unused" \
+        check >"$evidence/v1-stage-$2.txt" 2>/dev/null || true
+}
 deployment=launch-schema-rehearsal
 instance=$("${pgsrc[@]}" -At -d "$db" -c "SELECT database_instance_id FROM kalillac.account_registration_activation")
 s_source=$(v1_password)
@@ -516,6 +523,7 @@ v1_transition "$conf/source-admin.url" "$conf/source-service.json" "$conf/source
 [[ $("${pgsrc[@]}" -At -d postgres -c "SELECT string_agg(rolname || ':' || rolcanlogin, ' ' ORDER BY rolname) FROM pg_roles
       WHERE rolname IN ('kalillac_v1_service', 'kalillac_v1_operator')") == "kalillac_v1_operator:true kalillac_v1_service:true" ]]
 tail -n 1 "$work/v1-record.jsonl" | grep -q '"outcome":"applied"'
+v1_stage "$conf/source-admin.url" before-backup
 echo "step 5c: a live subscription, a pending Checkout and an open dispute; V1 activated (latch active, bound to $deployment)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 6. a recovery point at 0039
@@ -673,6 +681,8 @@ SQL
         fi
         grep -Eq "^RESTORE_REFUSED( .*)? v1_authority_logins( |$)" "$evidence/qualify-set-role-$point.txt"
         "${pgt[@]}" -d postgres -c "DROP ROLE kalillac_rehearsal_set_role" >/dev/null
+        printf '%s' "postgresql+psycopg://$OS_USER@/$target_db?host=$dir/socket&port=$port" | protected "$conf/target-admin.url"
+        v1_stage "$conf/target-admin.url" after-restore
 
         # Recovery, after qualification and before any service. The target now listens on loopback only.
         "$bin/pg_ctl" -D "$dir/pg" -m fast -w restart -o "-c listen_addresses=127.0.0.1 -k $dir/socket -p $port" >/dev/null
@@ -692,6 +702,7 @@ SQL
         if PGPASSWORD=$password "$bin/psql" -X -h 127.0.0.1 -p "$port" -U kalillac_app -d "$target_db" -c 'SELECT 1' >/dev/null 2>&1; then
             echo "the restored runtime password logs in"; exit 1
         fi
+        v1_stage "$conf/target-admin.url" after-rotation
         # S and P: the audited rebind with the recovery deployment's NEW credential files; refused with S's restored one.
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT database_instance_id FROM kalillac.account_registration_activation") == "$instance" ]]
         local s_new p_new runtime_url="postgresql+psycopg://kalillac_app:$r_new@127.0.0.1:$port/$target_db"
@@ -700,7 +711,6 @@ SQL
         v1_credential kalillac_v1_service "$instance" "$recovery" "$s_new" | protected "$conf/recovery-service.json"
         v1_credential kalillac_v1_operator "$instance" "$recovery" "$p_new" | protected "$conf/recovery-operator.json"
         v1_credential kalillac_v1_service "$instance" "$recovery" "$s_source" | protected "$conf/restored-service.json"
-        printf '%s' "postgresql+psycopg://$OS_USER@/$target_db?host=$dir/socket&port=$port" | protected "$conf/target-admin.url"
         # Only the qualified target: an administrative URL reaching another database of the cluster, or another
         # target named, is refused before anything is recorded or changed.
         printf '%s' "postgresql+psycopg://$OS_USER@/postgres?host=$dir/socket&port=$port" | protected "$conf/other-admin.url"
