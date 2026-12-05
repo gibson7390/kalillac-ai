@@ -105,7 +105,11 @@ def test_the_guard_repair_statements_replace_only_the_body():
     statements = repair._guard_statements(m30)
     assert statements[1].startswith("CREATE OR REPLACE FUNCTION kalillac.commercial_billing_closure_guard()")
     assert m30.BODY in statements[1] and statements[-1] == m30.POSTCONDITION
-    assert not any("CREATE TRIGGER" in statement for statement in statements)
+    # Nothing creates a trigger: the original's trigger is kept. The postcondition names the reviewed definition
+    # only as the value pg_get_triggerdef must return.
+    assert not any("CREATE TRIGGER" in statement for statement in statements[:-1])
+    postcondition = statements[-1]
+    assert postcondition.count("CREATE TRIGGER") == postcondition.count("pg_get_triggerdef(t.oid, false) = 'CREATE TRIGGER") == 1
 
 
 # --- the classification table ----------------------------------------------------------------------------

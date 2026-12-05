@@ -255,6 +255,12 @@ def test_runtime_never_imports_the_migration_or_names_its_sql():
         # The operator transition (E2) names the service role to give S its login; it is an operator
         # tool, never imported by the application.
         # The provisioning tool (M9) names it to create the role, NOLOGIN, for a new and empty deployment.
+        if parts == ("kalillac_ops", "monitor_role.py"):
+            # The monitoring login's verifier names the setting only to FORBID membership in S (F-1): it reads the
+            # role name from the environment and never connects as, grants or calls anything for S.
+            assert "v1_security_service_role" not in source and "v1_revoke_sessions" not in source, path
+            assert source.count("V1_SECURITY_SERVICE_ROLE") == 1 and "FORBIDDEN_ROLE_SETTINGS" in source, path
+            continue
         if path.name not in ("v1_schema.py", "migration_roles.py") and parts not in (
                 ("tools", "v1_security_transition.py"), ("tools", "provision_deployment.py")):
             assert "V1_SECURITY_SERVICE_ROLE" not in source and "v1_security_service_role" not in source, path

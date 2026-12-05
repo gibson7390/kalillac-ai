@@ -367,6 +367,36 @@ def test_an_active_latch_bound_to_anything_else_refuses(monkeypatch, binding, en
         load_v1_startup(_active_session(monkeypatch, binding, []), environ)
 
 
+# Operator-only modules that live in the runtime package: the commercial schema repair (tools/commercial_schema_repair.py)
+# and the catalog classifier it uses. The application never imports either (checked where they are exempted).
+OPERATOR_ONLY = {"kalillac_db/commercial_repair.py": "kalillac_db.commercial_repair",
+                 "kalillac_db/commercial_catalog.py": "kalillac_db.commercial_catalog"}
+
+
+def _importers(module):
+    """Every non-test, non-migration module of the candidate that imports module (by dotted name)."""
+    found = set()
+    for path in CANDIDATE.rglob("*.py"):
+        parts = path.relative_to(CANDIDATE).parts
+        if parts[0] in ("tests", "migrations") or "__pycache__" in parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+        for node in ast.walk(tree):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                     else [f"{node.module}.{a.name}" for a in node.names] + [node.module or ""]
+                     if isinstance(node, ast.ImportFrom) else [])
+            if any(name == module or name.startswith(module + ".") for name in names):
+                found.add("/".join(parts))
+    return found
+
+
+def test_the_operator_only_modules_are_never_imported_by_the_application():
+    allowed = {"kalillac_db/commercial_repair.py", "kalillac_db/commercial_catalog.py", "tools/commercial_schema_repair.py"}
+    for module in OPERATOR_ONLY.values():
+        assert _importers(module) <= allowed, module
+    assert _importers("kalillac_db.commercial_repair") == {"tools/commercial_schema_repair.py"}
+
+
 def test_application_startup_uses_the_gate_and_never_migrates():
     app_source = (CANDIDATE / "app_fastapi_candidate.py").read_text(encoding="utf-8")
     assert "_v1_account_security = _load_v1_startup()" in app_source
@@ -375,8 +405,13 @@ def test_application_startup_uses_the_gate_and_never_migrates():
                *CANDIDATE.glob("kalillac_db/**/*.py")]
     for path in runtime:
         source = path.read_text(encoding="utf-8")
-        assert not re.search(r"^\s*(from|import)\s+alembic", source, re.M), path.name
         assert "command.upgrade" not in source, path.name
+        if "/".join(path.relative_to(CANDIDATE).parts) in OPERATOR_ONLY:
+            # The repair reads the release's revision graph (alembic.script) to plan; it never runs a migration,
+            # and the application never imports it (test_the_operator_only_modules_are_never_imported_...).
+            assert not re.search(r"^\s*(from|import)\s+alembic(?!\.script\b)", source, re.M), path.name
+            continue
+        assert not re.search(r"^\s*(from|import)\s+alembic", source, re.M), path.name
 
 
 def test_off_mode_application_import_loads_no_v1_schema_or_migration_machinery():
@@ -410,6 +445,13 @@ def test_no_runtime_module_writes_or_names_the_security_tables():
     assert [t for t in v1_schema.TABLES if t in tool] == ["account_security_activation"]
     assert tool.count("account_security_activation") == 2 and tool.count(
         "SELECT state FROM kalillac.account_security_activation") == 1
+    # The commercial catalog classifier (operator-only, never imported by the application) names the event table
+    # only to read its owner and the closure guard's trigger from pg_catalog: never the table itself.
+    commercial = CANDIDATE / "kalillac_db" / "commercial_catalog.py"
+    source = commercial.read_text(encoding="utf-8")
+    assert [t for t in v1_schema.TABLES if t in source] == ["account_security_events"]
+    assert ".account_security_events" not in source and "account_security_events " not in source
+    allowed.add(commercial)
     for path in CANDIDATE.rglob("*.py"):
         parts = path.relative_to(CANDIDATE).parts
         if parts[0] in ("tests", "migrations") or path in allowed or "__pycache__" in parts:
