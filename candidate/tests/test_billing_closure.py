@@ -1028,13 +1028,47 @@ def test_bulk_reconciliation_lists_attention_then_reconciles_each_account(db, st
     outcomes = {line.split()[0]: line.split()[1] for line in out.splitlines()
                 if line[:8] != "summary:" and not line.startswith("WARN: ")}
     assert "WARN: STRIPE_BILLING_CASE closed_account cancellation_scheduled" in out
+    # B3: the attempt-only account (no session, no fence) cannot be proven resolved: escalated (exit 8), never
+    # "unchanged" success.
     assert outcomes == {str(unresolved): "reconciled", str(closed): "reconciled", str(stale_paid): "unchanged",
-                        str(pending): "unchanged"} and code == 0
+                        str(pending): "escalated"} and code == 8
     assert cases(db) == [("closed_account", "sub_3", "active", "cancellation_scheduled", "open")]
     for leaked in ("@example.com", "sub_", "cus_", "price_", "sk_test"):
         assert leaked not in out
     stripe.fail_retrieve = True
-    assert run(["--apply", "--expect-stripe-mode", "test", "--include-active"]) == 3
+    assert run(["--apply", "--expect-stripe-mode", "test", "--include-active"]) == 8
+    assert " provider_unavailable (" in capsys.readouterr().out
+
+
+# B3: a hold, an escalation, an unknown result, or an account that still holds a Checkout or an escalation after
+# a resolving result is never reported reconciled or unchanged (a restore handoff stays fenced on any of them).
+@pytest.mark.parametrize("result,escalation,attempt,expected", [
+    ("checkout_attempt_pending", None, True, "pending"),
+    ("checkout_attempt_changed", None, True, "pending"),
+    ("checkout_attempt_stored", None, True, "pending"),
+    ("checkout_open", None, True, "pending"),
+    ("checkout_attempt_escalated", "identity_conflict", True, "escalated"),
+    ("checkout_attempt_unresolved", None, True, "escalated"),
+    ("billing_resolution_required", None, False, "escalated"),
+    ("evidence_insufficient", None, True, "escalated"),
+    ("evidence_mismatch", None, True, "escalated"),
+    ("a_result_this_tool_does_not_know", None, False, "outcome_unknown"),
+    ("nothing_to_reconcile", "identity_conflict", False, "escalated"),
+    ("subscription_reconciled", None, True, "pending"),
+    ("nothing_to_reconcile", None, False, "unchanged"),
+])
+def test_bulk_reconciliation_never_reports_a_hold_as_success(db, stripe, monkeypatch, result, escalation, attempt,
+                                                             expected):
+    import billing_reconcile_all as tool
+    user = account(db)
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=user, checkout_escalation=escalation,
+                                   checkout_attempt_id=uuid.uuid4() if attempt else None,
+                                   checkout_attempt_created_at=NOW if attempt else None))
+    monkeypatch.setattr(service, "reconcile_account", lambda *a, **k: service.ReconcileOutcome(result))
+    outcome = tool.reconcile_one(user, gateway=stripe, session_factory=db, allowed_price_ids=ALLOWED)
+    assert outcome == expected
+    assert (tool.OUTCOME_EXIT[outcome] == 0) == (expected == "unchanged")
 
 
 def test_the_test_mode_runner_refuses_before_touching_anything(monkeypatch, capsys):

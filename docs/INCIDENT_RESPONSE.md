@@ -435,8 +435,8 @@ incident (R10).
 **Recovery** (after Stripe answers again).
 
 1. Let Stripe redeliver.
-2. `python tools/billing_reconcile_all.py --apply --expect-stripe-mode test|live` (exit 3 to 6 is the
-   worst outcome).
+2. `python tools/billing_reconcile_all.py --apply --expect-stripe-mode test|live` (exit 3 to 8 is the
+   worst outcome; 7 pending and 8 escalated are holds, never success).
 3. Per remaining account, `reconcile_billing_account.py <uuid> --expect-stripe-mode … --apply`. Repeat
    any `outcome_unknown` with the same operation id.
 4. Resolve escalated Checkouts only through `POST /admin/v1/accounts/{id}/checkout-attempt/resolve`, with

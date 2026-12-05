@@ -246,7 +246,7 @@ from Stripe, so duplicate and out-of-order deliveries converge on Stripe's curre
 | `python tools/v1_account_support.py billing <uuid>` | Billing snapshot: status, Stripe ids, pending Checkout, entitlement, open cases, closure blockers. No email. |
 | `python tools/v1_account_support.py request-deletion <uuid> --reason ... --operation-id <uuid> [--apply]` | Refreshes from Stripe first, then prints `requested`, `billing_resolution_required` or `outcome_unknown` (exit 1) distinctly. |
 | `python tools/billing_reconcile_all.py [--include-active] [--limit N]` | Dry run: accounts needing attention and why. No Stripe call. |
-| `python tools/billing_reconcile_all.py --apply --expect-stripe-mode test\|live` | Reconciles each listed account; per-account `reconciled`, `unchanged`, `busy`, `refused`, `provider_unavailable`, `outcome_unknown`. Exit 0, or 3 to 6 for the worst outcome. |
+| `python tools/billing_reconcile_all.py --apply --expect-stripe-mode test\|live` | Reconciles each listed account; per-account `reconciled`, `unchanged`, `pending`, `escalated`, `busy`, `refused`, `provider_unavailable`, `outcome_unknown`. Exit 0 only when every account is reconciled or unchanged with nothing held; otherwise 3 to 8 for the worst outcome. |
 | `python tools/reconcile_billing_account.py <uuid> --expect-stripe-mode ... --apply` | One account. |
 | `python tools/billing_cases.py list\|show\|acknowledge\|close` | Refund, dispute and `closed_account` cases. |
 | `python tools/stripe_test_mode_verify.py --i-am-authorized ...` | Staging only; see [Stripe test-mode setup](STRIPE_TEST_MODE_SETUP.md). |

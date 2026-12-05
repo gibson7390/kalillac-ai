@@ -23,8 +23,14 @@ Attention categories (an account may have several):
 --include-active adds every other linked subscription that is not terminal (a periodic full refresh).
 
 Output: one line per account, its UUID and categories (dry run) or its outcome (--apply): reconciled,
-unchanged, busy, refused, provider_unavailable or outcome_unknown. Never an email, a Stripe id, an amount
-or a secret.
+unchanged, pending, escalated, busy, refused, provider_unavailable or outcome_unknown. Never an email, a Stripe
+id, an amount or a secret.
+
+An account is reconciled or unchanged only when reconciliation ended in a known resolving result AND the
+account holds nothing that still waits on Stripe or on a person afterwards: no stored Checkout attempt or session
+(pending: an open session, an attempt whose sessions cannot be proven yet) and no recorded escalation
+(escalated: an identity conflict, insufficient or mismatched evidence, a closure needing billing resolution).
+A result this tool does not know is outcome_unknown, never success.
 
 Usage (from candidate/, with the application's environment):
     python tools/billing_reconcile_all.py [--include-active] [--limit N]
@@ -32,8 +38,8 @@ Usage (from candidate/, with the application's environment):
 
 Exit codes: 0 listed, or every account reconciled or unchanged; 1 unexpected error; 2 refused
 (arguments, missing --expect-stripe-mode with --apply, mode mismatch, billing disabled or misconfigured,
-database disabled); 3 some provider_unavailable; 4 some busy; 5 some refused; 6 some outcome_unknown
-(the highest applicable code).
+database disabled); 3 some provider_unavailable; 4 some busy; 5 some refused; 6 some outcome_unknown;
+7 some pending; 8 some escalated (the highest applicable code).
 """
 from __future__ import annotations
 
@@ -47,7 +53,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
 OUTCOME_EXIT = {"reconciled": 0, "unchanged": 0, "provider_unavailable": 3, "busy": 4, "refused": 5,
-                "outcome_unknown": 6}
+                "outcome_unknown": 6, "pending": 7, "escalated": 8}
+# kalillac_billing.service.ReconcileOutcome.result, by what it proves. Anything else is outcome_unknown.
+RESOLVED_RESULTS = frozenset({"subscription_reconciled", "checkout_recovered", "checkout_expired",
+                              "checkout_attempt_absent", "nothing_to_reconcile", "no_unrecorded_attempt"})
+PENDING_RESULTS = frozenset({"checkout_open", "checkout_attempt_pending", "checkout_attempt_changed",
+                             "checkout_attempt_stored"})
+ESCALATED_RESULTS = frozenset({"checkout_attempt_escalated", "checkout_attempt_unresolved",
+                               "billing_resolution_required", "evidence_insufficient", "evidence_mismatch"})
 DEFAULT_LIMIT = 1000
 
 TERMINAL = frozenset({"canceled", "incomplete_expired"})
@@ -116,6 +129,21 @@ def attention(session, *, allowed_price_ids=None, include_active=False, limit=DE
     return found
 
 
+def _holds(session_factory, user_id):
+    """What the account still holds after reconciliation: 'escalated' (a recorded checkout escalation),
+    'pending' (a stored Checkout attempt or session), or None."""
+    from kalillac_db.models import AccountBilling
+    with session_factory() as session:
+        billing = session.get(AccountBilling, user_id)
+        if billing is None:
+            return None
+        if billing.checkout_escalation is not None:
+            return "escalated"
+        if billing.checkout_attempt_id is not None or billing.stripe_checkout_session_id is not None:
+            return "pending"
+        return None
+
+
 def _snapshot(session_factory, user_id):
     """What reconciliation can change, to tell reconciled from unchanged."""
     from kalillac_db.models import AccountBilling, AccountEntitlement, BillingCase
@@ -135,7 +163,8 @@ def _snapshot(session_factory, user_id):
 
 
 def reconcile_one(user_id, *, gateway, session_factory, allowed_price_ids) -> str:
-    """One account's outcome; never raises."""
+    """One account's outcome; never raises. Never reconciled or unchanged while the result is a hold, an
+    unknown result, or the account still holds a Checkout or an escalation (see the module docstring)."""
     from kalillac_billing.gateway import BillingProviderError
     from kalillac_billing.service import (ReconciliationBusy, ReconciliationConflict, ReconciliationRefused,
                                           SubscriptionStateInvalid, reconcile_account)
@@ -158,10 +187,19 @@ def reconcile_one(user_id, *, gateway, session_factory, allowed_price_ids) -> st
         return "outcome_unknown"
     if outcome.closure == "cancellation_refused":
         return "provider_unavailable"
+    if outcome.result in ESCALATED_RESULTS:
+        return "escalated"
+    if outcome.result in PENDING_RESULTS:
+        return "pending"
+    if outcome.result not in RESOLVED_RESULTS:
+        return "outcome_unknown"
     try:
+        held = _holds(session_factory, user_id)
         after = _snapshot(session_factory, user_id)
     except Exception:
         return "outcome_unknown"
+    if held is not None:
+        return held
     return "unchanged" if after == before else "reconciled"
 
 
