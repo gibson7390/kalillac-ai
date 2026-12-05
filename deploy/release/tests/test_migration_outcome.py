@@ -224,9 +224,31 @@ printf 'previous-password' >"$T/app.cred"
 RUNTIME_CREDENTIALS="kalillac_app:$T/app.cred"
 UNIT_DIRS=$T/units
 runuser() { shift 3; echo "ARGV $*" >>"$T/calls"; cat >>"$T/sql"; return "${KD_PSQL_RC:-0}"; }
-stat() { echo "root ${KD_MODE:-600}"; }
+# The facts of the path itself: owner root, and a device:inode per path unless KD_INODE makes two the same file.
+stat() {
+    if [[ -n ${KD_REAL_STAT-} ]]; then command stat "$@" | sed 's/^\([^|]*\)|[^|]*|/\1|root|/'; return; fi
+    echo "${KD_TYPE:-regular file}|root|${KD_MODE:-600}|${KD_LINKS:-1}|2049:${KD_INODE:-$(printf %s "${!#}" | cksum | cut -d' ' -f1)}"
+}
 writer_may_run_new() { [[ $1 != old-worker.service ]]; }
 die() { echo "DIE $*"; exit 3; }
+# systemd: the loaded LoadCredential= of a unit (its unit file and drop-ins, or KD_SHOW_CRED), its main process
+# (KD_STATE, KD_PID, KD_START: monotonic us) and which units run (KD_ACTIVE).
+systemctl() {
+    echo "systemctl $*" >>"$T/calls"
+    case $1 in
+        show)
+            if [[ $* == *"-p LoadCredential"* ]]; then
+                if [[ -n ${KD_SHOW_CRED+x} ]]; then [[ $KD_SHOW_CRED == none ]] || printf '%s\n' $KD_SHOW_CRED
+                else cat "$T/units/$2" "$T/units/$2.d/"*.conf 2>/dev/null | sed -n 's/^[[:space:]]*\(LoadCredential=\)/\1/p'; fi
+            else
+                printf 'ActiveState=%s\nMainPID=%s\nExecMainStartTimestampMonotonic=%s\n' \
+                    "${KD_STATE-active}" "${KD_PID-4242}" "${KD_START-2000}"
+            fi ;;
+        is-active) [[ " ${KD_ACTIVE:-} " == *" ${!#} "* ]]; return ;;
+        stop) return "${KD_STOP_RC:-0}" ;;
+    esac
+    return 0
+}
 '''
 
 
@@ -302,6 +324,110 @@ def test_only_the_service_and_writers_on_the_new_release_may_load_the_runtime_cr
         assert done.stdout.strip().splitlines()[-1] == "PASSED", done.stdout + done.stderr
     else:
         assert "PASSED" not in done.stdout and refusal in done.stdout, done.stdout + done.stderr
+
+
+SERVICE_LOADS = 'echo "LoadCredential=kalillac_db_password:$T/app.cred" >"$T/units/kalillac.service"\n'
+TWO_ROLES = ('POST_MIGRATION_LOGIN_ROLES="kalillac_app kalillac_jobs"; printf x >"$T/jobs.cred"; '
+             'echo "LoadCredential=kalillac_jobs_password:$T/jobs.cred" >>"$T/units/kalillac.service"; ')
+POSIX = pytest.mark.skipif(os.name == "nt", reason="real symbolic and hard links (Linux runner)")
+
+
+@pytest.mark.parametrize("setup, refusal", [
+    pytest.param(TWO_ROLES + 'RUNTIME_CREDENTIALS="kalillac_app:$T/app.cred kalillac_jobs:$T/jobs.cred"', None,
+                 id="two-roles-two-files"),
+    pytest.param(TWO_ROLES + 'RUNTIME_CREDENTIALS="kalillac_app:$T/app.cred kalillac_jobs:$T/app.cred"',
+                 "is the credential file of another", id="two-roles-one-path"),
+    pytest.param(TWO_ROLES + 'RUNTIME_CREDENTIALS="kalillac_app:$T/app.cred kalillac_jobs:$T/jobs.cred"; KD_INODE=7',
+                 "is the credential file of another", id="two-roles-one-inode"),
+    pytest.param("KD_LINKS=2", "exactly one link (no alias)", id="hard-link-count"),
+    pytest.param('RUNTIME_CREDENTIALS="kalillac_app:$T/./app.cred"', "must be a canonical path", id="dot-component"),
+    pytest.param('RUNTIME_CREDENTIALS="kalillac_app:$T//app.cred"', "must be a canonical path", id="double-slash"),
+    pytest.param('CREDSTORE_DIRS="$T"', "inside the credential store", id="in-credential-store"),
+    pytest.param('echo "LoadCredential=all:$T" >"$T/units/stray.service"', "stray.service loads the runtime credential",
+                 id="directory-of-the-file"),
+    pytest.param('mkdir -p "$T/store"; CREDSTORE_DIRS="$T/store"; echo "LoadCredential=x:../app.cred" >"$T/units/stray.service"',
+                 "stray.service loads the runtime credential", id="credential-store-relative"),
+    pytest.param('echo "LoadCredentialEncrypted=x:$T/app.cred" >"$T/units/stray.service"',
+                 "stray.service loads the runtime credential", id="encrypted-form"),
+    pytest.param("KD_SHOW_CRED=none", "loaded configuration of kalillac.service does not load", id="not-loaded"),
+    pytest.param('KD_SHOW_CRED="LoadCredential=a:$T/app.cred LoadCredential=b:$T/app.cred"',
+                 "loaded configuration of kalillac.service does not load", id="loaded-twice"),
+    pytest.param('mkdir -p "$T/real"; mv "$T/app.cred" "$T/real/app.cred"; ln -s "$T/real" "$T/dir";'
+                 ' RUNTIME_CREDENTIALS="kalillac_app:$T/dir/app.cred";'
+                 ' echo "LoadCredential=kalillac_db_password:$T/dir/app.cred" >"$T/units/kalillac.service"',
+                 "must be a canonical path", id="symlinked-directory", marks=POSIX),
+    pytest.param('ln -s "$T/app.cred" "$T/link.cred"; RUNTIME_CREDENTIALS="kalillac_app:$T/link.cred";'
+                 ' echo "LoadCredential=kalillac_db_password:$T/link.cred" >"$T/units/kalillac.service"',
+                 "expected a regular file", id="symlinked-file", marks=POSIX),
+    pytest.param('ln -s "$T/app.cred" "$T/alias.cred"; echo "LoadCredential=x:$T/alias.cred" >"$T/units/stray.service"',
+                 "stray.service loads the runtime credential", id="symlink-alias-in-another-unit", marks=POSIX),
+    pytest.param('KD_REAL_STAT=1; chmod 600 "$T/app.cred"; ln "$T/app.cred" "$T/hard.cred"',
+                 "exactly one link (no alias)", id="real-hard-link", marks=POSIX),
+    pytest.param('KD_REAL_STAT=1; chmod 600 "$T/app.cred"', None, id="real-file", marks=POSIX),
+])
+def test_a_runtime_credential_file_is_never_shared_or_reachable_under_another_name(tmp_path, setup, refusal):
+    done, _, _ = cred_run(tmp_path, SERVICE_LOADS + setup + '\nruntime_credentials_ok; echo PASSED')
+    if refusal is None:
+        assert done.stdout.strip().splitlines()[-1] == "PASSED", done.stdout + done.stderr
+    else:
+        assert "PASSED" not in done.stdout and refusal in done.stdout, done.stdout + done.stderr
+
+
+CONSUMED = SERVICE_LOADS + r'''printf rotated >"$T/app.cred"
+runtime_credential_copy() { printf '%s' "${KD_COPY:-rotated}" >"$T/copy.$1"; printf '%s' "$T/copy.$1"; }
+'''
+
+
+@pytest.mark.parametrize("setup, refusal", [
+    pytest.param("", None, id="started-after-the-rotation-on-the-rotated-file"),
+    pytest.param("KD_START=999", "started before the rotation", id="started-before"),
+    pytest.param("KD_START=1000", "started before the rotation", id="started-at-the-same-instant"),
+    pytest.param("KD_PID=4243", "runs pid 4243, not the verified 4242", id="another-process"),
+    pytest.param("KD_STATE=activating", "is not running a main process", id="not-running"),
+    pytest.param("KD_START=", "is not running a main process", id="start-unknown"),
+    pytest.param("KD_COPY=previous-password", "was not given the rotated", id="previous-copy"),
+    pytest.param("KD_SHOW_CRED=none", "does not load", id="not-in-the-loaded-configuration"),
+])
+def test_the_service_must_be_shown_to_run_on_the_rotated_credential(tmp_path, setup, refusal):
+    done, _, log = cred_run(tmp_path, CONSUMED + setup + '\nruntime_credentials_consumed 1000 4242; echo "rc=$?"')
+    if refusal is None:
+        assert done.stdout.strip().splitlines()[-1] == "rc=0", done.stdout + log
+        assert "kalillac.service (pid 4242) runs on the rotated" in log
+    else:
+        assert done.stdout.strip().splitlines()[-1] == "rc=1" and refusal in log, done.stdout + log
+
+
+WRITER = CONSUMED + 'echo "LoadCredential=kalillac_db_password:$T/app.cred" >"$T/units/kalillac-jobs.service"\n'
+
+
+@pytest.mark.parametrize("setup, rc, stopped", [
+    pytest.param("", 0, False, id="not-running"),
+    pytest.param('KD_ACTIVE="kalillac-jobs.service"', 0, False, id="running-on-the-rotated-file"),
+    pytest.param('KD_ACTIVE="kalillac-jobs.service"; KD_START=10', 1, True, id="running-since-before-the-rotation"),
+    pytest.param('KD_ACTIVE="kalillac-jobs.service"; KD_COPY=previous', 1, True, id="running-on-the-previous-file"),
+])
+def test_a_writer_not_running_on_the_rotated_credential_is_stopped(tmp_path, setup, rc, stopped):
+    done, calls, log = cred_run(tmp_path, WRITER + setup + '\nruntime_credential_writers_settled 1000; echo "rc=$?"')
+    assert done.stdout.strip().splitlines()[-1] == f"rc={rc}", done.stdout + log
+    assert ("systemctl stop kalillac-jobs.service" in calls) is stopped
+    assert "systemctl stop kalillac.service" not in calls          # the verified service is never touched here
+
+
+@pytest.mark.parametrize("active, rc", [("", 0), ("kalillac-jobs.service", 1), ("kalillac.service", 1)])
+def test_nothing_that_loads_a_runtime_credential_runs_when_it_is_rotated(tmp_path, active, rc):
+    done, _, log = cred_run(tmp_path, WRITER + f'KD_ACTIVE="{active}"\nruntime_credential_loaders_stopped; echo "rc=$?"')
+    assert done.stdout.strip().splitlines()[-1] == f"rc={rc}", done.stdout + log
+    assert (f"{active} loads a runtime credential and is still running" in log) is bool(active)
+
+
+def test_the_window_rotates_with_nothing_running_and_opens_the_edge_only_on_the_rotated_credential():
+    source = (HERE / "window.sh").read_text(encoding="utf-8")
+    steps = ["traffic_fence_on || die", "runtime_credential_loaders_stopped || die", "rotate_runtime_credentials || die",
+             "ROTATED_AT=$(monotonic_us)", "unfence_only $POST_MIGRATION_LOGIN_ROLES", 'systemctl start "$SERVICE"',
+             'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID" || die', "traffic_fence_off || die",
+             "writers_restart new", 'runtime_credential_writers_settled "$ROTATED_AT"']
+    at = [source.index(step, source.index("PHASE=started")) for step in steps]
+    assert at == sorted(at), dict(zip(steps, at))
 
 
 # ---------------------------------------------------------------- the launcher, readable by a non-root service only

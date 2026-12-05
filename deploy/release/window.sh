@@ -463,13 +463,17 @@ log "release and next-start configuration verified before start"
 
 PHASE=started
 traffic_fence_on || die "the traffic fence could not be set"
+runtime_credential_loaders_stopped || die "a unit that loads a runtime credential runs: it would keep the previous password"
 rotate_runtime_credentials || die "runtime access could not be bound to this release: nothing logs in again"
+ROTATED_AT=$(monotonic_us) && [[ $ROTATED_AT =~ ^[0-9]+$ ]] || die "could not read the monotonic clock after the rotation"
 unfence_only $POST_MIGRATION_LOGIN_ROLES
 log "LOGIN restored for [$POST_MIGRATION_LOGIN_ROLES]; still NOLOGIN: [${KEPT_FENCED:-none}]"
 systemctl start "$SERVICE"
 wait_healthy "$NEW_CWD" new 0 || die "the new release did not become healthy"
 NEW_PID=$HEALTHY_PID
 env_check "$NEW_PID" "$ROLLBACK_DIR/state/env.approved"
+# The edge stays fenced until the service is shown to run on the rotated credential files (else: halted, NOLOGIN).
+runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID" || die "$SERVICE does not run on the rotated runtime credentials"
 
 verify_effective_unit "$NEW_RELEASE"
 verify_running "$NEW_PID" "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
@@ -494,6 +498,8 @@ flag_report "$NEW_PID"
 PHASE=verified
 ACTIVATED=1
 writers_restart new || log "WARNING: not every writer unit was restarted (see above); the release itself is verified"
+runtime_credential_writers_settled "$ROTATED_AT" \
+    || log "WARNING: a writer that does not run on the rotated runtime credential was stopped (see above)"
 
 systemctl show "$SERVICE" -p WorkingDirectory -p DropInPaths -p MainPID -p ActiveState >"$ROLLBACK_DIR/state/systemd-show.after.txt"
 echo "new_pid=$NEW_PID" >>"$ROLLBACK_DIR/state/state.txt"

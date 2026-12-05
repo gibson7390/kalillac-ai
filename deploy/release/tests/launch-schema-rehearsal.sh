@@ -21,8 +21,10 @@
 #      restorecheck.py run on each with the recovery operator's SIGNED reconciliation evidence: RESTORE_QUALIFIED
 #      at 0015 and at 0039; refused with evidence for another point, with tampered evidence, and once a fenced
 #      role can log in (no service before qualification).
-#   8. runtime access bound to the release: the runtime role gets a new password through its SCRAM verifier only
-#      (lib.sh scram_verifier, as window.sh sets it); the new password logs in, the previous one is refused.
+#   8. runtime access bound to the release: lib.sh rotate_runtime_credentials (as window.sh runs it) gives each
+#      post-migration role a new password in its own credential file and only its SCRAM verifier to the server;
+#      per role, the new password logs in over TCP (libpq and psycopg), the previous one is refused on both, the
+#      stored verifier is no password, and the unix socket (peer) admits neither.
 #
 # Needs the disaster-recovery tool at deploy/recovery and the full history (the previous release's checkout).
 set -euo pipefail
@@ -467,17 +469,68 @@ restore_and_qualify "$point34" 0039_billing_closure_guard "$release" "$dst34" "$
 echo "step 7: the 0039 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release
-# window.sh gives the runtime role LOGIN back only with a new password whose SCRAM verifier (lib.sh scram_verifier)
-# it sets on stdin: on the real server the new password logs in and the previous one, an old worker's, does not.
-new_password=$(openssl rand -hex 32)
-verifier=$(printf '%s' "$new_password" | bash -c 'source deploy/release/lib.sh; scram_verifier')
-[[ $verifier =~ $(bash -c 'source deploy/release/lib.sh; printf "%s" "$SCRAM_RE"') ]]
-"${pgsrc[@]}" -d postgres >/dev/null <<<"ALTER ROLE kalillac_app LOGIN PASSWORD '$verifier';"
-PGPASSWORD=$new_password "$bin/psql" -X -At -h 127.0.0.1 -p "$src_port" -U kalillac_app -d "$db" -c 'SELECT current_user' | grep -qx kalillac_app
-if PGPASSWORD=$password "$bin/psql" -X -h 127.0.0.1 -p "$src_port" -U kalillac_app -d "$db" -c 'SELECT 1' >/dev/null 2>&1; then
-    echo "the previous runtime password still logs in after the verifier was replaced"; exit 1
-fi
-"${pgsrc[@]}" -d postgres -c "ALTER ROLE kalillac_app NOLOGIN" >/dev/null
-echo "step 8: a new runtime password set by its SCRAM verifier logs in; the previous one is refused" | tee -a "$evidence/steps.txt"
+# window.sh gives each post-migration role LOGIN back only after rotate_runtime_credentials wrote a new password to
+# that role's own credential file and set only its SCRAM verifier (on stdin). The real function runs here against the
+# source cluster; only runuser is replaced (the runner is not root: psql as the bootstrap superuser over the socket).
+# The previous password ($password, step 1) is what an old worker still holds.
+creds=$work/credentials
+mkdir -m 700 "$creds" "$work/rollback" "$work/rollback/state"
+runtime_roles="kalillac_app kalillac_registration"
+runtime_credentials=""
+for role in $runtime_roles; do
+    (umask 077 && printf '%s' "$password" >"$creds/$role")
+    runtime_credentials+=" $role:$creds/$role"
+done
+ROLLBACK_DIR=$work/rollback DB_NAME=$db DB_OS_USER=postgres POST_MIGRATION_LOGIN_ROLES=$runtime_roles \
+RUNTIME_CREDENTIALS=${runtime_credentials# } RELEASE_COMMIT=$GITHUB_SHA RELEASE_SHORT=${GITHUB_SHA:0:8} \
+DEPLOYMENT_ID=launch-schema-rehearsal KD_BIN=$bin KD_SOCKET=$src/socket KD_PORT=$src_port KD_OS_USER=$OS_USER \
+    bash -c 'source deploy/release/lib.sh
+runuser() { shift 3; [[ $1 == psql ]] && shift; "$KD_BIN/psql" -h "$KD_SOCKET" -p "$KD_PORT" -U "$KD_OS_USER" "$@"; }
+rotate_runtime_credentials'
+for role in $runtime_roles; do
+    grep -qx "runtime_credential=$role release=$GITHUB_SHA deployment=launch-schema-rehearsal" "$work/rollback/state/state.txt"
+done
+scram_re=$(bash -c 'source deploy/release/lib.sh; printf "%s" "$SCRAM_RE"')
+"${pgsrc[@]}" -d postgres -c "ALTER ROLE kalillac_app LOGIN; ALTER ROLE kalillac_registration LOGIN" >/dev/null
+for role in $runtime_roles; do
+    new=$(cat "$creds/$role")
+    [[ $new =~ ^[0-9a-f]{64}$ && $new != "$password" ]] || { echo "$role: the credential file holds no new password"; exit 1; }
+    stored=$("${pgsrc[@]}" -At -d postgres -c "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = '$role'")
+    [[ $stored =~ $scram_re && $stored != *"$new"* ]] || { echo "$role: the server does not hold only a SCRAM verifier"; exit 1; }
+    PGPASSWORD=$new "$bin/psql" -X -At -h 127.0.0.1 -p "$src_port" -U "$role" -d "$db" -c 'SELECT current_user' | grep -qx "$role"
+    for secret in "$password" "$stored"; do       # the previous password; the verifier itself (never a password)
+        if PGPASSWORD=$secret "$bin/psql" -X -h 127.0.0.1 -p "$src_port" -U "$role" -d "$db" -c 'SELECT 1' >/dev/null 2>&1; then
+            echo "$role: an obsolete credential still logs in over TCP"; exit 1
+        fi
+    done
+    for secret in "$new" "$password"; do          # the unix socket: peer authentication, no password route at all
+        if PGPASSWORD=$secret "$bin/psql" -X -h "$src/socket" -p "$src_port" -U "$role" -d "$db" -c 'SELECT 1' >/dev/null 2>&1; then
+            echo "$role logs in over the unix socket"; exit 1
+        fi
+    done
+    python -I -B - "$role" "$new" "$password" "$src_port" "$db" <<'PY'
+import sys
+
+import psycopg
+
+role, new, old, port, db = sys.argv[1:]
+
+
+def connect(secret):
+    return psycopg.connect(host="127.0.0.1", port=port, user=role, password=secret, dbname=db, connect_timeout=5)
+
+
+with connect(new) as connection:
+    assert connection.execute("SELECT current_user").fetchone()[0] == role
+try:
+    connect(old).close()
+except psycopg.OperationalError:
+    pass
+else:
+    raise SystemExit(f"{role}: the previous password still logs in through the application's driver")
+PY
+done
+"${pgsrc[@]}" -d postgres -c "ALTER ROLE kalillac_app NOLOGIN; ALTER ROLE kalillac_registration NOLOGIN" >/dev/null
+echo "step 8: both runtime roles rotated by rotate_runtime_credentials; new passwords log in (libpq, psycopg); the previous ones, the verifiers and the socket are refused" | tee -a "$evidence/steps.txt"
 printf '%s\n' "$GITHUB_SHA" >"$evidence/commit.txt"
 echo "LAUNCH_SCHEMA_REHEARSAL_OK"

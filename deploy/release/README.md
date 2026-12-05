@@ -247,13 +247,21 @@ throughout. Its header lists every step; in short:
      `POST_MIGRATION_LOGIN_ROLES` role gets a new random password, written only to its root-only credential file
      (`RUNTIME_CREDENTIALS`, handed to the service by `LoadCredential=`), and the database receives only its SCRAM
      verifier, on standard input. The preflight refuses any unit other than the service and writers that run the
-     new release that loads that file. A worker still holding the previous password cannot log in again;
+     new release that loads that file, under any name systemd would follow (symbolic links, credential-store
+     names, a directory containing it), and refuses a credential file that is not canonical, is not a regular
+     file with exactly one link, lives in a credential store, or is shared by two roles (same path or inode).
+     Nothing that loads a credential may run while it is rotated. A worker still holding the previous password
+     cannot log in again;
    * only `POST_MIGRATION_LOGIN_ROLES` log in again (`unfence_only`). Every other fenced role, including an old
      worker's login, stays `NOLOGIN`;
-   * the new release is started and verified behind the traffic fence (content, configuration, isolation);
+   * the new release is started and verified behind the traffic fence (content, configuration, isolation), and
+     shown to run on the rotated credentials (`runtime_credentials_consumed`: its loaded configuration loads each
+     file, its main process started after the rotation, and the copy systemd gave it equals the rotated file);
+     otherwise the window halts with every fenced role `NOLOGIN` and the edge still fenced;
    * the traffic fence is lifted, the public check runs, and no previous-release process may have appeared;
    * writer units are restarted, except any whose unit or triggered unit references the previous release
-     directory, or whose unit cannot be read (`writer_may_run_new`).
+     directory, or whose unit cannot be read (`writer_may_run_new`). A running writer that loads a credential
+     file and cannot be shown to run on the rotated one is stopped (`runtime_credential_writers_settled`).
 
    Prints `KALILLAC_RELEASE_<SHORT>_ACTIVATED_MIGRATED`.
 

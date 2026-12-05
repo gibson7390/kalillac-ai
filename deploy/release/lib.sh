@@ -816,21 +816,52 @@ unfence_only() {   # unfence_only <role>...
 # a root-only file that systemd hands (LoadCredential=) to exactly the service and the writer units that run the new
 # release. A worker that still holds the previous password (a stale timer, another host, a copied configuration)
 # cannot log in again; the database receives only the SCRAM-SHA-256 verifier, on standard input, never the password.
+#
+# One file per role, and no file reachable under another name: each path must be canonical (no symbolic link in any
+# component, no "." or "//"), a regular file with exactly one link (no hard-link alias another unit could load), and
+# no two entries the same file (same path or same device and inode). The units that load a file are found through
+# every alias systemd would follow: each LoadCredential=/LoadCredentialEncrypted= source in the unit directories is
+# resolved (symbolic links, credential-store lookups by name or relative path, a directory that contains the file)
+# and compared with the canonical path. A credential file inside a credential store is refused (ImportCredential=
+# could hand it to any unit). After the window starts the service (and restarts the writers), each one must be shown
+# to run on the rotated file: its EFFECTIVE configuration loads the path, its main process started after the
+# rotation, and the copy systemd gave that process is byte-identical to the rotated file.
 UNIT_DIRS="/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system"
+CREDSTORE_DIRS="/etc/credstore /run/credstore /usr/local/lib/credstore /usr/lib/credstore"
 runtime_credential_path() {   # runtime_credential_path <role>
     local entry
     for entry in $RUNTIME_CREDENTIALS; do [[ ${entry%%:*} == "$1" ]] && { printf '%s' "${entry#*:}"; return 0; }; done
     return 1
 }
-runtime_credential_units() {   # runtime_credential_units <path>: every unit whose unit file or drop-in names the path
-    local file dir
-    for file in $(grep -rlF -- "$1" $UNIT_DIRS 2>/dev/null); do
-        dir=$(basename -- "$(dirname -- "$file")")
-        if [[ $dir == *.d ]]; then echo "${dir%.d}"; else basename -- "$file"; fi
-    done | sort -u
+runtime_credential_facts() {   # <path>: "<type>|<owner>|<mode>|<links>|<device:inode>" of the path itself (never followed)
+    stat -c '%F|%U|%a|%h|%d:%i' -- "$1"
+}
+runtime_credential_units() {   # <canonical path>: every unit whose unit file or drop-in names or loads that file
+    local line file value src real dir store candidates
+    {   # Named anywhere (any directive), or loaded under any alias:
+        for file in $(grep -rlF -- "$1" $UNIT_DIRS 2>/dev/null); do
+            dir=$(basename -- "$(dirname -- "$file")")
+            if [[ $dir == *.d ]]; then echo "${dir%.d}"; else basename -- "$file"; fi
+        done
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        file=${line%%:*}
+        value=${line#*:}; value=${value#*=}
+        value=${value%"${value##*[![:space:]]}"}
+        if [[ $value == *:* ]]; then src=${value#*:}; else src=${value}; fi
+        if [[ $src == /* ]]; then candidates=$src
+        else candidates=""; for store in $CREDSTORE_DIRS; do candidates+=" $store/$src"; done; fi
+        for src in $candidates; do
+            real=$(realpath -m -- "$src" 2>/dev/null) || continue
+            [[ $real == "$1" || $1 == "$real"/* ]] || continue
+            dir=$(basename -- "$(dirname -- "$file")")
+            if [[ $dir == *.d ]]; then echo "${dir%.d}"; else basename -- "$file"; fi
+        done
+    done < <(grep -rHE '^[[:space:]]*LoadCredential(Encrypted)?=' $UNIT_DIRS 2>/dev/null)
+    } | sort -u
 }
 runtime_credentials_ok() {   # preflight, read-only
-    local role path unit units entry n service=${SERVICE%.service}.service
+    local role path unit units entry n facts store seen_paths=" " seen_files=" " service=${SERVICE%.service}.service
     for entry in $RUNTIME_CREDENTIALS; do
         [[ " $POST_MIGRATION_LOGIN_ROLES " == *" ${entry%%:*} "* ]] \
             || die "RUNTIME_CREDENTIALS names ${entry%%:*}, which is not in POST_MIGRATION_LOGIN_ROLES"
@@ -841,7 +872,17 @@ runtime_credentials_ok() {   # preflight, read-only
         ((n == 1)) || die "RUNTIME_CREDENTIALS must name exactly one credential file for $role (it names $n)"
         path=$(runtime_credential_path "$role")
         expect_file "$path"
-        [[ "$(stat -c '%U %a' -- "$path")" =~ ^root\ [46]00$ ]] || die "$path must be owned by root with mode 600 or 400"
+        [[ ! -L $path && "$(realpath -e -- "$path" 2>/dev/null)" == "$path" ]] \
+            || die "$path must be a canonical path: no symbolic link in it, no '.' or '//'"
+        facts=$(runtime_credential_facts "$path") || die "cannot read $path"
+        [[ $facts =~ ^regular(\ empty)?\ file\|root\|[46]00\|1\|[0-9]+:[0-9]+$ ]] \
+            || die "$path must be owned by root with mode 600 or 400: a regular file with exactly one link (no alias)"
+        [[ $seen_paths != *" $path "* && $seen_files != *" ${facts##*|} "* ]] \
+            || die "$path is the credential file of another POST_MIGRATION_LOGIN_ROLES role: each role needs its own file"
+        seen_paths+="$path "; seen_files+="${facts##*|} "
+        for store in $CREDSTORE_DIRS; do
+            [[ $path != "$store"/* ]] || die "$path is inside the credential store $store, where ImportCredential= could hand it to any unit"
+        done
         units=$(runtime_credential_units "$path")
         [[ $'\n'$units$'\n' == *$'\n'"$service"$'\n'* ]] || die "$service does not load $path (LoadCredential=)"
         grep -rqE "^[[:space:]]*LoadCredential=[A-Za-z0-9_.-]+:${path//./[.]}[[:space:]]*$" $UNIT_DIRS 2>/dev/null \
@@ -852,7 +893,72 @@ runtime_credentials_ok() {   # preflight, read-only
                 || die "$unit loads the runtime credential $path but is neither $service nor a writer unit: it would receive the new password"
             writer_may_run_new "$unit" || die "$unit loads the runtime credential $path but would run the previous release"
         done
+        n=$(runtime_credential_loaded_as "$service" "$path" | grep -c .)
+        ((n == 1)) || die "the loaded configuration of $service does not load $path exactly once (systemctl show LoadCredential)"
     done
+}
+runtime_credential_loaded_as() {   # <unit> <path>: the credential name(s) under which the unit's LOADED configuration loads path
+    systemctl show "$1" -p LoadCredential 2>/dev/null | awk -v p="$2" '
+        { for (i = 1; i <= NF; i++) { f = $i; sub(/^LoadCredential=/, "", f); n = index(f, ":")
+              if (n > 1 && substr(f, n + 1) == p) print substr(f, 1, n - 1) } }' | sort -u
+}
+runtime_credential_copy() {   # <unit> <pid> <name>: the copy systemd gave this invocation (seen from the process itself)
+    local copy=/proc/$2/root/run/credentials/$1/$3
+    [[ -e $copy ]] || copy=/run/credentials/$1/$3
+    printf '%s' "$copy"
+}
+monotonic_us() { "$SYSTEM_PYTHON" -I -B -c 'import time; print(time.monotonic_ns() // 1000)'; }
+runtime_credential_loaders() {   # every unit that loads any runtime credential file (the service and writers, after preflight)
+    local role
+    for role in $POST_MIGRATION_LOGIN_ROLES; do runtime_credential_units "$(runtime_credential_path "$role")"; done | sort -u
+}
+runtime_credential_loaders_stopped() {   # before the rotation: nothing that loads a credential file is running
+    local unit ok=0
+    for unit in $(runtime_credential_loaders); do
+        if systemctl is-active --quiet "$unit"; then log "CREDENTIAL: $unit loads a runtime credential and is still running"; ok=1; fi
+    done
+    return $ok
+}
+runtime_credential_consumed() {   # <unit> <path> <rotated at, monotonic us> [pid]: its process runs on the rotated file
+    local unit=$1 path=$2 since=$3 want=${4:-} names line state="" pid="" start=""
+    names=$(runtime_credential_loaded_as "$unit" "$path")
+    [[ -n $names && $names != *$'\n'* ]] \
+        || { log "CREDENTIAL: the loaded configuration of $unit does not load $path exactly once"; return 1; }
+    while IFS= read -r line; do
+        case $line in
+            ActiveState=*) state=${line#*=} ;;
+            MainPID=*) pid=${line#*=} ;;
+            ExecMainStartTimestampMonotonic=*) start=${line#*=} ;;
+        esac
+    done < <(systemctl show "$unit" -p ActiveState -p MainPID -p ExecMainStartTimestampMonotonic 2>/dev/null)
+    [[ $state == active && $pid =~ ^[1-9][0-9]*$ && $start =~ ^[0-9]+$ && $since =~ ^[0-9]+$ ]] \
+        || { log "CREDENTIAL: $unit is not running a main process whose start can be read (state '$state', pid '$pid')"; return 1; }
+    [[ -z $want || $pid == "$want" ]] || { log "CREDENTIAL: $unit runs pid $pid, not the verified $want"; return 1; }
+    ((start > since)) || { log "CREDENTIAL: $unit (pid $pid) started before the rotation: it holds the previous password"; return 1; }
+    cmp -s -- "$(runtime_credential_copy "$unit" "$pid" "$names")" "$path" \
+        || { log "CREDENTIAL: $unit (pid $pid) was not given the rotated $path"; return 1; }
+    log "runtime credential: $unit (pid $pid) runs on the rotated $path"
+}
+runtime_credentials_consumed() {   # <rotated at> <pid>: the service runs on every rotated file
+    local role service=${SERVICE%.service}.service
+    for role in $POST_MIGRATION_LOGIN_ROLES; do
+        runtime_credential_consumed "$service" "$(runtime_credential_path "$role")" "$1" "$2" || return 1
+    done
+}
+runtime_credential_writers_settled() {   # <rotated at>: every running writer that loads a credential file runs on the
+    local role path unit ok=0 service=${SERVICE%.service}.service    # rotated one; any other is stopped (fail closed)
+    for role in $POST_MIGRATION_LOGIN_ROLES; do
+        path=$(runtime_credential_path "$role")
+        for unit in $(runtime_credential_units "$path"); do
+            [[ $unit == "$service" ]] && continue
+            systemctl is-active --quiet "$unit" || continue
+            runtime_credential_consumed "$unit" "$path" "$1" && continue
+            systemctl stop "$unit" && log "CREDENTIAL: stopped $unit: it does not run on the rotated $path" \
+                || log "CREDENTIAL: $unit does not run on the rotated $path and could not be stopped"
+            ok=1
+        done
+    done
+    return $ok
 }
 scram_verifier() {   # stdin: the password; stdout: the SCRAM-SHA-256 verifier PostgreSQL stores (a fresh salt)
     "$SYSTEM_PYTHON" -I -B -c 'import base64, hashlib, hmac, os, sys
