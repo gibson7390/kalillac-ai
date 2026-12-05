@@ -46,10 +46,14 @@ jobs:
           ! env | grep -q '^PG'
       - name: Window helper and migration-outcome unit tests
         run: python -m pip install --quiet pytest && python -m pytest deploy/release/tests/test_window_helpers.py deploy/release/tests/test_migration_outcome.py -q -p no:cacheprovider
+      # Bounded inside the 30-minute job: every internal wait has its own limit; the outer timeout (TERM at 20 min,
+      # KILL 60 s later) makes the script collect its sanitized diagnostics and still leaves the upload its time.
+      # Never raised to hide a blocking defect.
       - name: Rehearse the launch database path
-        run: bash deploy/release/tests/launch-schema-rehearsal.sh
-      - name: Upload sanitized evidence (counts, statuses and receipts only)
-        if: success()
+        timeout-minutes: 23
+        run: timeout --signal=TERM --kill-after=60s 20m bash deploy/release/tests/launch-schema-rehearsal.sh
+      - name: Upload sanitized evidence (counts, statuses, receipts and failure diagnostics only)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: launch-schema-evidence-${{ github.run_id }}-${{ github.run_attempt }}

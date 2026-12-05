@@ -66,31 +66,73 @@ db=kalillac
 OS_USER=$(id -un)
 mounted=no
 conf=/etc/kalillac-rehearsal-${GITHUB_RUN_ID:-0}-$$
+# Every read the rehearsal itself makes is bounded: a wait on a lock or a stuck statement fails the run, never
+# hangs it. Progress markers name the operation in flight when anything stops (uploaded on failure too).
+bounded=(timeout --signal=TERM --kill-after=5s 90s env PGOPTIONS="-c lock_timeout=20s -c statement_timeout=60s")
+progress() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$evidence/progress.txt"; }
+pgsrc=("$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$src/socket" -p "$src_port" -U "$OS_USER")
+redact() {   # no credentials, URLs with credentials, or long tokens leave the runner
+    sed -E 's#(postgres(ql)?(\+psycopg)?://)[^ @/]*@#\1<redacted>@#g; s/[0-9A-Za-z_=-]{32,}/<redacted>/g; s/(PASSWORD|password)[^,;)]*/\1 <redacted>/g'
+}
+diagnose() {   # sanitized failure evidence: states, waits and locks, never query text; every query bounded
+    local out=$evidence/failure
+    mkdir -p "$out" || return 0
+    tail -n 30 "$evidence/progress.txt" >"$out/progress-last.txt" 2>/dev/null || true
+    if [[ -f $src/pg/postmaster.pid ]]; then
+        "${bounded[@]}" "${pgsrc[@]}" -d postgres -c "SELECT pid, usename, application_name, backend_type, state,
+            wait_event_type, wait_event, pg_catalog.pg_blocking_pids(pid) AS blocked_by,
+            date_trunc('second', now() - xact_start) AS in_transaction_for,
+            date_trunc('second', now() - state_change) AS in_state_for
+            FROM pg_catalog.pg_stat_activity ORDER BY pid" >"$out/activity.txt" 2>&1 || true
+        "${bounded[@]}" "${pgsrc[@]}" -d "$db" -c "SELECT l.pid, l.locktype, l.database,
+            CASE WHEN l.relation IS NULL THEN NULL ELSE l.relation::regclass::text END AS relation, l.mode, l.granted
+            FROM pg_catalog.pg_locks l WHERE l.locktype NOT IN ('virtualxid', 'transactionid') OR NOT l.granted
+            ORDER BY l.granted, l.pid" >"$out/locks.txt" 2>&1 || true
+    fi
+    local log
+    for log in blocked migrate holder; do
+        [[ -f $work/$log.log ]] || continue
+        grep -Ei 'error|timeout|lock|cancel|fatal|running upgrade' "$work/$log.log" | redact | tail -n 40 >"$out/$log.txt" || true
+    done
+    [[ -f $work/source.log ]] && grep -E 'still waiting|acquired|deadlock|Process holding|lock timeout|canceling statement|terminating' \
+        "$work/source.log" | redact | tail -n 60 >"$out/server.txt" || true
+    return 0
+}
 stop() {
+    local rc=$?
+    trap - EXIT
+    if ((rc != 0)); then
+        progress "failed (exit $rc): collecting sanitized diagnostics" || true
+        echo "rehearsal failed (exit $rc); last progress: $(tail -n 1 "$evidence/progress.txt" 2>/dev/null || true)"
+        diagnose || true
+    fi
     [[ $mounted == yes ]] && sudo umount -- "$snapshot"
     sudo rm -rf -- "$conf"
     for root in "$src" "$dst15" "$dst34"; do
         [[ -f $root/pg/postmaster.pid ]] && "$bin/pg_ctl" -D "$root/pg" -m immediate -w stop >/dev/null
     done
     git worktree remove --force "$previous" >/dev/null 2>&1 || true
-    return 0
+    return "$rc"
 }
 trap stop EXIT
+# The workflow's outer timeout sends TERM: exit through stop(), so the diagnostics are collected and uploaded.
+trap 'exit 143' TERM INT HUP
 mkdir -p "$src/socket" "$dst15/socket" "$dst34/socket" "$vault" "$collection" "$snapshot" "$evidence" "$src/files"
 git worktree add -q --detach "$previous" "$PREVIOUS"
 for root in "$src" "$dst15" "$dst34"; do
     "$bin/initdb" -D "$root/pg" -U "$OS_USER" --auth-local=peer --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
 done
 # The source accepts the migration login over loopback (password); the targets never listen on TCP.
-"$bin/pg_ctl" -D "$src/pg" -l "$work/source.log" -o "-c listen_addresses=127.0.0.1 -k $src/socket -p $src_port" -w start >/dev/null
+"$bin/pg_ctl" -D "$src/pg" -l "$work/source.log" -o "-c listen_addresses=127.0.0.1 -k $src/socket -p $src_port -c log_lock_waits=on" -w start >/dev/null
 "$bin/pg_ctl" -D "$dst15/pg" -l "$work/target-0015.log" -o "-c listen_addresses='' -k $dst15/socket -p $dst15_port" -w start >/dev/null
 "$bin/pg_ctl" -D "$dst34/pg" -l "$work/target-0034.log" -o "-c listen_addresses='' -k $dst34/socket -p $dst34_port" -w start >/dev/null
-pgsrc=("$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$src/socket" -p "$src_port" -U "$OS_USER")
 pg15=("$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$dst15/socket" -p "$dst15_port" -U "$OS_USER")
 pg34=("$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$dst34/socket" -p "$dst34_port" -U "$OS_USER")
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+progress "started at $GITHUB_SHA"
 
 # ---------------------------------------------------------------- 1. every mandatory role, and 0015
+progress "step 1: started"
 password=$(openssl rand -hex 24)
 roles="kalillac_owner kalillac_migrate kalillac_app kalillac_registration kalillac_v1_service kalillac_v1_executor"
 "${pgsrc[@]}" -d postgres <<SQL >/dev/null
@@ -120,11 +162,16 @@ migration_env() {
         KALILLAC_ADMIN_ROLE=kalillac_admin \
         "$@"
 }
-alembic_at() { local tree=$1; shift; (cd "$tree/candidate" && migration_env "$(command -v python)" -B -m alembic -c alembic.ini "$@"); }
-revision() { "${pgsrc[@]}" -At -d "$db" -c "SELECT string_agg(version_num, ',') FROM kalillac.alembic_version"; }
+alembic_at() {   # ALEMBIC_LIMIT (e.g. 120s) bounds the whole run: TERM, then KILL 10 s later
+    local tree=$1; shift
+    progress "alembic $* (${tree##*/}) starting"
+    (cd "$tree/candidate" && migration_env ${ALEMBIC_LIMIT:+timeout --signal=TERM --kill-after=10s "$ALEMBIC_LIMIT"} \
+        "$(command -v python)" -B -m alembic -c alembic.ini "$@")
+}
+revision() { "${bounded[@]}" "${pgsrc[@]}" -At -d "$db" -c "SELECT string_agg(version_num, ',') FROM kalillac.alembic_version"; }
 digest_sql=$(DB_SCHEMA=kalillac bash -c 'source deploy/release/lib.sh; DB_SCHEMA=kalillac; schema_digest_sql')
-digest() { "${pgsrc[@]}" -At -d "$db" -c "$digest_sql"; }
-alembic_at "$previous" upgrade 0015_finance_ledger
+digest() { "${bounded[@]}" "${pgsrc[@]}" -At -d "$db" -c "$digest_sql"; }
+ALEMBIC_LIMIT=300s alembic_at "$previous" upgrade 0015_finance_ledger
 [[ $(revision) == 0015_finance_ledger ]]
 echo "step 1: 0015 built by the previous release's own migrations ($PREVIOUS)" | tee "$evidence/steps.txt"
 
@@ -142,6 +189,7 @@ done
 echo "step 1: every mandatory role present ($roles kalillac_v1_operator kalillac_admin)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 2. the fence, before anything changes
+progress "step 2: started"
 # An application session is open when the fence comes down: it must be ended, not just refused new logins.
 PGPASSWORD=$password "$bin/psql" -X -h 127.0.0.1 -p "$src_port" -U kalillac_app -d "$db" -c 'SELECT pg_sleep(600)' >/dev/null 2>&1 &
 app_session=$!
@@ -164,6 +212,7 @@ source_schema=$(digest)
 echo "step 2: fenced at $fenced_at (R and A NOLOGIN, their sessions ended); source schema $source_schema" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 3. the window's recovery point at 0015
+progress "step 3: started"
 printf '%s' 'synthetic-launch-file' >"$src/files/marker.bin"
 mkdir -p "$src/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 mv "$src/files/marker.bin" "$src/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/xxxxxxxxxxxxxxxxxxxxxx.bin"
@@ -211,6 +260,7 @@ dr=(python -B deploy/recovery/recovery.py)
 authorize() { "${dr[@]}" "$@" | python -B -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="dry_run"; print(r["authorization"])'; }
 take_point() {   # take_point <point> <source sha> <revision> <checkout> <maintenance id>: create, inspect, bind
     local point=$1 sha=$2 rev=$3 checkout=$4 maintenance=$5 created
+    progress "recovery point $point: creating"
     profile "$vault/source-$point.json" "$sha" "$rev" "$checkout" "$maintenance"
     local -a create=(create --source "$vault/source-$point.json" --destination "$collection" --point "$point"
                      --recipients "$vault/recipients" --signing-key "$vault/signing" --allowed-signers "$vault/allowed_signers"
@@ -234,27 +284,74 @@ take_point "$point15" "$PREVIOUS" 0015_finance_ledger "$previous" "$(printf '15%
 echo "step 3: recovery point $point15 taken at 0015 under the fence and bound to this cluster and window" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 4. lock_timeout through PGOPTIONS (MD5), still fenced
+progress "step 4: started"
+# The holder takes ACCESS EXCLUSIVE on kalillac.users under its own bounded lock_timeout, and is confirmed to hold
+# it (pg_locks, granted, by its application_name) before the migration starts; the migration is bounded by its own
+# lock_timeout and, outside it, by ALEMBIC_LIMIT. The lock is released and the holder confirmed gone BEFORE the
+# revision and the schema digest are read (both bounded): the digest's catalog functions can wait on that lock.
+holder_app=kalillac-rehearsal-holder
+holder_locks() {   # granted ACCESS EXCLUSIVE locks on kalillac.users held by the holder's session
+    "${bounded[@]}" "${pgsrc[@]}" -At -d "$db" -c "SELECT count(*) FROM pg_catalog.pg_locks l
+        JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+        WHERE a.application_name = '$holder_app' AND l.locktype = 'relation' AND l.granted
+          AND l.mode = 'AccessExclusiveLock' AND l.relation = 'kalillac.users'::regclass"
+}
+holder_sessions() {
+    "${bounded[@]}" "${pgsrc[@]}" -At -d postgres -c "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE application_name = '$holder_app'"
+}
 fifo=$work/holder
 mkfifo "$fifo"
-"${pgsrc[@]}" -d "$db" <"$fifo" >/dev/null &
+progress "step 4: holder starting"
+PGAPPNAME=$holder_app PGOPTIONS="-c lock_timeout=10s" "${pgsrc[@]}" -d "$db" <"$fifo" >"$work/holder.log" 2>&1 &
 holder=$!
 exec {hold}>"$fifo"
 printf 'BEGIN;\nLOCK TABLE kalillac.users IN ACCESS EXCLUSIVE MODE;\nSELECT 1;\n' >&"$hold"
-sleep 2
+held=no
+for _ in $(seq 1 60); do
+    [[ $(holder_locks) == 1 ]] && { held=yes; break; }
+    kill -0 "$holder" 2>/dev/null || break
+    sleep 0.25
+done
+[[ $held == yes ]] || { echo "the lock holder did not acquire ACCESS EXCLUSIVE on kalillac.users"; exit 1; }
+progress "step 4: holder has the lock; blocked migration starting"
 started=$SECONDS
-if PGOPTIONS="-c lock_timeout=3s -c statement_timeout=0" alembic_at "$release" upgrade 0039_billing_closure_guard \
-        >"$work/blocked.log" 2>&1; then
-    echo "the migration passed a held lock"; exit 1
-fi
+blocked_rc=0
+PGOPTIONS="-c lock_timeout=3s -c statement_timeout=0" ALEMBIC_LIMIT=120s alembic_at "$release" upgrade 0039_billing_closure_guard \
+    >"$work/blocked.log" 2>&1 || blocked_rc=$?
 elapsed=$((SECONDS - started))
-grep -q "lock timeout" "$work/blocked.log"
+progress "step 4: blocked migration ended (exit $blocked_rc) after ${elapsed}s"
+((blocked_rc != 0)) || { echo "the migration passed a held lock"; exit 1; }
+((blocked_rc != 124 && blocked_rc != 137)) || { echo "the blocked migration did not stop on its lock_timeout within 120s"; exit 1; }
+grep -q "lock timeout" "$work/blocked.log" || { echo "the blocked migration failed, but not on its lock timeout"; exit 1; }
 ((elapsed < 60))
-[[ $(revision) == 0015_finance_ledger && $(digest) == "$source_schema" ]]
+[[ $(holder_locks) == 1 ]] || { echo "the lock was no longer held when the migration failed"; exit 1; }
+progress "step 4: releasing the lock"
 printf 'ROLLBACK;\n' >&"$hold"
 exec {hold}>&-
+for _ in $(seq 1 60); do
+    kill -0 "$holder" 2>/dev/null || break
+    sleep 0.25
+done
+if kill -0 "$holder" 2>/dev/null; then
+    "${bounded[@]}" "${pgsrc[@]}" -At -d postgres -c "SELECT count(pg_catalog.pg_terminate_backend(pid))
+        FROM pg_catalog.pg_stat_activity WHERE application_name = '$holder_app'" >/dev/null || true
+    kill -TERM "$holder" 2>/dev/null || true
+    echo "the lock holder did not end within 15s of its ROLLBACK"; exit 1
+fi
 wait "$holder"
+gone=no
+for _ in $(seq 1 40); do
+    [[ $(holder_sessions) == 0 ]] && { gone=yes; break; }
+    sleep 0.25
+done
+[[ $gone == yes ]] || { echo "the lock holder's session is still open"; exit 1; }
+progress "step 4: holder gone; reading the revision and the schema digest"
+[[ $(revision) == 0015_finance_ledger ]] || { echo "the blocked migration changed the revision"; exit 1; }
+[[ $(digest) == "$source_schema" ]] || { echo "the blocked migration changed the schema"; exit 1; }
 echo "step 4: blocked migration stopped after ${elapsed}s by lock_timeout; database still exactly the source state" | tee -a "$evidence/steps.txt"
-PGOPTIONS="-c lock_timeout=30s -c statement_timeout=0" alembic_at "$release" upgrade 0039_billing_closure_guard >"$work/migrate.log" 2>&1
+PGOPTIONS="-c lock_timeout=30s -c statement_timeout=0" ALEMBIC_LIMIT=600s alembic_at "$release" upgrade 0039_billing_closure_guard \
+    >"$work/migrate.log" 2>&1
+progress "step 4: migrated; reading the revision and the schema digest"
 [[ $(revision) == 0039_billing_closure_guard ]]
 release_schema=$(digest)
 [[ $release_schema =~ ^[0-9a-f]{64}$ && $release_schema != "$source_schema" ]]
@@ -263,6 +360,7 @@ printf 'source_schema=%s\nrelease_schema=%s\n' "$source_schema" "$release_schema
 echo "step 4: migrated to 0039 under the fence; release schema $release_schema" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 5. the production commercial preflight
+progress "step 5: started"
 # The schema belongs to the NOLOGIN owner: the migration login reads it only by SET ROLE through its explicit
 # membership, never directly, and never as a superuser or a login without that membership.
 db_oid=$("${pgsrc[@]}" -At -d postgres -c "SELECT oid FROM pg_database WHERE datname = '$db'")
@@ -334,6 +432,7 @@ SQL
 echo "step 5: the commercial catalog and routines are exactly this release's, on this database, read by kalillac_migrate acting as kalillac_owner (refused: direct read, non-member login, superuser login, another owner setting)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 5b. a populated commercial state at 0039
+progress "step 5b: started"
 # Three customers with live sessions, seeded by the disposable source's superuser (the registration provenance
 # guard is lifted for the seed only and restored to ENABLE ALWAYS in the same transaction): U unchanged after the
 # point, S whose credentials change after the point, C closed after the point. The 0039 restore must revive none
@@ -358,6 +457,7 @@ SQL
 echo "step 5b: three active customers with live sessions seeded at 0039 (the provenance guard restored)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 5c. obligations, and V1 activated as C1/C2 is
+progress "step 5c: started"
 # U holds a live subscription and an open dispute; S has a Checkout pending. These are the obligations the restored
 # state carries and the recovery evidence must reconcile exactly (restorecheck billing_obligations).
 "${pgsrc[@]}" -d "$db" -1 -f - >/dev/null <<'SQL'
@@ -369,8 +469,8 @@ INSERT INTO kalillac.account_billing (user_id, stripe_customer_id, checkout_atte
                                       checkout_attempt_created_at, checkout_session_deadline)
 VALUES ('00000000-0000-4000-8000-0000000000a2', 'cus_rehearsal_s', '00000000-0000-4000-8000-0000000000d2',
         'cus_rehearsal_s', now(), now() + interval '1 hour');
-INSERT INTO kalillac.billing_cases (user_id, kind, provider_object_id, customer_id, provider_status, last_event_id)
-VALUES ('00000000-0000-4000-8000-0000000000a1', 'dispute', 'dp_rehearsal_u', 'cus_rehearsal_u', 'needs_response',
+INSERT INTO kalillac.billing_cases (id, user_id, kind, provider_object_id, customer_id, provider_status, last_event_id)
+VALUES ('00000000-0000-4000-8000-0000000000e1', '00000000-0000-4000-8000-0000000000a1', 'dispute', 'dp_rehearsal_u', 'cus_rehearsal_u', 'needs_response',
         'evt_rehearsal_dispute');
 SQL
 billing34='{"reconciled": true, "linked_subscriptions": 1, "pending_checkouts": 1, "unsettled_reservations": 0, "open_billing_cases": 1, "closures_in_progress": 0}'
@@ -416,10 +516,12 @@ tail -n 1 "$work/v1-record.jsonl" | grep -q '"outcome":"applied"'
 echo "step 5c: a live subscription, a pending Checkout and an open dispute; V1 activated (latch active, bound to $deployment)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 6. a recovery point at 0039
+progress "step 6: started"
 take_point "$point34" "$GITHUB_SHA" 0039_billing_closure_guard "$release" "$(printf '34%.0s' $(seq 16))"
 echo "step 6: recovery point $point34 taken at 0039 under the fence and bound" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 7. restores, qualified before any service
+progress "step 7: started"
 reconciliation() {   # reconciliation <file> <point> <database> [complete <changed account> <closed account>]
     python -B - "$@" <<'PY'
 import json, sys
@@ -623,6 +725,7 @@ restore_and_qualify "$point34" 0039_billing_closure_guard "$release" "$dst34" "$
 echo "step 7: the activated 0039 point restored in isolation and QUALIFIED with its obligations reconciled; refused for other evidence, tampering, unreconciled or mismatched obligations, an open login and S able to log in; recovered by rotation and the audited rebind, every restored credential refused, P reinstating only the changed customer" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release
+progress "step 8: started"
 # window.sh gives each post-migration role LOGIN back only after rotate_runtime_credentials wrote a new password to
 # that role's own credential file and set only its SCRAM verifier (on stdin). The real function runs here against the
 # source cluster; only runuser is replaced (the runner is not root: psql as the bootstrap superuser over the socket).
