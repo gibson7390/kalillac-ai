@@ -282,7 +282,9 @@ def _trigger_paths():
     import yaml
     data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     on = data.get("on", data.get(True))                       # YAML 1.1 reads a bare `on` key as True
-    return {event: on[event]["paths"] for event in ("pull_request", "push")}, on
+    # A push trigger carries no path filter (a verify branch whose commit is already on the remote pushes no new
+    # files, and a filter would skip it silently): it runs on every push of its branches, so it covers the tree.
+    return {event: on[event]["paths"] for event in ("pull_request",)}, on
 
 
 def _inputs():
@@ -304,7 +306,8 @@ def test_ci_triggers_cover_the_whole_scanned_tree_and_every_verification_input()
     assert set(VERIFICATION_INPUTS) <= set(files)                # every named input exists in the tree
     for event, paths in filters.items():
         assert _uncovered(paths, files) == [], event
-    assert on["push"]["branches"] == ["feat/**"] and "workflow_dispatch" in on
+    assert not {"paths", "paths-ignore", "branches-ignore"} & set(on["push"])   # no push filter can skip a file
+    assert on["push"]["branches"] == ["feat/**", "verify/encryption-s2/**"] and "workflow_dispatch" in on
 
 
 def test_negative_control_the_original_narrow_triggers_leave_scanned_files_uncovered():

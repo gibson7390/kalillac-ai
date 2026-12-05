@@ -7,7 +7,7 @@ therefore serialize; different accounts never block each other. The account's
 user row is locked FOR UPDATE as well (lock_account), which serializes billing
 with the account's closure; customer sign-in and every V1-authorized request
 lock that same row (a 3 s lock limit), so a transaction that calls Stripe
-locks it only at its commit (_defer_account_lock), never across a provider
+locks it only at its commit (_AccountSeal), never across a provider
 call. Short transactions without a provider call (_locked) lock it at once.
 
 Checkout (start_checkout):
@@ -106,7 +106,7 @@ from typing import Callable
 import re
 import uuid
 
-from sqlalchemy import event, select, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
@@ -346,8 +346,8 @@ def _locked(session_factory: sessionmaker[Session], user_id: uuid.UUID, work, au
 _DELETION_AT_BEGIN = "kalillac_billing_deletion_at_begin"
 
 
-def _defer_account_lock(session: Session, user_id: uuid.UUID) -> bool:
-    """The account-row lock of a transaction that calls Stripe, taken at its commit instead of its start.
+class _AccountSeal:
+    """The account-row lock of a transaction that calls Stripe, taken at its end instead of its start.
 
     Customer sign-in (the V1 issuance authority) and every V1-authorized request lock the account's user row
     FOR UPDATE under a 3 s lock limit, and every row-lock mode conflicts with FOR UPDATE: a billing
@@ -359,31 +359,59 @@ def _defer_account_lock(session: Session, user_id: uuid.UUID) -> bool:
     the commit: immediately before committing, the row is locked FOR UPDATE (lock_account, so the lock and
     its limits are the ones every other billing transaction takes) and the commit is refused
     (ReconciliationBusy: everything rolls back, the caller or Stripe retries) unless the account still exists
-    with exactly the deletion state it had when this transaction began. Every decision of the transaction is
+    with exactly the deletion state it had when this transaction began.
+
+    This is an explicit operation of the transaction, never an event listener (the governed driver boundary
+    forbids those here): the seal is the LAST item of the transaction's own `with` statement,
+
+        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
+            ...
+            if not seal.defer(user_id): ...
+
+    so it leaves first, on every normal exit (a `return` included) and still inside the transaction, and
+    `session.begin()` commits only after it. An exception skips it and the transaction rolls back. Every decision of the transaction is
     made on that same state (deletion_requested answers it, never a newer one), so nothing is sent to Stripe
     on a closure the commit will then refuse to record. A closure that committed meanwhile is therefore never
     missed (the retry sees it and applies the closed-account policy, its case included), and one that starts
     after the lock waits for this commit and its guard sees what was written, as before.
 
-    Returns False, registering nothing, when the account does not exist."""
-    row = session.execute(select(User.deletion_requested_at).where(User.id == user_id)).first()
-    if row is None:
-        return False
-    began = row[0]
-    session.info.setdefault(_DELETION_AT_BEGIN, {})[user_id] = began
+    defer(user_id) returns False, deferring nothing, when the account does not exist; a seal never deferred
+    does nothing at its exit."""
 
-    def seal(sealing: Session) -> None:
-        if not lock_account(sealing, user_id):
+    def __init__(self, session: Session) -> None:
+        self._session = session
+        self._user_id: uuid.UUID | None = None
+        self._began: datetime | None = None
+
+    def __enter__(self) -> "_AccountSeal":
+        return self
+
+    def defer(self, user_id: uuid.UUID) -> bool:
+        """Read the account's deletion state now (after the billing gate) and defer its row lock to the end."""
+        if self._user_id is not None:
+            raise RuntimeError("one account per billing transaction")
+        row = self._session.execute(select(User.deletion_requested_at).where(User.id == user_id)).first()
+        if row is None:
+            return False
+        self._user_id, self._began = user_id, row[0]
+        self._session.info.setdefault(_DELETION_AT_BEGIN, {})[user_id] = self._began
+        return True
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        user_id, self._user_id = self._user_id, None
+        if user_id is None:
+            return False
+        began = self._session.info.get(_DELETION_AT_BEGIN, {}).pop(user_id, None)
+        if exc_type is not None:
+            return False                      # the transaction rolls back; nothing to seal
+        if not lock_account(self._session, user_id):
             print("WARN: BILLING_ACCOUNT_CHANGED_BEFORE_COMMIT")
             raise ReconciliationBusy()
-        now = sealing.execute(select(User.deletion_requested_at).where(User.id == user_id)).scalar_one()
+        now = self._session.execute(select(User.deletion_requested_at).where(User.id == user_id)).scalar_one()
         if now != began:
             print("WARN: BILLING_ACCOUNT_CHANGED_BEFORE_COMMIT")
             raise ReconciliationBusy()
-        sealing.info.get(_DELETION_AT_BEGIN, {}).pop(user_id, None)
-
-    event.listen(session, "before_commit", seal, once=True)
-    return True
+        return False
 
 
 def _subscription_replaceable(billing: AccountBilling) -> bool:
@@ -1007,7 +1035,7 @@ def _reconcile_subscription(
     """The one reconciliation policy, shared by verified webhooks and
     operator recovery. Runs inside the caller's transaction, under the
     account's billing gate and with its row locked now (lock_account) or at
-    the commit (_defer_account_lock), with Stripe's current subscription state.
+    the commit (_AccountSeal), with Stripe's current subscription state.
 
     Returns "belongs_elsewhere" (nothing written), "ignored_historical"
     (nothing written), or "applied" (billing and entitlement updated).
@@ -1067,7 +1095,7 @@ def _reconcile_subscription(
 
 def deletion_requested(session: Session, user_id: uuid.UUID) -> bool:
     """Whether the account's deletion has been requested (read inside the
-    caller's transaction, after lock_account; under _defer_account_lock, the
+    caller's transaction, after lock_account; under _AccountSeal, the
     state the transaction began with, whose commit is refused if it changed)."""
 
     began = session.info.get(_DELETION_AT_BEGIN, {})
@@ -1253,12 +1281,12 @@ def process_webhook(
         user_id = _locate_user(session, event)
 
     try:
-        with session_factory() as session, session.begin():
+        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             apply_billing_limits(session)
             if user_id is not None:
                 lock_billing_operations(session, user_id)
             # The account row is locked at the commit, never across the Stripe reads below.
-            if user_id is None or not _defer_account_lock(session, user_id):
+            if user_id is None or not seal.defer(user_id):
                 if webhook_event_processed(session, event.event_id):
                     return WebhookOutcome("duplicate")
                 return _unmatched(session, event)
@@ -1418,11 +1446,11 @@ def _process_case(event: WebhookEvent, *, gateway: BillingGateway,
             customer_id=facts["customer_id"] or event.customer_id, kalillac_user_id=None, livemode=event.livemode))
 
     try:
-        with session_factory() as session, session.begin():
+        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             apply_billing_limits(session)
             if located is not None:
                 lock_billing_operations(session, located)
-            user_id = located if located is not None and _defer_account_lock(session, located) else None
+            user_id = located if located is not None and seal.defer(located) else None
             if webhook_event_processed(session, event.event_id):
                 return WebhookOutcome("duplicate")
             if user_id is not None:
@@ -1850,7 +1878,7 @@ def _reconcile_account(
     Stripe evidence, for an operator (never an HTTP route).
 
     One transaction, under the same billing gate as Checkout and webhooks (the account row is locked at
-    its commit, _defer_account_lock):
+    its commit, _AccountSeal):
     1. take the gate, then read the billing row;
     2. a linked subscription -> re-fetch exactly that subscription and apply
        it through the shared webhook policy (_reconcile_subscription);
@@ -1887,13 +1915,13 @@ def _reconcile_account(
     gateway = bounded(gateway, RECONCILE_DEADLINE_SECONDS)
 
     try:
-        with session_factory() as session, session.begin():
+        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             # Before the lock: nothing has been read, fetched, or written.
             _apply_operator_limits(session)
             if closure_confirmation is None:
                 lock_billing_operations(session, user_id)
 
-            if not _defer_account_lock(session, user_id):
+            if not seal.defer(user_id):
                 return ReconcileOutcome("account_not_found")
 
             checkpoint()   # the gate wait is over: limits from the time left
@@ -2024,7 +2052,7 @@ def resolve_checkout_attempt(
        session, re-read from Stripe and proven to be this attempt's (_session_identity). Everything else is
        refused and the attempt stays escalated.
     One transaction under the operator limits and the billing gate (the account row is locked at its commit,
-    _defer_account_lock); raises like _reconcile_account."""
+    _AccountSeal); raises like _reconcile_account."""
 
     if not isinstance(user_id, uuid.UUID):
         raise TypeError("user_id must be a UUID.")
@@ -2032,10 +2060,10 @@ def resolve_checkout_attempt(
         return ReconcileOutcome("evidence_insufficient")
     gateway = bounded(gateway, RECONCILE_DEADLINE_SECONDS)
     try:
-        with session_factory() as session, session.begin():
+        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             _apply_operator_limits(session)
             lock_billing_operations(session, user_id)
-            if not _defer_account_lock(session, user_id):
+            if not seal.defer(user_id):
                 return ReconcileOutcome("account_not_found")
             checkpoint()   # the gate wait is over: limits from the time left
             billing = get_billing(session, user_id)

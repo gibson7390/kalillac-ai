@@ -4,7 +4,7 @@ Sign-in (the V1 issuance authority, v1_issue_session) and every V1-authorized re
 row FOR UPDATE under a 3 s lock limit, and every row-lock mode conflicts with FOR UPDATE. A billing
 transaction for the same account that is waiting on Stripe (a webhook, an operator reconciliation, a closure's
 customer-wide reading) holds the account's billing gate, not that row: sign-in and authorization complete at
-once. The row is locked only at the billing commit (service._defer_account_lock), and a closure committed
+once. The row is locked only at the billing commit (service._AccountSeal), and a closure committed
 meanwhile refuses that commit: nothing is kept and nothing was sent to Stripe on it; the redelivery then
 applies the closed-account policy, its case included.
 

@@ -10,7 +10,7 @@ SQLite cannot hold PostgreSQL's locks, so the lock tests install AccountLocks:
 a per-account lock taken inside lock_billing_operations and held to the end
 of that transaction, standing in for the account's billing gate (the
 transaction-scoped advisory lock every billing transaction takes first). The
-account's user row is locked only at the commit (_defer_account_lock), so
+account's user row is locked only at the commit (_AccountSeal), so
 customer sign-in never waits on Stripe. Waiting is observed through the lock's own waiter count, never a fixed
 sleep; timeouts only stop a hung test. The real PostgreSQL behavior is
 checked by tools/verify_billing_postgres.py.
