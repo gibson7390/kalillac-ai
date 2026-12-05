@@ -66,16 +66,20 @@ def test_a_template_states_every_flag_n1_pins_and_keeps_the_ceilings(template):
     assert not any(name.endswith("_ENABLED") for name in profile.get("PROFILE_CHANGES", "").split())
 
 
-def test_billing_is_on_only_from_c2():
+def test_billing_is_on_only_from_c3_and_never_without_account_recovery():
+    # B5: account recovery (C2) comes before payments (C3); every profile with billing on keeps recovery on.
     on = {p.name: keys(p)["FLAGS_ON"].split() for p in TEMPLATES}
     assert [name for name, flags in on.items() if "KALILLAC_BILLING_ENABLED" in flags] == [
-        "C2-billing.env.template", "C3-recovery.env.template", "F1-files.env.template"]
+        "C3-billing.env.template", "F1-files.env.template"]
+    for name, flags in on.items():
+        if "KALILLAC_BILLING_ENABLED" in flags:
+            assert "KALILLAC_ACCOUNT_RECOVERY_ENABLED" in flags, name
 
 
 PROTECTED_AI = {"KALILLAC_FILES_ENABLED", "KALILLAC_FILES_IMAGES_ENABLED", "KALILLAC_REASONING_MODES_ENABLED"}
 
 
-@pytest.mark.parametrize("name", ["C1-commercial.env.template", "C2-billing.env.template", "C3-recovery.env.template"])
+@pytest.mark.parametrize("name", ["C1-commercial.env.template", "C2-recovery.env.template", "C3-billing.env.template"])
 def test_the_commercial_activation_never_turns_on_protected_ai_behaviour(name):
     profile = keys(HERE / "profiles" / name)
     assert PROTECTED_AI <= set(profile["FLAGS_OFF"].split())
@@ -90,33 +94,43 @@ def test_the_commercial_activation_never_turns_on_protected_ai_behaviour(name):
     assert {"argon2", "psycopg", "sqlalchemy"} <= set(profile["PROFILE_IMPORTS"].split())
 
 
-def test_account_recovery_is_its_own_profile_on_top_of_c2_and_changes_nothing_else():
-    # C1 and C2 keep recovery off, so a customer held after a restore had no way back to a password; C3 adds only
-    # the V1 reset route (verified email required by v1_issue_reset_token) and its email settings.
-    c3, c2 = keys(HERE / "profiles" / "C3-recovery.env.template"), keys(HERE / "profiles" / "C2-billing.env.template")
-    assert set(c3["FLAGS_ON"].split()) - set(c2["FLAGS_ON"].split()) == {"KALILLAC_ACCOUNT_RECOVERY_ENABLED"}
-    assert set(c2["FLAGS_ON"].split()) <= set(c3["FLAGS_ON"].split())
-    assert set(c2["FLAGS_OFF"].split()) - set(c3["FLAGS_OFF"].split()) == {"KALILLAC_ACCOUNT_RECOVERY_ENABLED"}
-    assert {"KALILLAC_V1_ACCOUNT_SECURITY_ENABLED", "KALILLAC_ACCOUNTS_ENABLED"} <= set(c3["FLAGS_ON"].split())
+def test_account_recovery_is_its_own_profile_on_top_of_c1_with_billing_still_off():
+    # B5: C2 adds only the V1 reset route (verified email required by v1_issue_reset_token, one-time tokens, every
+    # session ended by the reset) and its email settings, with billing still off; C3 then adds only billing.
+    c1, c2, c3 = (keys(HERE / "profiles" / name) for name in (
+        "C1-commercial.env.template", "C2-recovery.env.template", "C3-billing.env.template"))
+    assert set(c2["FLAGS_ON"].split()) - set(c1["FLAGS_ON"].split()) == {"KALILLAC_ACCOUNT_RECOVERY_ENABLED"}
+    assert set(c1["FLAGS_ON"].split()) <= set(c2["FLAGS_ON"].split())
+    assert set(c1["FLAGS_OFF"].split()) - set(c2["FLAGS_OFF"].split()) == {"KALILLAC_ACCOUNT_RECOVERY_ENABLED"}
+    assert "KALILLAC_BILLING_ENABLED" in c2["FLAGS_OFF"].split()
+    assert {"KALILLAC_V1_ACCOUNT_SECURITY_ENABLED", "KALILLAC_ACCOUNTS_ENABLED"} <= set(c2["FLAGS_ON"].split())
     assert {"KALILLAC_ACCOUNT_EMAIL_VERIFICATION_ENABLED", "KALILLAC_ACCOUNT_REGISTRATION_V2_ENABLED"} <= set(
-        c3["FLAGS_OFF"].split())
-    assert set(c3["PROFILE_CHANGES"].split()) == {"KALILLAC_ACCOUNT_RECOVERY_URL", "KALILLAC_EMAIL_PROVIDER",
+        c2["FLAGS_OFF"].split())
+    assert set(c2["PROFILE_CHANGES"].split()) == {"KALILLAC_ACCOUNT_RECOVERY_URL", "KALILLAC_EMAIL_PROVIDER",
                                                   "KALILLAC_RESEND_API_KEY", "KALILLAC_EMAIL_FROM"}
-    assert {"kalillac_accounts.recovery_router", "kalillac_accounts.email_provider"} <= set(c3["PROFILE_IMPORTS"].split())
+    assert {"kalillac_accounts.recovery_router", "kalillac_accounts.email_provider"} <= set(c2["PROFILE_IMPORTS"].split())
+    assert set(c1["PROFILE_IMPORTS"].split()) <= set(c2["PROFILE_IMPORTS"].split())
+    assert "stripe" not in c2["PROFILE_IMPORTS"].split()
+    assert (c2["EMPTY_TABLES"], c2["INACTIVE_GET"], c2["INACTIVE_POST"], c2["INACTIVE_PREFIXES"]) == (
+        c1["EMPTY_TABLES"], c1["INACTIVE_GET"], c1["INACTIVE_POST"], c1["INACTIVE_PREFIXES"])
+    assert c2.get("PROFILE_AI_BEHAVIOUR", "") == "" and c2["PROFILE_V1_LATCH"] == "active"
+    # C3: billing on top of C2, recovery kept on.
+    assert set(c3["FLAGS_ON"].split()) - set(c2["FLAGS_ON"].split()) == {"KALILLAC_BILLING_ENABLED"}
+    assert set(c2["FLAGS_ON"].split()) <= set(c3["FLAGS_ON"].split())
     assert set(c2["PROFILE_IMPORTS"].split()) <= set(c3["PROFILE_IMPORTS"].split())
-    assert c3.get("PROFILE_AI_BEHAVIOUR", "") == "" and c3["PROFILE_V1_LATCH"] == "active"
-    for name in ("C1-commercial.env.template", "C2-billing.env.template"):
-        assert "KALILLAC_ACCOUNT_RECOVERY_ENABLED" in keys(HERE / "profiles" / name)["FLAGS_OFF"].split()
+    assert "stripe" in c3["PROFILE_IMPORTS"].split()
+    assert "KALILLAC_ACCOUNT_RECOVERY_ENABLED" in c1["FLAGS_OFF"].split()
     package = (HERE / "package.sh").read_text(encoding="utf-8")
-    assert "C3-recovery.env.template" in package.split("readonly PROFILES=(", 1)[1].split(")", 1)[0]
+    packaged = package.split("readonly PROFILES=(", 1)[1].split(")", 1)[0].split()
+    assert packaged.index("C2-recovery.env.template") < packaged.index("C3-billing.env.template")
 
 
-def test_the_file_assistant_is_its_own_owner_supervised_profile_on_top_of_c2():
-    f1, c2 = keys(HERE / "profiles" / "F1-files.env.template"), keys(HERE / "profiles" / "C2-billing.env.template")
+def test_the_file_assistant_is_its_own_owner_supervised_profile_on_top_of_c3():
+    f1, c3 = keys(HERE / "profiles" / "F1-files.env.template"), keys(HERE / "profiles" / "C3-billing.env.template")
     assert f1["PROFILE_AI_BEHAVIOUR"] == "owner-supervised"
-    assert set(f1["FLAGS_ON"].split()) - set(c2["FLAGS_ON"].split()) == {"KALILLAC_FILES_ENABLED"}
-    assert set(c2["FLAGS_OFF"].split()) - set(f1["FLAGS_OFF"].split()) == {"KALILLAC_FILES_ENABLED"}
-    assert "stripe" in c2["PROFILE_IMPORTS"].split()
+    assert set(f1["FLAGS_ON"].split()) - set(c3["FLAGS_ON"].split()) == {"KALILLAC_FILES_ENABLED"}
+    assert set(c3["FLAGS_OFF"].split()) - set(f1["FLAGS_OFF"].split()) == {"KALILLAC_FILES_ENABLED"}
+    assert "stripe" in c3["PROFILE_IMPORTS"].split()
 
 
 def test_the_reconfiguration_refuses_unsupervised_ai_behaviour_and_turning_billing_off():

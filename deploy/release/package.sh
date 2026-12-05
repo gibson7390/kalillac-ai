@@ -29,7 +29,7 @@ readonly FILES=(lib.sh check.sh stage.sh activate.sh rollback.sh window.sh recon
     preflight.py envcheck.py bytecheck.py volumecheck.py recoverycheck.py rehearsalcheck.py restorecheck.py restore_binding.py credential_probe.py
     migrationcheck.py commercialcheck.py provision_roles.py production.env README.md)
 # Configuration profile templates for reconfigure.sh, packaged flat beside the scripts.
-readonly PROFILES=(C1-commercial.env.template C2-billing.env.template C3-recovery.env.template F1-files.env.template)
+readonly PROFILES=(C1-commercial.env.template C2-recovery.env.template C3-billing.env.template F1-files.env.template)
 conf=deploy/release/releases/$short.env
 
 if [[ ${KALILLAC_PACKAGE_FROM_WORKTREE:-} == 1 ]]; then

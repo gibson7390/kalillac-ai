@@ -26,6 +26,8 @@ web root, and never deletes a release or rollback directory.
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
 | `restore-handoff.sh` | Puts a qualified restore back into service, fenced: rotation, rebind, payments reconciled, qualified startup, then exposure. |
+| `restore_binding.py` | What the restore handoff accepts as recovery authority: a live qualification, the live fence and per-account reconciliation, each judged whole. |
+| `recovery_staging.py` | The staging exercise of customer account recovery through the public API; required (by the owner's attestation) before billing (C3). Not packaged; never production. |
 | `credential_probe.py` | Typed systemd (D-Bus) evidence of how a unit loads its runtime credential, and the application's actual login. |
 | `rehearsalcheck.py` | Requires a signed, successful restoration-and-migration rehearsal before `window.sh` fences anything. |
 | `backup-window.sh` | The scheduled backup: fence, recovery point, service restored, verification recorded for monitoring. |
@@ -390,10 +392,10 @@ sessions stay ended, and it can sign in only after a password reset by email (`v
 that clears the restore gate, with a new credential): the restored credential is never accepted again. An account
 closed after the point is inactive and `v1_reinstate` refuses it (`not_quarantined`); no reset is issued to it.
 
-The reset route exists only under profile **C3** (`profiles/C3-recovery.env.template`). C3 is C2 with
-`KALILLAC_ACCOUNT_RECOVERY_ENABLED` on and the email provider settings, and nothing else. C1 and C2 keep recovery
-off, so on them a reinstated customer has no way back to a password: apply C3 after the restore handoff completes
-on C2.
+The reset route exists from profile **C2** (`profiles/C2-recovery.env.template`) on. C2 is C1 with
+`KALILLAC_ACCOUNT_RECOVERY_ENABLED` on and the email provider settings, and nothing else; billing is still off. C3
+(billing) keeps recovery on. C1 keeps recovery off, so on C1 a reinstated customer has no way back to a password:
+apply C2 after the restore handoff completes on C1.
 
 In V1 mode, only `v1_issue_reset_token` issues a token, and only to an active account with a verified email that is
 neither quarantined nor deletion-requested. Email verification and registration V2 stay off. The reset ends every
@@ -566,11 +568,28 @@ The launcher stays root-owned and never writable by the service. With an unprivi
 the service can read it and no other account can (`launcher_expected`). `LAUNCHER_OWNER`/`LAUNCHER_MODE`
 (`root:root 600`) apply only while the service runs as root.
 
-### Commercial activation N1 → C1 → C2 (`reconfigure.sh`)
+### Commercial activation N1 → C1 → C2 → C3 (`reconfigure.sh`)
 
-After N1 is active, `reconfigure.sh check|apply profiles/<C1|C2>.env` activates the commercial service, and
-`profiles/C3.env` then adds customer account recovery (C2 plus the reset route; see the restore section). It moves
-no code, no schema and no release pointer.
+After N1 is active, `reconfigure.sh check|apply profiles/<C1|C2|C3>.env` activates the commercial service in this
+order: C1 (accounts, safeguards, no payments), C2 (C1 plus customer account recovery, still no payments), C3 (C2
+plus Stripe billing). It moves no code, no schema and no release pointer.
+
+**Account recovery before payments.** No customer pays before they can get back into their account:
+* every profile with billing on must keep `KALILLAC_ACCOUNT_RECOVERY_ENABLED` on;
+* billing is turned on only when recovery is already in force (C2 applied, not in the same step) and verified:
+  * `$ROLLBACK_PARENT/profile/recovery-readiness` (root 600) names this release and `DEPLOYMENT_ID`. reconfigure.sh
+    writes it only after a recovery profile was verified: the restarted process serves
+    `/api/account/recovery/confirm` (a malformed token answers `400 invalid_or_expired_token`, so no email is
+    sent), before the edge was opened;
+  * the owner's `$ROLLBACK_PARENT/recovery-staging.approved` (root 600) holds exactly
+    `kalillac-recovery-staging v1 <RELEASE_COMMIT> passed`, written after `recovery_staging.py` passed on staging
+    for this commit (request, email, one-time token, reset, every session ended, old password refused, sign-in
+    with the new one; nothing issued to a closed or unverified account);
+  * the route is probed again on the running process before anything changes, and on the restarted billing
+    process before the edge is opened.
+
+The verified-email requirement, one-time tokens, session invalidation and closed-account restrictions are the
+existing V1 recovery's (`v1_issue_reset_token`, `v1_reset_password`); the profiles change no recovery behaviour.
 
 1. **Preflight**, read-only.
    * The profile states the whole flag policy.
@@ -605,10 +624,10 @@ no code, no schema and no release pointer.
    * health and the approved environment;
    * release content, isolation, flags and ceilings;
    * `commercialcheck.py app`: the live process is bound to this release and deployment, with safeguards and
-     required account limits (and billing for C2) configured;
-   * the latch, the inactive routes and the database.
+     required account limits (and billing for C3) configured;
+   * the latch, the inactive routes, the recovery route when recovery is on, and the database.
 
-   Only then is the fence lifted, the public check run and the writers restarted. With billing on (C2), the
+   Only then is the fence lifted, the public check run and the writers restarted. With billing on (C3), the
    billing authority and the active profile are recorded (synced) BEFORE the fence is lifted: from that moment
    payment obligations can exist.
 

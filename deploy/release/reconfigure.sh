@@ -229,6 +229,33 @@ record_billing_authority() {
           "$RELEASE_COMMIT" "$DEPLOYMENT_ID" "$PROFILE_NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } >"$tmp" || return 1
     chmod 600 -- "$tmp" && sync -- "$tmp" && mv -T -- "$tmp" "$BILLING_AUTHORITY" && sync -- "$ROLLBACK_PARENT/profile"
 }
+# Account recovery before payments (B5). The readiness: the reset route verified through the running process under a
+# recovery profile of this release and deployment (one line, root-only, rewritten by each verified recovery profile).
+readonly RECOVERY_FLAG=KALILLAC_ACCOUNT_RECOVERY_ENABLED
+RECOVERY_READINESS=$ROLLBACK_PARENT/profile/recovery-readiness
+RECOVERY_STAGING=$ROLLBACK_PARENT/recovery-staging.approved
+# verify_recovery_route: the reset route is mounted with its prerequisites (the router mounts only with a valid
+# recovery configuration and email provider) and answers through the process on the loopback. A malformed token is
+# refused before any account is read, so nothing is sent and nothing is written.
+verify_recovery_route() {
+    local out
+    out=$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' \
+          --data '{"token": "kalillac-readiness-probe", "password": "kalillac-readiness-probe"}' \
+          -w ' %{http_code}' "$LOCAL_BASE/api/account/recovery/confirm") || return 1
+    [[ $out == '{"error":"invalid_or_expired_token"} 400' ]]
+}
+recovery_ready() {
+    [[ -n $DEPLOYMENT_ID && -f $RECOVERY_READINESS && ! -L $RECOVERY_READINESS \
+       && "$(stat -c '%U %a' -- "$RECOVERY_READINESS")" == "root 600" ]] || return 1
+    [[ $(cat -- "$RECOVERY_READINESS") =~ ^kalillac-recovery-readiness\ v1\ release="$RELEASE_COMMIT"\ deployment="$DEPLOYMENT_ID"\ profile=[A-Za-z0-9_-]{1,32}\ verified=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+}
+record_recovery_readiness() {
+    local tmp=$ROLLBACK_PARENT/profile/.recovery-readiness.tmp
+    install -d -m 700 -- "$ROLLBACK_PARENT/profile" || return 1
+    printf 'kalillac-recovery-readiness v1 release=%s deployment=%s profile=%s verified=%s\n' \
+        "$RELEASE_COMMIT" "$DEPLOYMENT_ID" "$PROFILE_NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp" || return 1
+    chmod 600 -- "$tmp" && sync -- "$tmp" && mv -T -- "$tmp" "$RECOVERY_READINESS" && sync -- "$ROLLBACK_PARENT/profile"
+}
 record_active_profile() {
     install -d -m 700 -- "$ROLLBACK_PARENT/profile" || return 1
     install -m 600 -- "$ROLLBACK_DIR/profile.env" "$ROLLBACK_PARENT/profile/.active.tmp" \
@@ -371,12 +398,36 @@ fi
 if [[ -e $BILLING_AUTHORITY ]] && ! is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     die "billing has been exposed ($BILLING_AUTHORITY): payment obligations may exist; a profile cannot turn it off"
 fi
+# Account recovery before payments: no customer pays before they can get back into their account. A profile with
+# billing on keeps recovery on; billing is turned on only once recovery is in force (an earlier profile, C2), its
+# route was verified for this release and deployment, and the owner attested the staging recovery exercise of this
+# release (recovery_staging.py). The route is verified again through the running process here, and through the
+# restarted one before the edge is opened. recovery_gate sets BILLING_TURNS_ON when this run turns billing on.
+recovery_gate() {
+    BILLING_TURNS_ON=0
+    is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED || return 0
+    is_on PROFILE_POLICY_ "$RECOVERY_FLAG" || die "a profile with billing on must keep account recovery on ($RECOVERY_FLAG)"
+    is_on BEFORE_ KALILLAC_BILLING_ENABLED && return 0
+    is_on BEFORE_ "$RECOVERY_FLAG" \
+        || die "billing is turned on only after account recovery is in force and verified: apply profile C2 first"
+    recovery_ready \
+        || die "$RECOVERY_READINESS does not hold a verified recovery readiness for $RELEASE_COMMIT and ${DEPLOYMENT_ID:-<no deployment>}"
+    [[ -f $RECOVERY_STAGING && ! -L $RECOVERY_STAGING && "$(stat -c '%U %a' -- "$RECOVERY_STAGING")" == "root 600" \
+       && "$(cat -- "$RECOVERY_STAGING")" == "kalillac-recovery-staging v1 $RELEASE_COMMIT passed" ]] \
+        || die "$RECOVERY_STAGING must hold the owner's attestation: kalillac-recovery-staging v1 $RELEASE_COMMIT passed"
+    BILLING_TURNS_ON=1
+}
+recovery_gate
 
 # The running release, exactly as identify_live proves it, except that the operator's added settings
 # (PROFILE_CHANGES) may already be pending for the next start.
 ENV_ALLOW_CHANGES=$PROFILE_CHANGES
 identify_live "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
 OLD_PID=$LIVE_PID
+if ((BILLING_TURNS_ON)); then
+    verify_recovery_route || die "the running process does not serve the account recovery route: recovery is not ready"
+    log "account recovery verified (readiness, staging attestation and the live route): billing may be turned on"
+fi
 OLD_CEILING_HASH=$(ceiling_hash "$OLD_PID")
 verify_volume_encryption required "$OLD_PID"
 verify_process_isolation "$OLD_PID" required
@@ -513,6 +564,9 @@ if is_on PROFILE_POLICY_ KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED; then
 fi
 if is_on PROFILE_POLICY_ "$V1_FLAG"; then latch_is_bound || die "the V1 latch changed under the running process"; fi
 verify_inactive_routes
+if is_on PROFILE_POLICY_ "$RECOVERY_FLAG"; then
+    verify_recovery_route || die "the account recovery route is not served by the restarted process"
+fi
 db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
 if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
@@ -528,6 +582,9 @@ verify_public
 if ((TRANSITION)); then start_writers || log "WARNING: not every writer unit was restarted (see above); the profile itself is verified"; fi
 
 # ================================================================ record the profile as active (last)
+if is_on PROFILE_POLICY_ "$RECOVERY_FLAG"; then
+    record_recovery_readiness || die "the recovery readiness could not be recorded"
+fi
 record_active_profile || die "the profile could not be recorded as active"
 echo "new_pid=$NEW_PID" >>"$ROLLBACK_DIR/state.txt"
 log "verified: pid $NEW_PID runs $RELEASE_COMMIT under profile $PROFILE_NAME; flags:"

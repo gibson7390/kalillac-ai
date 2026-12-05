@@ -408,3 +408,111 @@ def test_the_restore_handoff_takes_no_receipt_as_recovery_authority():
     assert "system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text" in restorecheck
     assert "system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text" in _function(
         source, "restore_identity")
+
+
+
+# ---------------------------------------------------------------- B5: account recovery before payments
+# reconfigure.sh's REAL recovery_gate and recovery_ready, extracted and run in bash; die records the refusal.
+GATE_STUBS = r"""
+set +e
+T=$KD_T
+command -v cygpath >/dev/null && T=$(cygpath -u "$T")
+die() { echo "DIE $*"; exit 3; }
+log() { :; }
+stat() { [[ $1 == -c ]] && { echo "${KD_MODE:-root 600}"; return 0; }; command stat "$@"; }
+is_on()  { local ref=${1}FLAGS_ON; [[ " ${!ref-} " == *" $2 "* ]]; }
+readonly RECOVERY_FLAG=KALILLAC_ACCOUNT_RECOVERY_ENABLED
+ROLLBACK_PARENT=$T/parent
+RECOVERY_READINESS=$ROLLBACK_PARENT/profile/recovery-readiness
+RECOVERY_STAGING=$ROLLBACK_PARENT/recovery-staging.approved
+RELEASE_COMMIT=$(printf 'c%.0s' {1..40}); DEPLOYMENT_ID=${KD_DEPLOYMENT-prod-1}
+BEFORE_FLAGS_ON=$KD_BEFORE; PROFILE_POLICY_FLAGS_ON=$KD_PROFILE
+"""
+
+C = "c" * 40
+RECOVERY, BILLING = "KALILLAC_ACCOUNT_RECOVERY_ENABLED", "KALILLAC_BILLING_ENABLED"
+READY = f"kalillac-recovery-readiness v1 release={C} deployment=prod-1 profile=C2 verified=2026-12-05T10:00:00Z"
+ATTESTED = f"kalillac-recovery-staging v1 {C} passed"
+
+
+def _gate(tmp_path, before, profile, readiness=READY, staging=ATTESTED, **env):
+    text = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    (tmp_path / "parent" / "profile").mkdir(parents=True, exist_ok=True)
+    if readiness is not None:
+        (tmp_path / "parent" / "profile" / "recovery-readiness").write_bytes((readiness + "\n").encode())
+    if staging is not None:
+        (tmp_path / "parent" / "recovery-staging.approved").write_bytes((staging + "\n").encode())
+    script = tmp_path / "gate.sh"
+    script.write_bytes((GATE_STUBS + _function(text, "recovery_ready") + _function(text, "recovery_gate")
+                        + 'recovery_gate; echo "GATE_PASSED turns_on=$BILLING_TURNS_ON"\n').encode("utf-8"))
+    done = _subprocess.run([_BASH, str(script)], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, KD_T=str(tmp_path), KD_BEFORE=" ".join(before),
+                                    KD_PROFILE=" ".join(profile), **env))
+    return done.stdout + done.stderr
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("before,profile,expected", [
+    pytest.param([], [], "GATE_PASSED turns_on=0", id="no-billing"),
+    pytest.param([], [RECOVERY], "GATE_PASSED turns_on=0", id="recovery-alone-C2"),
+    pytest.param([RECOVERY], [RECOVERY, BILLING], "GATE_PASSED turns_on=1", id="billing-after-verified-recovery-C3"),
+    pytest.param([RECOVERY, BILLING], [RECOVERY, BILLING], "GATE_PASSED turns_on=0", id="billing-already-on"),
+])
+def test_billing_is_turned_on_only_after_verified_account_recovery(tmp_path, before, profile, expected):
+    assert expected in _gate(tmp_path, before, profile)
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("case,refusal", [
+    ("billing_without_recovery", "must keep account recovery on"),
+    ("billing_with_recovery_in_the_same_step", "apply profile C2 first"),
+    ("recovery_turned_off_under_billing", "must keep account recovery on"),
+    ("no_readiness", "does not hold a verified recovery readiness"),
+    ("readiness_of_another_release", "does not hold a verified recovery readiness"),
+    ("readiness_of_another_deployment", "does not hold a verified recovery readiness"),
+    ("readiness_not_root_600", "does not hold a verified recovery readiness"),
+    ("readiness_without_deployment", "does not hold a verified recovery readiness"),
+    ("no_staging_attestation", "must hold the owner's attestation"),
+    ("staging_attestation_of_another_release", "must hold the owner's attestation"),
+])
+def test_paid_activation_without_verified_recovery_is_refused(tmp_path, case, refusal):
+    before, profile, kwargs, env = [RECOVERY], [RECOVERY, BILLING], {}, {}
+    if case == "billing_without_recovery":
+        before, profile = [], [BILLING]
+    elif case == "billing_with_recovery_in_the_same_step":
+        before = []
+    elif case == "recovery_turned_off_under_billing":
+        before, profile = [RECOVERY, BILLING], [BILLING]
+    elif case == "no_readiness":
+        kwargs = {"readiness": None}
+    elif case == "readiness_of_another_release":
+        kwargs = {"readiness": READY.replace(C, "d" * 40)}
+    elif case == "readiness_of_another_deployment":
+        kwargs = {"readiness": READY.replace("prod-1", "prod-2")}
+    elif case == "readiness_not_root_600":
+        env = {"KD_MODE": "root 644"}
+    elif case == "readiness_without_deployment":            # no DEPLOYMENT_ID: even a record without one refuses
+        env = {"KD_DEPLOYMENT": ""}
+        kwargs = {"readiness": READY.replace("deployment=prod-1", "deployment=")}
+    elif case == "no_staging_attestation":
+        kwargs = {"staging": None}
+    elif case == "staging_attestation_of_another_release":
+        kwargs = {"staging": ATTESTED.replace(C, "d" * 40)}
+    out = _gate(tmp_path, before, profile, **kwargs, **env)
+    assert "GATE_PASSED" not in out and "DIE" in out and refusal in out, out
+
+
+def test_the_recovery_route_is_verified_live_before_billing_and_before_exposure():
+    text = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    # The gate is part of the preflight (check and apply), before any production change.
+    assert text.index("\nrecovery_gate\n") < text.index("PHASE=backup\nROLLBACK_DIR=")
+    assert text.index("\nrecovery_gate\n") < text.index("if ((BILLING_TURNS_ON)); then\n    verify_recovery_route")
+    assert text.index('identify_live "$NEW_RELEASE"') < text.index("if ((BILLING_TURNS_ON)); then\n    verify_recovery_route")
+    main = text[text.index("# ================================================================ verification (still fenced)"):]
+    # The restarted process serves the reset route before the edge is opened, and the readiness is recorded only
+    # once the profile is verified.
+    assert main.index("verify_recovery_route || die") < main.index("traffic_fence_off || die")
+    assert main.index("verify_public") < main.index("record_recovery_readiness || die")
+    probe = _function(text, "verify_recovery_route")
+    assert "/api/account/recovery/confirm" in probe and "/request" not in probe       # never sends an email
+    assert """'{"error":"invalid_or_expired_token"} 400'""" in probe
