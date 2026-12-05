@@ -511,8 +511,81 @@ def test_the_recovery_route_is_verified_live_before_billing_and_before_exposure(
     main = text[text.index("# ================================================================ verification (still fenced)"):]
     # The restarted process serves the reset route before the edge is opened, and the readiness is recorded only
     # once the profile is verified.
-    assert main.index("verify_recovery_route || die") < main.index("traffic_fence_off || die")
+    assert main.index('verify_recovery_route "$NEW_PID" || die') < main.index("traffic_fence_off || die")
+    assert 'verify_recovery_route "$OLD_PID" || die' in text and "OLD_PID=$LIVE_PID" in text
     assert main.index("verify_public") < main.index("record_recovery_readiness || die")
     probe = _function(text, "verify_recovery_route")
     assert "/api/account/recovery/confirm" in probe and "/request" not in probe       # never sends an email
     assert """'{"error":"invalid_or_expired_token"} 400'""" in probe
+
+
+# reconfigure.sh's REAL verify_recovery_route, run in bash against a stand-in for the running process: curl answers
+# as the application's request-origin guard and reset route do (request_guard.has_canonical_origin: exactly one
+# Origin field, byte-equal to the configured origin; candidate/tests/test_unsafe_request_guard.py proves the real
+# application answers so). KD_APP selects a broken application.
+PROBE_STUBS = r"""
+set +e
+T=$KD_T
+command -v cygpath >/dev/null && T=$(cygpath -u "$T")
+log() { echo "LOG $*"; }
+LOCAL_BASE=http://127.0.0.1:8001
+proc_env() { [[ $1 == 4242 && $2 == KALILLAC_SITE_ORIGIN ]] && printf '%s' "$KD_ORIGIN"; }
+curl() {
+    local origins=() arg url body prev=""
+    for arg in "$@"; do
+        [[ $prev == -H && $arg == Origin:* ]] && origins+=("${arg#Origin: }")
+        [[ $prev == --data ]] && body=$arg
+        [[ $arg == http* ]] && url=$arg
+        prev=$arg
+    done
+    printf '%s|%s|%s\n' "$url" "${origins[*]-}" "$body" >>"$T/requests"
+    if [[ $KD_APP != open_guard && ( ${#origins[@]} != 1 || ${origins[0]} != "$KD_CONFIGURED" ) ]]; then
+        printf '%s' '{"error":"origin_rejected"} 403'
+    elif [[ $KD_APP == unmounted ]]; then
+        printf '%s' '{"detail":"Not Found"} 404'
+    else
+        printf '%s' '{"error":"invalid_or_expired_token"} 400'
+    fi
+}
+"""
+PROBE_BODY = '{"token": "kalillac-readiness-probe", "password": "kalillac-readiness-probe"}'
+SITE = "https://kalillac.ai"
+
+
+def _probe(tmp_path, origin=SITE, configured=SITE, app="real"):
+    text = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    script = tmp_path / "probe.sh"
+    script.write_bytes((PROBE_STUBS + _function(text, "verify_recovery_route")
+                        + 'verify_recovery_route 4242 && echo PROBE_PASSED\n').encode("utf-8"))
+    done = _subprocess.run([_BASH, str(script)], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, KD_T=str(tmp_path), KD_ORIGIN=origin, KD_CONFIGURED=configured,
+                                    KD_APP=app))
+    requests = (tmp_path / "requests").read_text().splitlines() if (tmp_path / "requests").exists() else []
+    return done.stdout + done.stderr, requests
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+def test_the_recovery_probe_sends_the_configured_origin_and_proves_the_guard_still_rejects_others(tmp_path):
+    out, requests = _probe(tmp_path)
+    assert "PROBE_PASSED" in out, out
+    url = "http://127.0.0.1:8001/api/account/recovery/confirm"
+    assert requests == [f"{url}|{SITE}|{PROBE_BODY}",                           # reaches the route
+                        f"{url}|https://kalillac-readiness-probe.invalid|{PROBE_BODY}",   # still rejected
+                        f"{url}||{PROBE_BODY}"]                                 # still rejected
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("origin,configured,app,refusal,sent", [
+    pytest.param("", SITE, "real", "no exact https KALILLAC_SITE_ORIGIN", 0, id="process-without-origin"),
+    pytest.param("http://kalillac.ai", SITE, "real", "no exact https KALILLAC_SITE_ORIGIN", 0, id="not-https"),
+    pytest.param("https://kalillac.ai/", SITE, "real", "no exact https KALILLAC_SITE_ORIGIN", 0, id="trailing-slash"),
+    pytest.param("https://kalillac.ai\nOrigin: x", SITE, "real", "no exact https", 0, id="header-injection"),
+    pytest.param(SITE, "https://www.kalillac.ai", "real", "did not reach the reset route", 1, id="another-origin"),
+    pytest.param(SITE, SITE, "unmounted", "did not reach the reset route", 1, id="route-not-mounted"),
+    pytest.param(SITE, SITE, "open_guard", "a foreign origin was not rejected", 2, id="guard-removed"),
+])
+def test_the_recovery_probe_fails_unless_the_route_answers_the_canonical_origin_alone(tmp_path, origin, configured,
+                                                                                       app, refusal, sent):
+    out, requests = _probe(tmp_path, origin=origin, configured=configured, app=app)
+    assert "PROBE_PASSED" not in out and refusal in out, out
+    assert len(requests) == sent

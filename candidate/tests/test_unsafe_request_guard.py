@@ -1083,3 +1083,20 @@ def test_safe_and_anonymous_routes_pass_through_the_guard_unchanged():
     for method, path in routes:
         assert call(guarded, method, path, query=b"&").status == 204
     assert seen == [(method, path, b"&") for method, path in routes]
+
+
+# The release tooling's recovery readiness probe (deploy/release/reconfigure.sh verify_recovery_route): its exact
+# request reaches the reset route only with the configured canonical Origin; a foreign Origin and none are still
+# rejected by the guard. The malformed token is refused before any account is read: no email, no hash, no Stripe.
+READINESS_PROBE = b'{"token": "kalillac-readiness-probe", "password": "kalillac-readiness-probe"}'
+
+
+def test_the_recovery_readiness_probe_reaches_the_route_only_with_the_canonical_origin(stack):
+    path = "/api/account/recovery/confirm"
+    reply = call(stack.guarded, "POST", path, headers=json_headers(), chunks=(READINESS_PROBE,))
+    assert (reply.status, reply.json()) == (400, {"error": "invalid_or_expired_token"})
+    for origins in ([(b"origin", b"https://kalillac-readiness-probe.invalid")], []):
+        reply = call(stack.guarded, "POST", path, headers=json_headers(origin_fields=origins),
+                     chunks=(READINESS_PROBE,))
+        assert (reply.status, reply.json()) == (403, {"error": "origin_rejected"})
+    assert stack.effects.emails == [] and stack.effects.hashes == 0 and stack.effects.stripe == []

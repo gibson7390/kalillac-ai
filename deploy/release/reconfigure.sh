@@ -234,15 +234,29 @@ record_billing_authority() {
 readonly RECOVERY_FLAG=KALILLAC_ACCOUNT_RECOVERY_ENABLED
 RECOVERY_READINESS=$ROLLBACK_PARENT/profile/recovery-readiness
 RECOVERY_STAGING=$ROLLBACK_PARENT/recovery-staging.approved
-# verify_recovery_route: the reset route is mounted with its prerequisites (the router mounts only with a valid
-# recovery configuration and email provider) and answers through the process on the loopback. A malformed token is
-# refused before any account is read, so nothing is sent and nothing is written.
+# verify_recovery_route <pid>: the reset route is mounted with its prerequisites (the router mounts only with a valid
+# recovery configuration and email provider) and answers through process <pid> on the loopback. The probe carries the
+# canonical Origin that process was configured with (its own KALILLAC_SITE_ORIGIN), exactly as the site's pages send
+# it: the request-origin guard (kalillac_accounts/request_guard.py) answers 403 origin_rejected, before any route, to
+# every other Origin and to none, so only such a request can reach the route. A malformed token is refused before any
+# account is read, so nothing is sent and nothing is written. The guard is unchanged and proven to stand: the same
+# request from a foreign Origin, and with no Origin, is still refused.
 verify_recovery_route() {
-    local out
-    out=$(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json' \
-          --data '{"token": "kalillac-readiness-probe", "password": "kalillac-readiness-probe"}' \
-          -w ' %{http_code}' "$LOCAL_BASE/api/account/recovery/confirm") || return 1
-    [[ $out == '{"error":"invalid_or_expired_token"} 400' ]]
+    local origin out url=$LOCAL_BASE/api/account/recovery/confirm
+    local -a probe=(curl -sS --max-time 10 -X POST -H 'Content-Type: application/json'
+                    --data '{"token": "kalillac-readiness-probe", "password": "kalillac-readiness-probe"}' -w ' %{http_code}')
+    origin=$(proc_env "$1" KALILLAC_SITE_ORIGIN) || return 1
+    [[ $origin =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] \
+        || { log "recovery probe: process $1 has no exact https KALILLAC_SITE_ORIGIN"; return 1; }
+    out=$("${probe[@]}" -H "Origin: $origin" "$url") || return 1
+    [[ $out == '{"error":"invalid_or_expired_token"} 400' ]] \
+        || { log "recovery probe: the canonical origin did not reach the reset route (${out:0:120})"; return 1; }
+    out=$("${probe[@]}" -H 'Origin: https://kalillac-readiness-probe.invalid' "$url") || return 1
+    [[ $out == '{"error":"origin_rejected"} 403' ]] \
+        || { log "recovery probe: a foreign origin was not rejected (${out:0:120})"; return 1; }
+    out=$("${probe[@]}" "$url") || return 1
+    [[ $out == '{"error":"origin_rejected"} 403' ]] \
+        || { log "recovery probe: a request without Origin was not rejected (${out:0:120})"; return 1; }
 }
 recovery_ready() {
     [[ -n $DEPLOYMENT_ID && -f $RECOVERY_READINESS && ! -L $RECOVERY_READINESS \
@@ -425,7 +439,7 @@ ENV_ALLOW_CHANGES=$PROFILE_CHANGES
 identify_live "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
 OLD_PID=$LIVE_PID
 if ((BILLING_TURNS_ON)); then
-    verify_recovery_route || die "the running process does not serve the account recovery route: recovery is not ready"
+    verify_recovery_route "$OLD_PID" || die "the running process does not serve the account recovery route: recovery is not ready"
     log "account recovery verified (readiness, staging attestation and the live route): billing may be turned on"
 fi
 OLD_CEILING_HASH=$(ceiling_hash "$OLD_PID")
@@ -565,7 +579,7 @@ fi
 if is_on PROFILE_POLICY_ "$V1_FLAG"; then latch_is_bound || die "the V1 latch changed under the running process"; fi
 verify_inactive_routes
 if is_on PROFILE_POLICY_ "$RECOVERY_FLAG"; then
-    verify_recovery_route || die "the account recovery route is not served by the restarted process"
+    verify_recovery_route "$NEW_PID" || die "the account recovery route is not served by the restarted process"
 fi
 db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
