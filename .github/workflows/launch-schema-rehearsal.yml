@@ -23,8 +23,9 @@ jobs:
   rehearsal:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # EVIDENCE is not set here: the runner context is not available in a job's env. The first step sets it for every
+    # later step (GITHUB_ENV) from RUNNER_TEMP.
     env:
-      EVIDENCE: ${{ runner.temp }}/kalillac-launch-evidence
       # Setup and unit-test output, sanitized: no URL credentials, no SCRAM verifier, no quoted password value, no hex
       # secret or base64 blob (generated passwords, md5 verifiers, keys). Test names and paths stay readable.
       REDACT: >-
@@ -34,6 +35,18 @@ jobs:
         s/[0-9a-fA-F]{32,}/<redacted>/g;
         s#[A-Za-z0-9+/]{40,}={0,2}#<redacted>#g
     steps:
+      # First, before anything can fail (the checkout included): the evidence directory, named for every later step
+      # through GITHUB_ENV, and the run's identity. The upload then always has, for any failing step, its outcome and
+      # sanitized output.
+      - name: Initialize the sanitized evidence directory
+        id: evidence
+        run: |
+          set -euo pipefail
+          evidence=$RUNNER_TEMP/kalillac-launch-evidence
+          mkdir -p "$evidence/setup"
+          printf 'EVIDENCE=%s\n' "$evidence" >>"$GITHUB_ENV"
+          printf 'commit=%s\nrun=%s\nattempt=%s\nref=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_REF" \
+            >"$evidence/setup/run.txt"
       - name: Check out the exact commit
         id: checkout
         uses: actions/checkout@v4
@@ -41,15 +54,6 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0              # the previous release (54e38ecf) builds and restores the 0015 point
           persist-credentials: false
-      # Before anything can fail: the upload always has the run's identity and, for any failing step, its outcome and
-      # sanitized output.
-      - name: Initialize the sanitized evidence directory
-        id: evidence
-        run: |
-          set -euo pipefail
-          mkdir -p "$EVIDENCE/setup"
-          printf 'commit=%s\nrun=%s\nattempt=%s\nref=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_REF" \
-            >"$EVIDENCE/setup/run.txt"
       - uses: actions/setup-python@v5
         id: python
         with:
@@ -75,10 +79,15 @@ jobs:
           } 2>&1 | tee "$EVIDENCE/setup/environment.txt"
       - name: Window helper and migration-outcome unit tests
         id: units
+        # A failing unit test is evidence too: the whole sanitized pytest output (failures and errors with their
+        # tracebacks) and pytest's own exit status are kept before the step fails.
         run: |
           set -o pipefail
+          status=0
           python -m pytest deploy/release/tests/test_window_helpers.py deploy/release/tests/test_migration_outcome.py \
-            -q -rfE -p no:cacheprovider 2>&1 | sed -E "$REDACT" | tee "$EVIDENCE/setup/unit-tests.txt"
+            -q -rfE -p no:cacheprovider 2>&1 | sed -E "$REDACT" | tee "$EVIDENCE/setup/unit-tests.txt" || status=$?
+          printf 'units_exit=%s\n' "$status" | tee -a "$EVIDENCE/setup/unit-tests.txt"
+          exit "$status"
       # Bounded inside the 30-minute job: every internal wait has its own limit; the outer timeout (TERM at 20 min,
       # KILL 60 s later) makes the script collect its sanitized diagnostics and still leaves the upload its time.
       # Never raised to hide a blocking defect.
@@ -89,6 +98,7 @@ jobs:
       - name: Record every step's outcome
         if: always()
         run: |
+          EVIDENCE=${EVIDENCE:-$RUNNER_TEMP/kalillac-launch-evidence}     # even if the first step itself failed
           mkdir -p "$EVIDENCE/setup"
           printf '%s\n' \
             "checkout=${{ steps.checkout.outcome }}" "evidence=${{ steps.evidence.outcome }}" \
