@@ -149,7 +149,84 @@ def test_an_authorized_checkout_is_dispatched_once_rechecked(db):
     result = service.start_checkout(user_id, gateway=gateway, session_factory=db, price_id=PAID_PRICE,
                                     authorize=_recheck(user_id, session_id, calls), **URLS)
     assert result.outcome == "url" and len(gateway.checkout_calls) == 1
-    assert calls == ["authorize", "authorize"]
+    # Admitted, rechecked at the dispatch, and again before the new URL is released.
+    assert calls == ["authorize", "authorize", "authorize"]
+
+
+def _attention(db, user_id):
+    """The operator's reconciliation listing (tools/billing_reconcile_all.py attention), read-only."""
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "tools" / "billing_reconcile_all.py"
+    spec = importlib.util.spec_from_file_location("billing_reconcile_all_for_dispatch", path)
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    with db() as session:
+        return dict(tool.attention(session)).get(user_id, ())
+
+
+class _ChangedDuringCreate(FakeGateway):
+    """Stripe creates the session; meanwhile another request or the operator commits the change."""
+
+    def __init__(self, db, user_id, session_id, change):
+        super().__init__()
+        self._during = (db, user_id, session_id, change)
+        self.created = None
+
+    def create_checkout_session(self, **kwargs):
+        created = super().create_checkout_session(**kwargs)
+        _commit_elsewhere(*self._during)
+        self.created = created
+        return created
+
+
+@pytest.mark.parametrize("change,status,code", REFUSALS)
+def test_a_checkout_created_while_revoked_or_quarantined_never_releases_its_url(db, change, status, code):
+    """B1: authorized at the dispatch, then revoked or quarantined while Stripe was creating the session. The new
+    payable URL is never returned; the session is stored with its attempt and stays a reconciliation obligation."""
+    user_id, session_id = _signed_in(db)
+    calls = []
+    gateway = _ChangedDuringCreate(db, user_id, session_id, change)
+    with pytest.raises(RequestRejected) as refused:
+        service.start_checkout(user_id, gateway=gateway, session_factory=db, price_id=PAID_PRICE,
+                               authorize=_recheck(user_id, session_id, calls), **URLS)
+    assert (refused.value.status, refused.value.code) == (status, code)
+    assert calls == ["authorize", "authorize", "authorize"]   # admission, dispatch, then the refused release
+    assert len(gateway.checkout_calls) == 1 and gateway.created.status == "open" and gateway.created.url
+    with db() as session:
+        billing = session.get(AccountBilling, user_id)
+        assert billing.checkout_attempt_id is not None                             # the attempt is preserved
+        assert billing.stripe_checkout_session_id == gateway.created.session_id   # with the session it created
+    assert "checkout_pending" in _attention(db, user_id)                          # an obligation, never dropped
+
+
+def test_a_checkout_created_while_the_account_asked_for_deletion_never_releases_its_url(db):
+    user_id, session_id = _signed_in(db)
+    gateway = _ChangedDuringCreate(db, user_id, session_id, "deletion")
+    with pytest.raises(LookupError):
+        service.start_checkout(user_id, gateway=gateway, session_factory=db, price_id=PAID_PRICE, **URLS)
+    assert len(gateway.checkout_calls) == 1
+    with db() as session:
+        billing = session.get(AccountBilling, user_id)
+        assert billing.checkout_attempt_id is not None
+        assert billing.stripe_checkout_session_id == gateway.created.session_id
+    assert "checkout_pending" in _attention(db, user_id)
+
+
+@pytest.mark.parametrize("change,status,code", REFUSALS)
+def test_a_refused_new_checkout_is_served_again_only_on_its_own_authority(db, change, status, code):
+    """After the refused release the stored session is served only through the guarded "existing" path, which reads
+    its state and decides the authority again: still refused while the session is revoked or the account held."""
+    user_id, session_id = _signed_in(db)
+    gateway = _ChangedDuringCreate(db, user_id, session_id, change)
+    with pytest.raises(RequestRejected):
+        service.start_checkout(user_id, gateway=gateway, session_factory=db, price_id=PAID_PRICE,
+                               authorize=_recheck(user_id, session_id, []), **URLS)
+    with pytest.raises(RequestRejected) as again:
+        service.start_checkout(user_id, gateway=gateway, session_factory=db, price_id=PAID_PRICE,
+                               authorize=_recheck(user_id, session_id, []), **URLS)
+    assert (again.value.status, again.value.code) == (status, code)
+    assert len(gateway.checkout_calls) == 1                                       # no second session created
 
 
 # --- subscription changes ------------------------------------------------------------------------------------

@@ -112,3 +112,30 @@ def test_a_checkout_revoked_or_quarantined_before_its_session_is_created_creates
                                authorize=v1_recheck(w, user, k), **URLS)
     assert (refused.value.status, refused.value.code) == (status, code)
     assert gateway.checkout_calls == []
+
+
+@pytest.mark.parametrize("commit,status,code", CHANGES)
+def test_a_checkout_revoked_or_quarantined_while_stripe_creates_it_never_releases_the_url(world, commit, status,
+                                                                                         code):
+    """B1 with the real V1 recheck: the session was authorized at the dispatch, then revoked or quarantined while
+    Stripe created it. The payable URL is not returned; the attempt and the session it created stay stored."""
+    w = world
+    user, stored, k = signed_in(w)
+
+    class ChangedDuringCreate(FakeGateway):
+        def create_checkout_session(self, **kwargs):
+            created = super().create_checkout_session(**kwargs)
+            commit(w, user, k)
+            self.created = created
+            return created
+
+    gateway = ChangedDuringCreate()
+    with pytest.raises(RequestRejected) as refused:
+        service.start_checkout(user, gateway=gateway, session_factory=w.runtime_factory, price_id=PAID_PRICE,
+                               authorize=v1_recheck(w, user, k), **URLS)
+    assert (refused.value.status, refused.value.code) == (status, code)
+    assert len(gateway.checkout_calls) == 1
+    with w.admin_engine.connect() as c:
+        attempt, session_id = c.execute(text("SELECT checkout_attempt_id, stripe_checkout_session_id"
+                                             " FROM kalillac.account_billing WHERE user_id = :u"), {"u": user}).one()
+    assert attempt is not None and session_id == gateway.created.session_id

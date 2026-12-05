@@ -991,6 +991,11 @@ def _start_checkout(user_id, *, gateway, session_factory, price_id, success_url,
             continue
 
         if plan.new_attempt and created.status == "open" and created.url:
+            # The release boundary: Stripe ran between the dispatch decision and now, so a sign-out, revocation,
+            # quarantine or deletion request committed meanwhile refuses the payable URL. The session is already
+            # stored with its attempt, so it stays a reconciliation obligation (checkout_pending) and is served
+            # again only on a later authorized request's own read of its state.
+            _authorize_dispatch(session_factory, user_id, authorize, refuse_closing=True)
             return CheckoutResult("url", created.url)
 
         # A retried key returns Stripe's saved original response, whose
