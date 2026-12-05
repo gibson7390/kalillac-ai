@@ -23,35 +23,79 @@ jobs:
   rehearsal:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      EVIDENCE: ${{ runner.temp }}/kalillac-launch-evidence
+      # Setup and unit-test output, sanitized: no URL credentials, no SCRAM verifier, no quoted password value, no hex
+      # secret or base64 blob (generated passwords, md5 verifiers, keys). Test names and paths stay readable.
+      REDACT: >-
+        s#(postgres(ql)?(\+psycopg)?://)[^ @/]*@#\1<redacted>@#g;
+        s/SCRAM-SHA-256\$[^[:space:]'"]*/SCRAM-SHA-256$<redacted>/g;
+        s/(PASSWORD|password)([ =:]+)'[^']*'/\1\2'<redacted>'/g;
+        s/[0-9a-fA-F]{32,}/<redacted>/g;
+        s#[A-Za-z0-9+/]{40,}={0,2}#<redacted>#g
     steps:
       - name: Check out the exact commit
+        id: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0              # the previous release (54e38ecf) builds and restores the 0015 point
           persist-credentials: false
+      # Before anything can fail: the upload always has the run's identity and, for any failing step, its outcome and
+      # sanitized output.
+      - name: Initialize the sanitized evidence directory
+        id: evidence
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE/setup"
+          printf 'commit=%s\nrun=%s\nattempt=%s\nref=%s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_REF" \
+            >"$EVIDENCE/setup/run.txt"
       - uses: actions/setup-python@v5
+        id: python
         with:
           python-version: "3.12"
       - name: Install the release's pinned dependencies and the DR tools
-        run: >
-          python -m pip install --quiet
-          -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt
-          && (command -v age >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends age))
+        id: install
+        run: |
+          set -o pipefail
+          { python -m pip install --quiet \
+              -r requirements-production-lock.txt -r requirements-database.txt -r requirements-billing.txt pytest \
+            && (command -v age >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends age)); } \
+            2>&1 | sed -E "$REDACT" | tail -n 200 | tee "$EVIDENCE/setup/install.txt"
       - name: Require PostgreSQL 16 and no ambient libpq variables
+        id: postgres
         run: |
           set -euo pipefail
-          test -x /usr/lib/postgresql/16/bin/initdb
-          test -x /usr/lib/postgresql/16/bin/pg_restore
-          ! env | grep -q '^PG'
+          check() { if "${@:2}"; then echo "ok: $1"; else echo "FAILED: $1"; return 1; fi; }
+          {
+            check "PostgreSQL 16 initdb" test -x /usr/lib/postgresql/16/bin/initdb
+            check "PostgreSQL 16 pg_restore" test -x /usr/lib/postgresql/16/bin/pg_restore
+            # Names only, never values.
+            check "no ambient PG* variable" test -z "$(env | cut -d= -f1 | grep '^PG' || true)"
+          } 2>&1 | tee "$EVIDENCE/setup/environment.txt"
       - name: Window helper and migration-outcome unit tests
-        run: python -m pip install --quiet pytest && python -m pytest deploy/release/tests/test_window_helpers.py deploy/release/tests/test_migration_outcome.py -q -p no:cacheprovider
+        id: units
+        run: |
+          set -o pipefail
+          python -m pytest deploy/release/tests/test_window_helpers.py deploy/release/tests/test_migration_outcome.py \
+            -q -rfE -p no:cacheprovider 2>&1 | sed -E "$REDACT" | tee "$EVIDENCE/setup/unit-tests.txt"
       # Bounded inside the 30-minute job: every internal wait has its own limit; the outer timeout (TERM at 20 min,
       # KILL 60 s later) makes the script collect its sanitized diagnostics and still leaves the upload its time.
       # Never raised to hide a blocking defect.
       - name: Rehearse the launch database path
+        id: rehearsal
         timeout-minutes: 23
         run: timeout --signal=TERM --kill-after=60s 20m bash deploy/release/tests/launch-schema-rehearsal.sh
+      - name: Record every step's outcome
+        if: always()
+        run: |
+          mkdir -p "$EVIDENCE/setup"
+          printf '%s\n' \
+            "checkout=${{ steps.checkout.outcome }}" "evidence=${{ steps.evidence.outcome }}" \
+            "python=${{ steps.python.outcome }}" "install=${{ steps.install.outcome }}" \
+            "postgres=${{ steps.postgres.outcome }}" "units=${{ steps.units.outcome }}" \
+            "rehearsal=${{ steps.rehearsal.outcome }}" >"$EVIDENCE/setup/steps-outcome.txt"
+          cat "$EVIDENCE/setup/steps-outcome.txt"
       - name: Upload sanitized evidence (counts, statuses, receipts and failure diagnostics only)
         if: always()
         uses: actions/upload-artifact@v4

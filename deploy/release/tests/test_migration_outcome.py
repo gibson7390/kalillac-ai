@@ -223,7 +223,20 @@ POST_MIGRATION_LOGIN_ROLES=kalillac_app
 printf 'previous-password' >"$T/app.cred"
 RUNTIME_CREDENTIALS="kalillac_app:$T/app.cred"
 UNIT_DIRS=$T/units
-runuser() { shift 3; echo "ARGV $*" >>"$T/calls"; cat >>"$T/sql"; return "${KD_PSQL_RC:-0}"; }
+# psql as the database OS user. A statement on stdin is recorded (ALTER ROLE ... PASSWORD '<verifier>'). The
+# read-back of pg_authid (psql_ro) answers what the server would store: the verifier of that role's last recorded
+# ALTER ROLE, nothing if there is none, or KD_STORED when set (missing: no row; anything else: that stored value).
+# lib.sh's own verification (credential_probe.py scram) then decides; nothing here accepts or refuses.
+runuser() {
+    shift 3; echo "ARGV $*" >>"$T/calls"
+    if [[ $* =~ FROM\ pg_catalog\.pg_authid\ WHERE\ rolname\ =\ \'([a-z_][a-z0-9_]*)\' ]]; then
+        echo "READ pg_authid ${BASH_REMATCH[1]}" >>"$T/calls"
+        if [[ -n ${KD_STORED+x} ]]; then [[ $KD_STORED == missing ]] || printf '%s\n' "$KD_STORED"
+        else sed -n "s/^ALTER ROLE ${BASH_REMATCH[1]} PASSWORD '\([^']*\)';\$/\1/p" "$T/sql" 2>/dev/null | tail -n 1; fi
+        return 0
+    fi
+    cat >>"$T/sql"; return "${KD_PSQL_RC:-0}"
+}
 # The facts of the path itself: owner root, and a device:inode per path unless KD_INODE makes two the same file.
 stat() {
     if [[ -n ${KD_REAL_STAT-} ]]; then command stat "$@" | sed 's/^\([^|]*\)|[^|]*|/\1|root|/'; return; fi
@@ -301,9 +314,56 @@ def test_runtime_access_gets_a_new_password_and_the_database_only_its_verifier(t
     assert not _verifies(verifier, "previous-password")
     assert password not in sql and password not in calls and password not in log     # never on argv or in a log
     assert "ARGV psql -X -A -t -q -v ON_ERROR_STOP=1 -d" in calls and "PASSWORD" not in calls
+    # The server's stored verifier was read back and checked by lib.sh itself (new matches, previous does not).
+    assert "READ pg_authid kalillac_app" in calls
+    assert calls.index("READ pg_authid kalillac_app") > calls.index("ARGV psql -X -A -t -q -v ON_ERROR_STOP=1 -d")
     state = (tmp_path / "rollback" / "state" / "state.txt").read_text(encoding="utf-8")
     assert state.strip() == "runtime_credential=kalillac_app release=" + "c" * 40 + " deployment=prod-1"
     assert not (tmp_path / "app.cred.kalillac-new").exists()
+    # Kept (root-only state) for the post-start check that the server refuses it; removed by that check.
+    assert (tmp_path / "rollback" / "state" / "obsolete-kalillac_app").read_text() == "previous-password"
+
+
+def _scram(password, salt=b"kalillac-test-salt", rounds=4096):
+    import base64, hashlib, hmac
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds)
+    stored = hashlib.sha256(hmac.new(salted, b"Client Key", "sha256").digest()).digest()
+    server = hmac.new(salted, b"Server Key", "sha256").digest()
+    return "SCRAM-SHA-256$%d:%s$%s:%s" % (rounds, base64.b64encode(salt).decode(), base64.b64encode(stored).decode(),
+                                          base64.b64encode(server).decode())
+
+
+NOT_SCRAM = "CREDENTIAL_REFUSED the stored password is not a SCRAM-SHA-256 verifier"
+
+
+# Negative controls: whatever the server returns for the role, the rotation completes only when that stored verifier
+# accepts the new password and refuses the previous one. Otherwise it fails before the credential file is replaced
+# or anything is recorded; the new password stays only in its own root 600 file for the operator.
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")
+@pytest.mark.parametrize("stored, reason", [
+    pytest.param("missing", NOT_SCRAM, id="no-stored-verifier"),
+    pytest.param("", NOT_SCRAM, id="empty-stored-verifier"),
+    pytest.param("SCRAM-SHA-256$4096:not-base64$x:y", NOT_SCRAM, id="malformed-verifier"),
+    pytest.param("md5" + "0" * 32, NOT_SCRAM, id="md5-not-scram"),
+    pytest.param(_scram("previous-password"), None, id="still-the-previous-password"),
+    pytest.param(_scram("another-password"), None, id="mismatched-verifier"),
+])
+def test_a_rotation_whose_stored_verifier_does_not_accept_the_new_password_fails_closed(tmp_path, stored, reason):
+    done, calls, log = cred_run(tmp_path, 'rotate_runtime_credentials; echo "rc=$?"; cat "$T/app.cred"; echo',
+                                KD_STORED=stored)
+    assert done.stdout.split()[:2] == ["rc=1", "previous-password"], done.stdout + done.stderr + log
+    # Refused for this reason, by the probe's verification: never an unreadable file or a crash. A well-formed
+    # verifier of another password is read and answered "nomatch" (no refusal printed).
+    assert "Traceback" not in done.stderr and "No such file" not in done.stderr, done.stderr
+    if reason:
+        assert reason in done.stderr, done.stderr
+    else:
+        assert "CREDENTIAL_REFUSED" not in done.stderr, done.stderr
+    assert "READ pg_authid kalillac_app" in calls
+    assert "the server's verifier for kalillac_app does not accept the new password" in log
+    assert not (tmp_path / "rollback" / "state" / "state.txt").exists()
+    new = (tmp_path / "app.cred.kalillac-new").read_text(encoding="utf-8")
+    assert len(new) == 64 and new not in log and new not in calls and new not in done.stdout + done.stderr
 
 
 @pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")

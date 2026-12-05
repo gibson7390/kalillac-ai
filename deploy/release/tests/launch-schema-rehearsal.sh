@@ -75,7 +75,7 @@ bounded=(timeout --signal=TERM --kill-after=5s 90s env PGOPTIONS="-c lock_timeou
 progress() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$evidence/progress.txt"; }
 pgsrc=("$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$src/socket" -p "$src_port" -U "$OS_USER")
 redact() {   # no credentials, URLs with credentials, or long tokens leave the runner
-    sed -E 's#(postgres(ql)?(\+psycopg)?://)[^ @/]*@#\1<redacted>@#g; s/[0-9A-Za-z_=-]{32,}/<redacted>/g; s/(PASSWORD|password)[^,;)]*/\1 <redacted>/g'
+    sed -E 's#(postgres(ql)?(\+psycopg)?://)[^ @/]*@#\1<redacted>@#g; s/SCRAM-SHA-256\$[^[:space:]'"'"'"]*/SCRAM-SHA-256$<redacted>/g; s/[0-9A-Za-z_=-]{32,}/<redacted>/g; s/(PASSWORD|password)[^,;)]*/\1 <redacted>/g'
 }
 diagnose() {   # sanitized failure evidence: states, waits and locks, never query text; every query bounded
     local out=$evidence/failure

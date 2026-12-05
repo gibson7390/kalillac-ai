@@ -781,6 +781,8 @@ if [[ -x $PROBE_PYTHON && -d $PROBE_CANDIDATE ]] && runuser -u postgres -- psql 
     check "  a session of the role older than the rotation: refused" \
         test "$(authenticate "$CPID" --not-before "$after" | grep -c 'began before the rotation')" == 1
     kill "$older" 2>/dev/null; wait "$older" 2>/dev/null
+elif [[ ${GITHUB_ACTIONS:-} == true ]]; then   # hosted: an unexecuted authentication check is a failure, not a skip
+    bad "actual authentication was not executed: <probe python>, <candidate dir> or the local PostgreSQL is missing"
 else
     echo "  SKIP  actual authentication: needs <probe python> <candidate dir> and the local PostgreSQL (CI runs it)"
 fi
