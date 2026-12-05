@@ -61,7 +61,8 @@ REQUIRED_FILES = ("tests/test_billing_checkout_resolution.py", "tests/test_billi
                   "tests/test_billing_isolation_postgres.py", "tests/test_commercial_catalog_unit.py",
                   "tests/test_commercial_migration_repair_postgres.py", "tests/test_billing_closure_account_wide.py",
                   "tests/test_billing_admission.py", "tests/test_billing_signin_contention_postgres.py",
-                  "tests/test_billing_closure_guard_postgres.py")
+                  "tests/test_billing_closure_guard_postgres.py", "tests/test_billing_dispatch_authority.py",
+                  "tests/test_billing_dispatch_authority_postgres.py")
 # Acceptance requirements whose cases may never be skipped, whatever skip-allowlist.txt says.
 NO_SKIP_FILES = frozenset(REQUIRED_FILES + (
     "tests/test_billing.py", "tests/test_billing_closure.py", "tests/test_billing_concurrency.py",
@@ -89,7 +90,7 @@ class Suite:
 COMMERCIAL_UNIT_FILES = (
     "tests/test_account_allowance.py", "tests/test_anonymous_quota.py", "tests/test_billing.py",
     "tests/test_billing_admission.py", "tests/test_billing_cases.py", "tests/test_billing_checkout_resolution.py", "tests/test_billing_closure_account_wide.py",
-    "tests/test_billing_concurrency.py",
+    "tests/test_billing_concurrency.py", "tests/test_billing_dispatch_authority.py",
     "tests/test_billing_deadlines.py", "tests/test_billing_elapsed_bounds.py", "tests/test_billing_operation_binding.py",
     "tests/test_billing_reconcile_tool.py", "tests/test_commercial_catalog_unit.py",
     "tests/test_billing_reconciliation.py", "tests/test_entitlements.py", "tests/test_file_allowance.py", "tests/test_files_physical_quota.py",
@@ -108,7 +109,7 @@ FIXED_PG = {
         "tests/test_billing_closure.py", "tests/test_billing_closure_postgres.py",
         "tests/test_billing_closure_terminal_postgres.py", "tests/test_billing_isolation_postgres.py",
         "tests/test_billing_signin_contention_postgres.py", "tests/test_billing_closure_guard_postgres.py",
-        "tests/test_v1_account_routes.py",
+        "tests/test_billing_dispatch_authority_postgres.py", "tests/test_v1_account_routes.py",
         "tests/test_expected_account_postgres.py", "tests/test_v1_account_routes_postgres.py",
         "tests/test_v1_premium_journey_postgres.py", "tests/test_v1_lifecycle_postgres.py",
         "tests/test_v1_recovery_credential_postgres.py", "tests/test_v1_issuance_postgres.py"),

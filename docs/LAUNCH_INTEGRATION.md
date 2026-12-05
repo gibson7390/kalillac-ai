@@ -98,6 +98,23 @@ none of the corrections below. Each Checkpoint B correction is its own commit on
 | B4 Subscription changes and sign-in | `candidate/kalillac_billing/service.py` (`_authorize_change`, `_seat_entitlement`, `_mutate_subscription`), `tools/verify_billing_postgres.py` | The customer's cancel and resume and the owner's cancel no longer hold the users row while Stripe answers. They run as (1) a short authorization transaction: the V1 recheck, or the account's existence for the owner; (2) the entitlement row seated if it is missing; (3) the change transaction, which holds only the billing gate across Stripe and is sealed (`_AccountSeal`). The users row is locked only at the commit, which is refused if the deletion state changed. The resume-versus-closed decision uses the deletion state read under the gate. Under 0039 no closure of an account with a live subscription can commit while the gate is held. A first entitlement INSERT holds KEY SHARE on the users row until commit, which blocks sign-in's FOR UPDATE. It is now made before any transaction that calls Stripe: the change, webhooks, reconciliation and attempt resolution. Failure before sending gives `provider_unavailable`; failure after sending, including the seal's refusal, gives `outcome_unknown`. `check_operator_transaction_limits` now asserts the actual contract: per-transaction limits from `kalillac_billing.deadlines`, distinct from the connection's, with the connection's own settings restored after each operation. Before, it expected the connection's settings. This closes the §0a BC1 residual. | `test_billing_concurrency.py` (row taken only after Stripe, for cancel, cancel-now, resume and owner cancel; refused authorization sends nothing; closure before or during the change; the entitlement seated first, with a negative control without the seat), `test_billing_deadlines.py` (a row-lock failure after a sent change stays unknown). Governed gate: 0 violations | Hosted commercial V2 (closure-wiring): `test_billing_signin_contention_postgres.py`, with sign-in completing while a customer cancel, a customer resume, an owner cancel, or a transaction that wrote the first entitlement waits on a stalled Stripe call. Negative control: the first entitlement INSERT inside the billing transaction makes sign-in time out. Plus `verify_billing_postgres.py`. **Residual:** the first `account_billing` insert (webhook) and the `billing_cases` insert (closure cancellation) stay inside transactions that call Stripe; both happen only for accounts with deletion requested, which cannot sign in |
 | B5 Runtime credentials | `deploy/release/lib.sh` (`runtime_credentials_ok`, `runtime_credential_units`, `runtime_credential_loaders_stopped`, `runtime_credentials_consumed`, `runtime_credential_writers_settled`), `window.sh`, `production.env`, `README.md`, `tests/launch-schema-rehearsal.sh` (step 8) | Preflight refuses a credential file that is not canonical (no symbolic link, `.` or `//`), is not a root 600/400 regular file with exactly one link, lies inside a credential store, or is shared by two roles (same path, or same device and inode). It finds the units that load a file under any alias systemd follows: symbolic links, credential-store names, or a containing directory. The service's loaded configuration (`systemctl show -p LoadCredential`) must load each file exactly once. The window refuses to rotate while anything that loads a credential runs. The edge stays fenced until the service is shown to run on the rotated files: it loads the path, its main process started after the rotation, and systemd's copy is byte-identical to the rotated file. Otherwise the window halts with every fenced role NOLOGIN. A running writer that cannot be shown to run on the rotated file is stopped. | `test_migration_outcome.py`: a duplicate file (same path, hard link, symbolic link), non-canonical paths, credential stores, alias discovery, consumption (start-time, pid, copy) and writer settlement. deploy/release: 201 passed, 9 skipped (Linux-only) | Rehearsal step 8 runs the real `rotate_runtime_credentials` for both post-migration roles. Per role: the new password logs in over TCP (libpq and psycopg); the previous password and the stored verifier are refused on both; the unix socket admits neither. **Staging only:** systemd's `LoadCredential` copy and the start-time check on a real unit |
 
+## 0c. Targeted release corrections (`release/launch-0034`, after candidate `a224f25`)
+
+V1 at `a224f25`: three workflows passed and launch-schema timed out. Its root cause is **not established**. The
+leading hypothesis is that the unchanged-digest read waited on the step 4 holder's lock, but no evidence confirms
+it. The corrections bound every wait and make the next run's evidence name the operation in flight. The earlier
+verification evidence and checkpoints are kept. Each correction is its own local commit.
+
+| Id | Source files | Correction | Local tests | Hosted or staging |
+| --- | --- | --- | --- | --- |
+| R1 Migration rehearsal | `deploy/release/tests/launch-schema-rehearsal.sh`, `.github/workflows/launch-schema-rehearsal.yml` | The step 4 holder runs under its own 10 s `lock_timeout` and is confirmed in `pg_locks` (granted, by its application name) before the negative-control migration starts. The migration is bounded (120 s, rc 124/137 recorded). The lock is confirmed still held, then released. The holder's exit and the end of its session are each awaited with a bound, before the revision and digest reads. The lock probes, the revision and digest reads, and every diagnostic query are bounded (`timeout` 90 s; `lock_timeout` 20 s, `statement_timeout` 60 s). Progress markers go to `progress.txt`, with `log_lock_waits` on. On any failure, sanitized diagnostics go to `failure/`: activity with blocking pids, ungranted locks, and filtered tails of the migration, holder and server logs. Uploads run on every outcome. The script stops itself at 20 min (TERM, then KILL 60 s later), inside the step's 23 and the job's 30, so diagnostics and the upload always have time. The job timeout is unchanged. The `billing_cases` dispute row gets its own UUID. Assertions and negative controls are unchanged. | `bash -n`; shellcheck runs hosted | Hosted launch-schema |
+| R2 Payment authorization | `candidate/kalillac_billing/service.py` (`_authorize_dispatch`, `_start_checkout`, `_mutate_subscription`) | Immediately before each Stripe dispatch (creating a Checkout Session, handing out an open Checkout URL, each subscription change after its Stripe read), a short transaction reruns two checks: the V1 recheck of the same original session (revocation, expiry, epoch, activity, quarantine, verified email) and the account's deletion state. No account row lock is held across a provider call. A refusal there sends nothing. Uncertainty accounting is unchanged (failure before sending gives `provider_unavailable`; after sending, `outcome_unknown`). | `test_billing_dispatch_authority.py`, `test_billing_concurrency.py` (order) | Hosted: `test_billing_dispatch_authority_postgres.py` (closure-wiring, required): revoke or quarantine during a stalled Stripe read sends no change; the users row stays free during the stall; no Checkout Session is created after revocation or quarantine |
+| R3 Account closure | `candidate/kalillac_billing/service.py` (`_keep_checkout_customer`, `_discard_session`) | An expired Checkout no longer erases the Stripe customer it created. The customer is kept as the account's identity, so a debt on it refuses the closure. A mismatched or foreign customer keeps its evidence and refuses (`ReconciliationRefused`). Incomplete identity or obligations prevent closure. Migration 0039 is unchanged. | `test_billing_closure.py` (the exact regression, parametrized), `test_billing_closure_account_wide.py` (4) | Hosted commercial V2 |
+| R4 Runtime credentials | `deploy/release/credential_probe.py` (new), `lib.sh`, `reconfigure.sh`, `tests/fake_systemd_bus.py`, `tests/disposable-systemd.sh` | Replaces the B5 text parsing of `systemctl show -p LoadCredential`. The effective configuration is read as typed D-Bus properties (`busctl --json`). The checks: exactly one `LoadCredential=` of the path, under the name the application reads (`kalillac_db_password`); no other source of that name; no pending daemon-reload; no bypass variable (`KALILLAC_DATABASE_URL`, `KALILLAC_DB_PASSWORD`, `PG*`) in `Environment=`, `EnvironmentFile=` or `PassEnvironment=`; the database user is the rotated role. After the start: the process environment has no bypass, and the application's own configuration code, on that process's environment and systemd's copy, logs in as the role while the obsolete password is refused (28P01). The rotation checks the stored SCRAM verifier: the new password matches, the old one does not. A mounted copy alone is not evidence. | `test_credential_probe.py` (44); `test_migration_outcome.py` runs the real probe against typed properties (new typed refusals) | Hosted deploy-tooling: the disposable systemd section 14 (real units, typed properties). **Staging:** authentication on the production host |
+| R5 Commercial recovery | `deploy/release/restorecheck.py`, `candidate/tools/v1_security_transition.py`, `deploy/release/restore-handoff.sh` (new) | Completes B3's handoff without a new architecture. `v1_authority_logins` also refuses SET ROLE-only membership. `rebind` is resumable for the same deployment from its own recorded intent: committed but unverified → verified unchanged (`resumed`); fenced again → redone. `restore-handoff.sh`: traffic fence on; rotation; rebind in the service's context; `billing_reconcile_all.py` dry run then `--apply --expect-stripe-mode`; qualified startup (`runtime_credentials_consumed`, the effective unit and process, the revision and the latch binding); only then exposure. Any failure halts fenced, and a rerun continues. | `test_v1_transition.py`, `test_window_helpers.py` (SQL), `test_window_scripts.py` (the handoff's helpers identical to reconfigure's, step order, halt stays fenced) | Hosted: `test_v1_transition_postgres.py` (interrupted rebind: resumed, refenced then redone, other credentials, other release, the restored binding). Rehearsal step 7 on the activated 0039 restore: SET ROLE-only refusal, interrupted rebind (refenced, redone, resumed), the dry-run reconciliation through R. **Runtime:** the Stripe `--apply` and the handoff itself on a recovery host |
+| R6 Customer recovery | `deploy/release/profiles/C3-recovery.env.template` (new), `package.sh`, `README.md` | The C1/C2 conflict: both keep recovery off, so a reinstated customer could never reset the restored credential. C3 is C2 plus only `KALILLAC_ACCOUNT_RECOVERY_ENABLED` and the email settings, in V1 mode. A verified email is still required (`v1_issue_reset_token`). Closed accounts, old passwords and revoked sessions stay unusable. | `test_profiles.py` (C3 = C2 + recovery only; packaged) | Rehearsal step 7, as S: no session while gated; a token only for the reinstated, verified customer; one reset; replay `invalid_token`; a session with the new hash only. **Runtime:** the email provider and the reset page |
+| R7 Verification readiness | `ci/commercial/catalogue.py`, `manifests/*` | The new identities are placed; earlier identities are unchanged and the shards do not move. Manifest digest `7a628c99…e9fc`. V1/V2/V3 budgets were recomputed from the workflow files (unchanged). Hosted monitoring needs no jq (§6). | `manifest.py check`; `ci/commercial/tests` (32) | — |
+
 ### The 0039 lineage and the reserved 0035–0038
 
 0039 is the release head: `0033 → 0034_commercial_checkout_fence → 0039_billing_closure_guard`. The reserved
@@ -280,12 +297,44 @@ such push. It does not affect this release.
 **Gate G1 per run:** `gh run list --workflow <file> --branch verify/<name>/launch-$S --json headSha,event,conclusion,attempt`
 must show `headSha == $V`, `event == push`, `conclusion == success` and `attempt == 1`.
 
+**Hosted monitoring (no jq).** The operator machine has no `jq` binary, and nothing here needs one. Filters use
+`gh`'s own `-q`/`--jq`, which is built into `gh`; anything else uses Python's standard library. Run these only after
+the push for that wave was authorized.
+
+```
+W=launch-schema-rehearsal.yml; B=verify/launch-schema/launch-$S        # per workflow, from the wave tables
+# 1. the run of this exact commit (the newest first); nothing listed yet means it has not been queued
+gh run list --workflow "$W" --branch "$B" --limit 5 --json databaseId,headSha,event,status,conclusion,attempt \
+  -q '.[] | [.databaseId, .headSha, .event, .status, (.conclusion // "-"), .attempt] | @tsv'
+R=<databaseId whose headSha is $V>
+# 2. wait without polling by hand (one API call per interval; exit status non-zero unless it succeeded)
+gh run watch "$R" --interval 60 --exit-status
+# 3. per-job outcome and duration (runner minutes actually used)
+gh run view "$R" --json jobs -q '.jobs[] | [.name, .status, (.conclusion // "-"), .startedAt, .completedAt] | @tsv'
+# 4. Gate G1, as one verdict
+gh run view "$R" --json headSha,event,conclusion,attempt -q \
+  "if .headSha == \"$V\" and .event == \"push\" and .conclusion == \"success\" and .attempt == 1 then \"G1_PASS\" else \"G1_FAIL\" end"
+# 5. evidence (uploaded on every outcome; launch-schema: progress.txt, steps.txt and failure/ on a failure)
+gh run download "$R" --dir "verification-evidence/$S/${W%.yml}"
+```
+
+The same G1 verdict without `gh -q`:
+`gh run view "$R" --json headSha,event,conclusion,attempt | python -c "import json,sys; r=json.load(sys.stdin); print('G1_PASS' if (r['headSha'], r['event'], r['conclusion'], r['attempt']) == (sys.argv[1], 'push', 'success', 1) else 'G1_FAIL')" "$V"`.
+A run that times out or fails is never rerun (`attempt == 1` only). Read its uploaded evidence, then fix, commit, and
+push again at the new commit, with authorization.
+
 ### Mandatory coverage (the gates fail closed)
 
 * **commercial:**
-  * every suite's JUnit equals its committed manifest (24 suites, regenerated for the A3/A4 tests, with
-    `test_billing_admission.py` added to commercial-unit and the required files);
-  * manifest digest `22996a0e0a1b44ee03d4b987343d32fd78ddcfcf94d894e582c6b266baa950ba`;
+  * every suite's JUnit equals its committed manifest (24 suites; earlier identities unchanged, additions only):
+    * the A3/A4 tests, with `test_billing_admission.py` in commercial-unit and the required files;
+    * the release corrections: `test_billing_dispatch_authority.py` (commercial-unit) and
+      `test_billing_dispatch_authority_postgres.py` (closure-wiring, outside the shard pool, so no shard moves),
+      both required and never skipped;
+    * the expired-checkout closure tests (`test_billing_closure_account_wide.py`, `test_billing_closure.py`);
+    * the interrupted-rebind tests (`test_v1_transition.py`, `test_v1_transition_postgres.py`: migration-recovery,
+      sf-v1-02d);
+  * manifest digest `7a628c99fe41cc2f4e9ca4d57a2f6bd5290fedf378c4a9e09422b0b1a032e9fc`;
   * no skip in no-skip files or outside `skip-allowlist.txt`;
   * pytest exit 0;
   * negative controls and evidence sanitization as before.
@@ -302,19 +351,31 @@ must show `headSha == $V`, `event == push`, `conclusion == success` and `attempt
   * git provenance;
   * the disposable systemd activation;
   * `test_preflight` (now at head 0034), `test_verifiers`, `test_window_helpers`, `test_volumecheck`, `test_profiles`,
-    `test_rehearsalcheck`, `test_window_scripts`, `test_migration_outcome`, `test_commercialcheck`.
+    `test_rehearsalcheck`, `test_window_scripts`, `test_migration_outcome` (the real `credential_probe.py` on
+    typed properties, `fake_systemd_bus.py`), `test_commercialcheck`, `test_credential_probe`.
 * **DR:** `deploy/recovery/test_recovery.py`.
-* **launch-schema**, in this order:
+* **launch-schema** (`deploy/release/tests/launch-schema-rehearsal.sh`; steps as in `deploy/release/README.md`):
   1. every mandatory role, including the admin role 0032 needs;
   2. 0015 built by `54e38ecf`;
   3. the fence before anything changes, with an open session ended;
   4. a fenced 0015 point, bound;
-  5. a lock-timeout abort left in the source state;
-  6. 0015 → 0034, with digests;
-  7. `commercialcheck.py catalog`;
-  8. a fenced 0034 point, bound;
-  9. both restores qualified with signed evidence, and refused for other-point evidence, tampered evidence and an
-     open login.
+  5. a lock-timeout abort left in the source state. The holder is confirmed to hold its lock before the migration
+     starts; the migration, the holder's exit and the digest are each bounded. Then 0015 → 0039, with digests;
+  6. `commercialcheck.py catalog`, three customers, a live subscription, a pending Checkout, an open dispute (its id
+     supplied), and V1 activated;
+  7. a fenced 0039 point, bound;
+  8. both restores qualified with signed evidence, and refused for other-point evidence, tampered evidence and an
+     open login. The activated 0039 restore is also refused for unreconciled or mismatched obligations, for S able
+     to log in, and for a login reaching P by `SET ROLE` only. It is then recovered:
+     * rotation;
+     * the audited rebind, interrupted after its commit (fenced again, redone, then `resumed`);
+     * the outstanding payments listed through R (no Stripe call);
+     * P's reinstatement;
+     * S's one-time password reset, then a new session with the new credential only;
+  9. `rotate_runtime_credentials` against the real server.
+
+  Progress markers and sanitized diagnostics are uploaded on every outcome. The script stops itself at 20 minutes,
+  inside the step's 23 and the job's 30, so the upload always has time.
 
 ### Independent acceptance gates
 
@@ -334,6 +395,8 @@ otherwise.
 | Id | Blocker | Needs |
 | --- | --- | --- |
 | B-15 | No hosted run at the candidate | Owner authorization of V1–V3 (§6) |
+| LS-1 | The launch-schema timeout at `a224f25`: root cause not established (§0c R1). The step 7 additions (SET ROLE-only refusal, interrupted rebind, dry-run reconciliation, customer reset) have never run hosted. | An authorized launch-schema run at the corrected checkpoint; its `progress.txt` and `failure/` evidence on any failure |
+| RH-1 | `restore-handoff.sh` and C3 never ran on a host: the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
 | C0 | Commercial acceptance (G2) | Hosted run, Stripe probes (owner key, outside the repository), Codex verdict |
 | E-1, E-2 | No encrypted volumes and no encrypted swap yet. Production now verifies the derived coverage, so `window.sh` refuses until they exist. | Operator maintenance window |
 | ISO-1 | The production application must run as a dedicated non-root user (`verify_process_isolation` refuses otherwise in `window.sh`, `backup-window.sh` and `reconfigure.sh`) | Operator: unit `User=`, file ownership |
