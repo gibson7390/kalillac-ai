@@ -678,7 +678,11 @@ SQL
         "$bin/pg_ctl" -D "$dir/pg" -m fast -w restart -o "-c listen_addresses=127.0.0.1 -k $dir/socket -p $port" >/dev/null
         # The release window's part (lib.sh rotate_runtime_credentials, unfence_only): R and A get NEW passwords, only
         # their SCRAM verifiers sent, and LOGIN; R's restored password is refused.
-        local r_new a_new verifier pair role new old recovery=launch-schema-recovery
+        local r_new a_new verifier pair role new old target records recovery=launch-schema-recovery
+        # The qualified restore target (cluster system identifier and database oid), as restorecheck named it.
+        target=$("${pgt[@]}" -At -d "$target_db" -c "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text
+              || ':' || d.oid::text FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
+        grep -q "\"check\": \"target_identity\", \"ok\": true, \"value\": \"$target\"" "$evidence/qualify-$point.txt"
         r_new=$(openssl rand -hex 32)
         a_new=$(openssl rand -hex 32)
         for pair in "kalillac_app:$r_new" "kalillac_registration:$a_new"; do
@@ -697,18 +701,34 @@ SQL
         v1_credential kalillac_v1_operator "$instance" "$recovery" "$p_new" | protected "$conf/recovery-operator.json"
         v1_credential kalillac_v1_service "$instance" "$recovery" "$s_source" | protected "$conf/restored-service.json"
         printf '%s' "postgresql+psycopg://$OS_USER@/$target_db?host=$dir/socket&port=$port" | protected "$conf/target-admin.url"
+        # Only the qualified target: an administrative URL reaching another database of the cluster, or another
+        # target named, is refused before anything is recorded or changed.
+        printf '%s' "postgresql+psycopg://$OS_USER@/postgres?host=$dir/socket&port=$port" | protected "$conf/other-admin.url"
+        records=$(wc -l <"$work/v1-record.jsonl")
+        if v1_transition "$conf/other-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+                "$runtime_url" rebind --release-sha "$GITHUB_SHA" --expect-target "$target" --apply >"$evidence/v1-rebind-substituted.txt"; then
+            echo "rebind accepted another database than the qualified restore target"; exit 1
+        fi
+        grep -q "does not reach the qualified restore target" "$evidence/v1-rebind-substituted.txt"
+        if v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+                "$runtime_url" rebind --release-sha "$GITHUB_SHA" --expect-target "${target%%:*}:1" --apply \
+                >"$evidence/v1-rebind-other-target.txt"; then
+            echo "rebind accepted another restore target than the qualified one"; exit 1
+        fi
+        grep -q "does not reach the qualified restore target" "$evidence/v1-rebind-other-target.txt"
+        [[ $(wc -l <"$work/v1-record.jsonl") == "$records" ]]
         if v1_transition "$conf/target-admin.url" "$conf/restored-service.json" "$conf/recovery-operator.json" "$recovery" \
-                "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply >"$evidence/v1-rebind-restored.txt"; then
+                "$runtime_url" rebind --release-sha "$GITHUB_SHA" --expect-target "$target" --apply >"$evidence/v1-rebind-restored.txt"; then
             echo "rebind accepted S's restored credential"; exit 1
         fi
         grep -q "restored with the database" "$evidence/v1-rebind-restored.txt"
         v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
-            "$runtime_url" rebind --release-sha "$GITHUB_SHA" | tee "$evidence/v1-rebind-dry.txt"
+            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --expect-target "$target" | tee "$evidence/v1-rebind-dry.txt"
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT deployment_id FROM kalillac.account_security_activation") == "$deployment" ]]
         # Interrupted after the rebind commit: the service login fails (the runtime URL carries a wrong password), so
         # S and P are fenced again, NOLOGIN with no password, while the committed binding names the recovery.
         if v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
-                "postgresql+psycopg://kalillac_app:not-$r_new@127.0.0.1:$port/$target_db" rebind --release-sha "$GITHUB_SHA" \
+                "postgresql+psycopg://kalillac_app:not-$r_new@127.0.0.1:$port/$target_db" rebind --release-sha "$GITHUB_SHA" --expect-target "$target" \
                 --apply >"$evidence/v1-rebind-interrupted.txt"; then
             echo "rebind verified a service login that cannot log in"; exit 1
         fi
@@ -719,11 +739,11 @@ SQL
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT deployment_id FROM kalillac.account_security_activation") == "$recovery" ]]
         # The rerun, with this deployment's own operator record, rebinds the fenced-again state.
         v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
-            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply | tee "$evidence/v1-rebind.txt"
+            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --expect-target "$target" --apply | tee "$evidence/v1-rebind.txt"
         tail -n 1 "$work/v1-record.jsonl" | grep -q '"action":"v1_transition_rebind".*"outcome":"applied"'
         # Interrupted after the commit and before the outcome was recorded: the rerun verifies and changes nothing.
         v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
-            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply | tee "$evidence/v1-rebind-resumed.txt"
+            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --expect-target "$target" --apply | tee "$evidence/v1-rebind-resumed.txt"
         tail -n 1 "$work/v1-record.jsonl" | grep -q '"action":"v1_transition_rebind".*"outcome":"resumed"'
         v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
             "$runtime_url" check | tee "$evidence/v1-check-recovered.txt"

@@ -4,8 +4,20 @@ Usage (from candidate/, with the application's settings, during a maintenance wi
     python tools/v1_security_transition.py check
     python tools/v1_security_transition.py activate --release-sha <40 hex> [--apply]
     python tools/v1_security_transition.py rollback [--apply]
-    python tools/v1_security_transition.py rebind --release-sha <40 hex> [--apply]    (a restored database only)
-    python tools/v1_security_transition.py refence [--apply]    (a rebind of THIS deployment, fenced again)
+    python tools/v1_security_transition.py rebind --release-sha <40 hex> --expect-target <identity> [--apply]
+        (a restored database only)
+    python tools/v1_security_transition.py refence --expect-target <identity> [--apply]
+        (a rebind of THIS deployment, fenced again)
+
+rebind and refence act only on the restore target restorecheck.py qualified: --expect-target is its identity
+('<cluster system identifier>:<database oid>', the restore handoff's qualified binding). The administrative
+connection's own target is read first; another cluster or database (a substituted URL) is refused before anything
+is recorded or changed.
+
+The S and P credential files are read ONCE per run, each through one protected file handle
+(registration_files.read_protected), and every later use takes those captured bytes: the credentials installed, the
+fingerprint recorded with a rebind intent and the one compared with an earlier intent are always the same
+contents, so replacing a file during the run changes nothing.
 
 activate, in ONE transaction on the operator's administrative connection:
   1. the database is at this release's head and the classifier accepts it as `prepared` (exact catalog,
@@ -163,13 +175,22 @@ def _verifier_accepts(password, verifier, role):
     return hmac.compare_digest(scram_verifier(password, int(match.group(1)), salt), verifier)
 
 
+_FENCED_SESSIONS = ("FROM pg_catalog.pg_stat_activity WHERE usename = ANY(:r)"
+                    " AND pid <> pg_catalog.pg_backend_pid()")
+
+
 def refence(connection, *, deployment=None, apply=True):
     """S and P back to NOLOGIN without passwords (a failed rebind's fail-closed state: the classifier then refuses
     the active latch again, so nothing that needs V1 can start). With deployment (the refence command): only if
-    the latch is active and bound to that deployment, else Refused with nothing changed; without apply, rolled
-    back. Ends every session of S and P."""
+    the latch is active and bound to that deployment, else Refused with nothing changed.
+
+    Without apply nothing live is touched: the statements run in a transaction that is rolled back, and no session
+    is ended (ending a backend cannot be rolled back); the sessions that apply would end are only counted. With
+    apply, the NOLOGIN is committed first and only then is every remaining session of S and P ended, so no login
+    can begin between the two."""
     from sqlalchemy import text
     roles = _roles()
+    fenced = [roles["service"], roles["operator"]]
     transaction = connection.begin()
     try:
         if deployment is not None:
@@ -177,20 +198,21 @@ def refence(connection, *, deployment=None, apply=True):
                                             " WHERE singleton_id = 1 FOR UPDATE")).one_or_none()
             if not deployment or bound is None or tuple(bound) != ("active", deployment):
                 raise Refused("refence fences only a rebind of this deployment (the latch is not bound to it)")
-        for role in (roles["service"], roles["operator"]):
+        for role in fenced:
             connection.exec_driver_sql(f"ALTER ROLE {role} NOLOGIN PASSWORD NULL")
-        connection.execute(text("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity"
-                                " WHERE usename = ANY(:r) AND pid <> pg_catalog.pg_backend_pid()"),
-                           {"r": [roles["service"], roles["operator"]]})
-        if apply:
-            transaction.commit()
-        else:
+        if not apply:
+            open_sessions = connection.execute(text("SELECT count(*) " + _FENCED_SESSIONS), {"r": fenced}).scalar_one()
             transaction.rollback()
-        return {"command": "refence", "to": "fenced", "applied": bool(apply)}
+            return {"command": "refence", "to": "fenced", "applied": False, "sessions_to_end": open_sessions}
+        transaction.commit()
     except BaseException:
         if transaction.is_active:
             transaction.rollback()
         raise
+    with connection.begin():
+        ended = connection.execute(text("SELECT count(*) FILTER (WHERE pg_catalog.pg_terminate_backend(pid)) "
+                                        + _FENCED_SESSIONS), {"r": fenced}).scalar_one()
+    return {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": ended}
 
 
 def rebind(connection, *, environ, read_file, release_sha=None, apply=False, resumable=False, begun=False):
@@ -456,16 +478,43 @@ def _target_identity(engine):
     return value
 
 
-def _credential_material(environ, read_file):
-    """The S and P credential files' bytes, for a salted fingerprint only (never recorded). None if unreadable."""
+_IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,10}")
+CREDENTIAL_CEILING = 8192
+
+
+def _capture_credentials(environ, read_file):
+    """(S bytes, P bytes), each credential file read exactly once (read_file: one protected file handle each), or
+    None if either cannot be read. Every later use in this run takes these bytes, never the files again."""
     try:
-        service = read_file(environ.get(SERVICE_FILE_ENV, ""), 8192)
-        operator = read_file(environ.get(OPERATOR_FILE_ENV, ""), 8192)
+        service = read_file(environ.get(SERVICE_FILE_ENV, ""), CREDENTIAL_CEILING)
+        operator = read_file(environ.get(OPERATOR_FILE_ENV, ""), CREDENTIAL_CEILING)
     except Exception:
         return None
     if not isinstance(service, bytes) or not isinstance(operator, bytes):
         return None
-    return service + b"\0" + operator
+    return service, operator
+
+
+def _captured_reader(environ, captured):
+    """A read_file serving only the captured S and P bytes (by their configured paths); nothing is read again."""
+    def read(path, ceiling):
+        if captured is None:
+            raise OSError("the S or P credential file could not be read")
+        if path and path == environ.get(SERVICE_FILE_ENV, ""):
+            data = captured[0]
+        elif path and path == environ.get(OPERATOR_FILE_ENV, ""):
+            data = captured[1]
+        else:
+            raise OSError("not a captured credential file")
+        if len(data) > ceiling:
+            raise OSError("the credential file is too large")
+        return data
+    return read
+
+
+def _credential_material(captured):
+    """The captured S and P bytes, for a salted fingerprint only (never recorded). None if not captured."""
+    return None if captured is None else captured[0] + b"\0" + captured[1]
 
 
 def _credential_fingerprint(material, salt):
@@ -522,8 +571,11 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     commands.add_parser("rollback").add_argument("--apply", action="store_true")
     restored = commands.add_parser("rebind")
     restored.add_argument("--release-sha", required=True)
+    restored.add_argument("--expect-target", required=True)
     restored.add_argument("--apply", action="store_true")
-    commands.add_parser("refence").add_argument("--apply", action="store_true")
+    fence = commands.add_parser("refence")
+    fence.add_argument("--expect-target", required=True)
+    fence.add_argument("--apply", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:
@@ -533,6 +585,15 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     if apply and not record:
         print(f"refused: {RECORD_FILE_ENV} is required with --apply")
         return 2
+    expected = getattr(args, "expect_target", None)
+    if expected is not None and not _IDENTITY.fullmatch(expected):
+        print("refused: --expect-target must be the qualified restore target, <cluster system identifier>:<database oid>")
+        return 2
+    captured = None
+    if args.command in ("activate", "rebind"):
+        # Each credential file read once; everything below (the credentials installed, the fingerprints) uses these.
+        captured = _capture_credentials(environ, read_file)
+        read_file = _captured_reader(environ, captured)
     entry = {"action": "v1_transition_" + args.command, "release_sha": getattr(args, "release_sha", None),
              "deployment_id": environ.get("KALILLAC_DEPLOYMENT_ID", ""), "operation_id": str(uuid.uuid4())}
     try:
@@ -541,16 +602,24 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
         print("refused: the administrative connection is not configured or not readable")
         return 2
     resumable = begun = False
-    if args.command == "rebind":
-        # The rebind's own bindings, recorded with its intent and outcome: the restore target and a salted
-        # fingerprint of the S and P credential files (no credential, password or verifier is ever recorded).
+    if expected is not None:
+        # The administrative connection must reach exactly the qualified restore target, before anything is
+        # recorded or changed: a substituted URL (another cluster, or another database of it) is refused here.
         try:
             entry["target"] = _target_identity(engine)
         except Exception:
             engine.dispose()
             print("refused: the restore target (cluster and database) cannot be identified")
             return 2
-        material = _credential_material(environ, read_file)
+        if entry["target"] != expected:
+            engine.dispose()
+            print("refused: the administrative connection does not reach the qualified restore target (another"
+                  " cluster or database); nothing was recorded or changed")
+            return 2
+    if args.command == "rebind":
+        # The rebind's own bindings, recorded with its intent and outcome: the restore target and a salted
+        # fingerprint of the S and P credential files (no credential, password or verifier is ever recorded).
+        material = _credential_material(captured)
         if material is not None:
             salt = secrets.token_bytes(16)
             entry["credential_salt"] = base64.b64encode(salt).decode("ascii")

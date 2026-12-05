@@ -35,8 +35,10 @@
 #      passwords; the server's verifier accepts each new one and refuses the previous one), then LOGIN for
 #      exactly POST_MIGRATION_LOGIN_ROLES.
 #   3. V1 authority rebinding, after the live V1 fence holds: rebind, dry run then --apply, in the service's
-#      context with this deployment's own S and P credentials; the tool verifies S's login through the application
-#      path and fences S and P again if it fails. A rebind this deployment committed before a halt is fenced again
+#      context with this deployment's own S and P credentials, each file read once by the tool; --expect-target
+#      names the qualified target, so an administrative URL reaching another cluster or database is refused before
+#      anything is recorded or changed; the tool verifies S's login through the application path and fences S and
+#      P again if it fails. A rebind this deployment committed before a halt is fenced again
 #      by the halt and redone by the next run, only with the same release, target and credential files (the
 #      tool's own record). The latch must then read active, DEPLOYMENT_ID, RELEASE_COMMIT.
 #   4. outstanding payments: billing_reconcile_all.py in the service's context: the dry run (accounts and
@@ -204,7 +206,7 @@ halt_fenced() {   # every failure before the exposure: fenced, nothing served, n
         # A rebind of this deployment committed (in this run or an earlier one): S and P NOLOGIN without passwords
         # (the tool itself refuses any other latch, so restored verifiers are never erased). The next run redoes
         # it with the same release, target and credential files.
-        e2 refence refence --apply >/dev/null 2>&1
+        [[ -z $IDENTITY ]] || e2 refence refence --expect-target "$IDENTITY" --apply >/dev/null 2>&1
         e2_settle >/dev/null 2>&1
     fi
     if ((UNFENCED)); then
@@ -324,9 +326,10 @@ log "LOGIN restored for [$POST_MIGRATION_LOGIN_ROLES] with new passwords, behind
 # ================================================================ 3. V1 authority rebinding
 PHASE=rebind
 restore_fence_holds rebind || die "the V1 fence does not hold: nothing was rebound"
-e2 rebind-dry rebind --release-sha "$RELEASE_COMMIT" || die "the rebind dry run did not pass"
+e2 rebind-dry rebind --release-sha "$RELEASE_COMMIT" --expect-target "$IDENTITY" || die "the rebind dry run did not pass"
 REBIND_APPLIED=1
-e2 rebind rebind --release-sha "$RELEASE_COMMIT" --apply || die "the rebind did not apply and verify"
+e2 rebind rebind --release-sha "$RELEASE_COMMIT" --expect-target "$IDENTITY" --apply \
+    || die "the rebind did not apply and verify"
 e2_settle || die "the rebind's unit did not end"
 [[ $(v1_latch) == "active $DEPLOYMENT_ID $RELEASE_COMMIT" ]] || die "the V1 latch is not bound to $DEPLOYMENT_ID and $RELEASE_COMMIT"
 echo "v1_rebound=$DEPLOYMENT_ID $RELEASE_COMMIT" >>"$ROLLBACK_DIR/state/state.txt"

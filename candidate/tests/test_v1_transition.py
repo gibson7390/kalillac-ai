@@ -91,9 +91,14 @@ def test_the_0025_migration_adds_only_the_column_and_its_check():
 @pytest.mark.parametrize("argv, environ, message", [
     (["activate", "--release-sha", "a" * 40, "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
     (["rollback", "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
-    (["rebind", "--release-sha", "a" * 40, "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
+    (["rebind", "--release-sha", "a" * 40, "--expect-target", "1:2", "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
+    (["refence", "--expect-target", "1:2", "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
     (["activate"], {}, ""),
     (["rebind"], {}, ""),
+    (["rebind", "--release-sha", "a" * 40], {}, ""),                 # no qualified restore target named
+    (["refence", "--apply"], {transition.RECORD_FILE_ENV: "r"}, ""),
+    (["rebind", "--release-sha", "a" * 40, "--expect-target", "db.example:5432"], {}, "--expect-target"),
+    (["refence", "--expect-target", "1:2; DROP"], {}, "--expect-target"),
     (["deactivate"], {}, ""),
 ])
 def test_the_tool_refuses_before_connecting(argv, environ, message, capsys):
@@ -224,3 +229,192 @@ def test_the_credential_fingerprint_is_salted_and_never_the_credential():
     material = b'{"password": "correct horse battery staple"}' + b"\0" + b"operator"
     one, two = (transition._credential_fingerprint(material, salt) for salt in (b"a" * 16, b"b" * 16))
     assert one != two and "correct horse" not in one and len(one) == 64
+
+
+# --- the qualified restore target, the single credential read, and refence without --apply ----------------------
+
+TARGET = "7311234567890123456:16384"
+RELEASE = "b" * 40
+
+
+class _Engine:
+    def __init__(self):
+        self.disposed = False
+
+    def dispose(self):
+        self.disposed = True
+
+    def connect(self):
+        import contextlib
+        return contextlib.nullcontext(object())
+
+
+def _harness(monkeypatch, tmp_path, *, target=TARGET, contents=None):
+    """run() with a fake engine reaching `target`, and transition() replaced by a probe that reads the S and P
+    files exactly as the real one does (twice: _passwords on a resumed and on a fresh path)."""
+    import itertools
+    record = tmp_path / "record.jsonl"
+    environ = {transition.SERVICE_FILE_ENV: "/s", transition.OPERATOR_FILE_ENV: "/p",
+               transition.RECORD_FILE_ENV: str(record), "KALILLAC_DEPLOYMENT_ID": "recovery"}
+    versions = contents or {"/s": itertools.count(), "/p": itertools.count()}
+    reads, seen = [], []
+
+    def read_file(path, ceiling):              # every read of a path returns new contents (a replaced file)
+        reads.append(path)
+        return f"{path}-version-{next(versions[path])}".encode()
+
+    def probe(connection, command, *, environ, read_file, **kwargs):
+        for _ in range(2):
+            seen.append((read_file(environ[transition.SERVICE_FILE_ENV], 8192),
+                         read_file(environ[transition.OPERATOR_FILE_ENV], 8192)))
+        return {"command": command}
+    monkeypatch.setattr(transition, "transition", probe)
+    monkeypatch.setattr(transition, "_target_identity", lambda engine: target)
+    engine = _Engine()
+    return environ, record, read_file, reads, seen, engine
+
+
+def test_each_credential_file_is_read_once_and_everything_uses_those_contents(monkeypatch, tmp_path):
+    import json
+    environ, record, read_file, reads, seen, engine = _harness(monkeypatch, tmp_path)
+    code = transition.run(["rebind", "--release-sha", RELEASE, "--expect-target", TARGET, "--apply"],
+                          admin_engine_factory=lambda: engine, environ=environ, read_file=read_file)
+    assert code == 0 and reads == ["/s", "/p"]                             # one protected read per file
+    assert seen == [(b"/s-version-0", b"/p-version-0")] * 2                 # the same contents every time
+    intent = json.loads(record.read_text().splitlines()[0])
+    assert intent["target"] == TARGET
+    # The recorded fingerprint is of exactly the contents installed, never of a later version of the files.
+    assert transition._rebind_authorized(str(record), {"deployment_id": "recovery", "release_sha": RELEASE,
+                                                       "target": TARGET}, b"/s-version-0\0/p-version-0")
+    assert not transition._rebind_authorized(str(record), {"deployment_id": "recovery", "release_sha": RELEASE,
+                                                           "target": TARGET}, b"/s-version-1\0/p-version-1")
+    assert "version" not in record.read_text()
+
+
+def test_a_file_replaced_after_its_read_cannot_authorize_or_be_installed(monkeypatch, tmp_path):
+    """A retry whose identity check matches the recorded files, while the files are replaced afterwards, still
+    installs exactly what was checked: there is no second read to substitute."""
+    import itertools
+    environ, record, read_file, reads, seen, engine = _harness(monkeypatch, tmp_path)
+    assert transition.run(["rebind", "--release-sha", RELEASE, "--expect-target", TARGET, "--apply"],
+                          admin_engine_factory=lambda: engine, environ=environ, read_file=read_file) == 0
+    # The retry: the first read of each file returns the recorded contents, every later one a substitute.
+    swapped = {"/s": itertools.chain([0], itertools.repeat(9)), "/p": itertools.chain([0], itertools.repeat(9))}
+    environ2, _, read_file2, reads2, seen2, engine2 = _harness(monkeypatch, tmp_path, contents=swapped)
+    assert transition.run(["rebind", "--release-sha", RELEASE, "--expect-target", TARGET, "--apply"],
+                          admin_engine_factory=lambda: engine2, environ=environ2, read_file=read_file2) == 0
+    assert reads2 == ["/s", "/p"] and seen2 == [(b"/s-version-0", b"/p-version-0")] * 2
+
+
+def test_an_unreadable_credential_file_is_never_read_again(monkeypatch, tmp_path):
+    environ, record, _, _, _, engine = _harness(monkeypatch, tmp_path)
+    calls = []
+
+    def unreadable(path, ceiling):
+        calls.append(path)
+        raise OSError("not protected")
+    reader = transition._captured_reader(environ, transition._capture_credentials(environ, unreadable))
+    with pytest.raises(OSError):
+        reader("/s", 8192)
+    assert calls == ["/s"]
+    assert transition._captured_reader(environ, (b"s", b"p"))("/p", 8192) == b"p"
+    for path, ceiling in (("/other", 8192), ("", 8192), ("/s", 0)):
+        with pytest.raises(OSError):
+            transition._captured_reader(environ, (b"s", b"p"))(path, ceiling)
+
+
+@pytest.mark.parametrize("command", [["rebind", "--release-sha", RELEASE], ["refence"]])
+@pytest.mark.parametrize("apply", [False, True])
+def test_another_cluster_or_database_is_refused_before_anything_is_recorded_or_changed(monkeypatch, tmp_path,
+                                                                                         capsys, command, apply):
+    environ, record, read_file, reads, seen, engine = _harness(monkeypatch, tmp_path,
+                                                               target="7311234567890123456:16999")
+    argv = command + ["--expect-target", TARGET] + (["--apply"] if apply else [])
+    code = transition.run(argv, admin_engine_factory=lambda: engine, environ=environ, read_file=read_file)
+    assert code == 2 and "does not reach the qualified restore target" in capsys.readouterr().out
+    assert seen == [] and not record.exists() and engine.disposed
+
+
+def test_an_unidentifiable_target_is_refused(monkeypatch, tmp_path, capsys):
+    environ, record, read_file, reads, seen, engine = _harness(monkeypatch, tmp_path)
+
+    def broken(engine):
+        raise RuntimeError("permission denied for function pg_control_system")
+    monkeypatch.setattr(transition, "_target_identity", broken)
+    code = transition.run(["refence", "--expect-target", TARGET, "--apply"], admin_engine_factory=lambda: engine,
+                          environ=environ, read_file=read_file)
+    assert code == 2 and "cannot be identified" in capsys.readouterr().out and not record.exists()
+
+
+class _Recorder:
+    """A connection that records every statement; the latch reads as bound to `bound`."""
+
+    def __init__(self, bound=("active", "recovery"), sessions=3):
+        self.statements, self.events, self.bound, self.sessions = [], [], bound, sessions
+
+    def begin(self):
+        recorder = self
+
+        class Transaction:
+            is_active = True
+
+            def commit(self):
+                recorder.events.append("commit")
+                self.is_active = False
+
+            def rollback(self):
+                recorder.events.append("rollback")
+                self.is_active = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                if self.is_active:
+                    self.commit()
+        self.events.append("begin")
+        return Transaction()
+
+    def exec_driver_sql(self, sql):
+        self.statements.append(sql)
+
+    def execute(self, statement, params=None):
+        sql = str(statement)
+        self.statements.append(sql)
+        recorder = self
+
+        class Result:
+            def one_or_none(self):
+                return recorder.bound
+
+            def scalar_one(self):
+                return recorder.sessions
+        return Result()
+
+
+def test_refence_without_apply_ends_no_session_and_changes_nothing(monkeypatch):
+    monkeypatch.setattr(transition, "_roles", lambda: {"service": "kalillac_s", "operator": "kalillac_p"})
+    connection = _Recorder()
+    summary = transition.refence(connection, deployment="recovery", apply=False)
+    assert summary == {"command": "refence", "to": "fenced", "applied": False, "sessions_to_end": 3}
+    assert not any("pg_terminate_backend" in sql for sql in connection.statements)
+    assert connection.events == ["begin", "rollback"]
+
+
+def test_refence_with_apply_ends_sessions_only_after_the_nologin_is_committed(monkeypatch):
+    monkeypatch.setattr(transition, "_roles", lambda: {"service": "kalillac_s", "operator": "kalillac_p"})
+    connection = _Recorder()
+    summary = transition.refence(connection, deployment="recovery", apply=True)
+    assert summary == {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": 3}
+    terminate = next(i for i, sql in enumerate(connection.statements) if "pg_terminate_backend" in sql)
+    assert all("NOLOGIN" not in sql for sql in connection.statements[terminate:])
+    assert connection.events == ["begin", "commit", "begin", "commit"]
+
+
+def test_refence_of_another_latch_is_refused_before_any_statement(monkeypatch):
+    monkeypatch.setattr(transition, "_roles", lambda: {"service": "kalillac_s", "operator": "kalillac_p"})
+    for bound in (("active", "restored"), ("prepared", "recovery"), None):
+        connection = _Recorder(bound=bound)
+        with pytest.raises(transition.Refused):
+            transition.refence(connection, deployment="recovery", apply=False)
+        assert not any("ALTER ROLE" in sql or "pg_terminate_backend" in sql for sql in connection.statements)

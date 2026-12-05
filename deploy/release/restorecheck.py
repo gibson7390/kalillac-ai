@@ -527,10 +527,12 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
     print("RESTORE_QUALIFIED")
     print("To lift the fence (not run here): " + " ".join(f"ALTER ROLE {r} LOGIN;" for r in args.fenced_role))
     if next((r["value"] for r in results if r["check"] == "v1_latch"), "n/a") == "active":
+        identity = next((r["value"] for r in results if r["check"] == "target_identity"), "<target identity>")
         print("The V1 latch was active, so S and P stay NOLOGIN: after the release window has rotated the runtime logins"
               " and before the service starts (traffic fenced, no application session), bind it to the recovery"
-              " deployment with its NEW S and P credential files (not run here):"
-              " python tools/v1_security_transition.py rebind --release-sha <release> --apply")
+              " deployment with its NEW S and P credential files, on this restore target only (not run here):"
+              f" python tools/v1_security_transition.py rebind --release-sha <release> --expect-target {identity}"
+              " --apply")
     return 0
 
 

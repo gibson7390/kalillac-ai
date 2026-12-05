@@ -366,7 +366,9 @@ def test_the_restore_handoff_order_fenced_until_verified():
         "restore_fence_holds rotation $POST_MIGRATION_LOGIN_ROLES",       # the actual fence, before any change
         "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",
         "restore_fence_holds rebind",
-        "e2 rebind-dry rebind", "e2 rebind rebind", "e2_settle", '"active $DEPLOYMENT_ID $RELEASE_COMMIT"',
+        'e2 rebind-dry rebind --release-sha "$RELEASE_COMMIT" --expect-target "$IDENTITY"',
+        'e2 rebind rebind --release-sha "$RELEASE_COMMIT" --expect-target "$IDENTITY" --apply',
+        "e2_settle", '"active $DEPLOYMENT_ID $RELEASE_COMMIT"',
         "reconcile list --include-active", "reconcile apply --apply --expect-stripe-mode",
         "restore_binding reconciled",                                    # per account, not the exit code
         '[[ $(restore_identity) == "$IDENTITY" ]]',                     # still the qualified target
@@ -381,7 +383,8 @@ def test_a_halted_restore_handoff_stays_fenced():
     source = text("restore-handoff.sh")
     halt = _function(source, "halt_fenced")
     ordered(halt, ['systemctl stop "$SERVICE"', "e2_settle",
-                   '[[ $(v1_latch 2>/dev/null) == "active $DEPLOYMENT_ID "* ]]', "e2 refence refence --apply",
+                   '[[ $(v1_latch 2>/dev/null) == "active $DEPLOYMENT_ID "* ]]',
+                   'e2 refence refence --expect-target "$IDENTITY" --apply',
                    "NOLOGIN", "pg_terminate_backend", "traffic_fence_on"])
     assert "traffic_fence_off" not in halt
     on_exit = _function(source, "on_exit")

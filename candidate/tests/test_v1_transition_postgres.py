@@ -68,15 +68,20 @@ def credential(w, which, **changes):
     return json.dumps(body).encode()
 
 
-def run(w, *argv, verify_service=None, overrides=None):
+def run(w, *argv, verify_service=None, overrides=None, read_file=None, admin_url=None, expect_target=None):
+    """The tool as the operator runs it. rebind and refence name the qualified restore target: this test database's
+    own identity unless expect_target says otherwise; admin_url substitutes the administrative connection."""
     files = {"service": credential(w, "service", **(overrides or {}).get("service", {})),
              "operator": credential(w, "operator", **(overrides or {}).get("operator", {}))}
 
     def admin():
-        engine = create_engine(w.admin_engine.url, hide_parameters=True, pool_size=1, max_overflow=0)
+        engine = create_engine(admin_url or w.admin_engine.url, hide_parameters=True, pool_size=1, max_overflow=0)
         return engine
-    return transition.run(list(argv), admin_engine_factory=admin, environ=w.environ,
-                          read_file=lambda path, ceiling: files[path], verify_service=verify_service)
+    argv = list(argv)
+    if argv and argv[0] in ("rebind", "refence") and "--expect-target" not in argv:
+        argv += ["--expect-target", expect_target or transition._target_identity(w.admin_engine)]
+    return transition.run(argv, admin_engine_factory=admin, environ=w.environ,
+                          read_file=read_file or (lambda path, ceiling: files[path]), verify_service=verify_service)
 
 
 def latch(w):
@@ -655,3 +660,112 @@ def test_a_refenced_rebind_is_redone_with_its_own_files_and_records_no_credentia
     assert all(e.get("target") and e.get("credential_digest") and e.get("operation_id") for e in rebinds)
     assert not any(p in text_ for p in (*w.passwords.values(), *w.restored_passwords.values()))
     assert "SCRAM-SHA-256" not in text_ and "postgresql" not in text_
+
+
+# --- the qualified restore target; one read of each credential file; refence without --apply --------------------
+
+
+def _no_restore_command_recorded(w):
+    return all(json.loads(line)["action"] == "v1_transition_activate" for line in w.record.read_text().splitlines())
+
+
+def test_a_substituted_database_or_cluster_is_refused_before_anything_is_recorded_or_changed(restored, capsys):
+    w = restored
+    before = (privileges(w), latch(w), logins(w), stored_verifiers(w))
+    qualified = transition._target_identity(w.admin_engine)
+    elsewhere = w.admin_engine.url.set(database="postgres")              # another database of the same cluster
+    probe = create_engine(elsewhere, hide_parameters=True)
+    try:
+        assert transition._target_identity(probe) != qualified
+    finally:
+        probe.dispose()
+    for argv in (("rebind", "--release-sha", RECOVERED_RELEASE, "--apply"), ("refence", "--apply"),
+                 ("rebind", "--release-sha", RECOVERED_RELEASE), ("refence",)):
+        assert run(w, *argv, overrides=recovery_files(w), admin_url=elsewhere, expect_target=qualified) == 2
+        assert "does not reach the qualified restore target" in capsys.readouterr().out
+    system, oid = qualified.split(":")
+    for other in (f"{system}:{int(oid) + 1}", f"{int(system) + 1}:{oid}"):          # another database; cluster
+        assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+                   expect_target=other) == 2
+        assert "does not reach the qualified restore target" in capsys.readouterr().out
+    assert (privileges(w), latch(w), logins(w), stored_verifiers(w)) == before
+    assert _no_restore_command_recorded(w)
+
+
+def test_refence_without_apply_leaves_every_live_session_and_login(restored, capsys):
+    from sqlalchemy.pool import NullPool
+    w = restored
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w)) == 0
+    capsys.readouterr()
+    engine = create_engine(w.runtime_engine.url.set(username=w.names["service"], password=w.passwords["service"]),
+                           hide_parameters=True, poolclass=NullPool)
+    try:
+        with engine.connect() as held:
+            pid = held.scalar(text("SELECT pg_backend_pid()"))
+            before = (latch(w), logins(w), stored_verifiers(w))
+            assert run(w, "refence") == 0                                     # dry run
+            assert json.loads(capsys.readouterr().out.splitlines()[-1])["sessions_to_end"] >= 1
+            assert held.scalar(text("SELECT pg_backend_pid()")) == pid        # the session was not ended
+            assert (latch(w), logins(w), stored_verifiers(w)) == before
+            assert can_log_in(w, "service", w.passwords["service"])
+            assert run(w, "refence", "--apply") == 0
+            assert json.loads(capsys.readouterr().out.splitlines()[-1])["sessions_ended"] >= 1
+            with pytest.raises(DBAPIError):
+                held.scalar(text("SELECT 1"))
+    finally:
+        engine.dispose()
+    assert not any(logins(w).values()) and not any(stored_verifiers(w).values())
+
+
+def swapping_reader(first, later):
+    """read_file whose first read of each file returns `first`, every later read `later` (the file replaced)."""
+    served = set()
+
+    def read(path, ceiling):
+        if path in served:
+            return later[path]
+        served.add(path)
+        return first[path]
+    return read
+
+
+def _files(w, passwords):
+    return {role: credential(w, role, deployment_id=RECOVERY, password=passwords[role])
+            for role in ("service", "operator")}
+
+
+def test_a_credential_file_replaced_during_the_rebind_is_never_installed(restored):
+    w = restored
+    substitute = {"service": secret(), "operator": secret()}
+    reader = swapping_reader(_files(w, w.passwords), _files(w, substitute))
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", read_file=reader,
+               verify_service=lambda: True) == 0
+    for role in ("service", "operator"):
+        assert can_log_in(w, role, w.passwords[role])
+        assert not can_log_in(w, role, substitute[role])
+
+
+def test_a_retry_installs_exactly_the_credential_files_its_authority_was_checked_on(restored, capsys):
+    w = restored
+    refenced_rebind(w)
+    substitute = {"service": secret(), "operator": secret()}
+    # Checked on this deployment's own files, then the files replaced: the own files are installed.
+    reader = swapping_reader(_files(w, w.passwords), _files(w, substitute))
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", read_file=reader,
+               verify_service=lambda: True) == 0
+    for role in ("service", "operator"):
+        assert can_log_in(w, role, w.passwords[role])
+        assert not can_log_in(w, role, substitute[role])
+
+
+def test_a_retry_whose_files_are_substituted_before_the_check_is_refused_whatever_follows(restored, capsys):
+    w = restored
+    refenced_rebind(w)
+    substitute = {"service": secret(), "operator": secret()}
+    before = (privileges(w), latch(w), logins(w), stored_verifiers(w))
+    # Substituted files at the check, the own files only afterwards: refused, nothing installed.
+    reader = swapping_reader(_files(w, substitute), _files(w, w.passwords))
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", read_file=reader,
+               verify_service=lambda: True) == 2
+    assert "not as this deployment's interrupted rebind left them" in capsys.readouterr().out
+    assert (privileges(w), latch(w), logins(w), stored_verifiers(w)) == before
