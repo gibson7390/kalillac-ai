@@ -126,7 +126,11 @@ from kalillac_db.repositories.billing import (
     upsert_billing_state,
     webhook_event_processed,
 )
-from kalillac_db.repositories.entitlements import set_entitlement_tier
+from kalillac_db.repositories.entitlements import (
+    create_default_entitlement,
+    get_entitlement,
+    set_entitlement_tier,
+)
 
 from .deadlines import (
     BILLING_TIMEOUT_STATEMENTS,
@@ -412,6 +416,34 @@ class _AccountSeal:
             print("WARN: BILLING_ACCOUNT_CHANGED_BEFORE_COMMIT")
             raise ReconciliationBusy()
         return False
+
+
+def _seat_entitlement(session_factory: sessionmaker[Session], user_id: uuid.UUID) -> None:
+    """Before a billing transaction that calls Stripe: the account's entitlement row exists, created (if it is
+    missing) and committed in this short transaction of its own.
+
+    An INSERT of a row that references kalillac.users takes a KEY SHARE lock on the account's users row until
+    its transaction ends, and KEY SHARE conflicts with the FOR UPDATE that sign-in and every V1-authorized
+    request take; an UPDATE that leaves the reference unchanged takes none. The reconciliation policy writes
+    the entitlement (set_entitlement_tier) and then may still read Stripe (a stored session, the Checkout
+    attempt, the closure's customer listing): seated here, that write is an UPDATE, so the billing transaction
+    holds no lock on the users row until its seal.
+
+    The row created is the free entitlement every account starts with (create_default_entitlement), which is
+    what a missing row already means, so no decision changes. No billing gate is taken (the caller may hold
+    it already, as a closure refresh does): a concurrent insert of the same row loses on the primary key
+    (IntegrityError), and so does an insert for an account removed meanwhile; either way there is nothing
+    left to seat, and the billing transaction itself then decides (its seal refuses a removed account)."""
+    try:
+        with session_factory() as session, session.begin():
+            apply_billing_limits(session)
+            if get_entitlement(session, user_id) is not None:
+                return
+            if session.scalar(select(User.id).where(User.id == user_id)) is None:
+                return
+            create_default_entitlement(session, user_id)
+    except IntegrityError:
+        return
 
 
 def _subscription_replaceable(billing: AccountBilling) -> bool:
@@ -1281,6 +1313,8 @@ def process_webhook(
         user_id = _locate_user(session, event)
 
     try:
+        if user_id is not None:
+            _seat_entitlement(session_factory, user_id)
         with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             apply_billing_limits(session)
             if user_id is not None:
@@ -1916,6 +1950,7 @@ def _reconcile_account(
     gateway = bounded(gateway, RECONCILE_DEADLINE_SECONDS)
 
     try:
+        _seat_entitlement(session_factory, user_id)
         with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             # Before the lock: nothing has been read, fetched, or written.
             _apply_operator_limits(session)
@@ -2065,6 +2100,7 @@ def resolve_checkout_attempt(
         return ReconcileOutcome("evidence_insufficient")
     gateway = bounded(gateway, RECONCILE_DEADLINE_SECONDS)
     try:
+        _seat_entitlement(session_factory, user_id)
         with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             _apply_operator_limits(session)
             lock_billing_operations(session, user_id)
@@ -2196,27 +2232,67 @@ def _change_subscription(gateway, subscription_id, change, achieved):
     return state, achieved(state)
 
 
+def _authorize_change(session_factory: sessionmaker[Session], user_id: uuid.UUID, authorize) -> None:
+    """The operation's authority, decided in its own short transaction before anything is read for or sent
+    to Stripe: under the account's billing gate, authorize(session) (the V1 recheck of the same original
+    session, which locks the account row FOR UPDATE itself and raises to refuse) or, for the owner's
+    operation (authorize None, authorized by the administration API), the account's existence. The
+    transaction commits at once, so the row lock it took is not held across any provider call.
+
+    Raises LookupError if the account is gone, and whatever authorize raises."""
+    with session_factory() as session, session.begin():
+        apply_billing_limits(session)
+        lock_billing_operations(session, user_id)
+        if authorize is not None:
+            authorize(session)
+        elif session.scalar(select(User.id).where(User.id == user_id)) is None:
+            raise LookupError("account no longer exists")
+    checkpoint()
+
+
 @with_deadline(SUBSCRIPTION_CHANGE_DEADLINE_SECONDS)
 def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids,
                          action, authorize, operation_id, expected_subscription_id=None):
     """expected_subscription_id binds an operation to the subscription it was first issued for (an
     administration retry, A5): when given, the linked subscription must still be exactly that one ("" means
-    none was linked), checked under the account lock before anything is sent; otherwise target_changed and
-    nothing is sent. None: unbound (the customer's own request acts on whatever is linked now)."""
+    none was linked), checked under the billing gate before anything is sent; otherwise target_changed and
+    nothing is sent. None: unbound (the customer's own request acts on whatever is linked now).
+
+    No lock on the account's users row is held across a Stripe call (sign-in and every V1-authorized
+    request lock that row FOR UPDATE under a 3 s limit):
+
+    1. _authorize_change: the authority (the V1 recheck, or the account's existence), in its own short
+       transaction; then _seat_entitlement, so the change's own entitlement write is an UPDATE (an INSERT
+       would hold KEY SHARE on the users row until the commit).
+    2. The change: one transaction holding the account's billing gate from before its first read to its
+       commit, sealed (_AccountSeal): every decision, the resume-versus-closed one included, is made on the
+       deletion state read when the gate was taken, and the row is locked only at the end, where the commit
+       is refused (nothing kept) unless that state is unchanged.
+
+    Why a refused commit never follows a change sent to Stripe: a change is sent only for a linked
+    subscription Stripe reports not terminal, and the stored row (written only under this gate) then names a
+    subscription that is not terminal either, since Stripe never leaves a terminal state. The deletion
+    authorities' billing guard (KLB01/KLB02) admits the closure of such an account only with this
+    operation-bound confirmation: a closure refresh whose backend holds this same billing gate until its
+    deletion request commits. While this transaction holds the gate, no closure of the account can commit,
+    so the state the decision was made on is the state at the commit; the seal re-checks it all the same.
+    An operation authorized in step 1 is not re-authorized afterwards: like any request already admitted, a
+    sign-out or credential change that commits after its authorization is ordered after it (the operation
+    is bound to its operation id and, for the owner, to the subscription it was issued for)."""
     if not isinstance(user_id, uuid.UUID):
         raise TypeError("user_id must be a UUID.")
 
     gateway = bounded(gateway, SUBSCRIPTION_CHANGE_DEADLINE_SECONDS)
     attempted = False
     try:
-        with session_factory() as session, session.begin():
+        _authorize_change(session_factory, user_id, authorize)
+        _seat_entitlement(session_factory, user_id)
+        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
             apply_billing_limits(session)
             lock_billing_operations(session, user_id)
-            if authorize is not None:
-                authorize(session)
-            if not lock_account(session, user_id):
+            if not seal.defer(user_id):
                 raise LookupError("account no longer exists")
-            checkpoint()   # the gate and account-lock waits are over: limits from the time left
+            checkpoint()   # the gate wait is over: limits from the time left
             closed = deletion_requested(session, user_id)
             if action == "resume" and closed:
                 return CancellationOutcome("account_closed")
@@ -2282,10 +2358,10 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
             access_until = (paid_entitlement_expiry(state)
                             if tier_for_subscription(state, allowed_price_ids) == TIER_PAID else None)
             return CancellationOutcome("scheduled", access_until)
-    except (DBAPIError, PoolTimeout):
+    except (DBAPIError, PoolTimeout, ReconciliationBusy):
         if not attempted:
             # Rolled back before any change was sent (a lock or statement timeout, a lost
-            # connection, no free billing connection): nothing changed anywhere.
+            # connection, no free billing connection, the seal's refusal): nothing changed anywhere.
             print("WARN: BILLING_SUBSCRIPTION_CHANGE_NOT_SENT")
             return CancellationOutcome("provider_unavailable")
         print("WARN: BILLING_SUBSCRIPTION_CHANGE_UNCONFIRMED")

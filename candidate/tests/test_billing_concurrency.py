@@ -1522,3 +1522,188 @@ def test_delayed_terminal_event_does_not_downgrade_paying_subscription(
     )
     assert _account_state(memory_db, user_id) == before
     assert before["entitlement"]["tier"] == "paid"
+
+
+# --- B4: subscription changes hold no lock on the account row across Stripe ------------------------------
+
+
+def _changing(memory_db, monkeypatch, *, cancel_at_period_end=False, authorized=True, entitlement=True):
+    """A linked active subscription and a recording of every lock, provider call and authorization, with
+    whether the authorization's own transaction is still open when Stripe is called."""
+    from test_billing_closure import Stripe, subscription
+
+    user_id = uuid.uuid4()
+    with memory_db() as session, session.begin():
+        session.add(User(id=user_id, email=f"{user_id.hex[:8]}@example.com", password_hash="h"))
+        session.flush()
+        if entitlement:
+            create_default_entitlement(session, user_id)
+        billing = get_or_create_billing(session, user_id)
+        billing.stripe_customer_id = "cus_1"
+        billing.stripe_subscription_id = "sub_1"
+        billing.subscription_status = "active"
+        billing.cancel_at_period_end = cancel_at_period_end
+    stripe = Stripe()
+    stripe.subscriptions["sub_1"] = subscription(user_id, cancel_at_period_end=cancel_at_period_end)
+    order, sessions = [], []
+    real_gate, real_lock = service.lock_billing_operations, service.lock_account
+    real_retrieve, real_cancel, real_resume = (stripe.retrieve_subscription, stripe.cancel_subscription,
+                                               stripe.resume_subscription)
+
+    def gate(session, locked):
+        order.append("gate")
+        return real_gate(session, locked)
+
+    def lock(session, locked):
+        order.append("row")
+        return real_lock(session, locked)
+
+    def provider(name, call):
+        def run(*args, **kwargs):
+            # Nothing that ran the authorization is still open when Stripe is called.
+            order.append(name if not any(s.in_transaction() for s in sessions) else name + "-under-authorization")
+            return call(*args, **kwargs)
+        return run
+
+    def authorize(session):
+        sessions.append(session)
+        order.append("authorize")
+
+    monkeypatch.setattr(service, "lock_billing_operations", gate)
+    monkeypatch.setattr(service, "lock_account", lock)
+    stripe.retrieve_subscription = provider("retrieve", real_retrieve)
+    stripe.cancel_subscription = provider("cancel", real_cancel)
+    stripe.resume_subscription = provider("resume", real_resume)
+    kwargs = {"authorize": authorize} if authorized else {}
+    return user_id, stripe, order, kwargs
+
+
+@pytest.mark.parametrize("action,authorized", [("cancel-period-end", True), ("cancel-now", True),
+                                               ("resume", True), ("owner-cancel", False)])
+def test_a_subscription_change_takes_the_account_row_only_after_stripe(memory_db, monkeypatch, action,
+                                                                         authorized):
+    """Customer cancel and resume (authorized by the V1 recheck, which locks the row itself) and the owner's
+    cancel: the authorization runs and commits in its own transaction before Stripe is read; the change
+    transaction holds the billing gate across Stripe and locks the account row only at its end."""
+    user_id, stripe, order, kwargs = _changing(memory_db, monkeypatch, cancel_at_period_end=action == "resume",
+                                               authorized=authorized)
+    common = dict(gateway=stripe, session_factory=memory_db, allowed_price_ids=ALLOWED_PRICES | {"price_paid"},
+                  **kwargs)
+    if action == "resume":
+        outcome = service.resume_subscription(user_id, **common).outcome
+        change = "resume"
+    else:
+        outcome = service.cancel_subscription(user_id, at_period_end=action != "cancel-now", **common).outcome
+        change = "cancel"
+    assert outcome in ("scheduled", "canceled", "resumed"), outcome
+    authority = ["gate", "authorize"] if authorized else ["gate"]
+    assert order == authority + ["gate", "retrieve", change, "retrieve", "row"]
+
+
+def test_a_refused_authorization_sends_nothing(memory_db, monkeypatch):
+    user_id, stripe, order, _ = _changing(memory_db, monkeypatch)
+
+    def refuse(session):
+        order.append("authorize")
+        raise PermissionError("refused")
+
+    with pytest.raises(PermissionError):
+        service.cancel_subscription(user_id, gateway=stripe, session_factory=memory_db,
+                                    allowed_price_ids=ALLOWED_PRICES, authorize=refuse)
+    assert order == ["gate", "authorize"] and stripe.changes == []
+
+
+def test_a_closure_committed_before_the_change_transaction_is_decided_on(memory_db, monkeypatch):
+    """The resume-versus-closed decision is made on the deletion state read under the gate: a closure that
+    committed after the authorization but before the change transaction refuses the resume, and nothing is
+    sent."""
+    from sqlalchemy import update
+
+    user_id, stripe, order, _ = _changing(memory_db, monkeypatch, cancel_at_period_end=True)
+
+    def authorize_then_close(session):
+        order.append("authorize")
+        with memory_db() as other, other.begin():
+            other.execute(update(User).where(User.id == user_id)
+                          .values(deletion_requested_at=datetime.now(timezone.utc)))
+
+    outcome = service.resume_subscription(user_id, gateway=stripe, session_factory=memory_db,
+                                          allowed_price_ids=ALLOWED_PRICES, authorize=authorize_then_close)
+    assert outcome.outcome == "account_closed" and stripe.changes == [] and "retrieve" not in order
+
+
+def test_a_deletion_state_changed_during_the_change_refuses_its_record(memory_db, monkeypatch, capsys):
+    """Mutation control for the seal: if the deletion state changed after the gate was taken (which the
+    deletion authorities' guard prevents for a live subscription, see _mutate_subscription), the record is
+    refused and the outcome is unknown, never a recorded success. The change is made just before the seal
+    locks the row, in the change transaction itself (one SQLite connection)."""
+    from sqlalchemy import update
+
+    user_id, stripe, order, _ = _changing(memory_db, monkeypatch)
+    real_lock = service.lock_account
+
+    def close_then_lock(session, locked):
+        session.execute(update(User).where(User.id == locked)
+                        .values(deletion_requested_at=datetime.now(timezone.utc)))
+        return real_lock(session, locked)
+
+    monkeypatch.setattr(service, "lock_account", close_then_lock)
+    outcome = service.cancel_subscription(user_id, gateway=stripe, session_factory=memory_db,
+                                          allowed_price_ids=ALLOWED_PRICES)
+    assert outcome.outcome == "outcome_unknown" and len(stripe.changes) == 1
+    assert "BILLING_ACCOUNT_CHANGED_BEFORE_COMMIT" in capsys.readouterr().out
+    with memory_db() as session:
+        assert session.get(AccountBilling, user_id).cancel_at_period_end is False      # Nothing recorded.
+        assert session.get(User, user_id).deletion_requested_at is None                # Rolled back too.
+
+
+def _entitlement_writes(monkeypatch, order):
+    """Record each entitlement write of the change transaction as an insert or an update."""
+    real = service.set_entitlement_tier
+
+    def recording(session, user_id, tier, **kwargs):
+        order.append("entitlement-update" if service.get_entitlement(session, user_id) is not None
+                     else "entitlement-insert")
+        return real(session, user_id, tier, **kwargs)
+
+    monkeypatch.setattr(service, "set_entitlement_tier", recording)
+
+
+def test_a_missing_entitlement_row_is_seated_before_stripe_is_called(memory_db, monkeypatch):
+    """The first INSERT of a row referencing the account would hold KEY SHARE on its users row until the
+    commit: the entitlement row is created and committed in its own transaction before the change
+    transaction, which then only updates it."""
+    user_id, stripe, order, _ = _changing(memory_db, monkeypatch, entitlement=False)
+    real_seat = service._seat_entitlement
+    monkeypatch.setattr(service, "_seat_entitlement",
+                        lambda factory, user: (order.append("seat"), real_seat(factory, user))[1])
+    _entitlement_writes(monkeypatch, order)
+    outcome = service.cancel_subscription(user_id, gateway=stripe, session_factory=memory_db,
+                                          allowed_price_ids=ALLOWED_PRICES)
+    assert outcome.outcome == "scheduled"
+    assert order == ["gate", "seat", "gate", "retrieve", "cancel", "retrieve", "entitlement-update", "row"]
+
+
+def test_without_the_seat_the_entitlement_would_be_inserted_in_the_change(memory_db, monkeypatch):
+    """Negative control: with the seat removed, the change transaction inserts the entitlement row itself
+    (the KEY SHARE on the users row that blocks sign-in on PostgreSQL, held to the commit)."""
+    monkeypatch.setattr(service, "_seat_entitlement", lambda factory, user: None)
+    user_id, stripe, order, _ = _changing(memory_db, monkeypatch, entitlement=False)
+    _entitlement_writes(monkeypatch, order)
+    assert service.cancel_subscription(user_id, gateway=stripe, session_factory=memory_db,
+                                       allowed_price_ids=ALLOWED_PRICES).outcome == "scheduled"
+    assert "entitlement-insert" in order and "entitlement-update" not in order
+
+
+def test_the_seat_never_replaces_an_existing_entitlement(memory_db):
+    user_id = uuid.uuid4()
+    with memory_db() as session, session.begin():
+        session.add(User(id=user_id, email="paid@example.com", password_hash="h"))
+        session.flush()
+        session.add(AccountEntitlement(user_id=user_id, tier="paid", source="stripe",
+                                       expires_at=datetime.now(timezone.utc) + timedelta(days=3)))
+    service._seat_entitlement(memory_db, user_id)
+    service._seat_entitlement(memory_db, uuid.uuid4())          # An unknown account: nothing created.
+    with memory_db() as session:
+        assert session.get(AccountEntitlement, user_id).tier == "paid"
+        assert session.scalar(select(func.count()).select_from(AccountEntitlement)) == 1

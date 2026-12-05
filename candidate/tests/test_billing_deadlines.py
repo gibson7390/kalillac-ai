@@ -240,11 +240,29 @@ def test_a_database_failure_before_any_change_is_not_an_unknown_outcome(db, monk
     def busy(session, user):
         raise _db_error("55P03")
 
-    monkeypatch.setattr(service, "lock_account", busy)
+    # The billing gate is the first lock the change waits for (the account row is locked only at its end).
+    monkeypatch.setattr(service, "lock_billing_operations", busy)
     outcome = service.cancel_subscription(user_id, gateway=gateway, session_factory=db,
                                           allowed_price_ids=ALLOWED_PRICES)
     assert outcome.outcome == "provider_unavailable"
     assert gateway.retrievals == [] and gateway.changes == []
+
+
+def test_the_account_row_lock_at_the_end_of_a_sent_change_failing_stays_unknown(db, monkeypatch):
+    """The account row is locked only at the end (_AccountSeal), after Stripe: a lock timeout there rolls
+    the record back, but the change was sent, so the outcome is unknown, never 'not sent'."""
+    user_id = _user(db)
+    _link(db, user_id, subscription_status="active")
+    gateway = Stripe()
+    gateway.subscriptions["sub_1"] = _subscription(user_id)
+
+    def busy(session, user):
+        raise _db_error("55P03")
+
+    monkeypatch.setattr(service, "lock_account", busy)
+    outcome = service.cancel_subscription(user_id, gateway=gateway, session_factory=db,
+                                          allowed_price_ids=ALLOWED_PRICES)
+    assert outcome.outcome == "outcome_unknown" and len(gateway.changes) == 1
 
 
 def test_a_database_failure_after_the_change_was_sent_stays_unknown(db, monkeypatch):

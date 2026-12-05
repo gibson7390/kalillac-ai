@@ -329,7 +329,7 @@ def subscription(ctx, user_id, name, status):
 
 
 def deliver(ctx, stripe, user_id, event_name, sub_name,
-            event_type="customer.subscription.updated"):
+            event_type="customer.subscription.updated", factory=None):
     payload = json.dumps(
         {
             "id": ctx.event_id(event_name),
@@ -344,7 +344,7 @@ def deliver(ctx, stripe, user_id, event_name, sub_name,
         payload,
         SIGNATURE,
         gateway=stripe,
-        session_factory=ctx.factory,
+        session_factory=factory or ctx.factory,
         allowed_price_ids=frozenset({PRICE}),
         livemode=False,
     ).result
@@ -946,10 +946,21 @@ def show_timeouts(session_or_connection):
 
 
 def check_operator_transaction_limits(ctx):
-    """The operator transaction runs with lock_timeout=5s and
-    statement_timeout=30s; webhooks keep the connection's own settings, and
-    the operator limits end with its transaction."""
+    """The timeout contract (kalillac_billing.deadlines): every billing transaction, a webhook's and the
+    operator's alike, sets lock_timeout BILLING_LOCK_TIMEOUT and statement_timeout BILLING_STATEMENT_TIMEOUT at
+    its start (each shortened to the operation's remaining time, never lengthened; these operations have far
+    more time left), whatever the connection's own settings, and the limits end with the transaction: the same
+    connection has its own settings back afterwards. (Before webhooks set the billing limits, ed3e222, this
+    check expected a webhook to keep the connection's settings; that contract no longer exists.)
 
+    Observed where the account row is locked (lock_account, at the end of the transaction), on one pinned
+    connection per operation, whose own settings (this harness's LOCK_TIMEOUT, STATEMENT_TIMEOUT) differ."""
+
+    from kalillac_billing.deadlines import BILLING_LOCK_TIMEOUT, BILLING_STATEMENT_TIMEOUT
+
+    limits = (BILLING_LOCK_TIMEOUT, BILLING_STATEMENT_TIMEOUT)
+    own = (LOCK_TIMEOUT, STATEMENT_TIMEOUT)
+    assert limits != own, (limits, own)               # Otherwise this check could not tell them apart.
     user_id = add_user(ctx)
     stripe = FakeStripe()
     stripe.subscriptions[ctx.sub_id("limits")] = subscription(
@@ -966,29 +977,28 @@ def check_operator_transaction_limits(ctx):
     # Restored by the runner after all workers have stopped.
     ctx.patch(service, "lock_account", observing_lock)
 
-    assert deliver(ctx, stripe, user_id, "limits", "limits",
-                   "customer.subscription.created") == "processed"
-    assert seen == [(LOCK_TIMEOUT, STATEMENT_TIMEOUT)], seen
+    def pinned(operation):
+        """The operation on one connection; its settings are read again once the operation's transactions
+        have ended."""
+        with ctx.engine.connect() as connection:
+            assert show_timeouts(connection) == own
+            connection.rollback()
+            result = operation(sessionmaker(bind=connection, expire_on_commit=False))
+            after = show_timeouts(connection)
+            connection.rollback()
+        return result, after
 
-    # One pinned connection: the operator transaction, then the same
-    # connection again once that transaction has ended.
-    with ctx.engine.connect() as connection:
-        factory = sessionmaker(bind=connection, expire_on_commit=False)
-        result = reconcile_account(
-            user_id,
-            gateway=stripe,
-            session_factory=factory,
-            allowed_price_ids=frozenset({PRICE}),
-        ).result
-        assert result == "subscription_reconciled"
-        assert seen[1] == ("5s", "30s"), seen
-        after = show_timeouts(connection)
-        connection.rollback()
+    result, after = pinned(lambda factory: deliver(ctx, stripe, user_id, "limits", "limits",
+                                                   "customer.subscription.created", factory=factory))
+    assert result == "processed" and seen == [limits] and after == own, (result, seen, after)
 
-    assert after == (LOCK_TIMEOUT, STATEMENT_TIMEOUT), after
+    result, after = pinned(lambda factory: reconcile_account(
+        user_id, gateway=stripe, session_factory=factory, allowed_price_ids=frozenset({PRICE})).result)
+    assert result == "subscription_reconciled" and seen[1] == limits and after == own, (result, seen, after)
 
-    assert deliver(ctx, stripe, user_id, "limits_again", "limits") == "processed"
-    assert seen[2] == (LOCK_TIMEOUT, STATEMENT_TIMEOUT), seen
+    result, after = pinned(lambda factory: deliver(ctx, stripe, user_id, "limits_again", "limits",
+                                                   factory=factory))
+    assert result == "processed" and seen[2] == limits and after == own, (result, seen, after)
 
 
 def check_operator_lock_timeout_is_bounded(ctx):
