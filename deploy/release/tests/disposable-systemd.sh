@@ -11,7 +11,10 @@
 #     production) only the launcher sets before exec, approved through LAUNCHER_ENV_VARS=BRAVE_API_KEY;
 #   * the server imports a real release module, so releases hold interpreter-written bytecode.
 #
-#   sudo bash deploy/release/tests/disposable-systemd.sh <package dir> [<evidence dir>]
+#   sudo bash deploy/release/tests/disposable-systemd.sh <package dir> [<evidence dir> [<probe python> <candidate dir>]]
+#
+# <probe python> (an interpreter with the release's database requirements) and <candidate dir> (the candidate's
+# application code) enable section 14's actual-authentication checks against the local PostgreSQL.
 #
 # Requires Linux, root, a running systemd (busctl), git, python3, curl, ss and flock; optionally a
 # local peer-authenticated PostgreSQL (section 13). Run it only on a disposable host (CI runner,
@@ -46,6 +49,11 @@ SENTINEL=KDT-SENTINEL-SECRET-$ID
 FAULTS=$T/faults
 ENVFILE=$T/service.env
 EVIDENCE=${2:-}
+PROBE_PYTHON=${3:-}
+PROBE_CANDIDATE=${4:-}
+CRED_UNIT=kalillac-deploytest-cred-$ID.service
+CRED_UNIT_FILE=/run/systemd/system/$CRED_UNIT
+CRED_ROLE=kdt_cred_$ID
 VENV=$T/venv
 ARGV="$VENV/bin/python3 $VENV/bin/uvicorn app_fastapi_candidate:api --host 127.0.0.1 --port $PORT --workers 1"
 z() { printf 'z%.0s' $(seq 1 "$1"); }
@@ -130,6 +138,9 @@ substitute_commit() {
 cleanup() {
     systemctl unset-environment KALILLAC_USAGE_METERING_ENABLED >/dev/null 2>&1
     systemctl stop "$SERVICE" >/dev/null 2>&1
+    systemctl stop "$CRED_UNIT" >/dev/null 2>&1
+    rm -f -- "$CRED_UNIT_FILE"
+    runuser -u postgres -- psql -XAtqc "DROP ROLE IF EXISTS $CRED_ROLE" >/dev/null 2>&1
     rm -rf -- "$UNIT" "$DROPIN"
     systemctl daemon-reload
     systemctl reset-failed "$SERVICE" >/dev/null 2>&1
@@ -685,6 +696,95 @@ if command -v psql >/dev/null && runuser -u postgres -- psql -XAtqc 'select 1' >
 else
     echo "  SKIP  no local peer-authenticated PostgreSQL on this host (CI runs this section)"
 fi
+
+# ------------------------------------------------------------------------------------------ 14
+section "14. runtime credentials: typed systemd evidence, overrides, and actual authentication (real units)"
+# credential_probe.py (packaged) against real units: the effective configuration read as typed D-Bus properties,
+# every alternative source and bypass refused, the process environment, and the application's own configuration
+# code logging in with the copy systemd handed the process. A mounted copy the server does not accept is refused.
+CDIR=$T/cred
+mkdir -m 700 "$CDIR"
+(umask 077; printf 'first-%s' "$ID" >"$CDIR/db"; printf 'never-%s' "$ID" >"$CDIR/never")
+probe() { python3 -I -B "$PKG/credential_probe.py" "$@" 2>&1; }
+refused_with() { local want=$1 out; shift; out=$(probe "$@") && return 1; [[ $out == *"$want"* ]]; }
+cred_unit() {   # cred_unit [extra [Service] lines...]: the unit file, reloaded
+    {
+        printf '[Unit]\nDescription=Kalillac credential probe test %s\n[Service]\nType=simple\nExecStart=/bin/sleep 600\n' "$ID"
+        printf 'LoadCredential=kalillac_db_password:%s\n' "$CDIR/db"
+        printf 'Environment=KALILLAC_DB_ENABLED=true KALILLAC_DB_USER=%s KALILLAC_DB_HOST=127.0.0.1 KALILLAC_DB_PORT=5432 KALILLAC_DB_NAME=postgres\n' "$CRED_ROLE"
+        printf '%s\n' "$@"
+    } >"$CRED_UNIT_FILE"
+    systemctl daemon-reload
+}
+cred_unit
+check "the effective LoadCredential= is read typed: name kalillac_db_password for the role" \
+    test "$(probe unit "$CRED_UNIT" "$CDIR/db" --name kalillac_db_password --role "$CRED_ROLE")" == kalillac_db_password
+check "  the typed entries are handed on as name:path (reconfigure.sh)" \
+    test "$(probe load-credentials "$CRED_UNIT")" == "kalillac_db_password:$CDIR/db"
+systemctl show -p LoadCredential "$CRED_UNIT" >"$LOGS/systemctl-show-loadcredential.txt" 2>&1   # evidence only, never parsed
+check "  another credential name than the application reads: refused" \
+    refused_with "the application reads" unit "$CRED_UNIT" "$CDIR/never" --name kalillac_db_password
+cred_unit "SetCredential=kalillac_db_password:other"
+check "SetCredential= for the same name: refused (another source)" refused_with "other source" unit "$CRED_UNIT" "$CDIR/db"
+cred_unit "ImportCredential=kalillac_*"
+check "ImportCredential= matching the name: refused (another source)" refused_with "other source" unit "$CRED_UNIT" "$CDIR/db"
+cred_unit "LoadCredential=kalillac_db_password:$CDIR/never"
+# systemd keeps one entry per name (the later one) or both, by version: either way the rotated file is not the
+# application's only source, and the probe refuses (no entry for it, or another source of its name).
+check "a second LoadCredential= for the same name: refused" refused_with "" unit "$CRED_UNIT" "$CDIR/db"
+cred_unit "Environment=KALILLAC_DATABASE_URL=postgresql+psycopg://$CRED_ROLE:x@127.0.0.1/postgres"
+check "Environment=KALILLAC_DATABASE_URL: refused as a bypass" \
+    refused_with KALILLAC_DATABASE_URL unit "$CRED_UNIT" "$CDIR/db" --role "$CRED_ROLE"
+printf 'PGPASSWORD=x\n' >"$CDIR/bypass.env"
+cred_unit "EnvironmentFile=$CDIR/bypass.env"
+check "EnvironmentFile= with PGPASSWORD: refused as a bypass" refused_with PGPASSWORD unit "$CRED_UNIT" "$CDIR/db" --role "$CRED_ROLE"
+cred_unit "PassEnvironment=KALILLAC_DB_PASSWORD"
+check "PassEnvironment=KALILLAC_DB_PASSWORD: refused as a bypass" \
+    refused_with KALILLAC_DB_PASSWORD unit "$CRED_UNIT" "$CDIR/db" --role "$CRED_ROLE"
+cred_unit "Environment=KALILLAC_DB_USER=kalillac_other"
+check "another database user than the rotated role: refused" refused_with "logs in as kalillac_other" unit "$CRED_UNIT" "$CDIR/db" --role "$CRED_ROLE"
+cred_unit
+printf 'Environment=KDT_CHANGED=1\n' >>"$CRED_UNIT_FILE"     # on disk, not reloaded
+check "a pending daemon-reload: refused (the effective configuration is not the file)" \
+    refused_with "daemon-reload pending" unit "$CRED_UNIT" "$CDIR/db"
+cred_unit
+systemctl start "$CRED_UNIT"
+CPID=$(systemctl show -p MainPID --value "$CRED_UNIT")
+check "the running process: its cgroup, systemd's credential directory, the role, no bypass" \
+    probe process "$CRED_UNIT" "$CPID" "$CRED_ROLE"
+check "  the copy systemd handed it is the credential file" cmp -s "/proc/$CPID/root/run/credentials/$CRED_UNIT/kalillac_db_password" "$CDIR/db"
+if [[ -x $PROBE_PYTHON && -d $PROBE_CANDIDATE ]] && runuser -u postgres -- psql -XAtqc 'select 1' >/dev/null 2>&1; then
+    authenticate() { "$PROBE_PYTHON" -I -B "$PKG/credential_probe.py" authenticate "$CRED_UNIT" "$1" "$CRED_ROLE" \
+        kalillac_db_password "$PROBE_CANDIDATE" "${@:2}" 2>&1; }
+    runuser -u postgres -- psql -XAtq -v ON_ERROR_STOP=1 -c "CREATE ROLE $CRED_ROLE LOGIN PASSWORD 'first-$ID'" >/dev/null
+    before=$(date +%s.%N)
+    check "the application's configuration code logs in with the handed copy (actual authentication)" \
+        test "$(authenticate "$CPID" --not-before "$before" --obsolete "$CDIR/never" | grep -c '^RUNTIME_AUTHENTICATED .* obsolete=refused$')" == 1
+    # The rotation, as window.sh performs it: the server's verifier changes and the file is replaced. The running
+    # process still holds the previous copy: mounted, but no longer evidence of anything.
+    cp -p "$CDIR/db" "$CDIR/previous"
+    runuser -u postgres -- psql -XAtq -v ON_ERROR_STOP=1 -c "ALTER ROLE $CRED_ROLE PASSWORD 'second-$ID'" >/dev/null
+    (umask 077; printf 'second-%s' "$ID" >"$CDIR/db")
+    out=$(authenticate "$CPID")
+    check "a stale mounted copy the server refuses is not consumption: refused" test "$(grep -c 'does not authenticate' <<<"$out")" == 1
+    rotated=$(date +%s.%N)
+    systemctl restart "$CRED_UNIT"
+    CPID=$(systemctl show -p MainPID --value "$CRED_UNIT")
+    check "after the restart: the new copy logs in and the previous password is refused by the server" \
+        test "$(authenticate "$CPID" --not-before "$rotated" --obsolete "$CDIR/previous" | grep -c '^RUNTIME_AUTHENTICATED .* obsolete=refused$')" == 1
+    check "  an unrotated 'previous' password (the current one): refused" \
+        test "$(authenticate "$CPID" --obsolete "$CDIR/db" | grep -c 'nothing was rotated')" == 1
+    PGPASSWORD=second-$ID psql -X -h 127.0.0.1 -U "$CRED_ROLE" -d postgres -c 'SELECT pg_sleep(20)' >/dev/null 2>&1 &
+    older=$!
+    sleep 2
+    after=$(date +%s.%N)
+    check "  a session of the role older than the rotation: refused" \
+        test "$(authenticate "$CPID" --not-before "$after" | grep -c 'began before the rotation')" == 1
+    kill "$older" 2>/dev/null; wait "$older" 2>/dev/null
+else
+    echo "  SKIP  actual authentication: needs <probe python> <candidate dir> and the local PostgreSQL (CI runs it)"
+fi
+systemctl stop "$CRED_UNIT"
 
 # ------------------------------------------------------------------------------------------ 11
 section "11. no credential in any output or state file"

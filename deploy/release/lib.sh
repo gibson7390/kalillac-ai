@@ -826,6 +826,17 @@ unfence_only() {   # unfence_only <role>...
 # could hand it to any unit). After the window starts the service (and restarts the writers), each one must be shown
 # to run on the rotated file: its EFFECTIVE configuration loads the path, its main process started after the
 # rotation, and the copy systemd gave that process is byte-identical to the rotated file.
+#
+# A mounted copy alone is not evidence of consumption. The effective configuration is read as typed D-Bus properties
+# (credential_probe.py unit: busctl --json, never systemctl's text output): exactly one LoadCredential= of the path,
+# under the name the application reads (kalillac_db_password for the service's database role), no other source of
+# that name (LoadCredential*, SetCredential*, ImportCredential=), no pending daemon-reload, and no Environment=,
+# EnvironmentFile= or PassEnvironment= that bypasses the file (KALILLAC_DATABASE_URL, KALILLAC_DB_PASSWORD, PG*).
+# The rotation checks the server's stored verifier: the new password matches it and the previous one does not.
+# After the start, the service's process environment has no bypass and its database user is the role, and the
+# application's own configuration code, on that process's environment and the copy systemd handed it, logs in as
+# the role while the previous password is refused by the server (credential_probe.py process, authenticate).
+CREDENTIAL_APP_NAME=kalillac_db_password
 UNIT_DIRS="/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system"
 CREDSTORE_DIRS="/etc/credstore /run/credstore /usr/local/lib/credstore /usr/lib/credstore"
 runtime_credential_path() {   # runtime_credential_path <role>
@@ -860,8 +871,26 @@ runtime_credential_units() {   # <canonical path>: every unit whose unit file or
     done < <(grep -rHE '^[[:space:]]*LoadCredential(Encrypted)?=' $UNIT_DIRS 2>/dev/null)
     } | sort -u
 }
+runtime_app_role() {   # the service's database role from its effective configuration (typed); fails if disabled
+    local out
+    out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/credential_probe.py" db-user "${SERVICE%.service}.service" 2>&1) \
+        || { log "CREDENTIAL: $(tail -n 1 <<<"$out")"; return 1; }
+    [[ $out =~ ^[a-z_][a-z0-9_]{0,62}\ enabled$ ]] \
+        || { log "CREDENTIAL: the service's database mode is off: it would consume no rotated credential"; return 1; }
+    printf '%s' "${out%% *}"
+}
+runtime_credential_expectation() {   # <role> <app role>: "<name> <role>" for the service's own database role
+    [[ $1 == "$2" ]] && printf '%s %s' "$CREDENTIAL_APP_NAME" "$1"
+    return 0
+}
 runtime_credentials_ok() {   # preflight, read-only
     local role path unit units entry n facts store seen_paths=" " seen_files=" " service=${SERVICE%.service}.service
+    local app_role=""
+    if [[ -n ${POST_MIGRATION_LOGIN_ROLES// /} ]]; then
+        app_role=$(runtime_app_role) || die "the service's database role cannot be read from its effective configuration"
+        [[ " $POST_MIGRATION_LOGIN_ROLES " == *" $app_role "* ]] \
+            || die "$service logs in as $app_role, which is not in POST_MIGRATION_LOGIN_ROLES: its password would not be rotated"
+    fi
     for entry in $RUNTIME_CREDENTIALS; do
         [[ " $POST_MIGRATION_LOGIN_ROLES " == *" ${entry%%:*} "* ]] \
             || die "RUNTIME_CREDENTIALS names ${entry%%:*}, which is not in POST_MIGRATION_LOGIN_ROLES"
@@ -893,14 +922,17 @@ runtime_credentials_ok() {   # preflight, read-only
                 || die "$unit loads the runtime credential $path but is neither $service nor a writer unit: it would receive the new password"
             writer_may_run_new "$unit" || die "$unit loads the runtime credential $path but would run the previous release"
         done
-        n=$(runtime_credential_loaded_as "$service" "$path" | grep -c .)
-        ((n == 1)) || die "the loaded configuration of $service does not load $path exactly once (systemctl show LoadCredential)"
+        # shellcheck disable=SC2046  # the expectation is "<name> <role>" or nothing
+        runtime_credential_loaded_as "$service" "$path" $(runtime_credential_expectation "$role" "$app_role") >/dev/null \
+            || die "the effective configuration of $service does not load $path as the application's only source (see above)"
     done
 }
-runtime_credential_loaded_as() {   # <unit> <path>: the credential name(s) under which the unit's LOADED configuration loads path
-    systemctl show "$1" -p LoadCredential 2>/dev/null | awk -v p="$2" '
-        { for (i = 1; i <= NF; i++) { f = $i; sub(/^LoadCredential=/, "", f); n = index(f, ":")
-              if (n > 1 && substr(f, n + 1) == p) print substr(f, 1, n - 1) } }' | sort -u
+runtime_credential_loaded_as() {   # <unit> <path> [name role]: the one credential name under which the unit's EFFECTIVE
+    local out                      # configuration (typed D-Bus properties) loads path, from no other source
+    out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/credential_probe.py" unit "$1" "$2" ${3:+--name "$3"} ${4:+--role "$4"} 2>&1) \
+        || { log "CREDENTIAL: $(tail -n 1 <<<"$out")"; return 1; }
+    [[ $out =~ ^[A-Za-z0-9_.-]+$ ]] || { log "CREDENTIAL: unexpected credential name for $2 in $1"; return 1; }
+    printf '%s\n' "$out"
 }
 runtime_credential_copy() {   # <unit> <pid> <name>: the copy systemd gave this invocation (seen from the process itself)
     local copy=/proc/$2/root/run/credentials/$1/$3
@@ -919,11 +951,10 @@ runtime_credential_loaders_stopped() {   # before the rotation: nothing that loa
     done
     return $ok
 }
-runtime_credential_consumed() {   # <unit> <path> <rotated at, monotonic us> [pid]: its process runs on the rotated file
-    local unit=$1 path=$2 since=$3 want=${4:-} names line state="" pid="" start=""
-    names=$(runtime_credential_loaded_as "$unit" "$path")
-    [[ -n $names && $names != *$'\n'* ]] \
-        || { log "CREDENTIAL: the loaded configuration of $unit does not load $path exactly once"; return 1; }
+runtime_credential_consumed() {   # <unit> <path> <rotated at, monotonic us> [pid] [name role]: its process runs on
+    local unit=$1 path=$2 since=$3 want=${4:-} name=${5:-} role=${6:-} names line state="" pid="" start="" out
+    names=$(runtime_credential_loaded_as "$unit" "$path" "$name" "$role") \
+        || { log "CREDENTIAL: the effective configuration of $unit does not load $path from exactly one source"; return 1; }
     while IFS= read -r line; do
         case $line in
             ActiveState=*) state=${line#*=} ;;
@@ -937,12 +968,28 @@ runtime_credential_consumed() {   # <unit> <path> <rotated at, monotonic us> [pi
     ((start > since)) || { log "CREDENTIAL: $unit (pid $pid) started before the rotation: it holds the previous password"; return 1; }
     cmp -s -- "$(runtime_credential_copy "$unit" "$pid" "$names")" "$path" \
         || { log "CREDENTIAL: $unit (pid $pid) was not given the rotated $path"; return 1; }
+    if [[ -n $role ]]; then   # the application's database role: actual authentication, the previous password refused
+        local obsolete=$ROLLBACK_DIR/state/obsolete-$role not_before status=0
+        local -a checks
+        not_before=$(cat "$ROLLBACK_DIR/state/rotated-epoch" 2>/dev/null) && [[ $not_before =~ ^[0-9]+(\.[0-9]+)?$ ]] \
+            || { log "CREDENTIAL: the rotation time was not recorded"; return 1; }
+        checks=(--not-before "$not_before")
+        [[ -s $obsolete ]] && checks+=(--obsolete "$obsolete")
+        out=$("$VENV_PYTHON" -I -B "$KD_DIR/credential_probe.py" authenticate "$unit" "$pid" "$role" "$names" \
+                "$(proc_cwd "$pid")" "${checks[@]}" 2>&1) || status=$?
+        rm -f -- "$obsolete"
+        ((status == 0)) || { log "CREDENTIAL: $(tail -n 1 <<<"$out")"; return 1; }
+        log "runtime credential: $(tail -n 1 <<<"$out")"
+    fi
     log "runtime credential: $unit (pid $pid) runs on the rotated $path"
 }
-runtime_credentials_consumed() {   # <rotated at> <pid>: the service runs on every rotated file
-    local role service=${SERVICE%.service}.service
+runtime_credentials_consumed() {   # <rotated at> <pid>: the service runs on every rotated file, and authenticates
+    local role app_role service=${SERVICE%.service}.service
+    app_role=$(runtime_app_role) || return 1
     for role in $POST_MIGRATION_LOGIN_ROLES; do
-        runtime_credential_consumed "$service" "$(runtime_credential_path "$role")" "$1" "$2" || return 1
+        # shellcheck disable=SC2046  # the expectation is "<name> <role>" or nothing
+        runtime_credential_consumed "$service" "$(runtime_credential_path "$role")" "$1" "$2" \
+            $(runtime_credential_expectation "$role" "$app_role") || return 1
     done
 }
 runtime_credential_writers_settled() {   # <rotated at>: every running writer that loads a credential file runs on the
@@ -974,11 +1021,14 @@ sys.stdout.write("SCRAM-SHA-256$%d:%s$%s:%s" % (rounds, b64(salt), b64(hashlib.s
 }
 readonly SCRAM_RE='^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$'
 rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a new password per role, for this release
-    local role path new verifier
+    local role path new verifier stored obsolete
+    date +%s.%N >"$ROLLBACK_DIR/state/rotated-epoch" || { log "CREDENTIAL: cannot record the rotation time"; return 1; }
     for role in $POST_MIGRATION_LOGIN_ROLES; do
         path=$(runtime_credential_path "$role") || { log "CREDENTIAL: no credential file for $role"; return 1; }
         new=$path.kalillac-new
-        rm -f -- "$new"
+        obsolete=$ROLLBACK_DIR/state/obsolete-$role   # the previous password, to show the server refuses it
+        rm -f -- "$new" "$obsolete"
+        if [[ -s $path ]]; then (umask 077 && cp -- "$path" "$obsolete") || return 1; fi
         (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$new") || return 1
         [[ $(wc -c <"$new") == 64 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
         verifier=$(scram_verifier <"$new") && [[ $verifier =~ $SCRAM_RE ]] \
@@ -986,6 +1036,13 @@ rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a 
         runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" >/dev/null \
             <<<"ALTER ROLE $role PASSWORD '$verifier';" \
             || { log "CREDENTIAL: the password of $role was not replaced; $new holds the new one"; return 1; }
+        stored=$(psql_ro "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = '$role'") \
+            && [[ $("$SYSTEM_PYTHON" -I -B "$KD_DIR/credential_probe.py" scram "$new" <<<"$stored") == match ]] \
+            || { log "CREDENTIAL: the server's verifier for $role does not accept the new password; $new holds it"; return 1; }
+        if [[ -s $obsolete ]]; then
+            [[ $("$SYSTEM_PYTHON" -I -B "$KD_DIR/credential_probe.py" scram "$obsolete" <<<"$stored") == nomatch ]] \
+                || { log "CREDENTIAL: the server still accepts the previous password of $role"; return 1; }
+        fi
         mv -T -- "$new" "$path" \
             || { log "CREDENTIAL: $role has the new password but $path was not replaced: $new holds it"; return 1; }
         echo "runtime_credential=$role release=$RELEASE_COMMIT deployment=${DEPLOYMENT_ID:-none}" >>"$ROLLBACK_DIR/state/state.txt"

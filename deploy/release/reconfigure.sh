@@ -116,10 +116,15 @@ service_context() {
         path=${BASH_REMATCH[1]}; flag=""; [[ ${BASH_REMATCH[2]} == yes ]] && flag=-
         SERVICE_CONTEXT+=(-p EnvironmentFile="$flag$path")
     done < <(systemctl show -p EnvironmentFiles --value "$SERVICE")
-    for line in $(systemctl show -p LoadCredential --value "$SERVICE" | tr ' ' '\n'); do
+    # The effective LoadCredential= entries as typed D-Bus properties (never parsed from systemctl's text output).
+    local loaded
+    loaded=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/credential_probe.py" load-credentials "${SERVICE%.service}.service" 2>&1) \
+        || { log "$(tail -n 1 <<<"$loaded")"; return 1; }
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
         [[ $line =~ ^[A-Za-z0-9_.-]+:/[^[:space:]]+$ ]] || { log "unreadable LoadCredential entry of $SERVICE"; return 1; }
         SERVICE_CONTEXT+=(-p LoadCredential="$line")
-    done
+    done <<<"$loaded"
 }
 
 # e2 <step> <arguments...>: the E2 tool in a transient unit with the service's context plus the operator's
