@@ -193,7 +193,7 @@ def refence(connection, *, deployment=None, apply=True):
         raise
 
 
-def rebind(connection, *, environ, read_file, release_sha=None, apply=False, resumable=False):
+def rebind(connection, *, environ, read_file, release_sha=None, apply=False, resumable=False, begun=False):
     """A RESTORED, fenced database whose latch was active (deploy/release/restorecheck.py qualified it): bind it to
     this recovery deployment and release in one transaction, on the operator's administrative login (superuser:
     it reads the restored verifiers).
@@ -213,7 +213,10 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False, res
     the classifier must accept the catalog as `active` with exactly that binding; otherwise everything rolls back.
     Without apply it always rolls back.
 
-    Interruption (resumable: the operator record holds an earlier rebind intent of THIS deployment, _rebind_begun).
+    Interruption (resumable: the operator record holds an earlier rebind intent of THIS deployment for the same
+    release, the same restore target and the same S and P credential files, whose outcome may have committed,
+    _rebind_authorized; a refused or rolled-back intent, another release, target or credential files never
+    authorize, so neither a restored nor a substituted credential is accepted after S and P were fenced again).
     A rebind that committed and was then interrupted before its service login was verified leaves the latch bound
     to this deployment and release with S and P LOGIN; one whose verification failed was fenced again (S and P
     NOLOGIN, no password). Rerun with the same deployment, either is resumed instead of refused: the first only if
@@ -242,6 +245,9 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False, res
         if restored is None or restored[0] != ACTIVE:
             raise Refused(f"the latch is {restored[0] if restored else 'absent'}; rebind needs a restored active latch")
         resuming = bool(deployment) and restored[1] == deployment
+        if resuming and not resumable and begun:
+            raise Refused("S and P are not as this deployment's interrupted rebind left them: it is resumed only for"
+                          " the same release, restore target and credential files, never after a refused rebind")
         if not deployment or (resuming and not resumable):
             raise Refused("KALILLAC_DEPLOYMENT_ID must name the recovery deployment, not the restored binding's"
                           " (a rebind of this deployment is resumed only with its own operator record)")
@@ -322,7 +328,8 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False, res
         raise
 
 
-def transition(connection, command, *, environ, read_file, release_sha=None, apply=False, resumable=False):
+def transition(connection, command, *, environ, read_file, release_sha=None, apply=False, resumable=False,
+               begun=False):
     """One transaction on connection (the operator's administrative login). Returns a summary; raises
     Refused (nothing changed) or Failed (rolled back)."""
     from sqlalchemy import text
@@ -331,7 +338,7 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
     from kalillac_accounts.v1_schema import ACTIVE, AUTHORITY_VERSION, PREPARED, V1SchemaRefused
     if command == "rebind":
         return rebind(connection, environ=environ, read_file=read_file, release_sha=release_sha, apply=apply,
-                      resumable=resumable)
+                      resumable=resumable, begun=begun)
     if command == "refence":
         return refence(connection, deployment=environ.get("KALILLAC_DEPLOYMENT_ID", ""), apply=apply)
     roles = _roles()
@@ -430,6 +437,81 @@ def _rebind_begun(record, deployment):
     return False
 
 
+# A recorded rebind authorizes resuming only if it may have committed: applied, resumed, fenced again after a
+# failed service login, or interrupted (no outcome recorded). A refused or rolled-back rebind changed nothing.
+AUTHORIZING_OUTCOMES = frozenset({"applied", "resumed", "failed_and_refenced", None})
+_TARGET_SQL = ("SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text"
+               " FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
+
+
+def _target_identity(engine):
+    """The restore target this connection reaches: '<cluster system identifier>:<database oid>' (the same value
+    deploy/release/restorecheck.py reports as target_identity)."""
+    from sqlalchemy import text
+    with engine.connect() as connection:
+        value = connection.execute(text(_TARGET_SQL)).scalar_one()
+        connection.rollback()
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,20}:[0-9]{1,10}", value):
+        raise ValueError("no target identity")
+    return value
+
+
+def _credential_material(environ, read_file):
+    """The S and P credential files' bytes, for a salted fingerprint only (never recorded). None if unreadable."""
+    try:
+        service = read_file(environ.get(SERVICE_FILE_ENV, ""), 8192)
+        operator = read_file(environ.get(OPERATOR_FILE_ENV, ""), 8192)
+    except Exception:
+        return None
+    if not isinstance(service, bytes) or not isinstance(operator, bytes):
+        return None
+    return service + b"\0" + operator
+
+
+def _credential_fingerprint(material, salt):
+    return hashlib.pbkdf2_hmac("sha256", material, salt, 100_000).hex()
+
+
+def _rebind_authorized(record, current, material):
+    """Whether the operator record holds a rebind intent that authorizes resuming THIS rebind: the same deployment,
+    release and restore target, the same S and P credential files (by their salted fingerprint: no credential is
+    ever recorded), and an outcome that may have committed (AUTHORIZING_OUTCOMES; a refused intent never
+    authorizes). Intents recorded without these bindings never authorize."""
+    if not record or not current.get("deployment_id") or material is None or not current.get("target"):
+        return False
+    try:
+        lines = Path(record).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    intents, outcomes = [], {}
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("action") != "v1_transition_rebind":
+            continue
+        operation = entry.get("operation_id")
+        if entry.get("phase") == "intent" and isinstance(operation, str):
+            intents.append(entry)
+        elif entry.get("phase") == "outcome" and isinstance(operation, str):
+            outcomes[operation] = entry.get("outcome")
+    for intent in intents:
+        if any(intent.get(key) != current.get(key) for key in ("deployment_id", "release_sha", "target")):
+            continue
+        if outcomes.get(intent["operation_id"]) not in AUTHORIZING_OUTCOMES:
+            continue
+        try:
+            salt = base64.b64decode(intent.get("credential_salt") or "", validate=True)
+        except ValueError:
+            continue
+        digest = intent.get("credential_digest")
+        if len(salt) == 16 and isinstance(digest, str) and hmac.compare_digest(
+                _credential_fingerprint(material, salt), digest):
+            return True
+    return False
+
+
 def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     parser = argparse.ArgumentParser(prog="v1_security_transition.py", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -452,13 +534,29 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
         print(f"refused: {RECORD_FILE_ENV} is required with --apply")
         return 2
     entry = {"action": "v1_transition_" + args.command, "release_sha": getattr(args, "release_sha", None),
-             "deployment_id": environ.get("KALILLAC_DEPLOYMENT_ID", "")}
+             "deployment_id": environ.get("KALILLAC_DEPLOYMENT_ID", ""), "operation_id": str(uuid.uuid4())}
     try:
         engine = admin_engine_factory()
     except Exception:
         print("refused: the administrative connection is not configured or not readable")
         return 2
-    resumable = args.command == "rebind" and _rebind_begun(record, entry["deployment_id"])
+    resumable = begun = False
+    if args.command == "rebind":
+        # The rebind's own bindings, recorded with its intent and outcome: the restore target and a salted
+        # fingerprint of the S and P credential files (no credential, password or verifier is ever recorded).
+        try:
+            entry["target"] = _target_identity(engine)
+        except Exception:
+            engine.dispose()
+            print("refused: the restore target (cluster and database) cannot be identified")
+            return 2
+        material = _credential_material(environ, read_file)
+        if material is not None:
+            salt = secrets.token_bytes(16)
+            entry["credential_salt"] = base64.b64encode(salt).decode("ascii")
+            entry["credential_digest"] = _credential_fingerprint(material, salt)
+        begun = _rebind_begun(record, entry["deployment_id"])
+        resumable = _rebind_authorized(record, entry, material)
     try:
         if apply:
             try:
@@ -470,7 +568,7 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
             with engine.connect() as connection:
                 summary = transition(connection, args.command, environ=environ, read_file=read_file,
                                      release_sha=getattr(args, "release_sha", None), apply=apply,
-                                     resumable=resumable)
+                                     resumable=resumable, begun=begun)
         except Refused as refused:
             print(f"refused: {refused}")
             outcome, code = "refused", 2

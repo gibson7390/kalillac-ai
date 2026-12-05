@@ -559,7 +559,8 @@ def test_the_restored_binding_is_never_taken_for_an_interrupted_rebind(restored,
                      + "\n")
     before = (privileges(w), latch(w), logins(w))
     assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides={}) == 2
-    assert "still carry a password" in capsys.readouterr().out
+    # B4: an intent without this rebind's bindings (release, target, credential files) never authorizes it.
+    assert "not as this deployment's interrupted rebind left them" in capsys.readouterr().out
     assert (privileges(w), latch(w), logins(w)) == before
 
 
@@ -596,3 +597,61 @@ def test_refence_fences_this_deployments_committed_rebind(restored, capsys):
     with pytest.raises(Exception, match="inconsistent_schema"):                    # nothing V1 can start
         classify(w.owner_factory)
     assert latch(w) == ("active", v1_schema.AUTHORITY_VERSION, RECOVERY, RECOVERED_RELEASE)
+
+
+
+# --- B4: after S and P are fenced again, only the same release, target and credential files may redo the rebind -
+
+
+def refenced_rebind(w):
+    """A rebind of the recovery deployment interrupted after its commit, then fenced again (a halted handoff)."""
+    interrupted_rebind(w)
+    assert run(w, "refence", "--apply") == 0
+    assert not any(logins(w).values()) and not any(stored_verifiers(w).values())
+
+
+@pytest.mark.parametrize("case", ["restored_passwords", "restored_password_in_one_file", "substituted_credentials",
+                                  "changed_release", "previously_refused_operation"])
+def test_a_refenced_rebind_is_redone_only_on_its_own_authority(restored, case, capsys):
+    w = restored
+    refenced_rebind(w)
+    release = RECOVERED_RELEASE
+    if case == "restored_passwords":
+        w.passwords = dict(w.restored_passwords)       # the verifiers that could have refused them are gone
+    elif case == "restored_password_in_one_file":
+        w.passwords["operator"] = w.restored_passwords["operator"]
+    elif case == "substituted_credentials":
+        w.passwords = {"service": secret(), "operator": secret()}
+    elif case == "changed_release":
+        release = "c" * 40
+    elif case == "previously_refused_operation":
+        # The committed rebind's own outcome recorded as refused: it no longer authorizes anything.
+        entries = [json.loads(line) for line in w.record.read_text().splitlines()]
+        intent = next(e for e in reversed(entries) if e["action"] == "v1_transition_rebind" and e["phase"] == "intent")
+        with w.record.open("a") as record:
+            record.write(json.dumps({**intent, "phase": "outcome", "outcome": "refused"}) + chr(10))
+    before = (privileges(w), latch(w), logins(w), stored_verifiers(w))
+    assert run(w, "rebind", "--release-sha", release, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: True) == 2
+    assert "not as this deployment's interrupted rebind left them" in capsys.readouterr().out
+    assert (privileges(w), latch(w), logins(w), stored_verifiers(w)) == before
+    for role in ("service", "operator"):
+        assert not can_log_in(w, role, w.passwords[role])
+        assert not can_log_in(w, role, w.restored_passwords[role])
+
+
+def test_a_refenced_rebind_is_redone_with_its_own_files_and_records_no_credential(restored, capsys):
+    w = restored
+    refenced_rebind(w)
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: True) == 0
+    assert latch(w) == ("active", v1_schema.AUTHORITY_VERSION, RECOVERY, RECOVERED_RELEASE)
+    for role in ("service", "operator"):
+        assert can_log_in(w, role, w.passwords[role])
+        assert not can_log_in(w, role, w.restored_passwords[role])
+    text_ = w.record.read_text()
+    entries = [json.loads(line) for line in text_.splitlines()]
+    rebinds = [e for e in entries if e["action"] == "v1_transition_rebind"]
+    assert all(e.get("target") and e.get("credential_digest") and e.get("operation_id") for e in rebinds)
+    assert not any(p in text_ for p in (*w.passwords.values(), *w.restored_passwords.values()))
+    assert "SCRAM-SHA-256" not in text_ and "postgresql" not in text_

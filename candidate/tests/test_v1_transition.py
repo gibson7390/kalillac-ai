@@ -154,3 +154,73 @@ def test_only_a_recorded_rebind_intent_of_the_same_deployment_makes_a_rebind_res
     assert transition._rebind_begun(str(record), "recovery")
     assert not transition._rebind_begun(str(record), "")
     assert not transition._rebind_begun("", "recovery")
+
+
+# --- B4: resuming an interrupted rebind is bound to its release, restore target and credential files -----------
+
+
+def _authority_record(tmp_path, *, outcome="__none__", **changes):
+    import base64
+    import json
+    salt = b"s" * 16
+    material = b"service-file" + b"\0" + b"operator-file"
+    intent = {"action": "v1_transition_rebind", "phase": "intent", "deployment_id": "recovery",
+              "release_sha": "b" * 40, "target": "7311234567890123456:16384", "operation_id": "op-1",
+              "credential_salt": base64.b64encode(salt).decode(),
+              "credential_digest": transition._credential_fingerprint(material, salt)}
+    intent.update(changes)
+    intent = {k: v for k, v in intent.items() if v is not None}
+    lines = [intent]
+    if outcome != "__none__":
+        lines.append({**intent, "phase": "outcome", "outcome": outcome})
+    record = tmp_path / "record.jsonl"
+    record.write_text("".join(json.dumps(line) + chr(10) for line in lines))
+    current = {"deployment_id": "recovery", "release_sha": "b" * 40, "target": "7311234567890123456:16384"}
+    return str(record), current, material
+
+
+@pytest.mark.parametrize("outcome", ["__none__", "applied", "resumed", "failed_and_refenced"])
+def test_a_rebind_that_may_have_committed_authorizes_resuming_only_itself(tmp_path, outcome):
+    record, current, material = _authority_record(tmp_path, outcome=outcome)
+    assert transition._rebind_authorized(record, current, material)
+
+
+@pytest.mark.parametrize("case", [
+    "previously_refused", "rolled_back", "changed_release", "another_target", "substituted_credentials",
+    "restored_passwords", "another_deployment", "no_operation_id", "no_fingerprint", "unrecorded_target",
+    "malformed_salt", "no_record",
+])
+def test_nothing_else_authorizes_resuming_a_rebind(tmp_path, case):
+    changes, outcome = {}, "__none__"
+    if case == "previously_refused":
+        outcome = "refused"
+    elif case == "rolled_back":
+        outcome = "failed"
+    elif case == "no_operation_id":
+        changes = {"operation_id": None}
+    elif case == "no_fingerprint":
+        changes = {"credential_digest": None}
+    elif case == "malformed_salt":
+        changes = {"credential_salt": "not base64!"}
+    record, current, material = _authority_record(tmp_path, outcome=outcome, **changes)
+    if case == "changed_release":
+        current["release_sha"] = "c" * 40
+    elif case == "another_target":
+        current["target"] = "7311234567890123456:16999"           # another database (or a cluster restored anew)
+    elif case == "substituted_credentials":
+        material = b"other-service-file" + b"\0" + b"operator-file"
+    elif case == "restored_passwords":
+        material = b"restored-service-file" + b"\0" + b"restored-operator-file"
+    elif case == "another_deployment":
+        current["deployment_id"] = "other"
+    elif case == "unrecorded_target":
+        current["target"] = None
+    elif case == "no_record":
+        record = ""
+    assert not transition._rebind_authorized(record, current, material)
+
+
+def test_the_credential_fingerprint_is_salted_and_never_the_credential():
+    material = b'{"password": "correct horse battery staple"}' + b"\0" + b"operator"
+    one, two = (transition._credential_fingerprint(material, salt) for salt in (b"a" * 16, b"b" * 16))
+    assert one != two and "correct horse" not in one and len(one) == 64
