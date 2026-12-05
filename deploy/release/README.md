@@ -25,6 +25,8 @@ web root, and never deletes a release or rollback directory.
 | `commercialcheck.py` | The production commercial preflight for `reconfigure.sh` (runtime imports, commercial catalog, live process binding). |
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
+| `restore-handoff.sh` | Puts a qualified restore back into service, fenced: rotation, rebind, payments reconciled, qualified startup, then exposure. |
+| `credential_probe.py` | Typed systemd (D-Bus) evidence of how a unit loads its runtime credential, and the application's actual login. |
 | `rehearsalcheck.py` | Requires a signed, successful restoration-and-migration rehearsal before `window.sh` fences anything. |
 | `backup-window.sh` | The scheduled backup: fence, recovery point, service restored, verification recorded for monitoring. |
 | `volumecheck.py` | Checks, read-only, that paths (derived from the running processes in production, plus `ENCRYPTED_PATHS`) and every swap area are on dm-crypt volumes, every member of the stack. |
@@ -339,7 +341,36 @@ before any change unless all of these hold:
 
 In one transaction, S and P get `LOGIN` with only the new verifiers, and the latch is bound to the recovery
 deployment and release. The unchanged classifier must accept the result inside that transaction. If S then cannot
-log in through the application path, S and P are `NOLOGIN` again. Every outcome is appended to the operator record.
+log in through the application path, S and P are `NOLOGIN` again, with no password. Every outcome is appended to
+the operator record.
+
+A rebind interrupted after its commit is resumed only by the same deployment, and only when its operator record
+holds that deployment's own rebind intent:
+
+* S and P can log in: they must be exactly that deployment's binding, release and credentials. Nothing changes; the
+  service login is verified again (outcome `resumed`).
+* S and P are fenced again with no password: the rebind runs again.
+* Anything else under that deployment is refused.
+
+`restorecheck.py` refuses (`v1_authority_logins`) any login that reaches a V1 function's `EXECUTE` grantee by
+membership, inherited or `SET ROLE` only (a login with `INHERIT FALSE, SET TRUE` holds no privilege by
+`has_function_privilege`, yet can `SET ROLE` and call the function), or that reaches the owner role other than as
+the schema's owner.
+
+**The restore handoff** (`restore-handoff.sh <restorecheck output> <live|test>`, as root, on the recovery host,
+with the service stopped) is the only path from a qualified restore to public traffic. It runs these steps in order,
+and any failure before the last one halts fenced (`RESTORE_HANDOFF_HALTED`). Running it again continues a halted
+handoff, including a committed rebind.
+
+1. Traffic fence on.
+2. Runtime credentials rotated (`rotate_runtime_credentials`: the stored verifier accepts the new password and
+   refuses the old one), then `LOGIN`.
+3. `rebind` in the service's context.
+4. Outstanding payments: `billing_reconcile_all.py --include-active`, the dry run, then
+   `--apply --expect-stripe-mode`. Every account must end reconciled or unchanged.
+5. Qualified startup: health, `runtime_credentials_consumed` (typed configuration, actual authentication, old
+   passwords refused), the effective unit and process, the revision and the latch binding.
+6. The fence lifted. Prints `KALILLAC_RESTORE_HANDOFF_COMPLETE`.
 
 **Customer-account recovery after a restore** is restricted and audited. A recoverable account comes back only by
 `tools/v1_account_support.py reinstate` (the operator role P, `v1_reinstate`, event `account_reinstate`, the
@@ -347,6 +378,16 @@ operator's reason recorded with the operation id), after the operator has confir
 sessions stay ended, and it can sign in only after a password reset by email (`v1_reset_password`, the only path
 that clears the restore gate, with a new credential): the restored credential is never accepted again. An account
 closed after the point is inactive and `v1_reinstate` refuses it (`not_quarantined`); no reset is issued to it.
+
+The reset route exists only under profile **C3** (`profiles/C3-recovery.env.template`). C3 is C2 with
+`KALILLAC_ACCOUNT_RECOVERY_ENABLED` on and the email provider settings, and nothing else. C1 and C2 keep recovery
+off, so on them a reinstated customer has no way back to a password: apply C3 after the restore handoff completes
+on C2.
+
+In V1 mode, only `v1_issue_reset_token` issues a token, and only to an active account with a verified email that is
+neither quarantined nor deletion-requested. Email verification and registration V2 stay off. The reset ends every
+session and advances the epoch, and a reset never signs in. The customer then signs in with the new password, and
+`v1_issue_session` issues a new session against the new hash only.
 
 `tests/launch-schema-rehearsal.sh` runs the launch database path on the real schema in `window.sh`'s order. It is
 hosted, in `.github/workflows/launch-schema-rehearsal.yml`, and needs the DR tool and the full history in the tree.
@@ -372,10 +413,18 @@ The steps:
    (`pg_dumpall --roles-only`, with their old verifiers) and fenced. It is first refused (live sessions,
    unrestricted accounts, an active closed account); the printed statements are run with every guard in force; it
    then qualifies with evidence reconciling exactly its obligations (the latch `active`), and is refused for
-   unreconciled or mismatched obligations and with S able to log in. Recovery: R and A get new passwords and
-   `LOGIN`. `rebind` is refused with S's restored credential, then binds the latch with new S and P credentials.
-   Every restored credential (R, S, P) is refused. P, over its new login, reinstates the changed customer (sessions
-   still ended, restore gate and unusable credential kept) and is refused for the closed one;
+   unreconciled or mismatched obligations, with S able to log in, and with a login reaching P by `SET ROLE` only.
+   Recovery: R and A get new passwords and `LOGIN`. `rebind` is refused with S's restored credential. Interrupted
+   after its commit (the service login fails), it leaves S and P fenced with no password; the rerun binds the
+   latch with new S and P credentials, and a further rerun is `resumed` without change (`check`: active). Every
+   restored credential (R, S, P) is refused. The outstanding payments are listed through R alone
+   (`billing_reconcile_all.py --include-active` dry run: U's subscription, S's pending Checkout; no Stripe call).
+   P, over its new login, reinstates the changed customer (sessions still ended, restore gate and unusable
+   credential kept) and is refused for the closed one. Then, through S over its new login:
+   * no session is issued while the gate holds, with either credential;
+   * a reset token is issued for the reinstated customer, and none for the closed one;
+   * the reset succeeds once (`password_reset` event), and its replay is `invalid_token`;
+   * a new session is issued with the new hash only, and the restored sessions stay ended;
 8. `rotate_runtime_credentials` for both post-migration roles: per role, the new password logs in (libpq, psycopg);
    the previous one, the stored verifier and the unix socket are refused.
 
@@ -508,7 +557,8 @@ the service can read it and no other account can (`launcher_expected`). `LAUNCHE
 
 ### Commercial activation N1 → C1 → C2 (`reconfigure.sh`)
 
-After N1 is active, `reconfigure.sh check|apply profiles/<C1|C2>.env` activates the commercial service. It moves
+After N1 is active, `reconfigure.sh check|apply profiles/<C1|C2>.env` activates the commercial service, and
+`profiles/C3.env` then adds customer account recovery (C2 plus the reset route; see the restore section). It moves
 no code, no schema and no release pointer.
 
 1. **Preflight**, read-only.

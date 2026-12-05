@@ -28,8 +28,11 @@
 #      fenced, and qualified only with evidence reconciling exactly its obligations (refused unreconciled,
 #      mismatched, or with S able to log in). Then its recovery: R and A rotated (the window's part), the latch
 #      rebound by tools/v1_security_transition.py rebind with the recovery deployment's NEW S and P credentials
-#      (refused with S's restored one), P reinstating the changed customer over its new login (the closed one
-#      refused); every restored credential (R, S, P) refused.
+#      (refused with S's restored one; interrupted after its commit, fenced again, redone, then resumed unchanged;
+#      refused while a login reaches P by SET ROLE only), the outstanding payments listed through R alone (dry run,
+#      no Stripe call), P reinstating the changed customer over its new login (the closed one refused), then S
+#      resetting its password once (C3: the restore gate holds until then; the closed customer gets no token) and
+#      issuing a session with the new credential only; every restored credential (R, S, P) refused.
 #   8. runtime access bound to the release: lib.sh rotate_runtime_credentials (as window.sh runs it) gives each
 #      post-migration role a new password in its own credential file and only its SCRAM verifier to the server;
 #      per role, the new password logs in over TCP (libpq and psycopg), the previous one is refused on both, the
@@ -656,6 +659,20 @@ PY
         fi
         grep -qx "RESTORE_REFUSED v1_authority_logins" "$evidence/qualify-s-login-$point.txt"
         "${pgt[@]}" -d postgres -c "ALTER ROLE kalillac_v1_service NOLOGIN" >/dev/null
+        # A login holding P only through SET ROLE (no inherited privilege: has_function_privilege says no) can still
+        # SET ROLE kalillac_v1_operator and reinstate an account: refused too, then removed.
+        "${pgt[@]}" -d postgres -v ON_ERROR_STOP=1 -q >/dev/null <<'SQL'
+CREATE ROLE kalillac_rehearsal_set_role LOGIN NOINHERIT;
+GRANT kalillac_v1_operator TO kalillac_rehearsal_set_role WITH INHERIT FALSE, SET TRUE;
+SQL
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT has_function_privilege('kalillac_rehearsal_set_role',
+              'kalillac.v1_reinstate(uuid, uuid)', 'EXECUTE') || ' ' || pg_has_role('kalillac_rehearsal_set_role',
+              'kalillac_v1_operator', 'SET')") == "false true" ]]
+        if "${qualify[@]}" --reconciliation "$vault/reconciliation-$point.json" >"$evidence/qualify-set-role-$point.txt"; then
+            echo "qualified while a login could SET ROLE to P"; exit 1
+        fi
+        grep -Eq "^RESTORE_REFUSED( .*)? v1_authority_logins( |$)" "$evidence/qualify-set-role-$point.txt"
+        "${pgt[@]}" -d postgres -c "DROP ROLE kalillac_rehearsal_set_role" >/dev/null
 
         # Recovery, after qualification and before any service. The target now listens on loopback only.
         "$bin/pg_ctl" -D "$dir/pg" -m fast -w restart -o "-c listen_addresses=127.0.0.1 -k $dir/socket -p $port" >/dev/null
@@ -688,9 +705,37 @@ PY
         v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
             "$runtime_url" rebind --release-sha "$GITHUB_SHA" | tee "$evidence/v1-rebind-dry.txt"
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT deployment_id FROM kalillac.account_security_activation") == "$deployment" ]]
+        # Interrupted after the rebind commit: the service login fails (the runtime URL carries a wrong password), so
+        # S and P are fenced again, NOLOGIN with no password, while the committed binding names the recovery.
+        if v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+                "postgresql+psycopg://kalillac_app:not-$r_new@127.0.0.1:$port/$target_db" rebind --release-sha "$GITHUB_SHA" \
+                --apply >"$evidence/v1-rebind-interrupted.txt"; then
+            echo "rebind verified a service login that cannot log in"; exit 1
+        fi
+        tail -n 1 "$work/v1-record.jsonl" | grep -q '"action":"v1_transition_rebind".*"outcome":"failed_and_refenced"'
+        [[ $("${pgt[@]}" -At -d postgres -c "SELECT string_agg(rolname || ':' || rolcanlogin || ':' || (rolpassword IS NULL), ' '
+              ORDER BY rolname) FROM pg_authid WHERE rolname IN ('kalillac_v1_service', 'kalillac_v1_operator')") \
+              == "kalillac_v1_operator:false:true kalillac_v1_service:false:true" ]]
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT deployment_id FROM kalillac.account_security_activation") == "$recovery" ]]
+        # The rerun, with this deployment's own operator record, rebinds the fenced-again state.
         v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
             "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply | tee "$evidence/v1-rebind.txt"
         tail -n 1 "$work/v1-record.jsonl" | grep -q '"action":"v1_transition_rebind".*"outcome":"applied"'
+        # Interrupted after the commit and before the outcome was recorded: the rerun verifies and changes nothing.
+        v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply | tee "$evidence/v1-rebind-resumed.txt"
+        tail -n 1 "$work/v1-record.jsonl" | grep -q '"action":"v1_transition_rebind".*"outcome":"resumed"'
+        v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+            "$runtime_url" check | tee "$evidence/v1-check-recovered.txt"
+        grep -q '"state": "active"' "$evidence/v1-check-recovered.txt"
+        # Outstanding payments, before any service: the dry run lists them through R alone (no Stripe call); U's live
+        # subscription and S's pending Checkout. The handoff applies it (--apply --expect-stripe-mode) in the service's
+        # context; Stripe is never called here.
+        (cd candidate && migration_env env KALILLAC_DATABASE_URL="$runtime_url" "$(command -v python)" -B \
+            tools/billing_reconcile_all.py --include-active) | tee "$evidence/reconcile-dry-run.txt"
+        grep -q "^$acct_u " "$evidence/reconcile-dry-run.txt"
+        grep -q "^$acct_s .*checkout_pending" "$evidence/reconcile-dry-run.txt"
+        grep -q "^dry run: 2 accounts need attention" "$evidence/reconcile-dry-run.txt"
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT state || ' ' || deployment_id || ' ' || release_sha
               FROM kalillac.account_security_activation") == "active $recovery $GITHUB_SHA" ]]
         for pair in "kalillac_v1_service:$s_new:$s_source" "kalillac_v1_operator:$p_new:$p_source"; do
@@ -717,12 +762,56 @@ SQL
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT count(*) FROM kalillac.account_sessions s JOIN kalillac.users u ON u.id = s.user_id
               WHERE s.revoked_at IS NULL AND s.expires_at > now()
               AND (u.sessions_valid_after IS NULL OR s.created_at > u.sessions_valid_after)") == 0 ]]
+        # The reinstated customer's way back (C3: account recovery), as the application runs it through S over its
+        # NEW login: no session while the restore gate holds, whatever credential is presented; a reset token for
+        # the verified, reinstated account only (never the closed one); the reset with a new argon2id hash; the
+        # token never accepted twice; then a new session with the new credential only, the old ones staying ended.
+        local reset_token reset_digest new_hash session_digest
+        reset_token=$(python -I -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("="))')
+        reset_digest=$(printf '%s' "$reset_token" | sha256sum | cut -d' ' -f1)
+        session_digest=$(openssl rand -hex 32)
+        new_hash=$(python -c 'from argon2 import PasswordHasher; print(PasswordHasher().hash("rehearsal-new-credential"))')
+        [[ $new_hash == '$argon2id$'* ]]
+        PGPASSWORD=$s_new "$bin/psql" -X -q -v ON_ERROR_STOP=1 -At -h 127.0.0.1 -p "$port" -U kalillac_v1_service \
+            -d "$target_db" -v s="$acct_s" -v c="$acct_c" -v reset="$reset_digest" -v session="$session_digest" \
+            -v new_hash="$new_hash" -f - >"$work/reset-$point.txt" <<'SQL'
+SELECT 'gated ' || outcome FROM kalillac.v1_issue_session('00000000-0000-4000-8000-0000000000f1', repeat('a', 64), :'s',
+       '!kalillac-restore-reset-required', 30);
+SELECT 'old ' || outcome FROM kalillac.v1_issue_session('00000000-0000-4000-8000-0000000000f2', repeat('b', 64), :'s',
+       'restored-credential-s', 30);
+SELECT 'closed ' || outcome FROM kalillac.v1_issue_reset_token('00000000-0000-4000-8000-0000000000f3',
+       'closed@rehearsal.invalid', repeat('c', 64));
+SELECT 'issue ' || outcome FROM kalillac.v1_issue_reset_token('00000000-0000-4000-8000-0000000000f4',
+       'changed@rehearsal.invalid', :'reset');
+SELECT 'reset ' || outcome FROM kalillac.v1_reset_password('00000000-0000-4000-8000-0000000000f5', :'reset', :'new_hash');
+SELECT 'replay ' || outcome FROM kalillac.v1_reset_password('00000000-0000-4000-8000-0000000000f6', :'reset', :'new_hash');
+SELECT 'old-after ' || outcome FROM kalillac.v1_issue_session('00000000-0000-4000-8000-0000000000f7', repeat('d', 64), :'s',
+       'restored-credential-s', 30);
+SELECT 'session ' || outcome FROM kalillac.v1_issue_session('00000000-0000-4000-8000-0000000000f8', :'session', :'s',
+       :'new_hash', 30);
+SELECT 'closed-session ' || outcome FROM kalillac.v1_issue_session('00000000-0000-4000-8000-0000000000f9', repeat('e', 64),
+       :'c', 'restored-credential-c', 30);
+SQL
+        cp "$work/reset-$point.txt" "$evidence/customer-reset-$point.txt"
+        [[ $(cat "$work/reset-$point.txt") == $'gated not_authenticated\nold not_authenticated\nclosed not_issued\nissue issued\nreset reset\nreplay invalid_token\nold-after not_authenticated\nsession issued\nclosed-session not_authenticated' ]]
+        # Exactly one password_reset event; the gate cleared only by it; the restored sessions still ended and the
+        # only live session of S the new one; C untouched (inactive, no token, no session).
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT count(*) FROM kalillac.account_security_events
+              WHERE event_type = 'password_reset' AND user_id = '$acct_s'") == 1 ]]
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT password_reset_required || ':' || (password_hash LIKE '\$argon2id\$%')
+              FROM kalillac.users WHERE id = '$acct_s'") == "false:true" ]]
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT string_agg(s.id::text, ' ' ORDER BY s.id) FROM kalillac.account_sessions s
+              JOIN kalillac.users u ON u.id = s.user_id WHERE s.revoked_at IS NULL AND s.expires_at > now()
+              AND (u.sessions_valid_after IS NULL OR s.created_at > u.sessions_valid_after)") \
+              == "00000000-0000-4000-8000-0000000000f8" ]]
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT is_active || ':' || (SELECT count(*) FROM kalillac.account_recovery_tokens
+              WHERE user_id = '$acct_c') FROM kalillac.users WHERE id = '$acct_c'") == "false:0" ]]
     fi
 }
 restore_and_qualify "$point15" 0015_finance_ledger "$previous" "$dst15" "$dst15_port" "$target15" pg15
 echo "step 7: the 0015 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
 restore_and_qualify "$point34" 0039_billing_closure_guard "$release" "$dst34" "$dst34_port" "$target34" pg34
-echo "step 7: the activated 0039 point restored in isolation and QUALIFIED with its obligations reconciled; refused for other evidence, tampering, unreconciled or mismatched obligations, an open login and S able to log in; recovered by rotation and the audited rebind, every restored credential refused, P reinstating only the changed customer" | tee -a "$evidence/steps.txt"
+echo "step 7: the activated 0039 point restored in isolation and QUALIFIED with its obligations reconciled; refused for other evidence, tampering, unreconciled or mismatched obligations, an open login, S able to log in and a SET ROLE-only path to P; recovered by rotation and the audited rebind (interrupted after its commit: fenced again, redone, then resumed unchanged), every restored credential refused, the outstanding payments listed through R alone, P reinstating only the changed customer, who signs in again only after a one-time password reset (the closed customer issued nothing)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release
 progress "step 8: started"
