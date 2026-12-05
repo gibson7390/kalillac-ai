@@ -16,7 +16,7 @@ import pytest
 HERE = Path(__file__).resolve().parents[1]
 BASH = shutil.which("bash")
 SCRIPTS = ("lib.sh", "window.sh", "backup-window.sh", "reconfigure.sh", "stage.sh", "activate.sh", "check.sh",
-           "rollback.sh", "package.sh")
+           "rollback.sh", "package.sh", "restore-handoff.sh")
 
 
 def text(name):
@@ -337,3 +337,45 @@ def test_billing_authority_is_persisted_before_the_edge_is_opened_and_refuses_bi
     assert 'if [[ -e $BILLING_AUTHORITY ]] && ! is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then' in text
     # The refusal is part of the preflight (before any production change).
     assert text.index("if [[ -e $BILLING_AUTHORITY ]]") < text.index("PHASE=backup\nROLLBACK_DIR=")
+
+
+# --- the restore handoff (restore-handoff.sh) ------------------------------------------------------------------
+
+
+def _function(source, name):
+    start = source.index(f"{name}() {{")
+    return source[start:source.index("\n}\n", start) + 3]
+
+
+def test_the_restore_handoff_runs_the_v1_tool_exactly_as_reconfigure_does():
+    """No second recovery mechanism: the handoff's latch reader, service context and E2 runner are reconfigure.sh's."""
+    handoff, reconfigure = text("restore-handoff.sh"), text("reconfigure.sh")
+    for name in ("v1_latch", "service_context", "e2", "e2_settle", "e2_inputs_ok"):
+        assert _function(handoff, name) == _function(reconfigure, name), name
+
+
+def test_the_restore_handoff_order_fenced_until_verified():
+    source = text("restore-handoff.sh")
+    body = source[source.index("# ================================================================ 0. preflight"):]
+    ordered(body, [
+        'grep -qx RESTORE_QUALIFIED', 'db_revision', 'verify_effective_unit "$NEW_RELEASE"',
+        "runtime_credential_loaders_stopped", "runtime_credentials_ok", "e2_inputs_ok", "service_context",
+        "v1_latch", "acquire_deploy_lock",
+        "traffic_fence_on",                                              # 1. nothing public from here
+        "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",
+        "e2 rebind-dry rebind", "e2 rebind rebind", "e2_settle", '"active $DEPLOYMENT_ID $RELEASE_COMMIT"',
+        "reconcile list --include-active", "reconcile apply --apply --expect-stripe-mode",
+        'systemctl start "$SERVICE"', "wait_healthy", 'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID"',
+        "verify_running", "verify_flags", "verify_process_isolation", "db_check",
+        "traffic_fence_off",                                             # 6. exposure only after all of it
+        "verify_public", "DONE=1", "KALILLAC_RESTORE_HANDOFF_COMPLETE"])
+    assert body.count("traffic_fence_off") == 1 and body.count("KALILLAC_RESTORE_HANDOFF_COMPLETE") == 1
+
+
+def test_a_halted_restore_handoff_stays_fenced():
+    source = text("restore-handoff.sh")
+    halt = _function(source, "halt_fenced")
+    ordered(halt, ['systemctl stop "$SERVICE"', "e2_settle", "NOLOGIN", "pg_terminate_backend", "traffic_fence_on"])
+    assert "traffic_fence_off" not in halt
+    on_exit = _function(source, "on_exit")
+    ordered(on_exit, ["if ((DONE)); then exit 0; fi", "RESTORE_HANDOFF_HALTED", "trap '' INT TERM HUP", "halt_fenced"])

@@ -134,3 +134,23 @@ def test_rebind_refuses_a_malformed_release_before_any_statement():
     for release in (None, "", "A" * 40, "a" * 39):
         with pytest.raises(transition.Refused, match="release-sha"):
             transition.rebind(Connection(), environ={}, read_file=None, release_sha=release)
+
+
+# --- rebind resume: only this deployment's own recorded rebind may be resumed ---------------------------------
+
+
+def test_only_a_recorded_rebind_intent_of_the_same_deployment_makes_a_rebind_resumable(tmp_path):
+    import json
+    record = tmp_path / "record.jsonl"
+    assert not transition._rebind_begun(str(record), "recovery")                 # no record at all
+    lines = [{"action": "v1_transition_activate", "phase": "intent", "deployment_id": "recovery"},
+             {"action": "v1_transition_rebind", "phase": "intent", "deployment_id": "other"},
+             {"action": "v1_transition_rebind", "phase": "outcome", "deployment_id": "recovery"}]
+    record.write_text("".join(json.dumps(line) + chr(10) for line in lines) + "not json" + chr(10))
+    assert not transition._rebind_begun(str(record), "recovery")
+    with record.open("a") as handle:
+        handle.write(json.dumps({"action": "v1_transition_rebind", "phase": "intent", "deployment_id": "recovery"})
+                     + chr(10))
+    assert transition._rebind_begun(str(record), "recovery")
+    assert not transition._rebind_begun(str(record), "")
+    assert not transition._rebind_begun("", "recovery")

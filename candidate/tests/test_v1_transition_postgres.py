@@ -480,3 +480,84 @@ def test_a_rebind_whose_service_login_then_fails_is_fenced_again(restored, capsy
     with pytest.raises(Exception, match="inconsistent_schema"):                    # nothing V1 can start
         classify(w.owner_factory)
     assert json.loads(w.record.read_text().splitlines()[-1])["outcome"] == "failed_and_refenced"
+
+
+# --- rebind interrupted, then resumed (the restore handoff, deploy/release/restore-handoff.sh) ---------------------
+
+
+class Interrupted(BaseException):
+    """The operator's process ends after the rebind committed, before its service login was verified."""
+
+
+def interrupted_rebind(w):
+    def die():
+        raise Interrupted()
+    with pytest.raises(Interrupted):
+        run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w), verify_service=die)
+    assert latch(w) == ("active", v1_schema.AUTHORITY_VERSION, RECOVERY, RECOVERED_RELEASE)
+    assert logins(w)[w.names["service"]] and logins(w)[w.names["operator"]]
+    assert "outcome" not in json.loads(w.record.read_text().splitlines()[-1])       # no outcome was recorded
+
+
+def test_a_rebind_interrupted_after_its_commit_is_resumed_and_verified(restored, capsys):
+    w = restored
+    interrupted_rebind(w)
+    before = (privileges(w), latch(w), logins(w))
+    verified = []
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: verified.append(1) or True) == 0
+    assert '"resumed": true' in capsys.readouterr().out and verified == [1]
+    assert (privileges(w), latch(w), logins(w)) == before                           # nothing changed
+    assert json.loads(w.record.read_text().splitlines()[-1])["outcome"] == "resumed"
+    assert qualifies(w) is not None
+
+
+def test_a_resumed_rebind_whose_service_login_fails_is_fenced_again_and_can_then_be_redone(restored, capsys):
+    w = restored
+    interrupted_rebind(w)
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: False) == 1
+    assert not any(logins(w).values())
+    with pytest.raises(Exception, match="inconsistent_schema"):
+        classify(w.owner_factory)
+    # Fenced again (no password at all): the same deployment rebinds it once more with its own files.
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: True) == 0
+    assert latch(w) == ("active", v1_schema.AUTHORITY_VERSION, RECOVERY, RECOVERED_RELEASE)
+    for role in ("service", "operator"):
+        assert can_log_in(w, role, w.passwords[role])
+        assert not can_log_in(w, role, w.restored_passwords[role])
+    assert json.loads(w.record.read_text().splitlines()[-1])["outcome"] == "applied"
+
+
+def test_an_interrupted_rebind_is_not_resumed_with_other_credentials(restored, capsys):
+    w = restored
+    interrupted_rebind(w)
+    before = (privileges(w), latch(w), logins(w))
+    w.passwords = {"service": secret(), "operator": secret()}                      # not the ones it bound
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: True) == 2
+    assert "not as this deployment's interrupted rebind left them" in capsys.readouterr().out
+    assert (privileges(w), latch(w), logins(w)) == before
+
+
+def test_an_interrupted_rebind_is_not_resumed_for_another_release(restored, capsys):
+    w = restored
+    interrupted_rebind(w)
+    assert run(w, "rebind", "--release-sha", "c" * 40, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: True) == 2
+    assert "not as this deployment's interrupted rebind left them" in capsys.readouterr().out
+
+
+def test_the_restored_binding_is_never_taken_for_an_interrupted_rebind(restored, capsys):
+    """A rebind intent recorded under the RESTORED deployment's name does not let that binding be reused: its S
+    and P still carry the restored verifiers."""
+    w = restored
+    w.environ = {**w.environ, "KALILLAC_DEPLOYMENT_ID": DEPLOYMENT}
+    with w.record.open("a") as record:
+        record.write(json.dumps({"action": "v1_transition_rebind", "phase": "intent", "deployment_id": DEPLOYMENT})
+                     + "\n")
+    before = (privileges(w), latch(w), logins(w))
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides={}) == 2
+    assert "still carry a password" in capsys.readouterr().out
+    assert (privileges(w), latch(w), logins(w)) == before

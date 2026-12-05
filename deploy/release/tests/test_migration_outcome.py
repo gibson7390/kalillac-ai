@@ -231,6 +231,20 @@ stat() {
 }
 writer_may_run_new() { [[ $1 != old-worker.service ]]; }
 die() { echo "DIE $*"; exit 3; }
+# The effective configuration: the REAL credential_probe.py, with busctl answering typed properties built from the
+# simulated units (fake_systemd_bus.py). The application's own login (authenticate) is replaced: KD_AUTH=ok or a
+# refusal; credential_probe.py authenticate itself is covered by test_credential_probe.py. (Git Bash would rewrite
+# the /... paths for a native Windows python: MSYS2_ARG_CONV_EXCL keeps them as the harness wrote them.)
+KD_UNITS_NATIVE=$T/units; command -v cygpath >/dev/null && KD_UNITS_NATIVE=$(cygpath -w "$T/units")
+credential_probe() {   # the scenario's unit settings are shell variables: export them to the bus (unset stays unset)
+    (export KD_SHOW_CRED KD_UNIT_ENV KD_PASS_ENV KD_LOAD_STATE KD_RELOAD
+     MSYS2_ARG_CONV_EXCL="*" "$KD_PYTHON" -I -B "$KD_FAKEBUS" "$KD_DEPLOY" "$KD_UNITS_NATIVE" "$@")
+}
+credential_probe_app() {
+    echo "probe-app $*" >>"$T/calls"
+    [[ ${KD_AUTH-ok} == ok ]] || { echo "CREDENTIAL_REFUSED $KD_AUTH" >&2; return 1; }
+    echo "RUNTIME_AUTHENTICATED unit=$2 pid=$3 role=$4 name=$5"
+}
 # systemd: the loaded LoadCredential= of a unit (its unit file and drop-ins, or KD_SHOW_CRED), its main process
 # (KD_STATE, KD_PID, KD_START: monotonic us) and which units run (KD_ACTIVE).
 systemctl() {
@@ -254,6 +268,7 @@ systemctl() {
 
 def cred_run(tmp_path, body, **env):
     extra = dict(KD_PYTHON=sys.executable.replace("\\", "/"), **env)
+    extra.update(KD_FAKEBUS=str(Path(__file__).resolve().parent / "fake_systemd_bus.py"), KD_DEPLOY=str(HERE))
     old = dict(os.environ)
     os.environ.update(extra)
     try:
@@ -349,9 +364,9 @@ POSIX = pytest.mark.skipif(os.name == "nt", reason="real symbolic and hard links
                  "stray.service loads the runtime credential", id="credential-store-relative"),
     pytest.param('echo "LoadCredentialEncrypted=x:$T/app.cred" >"$T/units/stray.service"',
                  "stray.service loads the runtime credential", id="encrypted-form"),
-    pytest.param("KD_SHOW_CRED=none", "loaded configuration of kalillac.service does not load", id="not-loaded"),
+    pytest.param("KD_SHOW_CRED=none", "effective configuration of kalillac.service does not load", id="not-loaded"),
     pytest.param('KD_SHOW_CRED="LoadCredential=a:$T/app.cred LoadCredential=b:$T/app.cred"',
-                 "loaded configuration of kalillac.service does not load", id="loaded-twice"),
+                 "effective configuration of kalillac.service does not load", id="loaded-twice"),
     pytest.param('mkdir -p "$T/real"; mv "$T/app.cred" "$T/real/app.cred"; ln -s "$T/real" "$T/dir";'
                  ' RUNTIME_CREDENTIALS="kalillac_app:$T/dir/app.cred";'
                  ' echo "LoadCredential=kalillac_db_password:$T/dir/app.cred" >"$T/units/kalillac.service"',
@@ -373,7 +388,36 @@ def test_a_runtime_credential_file_is_never_shared_or_reachable_under_another_na
         assert "PASSED" not in done.stdout and refusal in done.stdout, done.stdout + done.stderr
 
 
-CONSUMED = SERVICE_LOADS + r'''printf rotated >"$T/app.cred"
+# The effective configuration, as typed D-Bus properties: a mounted copy of the file is not enough. The service must
+# load it under the name the application reads, from no other source, log in as the rotated role and set nothing
+# that bypasses the file.
+@pytest.mark.parametrize("setup, refusal", [
+    pytest.param("", None, id="as-the-application-reads-it"),
+    pytest.param('echo "LoadCredential=db:$T/app.cred" >"$T/units/kalillac.service"',
+                 "as 'db', but the application reads 'kalillac_db_password'", id="another-name"),
+    pytest.param('mkdir -p "$T/units/kalillac.service.d"; echo "SetCredential=kalillac_db_password:x"'
+                 ' >"$T/units/kalillac.service.d/set.conf"', "other source(s) for the credential", id="set-credential"),
+    pytest.param('echo "ImportCredential=kalillac_*" >>"$T/units/kalillac.service"', "other source(s) for the credential",
+                 id="import-credential"),
+    pytest.param('KD_UNIT_ENV="KALILLAC_DB_ENABLED=1 KALILLAC_DATABASE_URL=postgresql://x"',
+                 "sets KALILLAC_DATABASE_URL", id="database-url"),
+    pytest.param('KD_UNIT_ENV="KALILLAC_DB_ENABLED=1"; KD_PASS_ENV=PGPASSWORD', "sets PGPASSWORD", id="passed-pgpassword"),
+    pytest.param('KD_UNIT_ENV="KALILLAC_DB_ENABLED=1 KALILLAC_DB_USER=kalillac_admin"',
+                 "logs in as kalillac_admin, which is not in POST_MIGRATION_LOGIN_ROLES", id="another-role"),
+    pytest.param('KD_UNIT_ENV=""', "cannot be read from its effective configuration", id="database-disabled"),
+    pytest.param("KD_RELOAD=1", "daemon-reload pending", id="daemon-reload-pending"),
+    pytest.param("KD_LOAD_STATE=not-found", "kalillac.service is not loaded", id="not-loaded"),
+])
+def test_the_effective_configuration_must_load_the_file_as_the_application_reads_it(tmp_path, setup, refusal):
+    done, _, log = cred_run(tmp_path, SERVICE_LOADS + setup + '\nruntime_credentials_ok; echo PASSED')
+    if refusal is None:
+        assert done.stdout.strip().splitlines()[-1] == "PASSED", done.stdout + done.stderr + log
+        assert "LoadUnit s kalillac.service" in (tmp_path / "units" / ".busctl").read_text(encoding="utf-8")
+    else:
+        assert "PASSED" not in done.stdout and refusal in done.stdout + log, done.stdout + done.stderr + log
+
+
+CONSUMED = SERVICE_LOADS + r'''printf rotated >"$T/app.cred"; printf 1000.5 >"$ROLLBACK_DIR/state/rotated-epoch"
 runtime_credential_copy() { printf '%s' "${KD_COPY:-rotated}" >"$T/copy.$1"; printf '%s' "$T/copy.$1"; }
 '''
 
@@ -387,6 +431,12 @@ runtime_credential_copy() { printf '%s' "${KD_COPY:-rotated}" >"$T/copy.$1"; pri
     pytest.param("KD_START=", "is not running a main process", id="start-unknown"),
     pytest.param("KD_COPY=previous-password", "was not given the rotated", id="previous-copy"),
     pytest.param("KD_SHOW_CRED=none", "does not load", id="not-in-the-loaded-configuration"),
+    pytest.param('KD_AUTH="the previous password of kalillac_app still logs in"', "previous password of kalillac_app still",
+                 id="previous-password-still-accepted"),
+    pytest.param('KD_AUTH="kalillac.service sets PGPASSWORD"', "sets PGPASSWORD", id="process-bypass"),
+    pytest.param('rm "$ROLLBACK_DIR/state/rotated-epoch"', "the rotation time was not recorded", id="no-rotation-time"),
+    pytest.param('KD_UNIT_ENV="KALILLAC_DB_ENABLED=1 KALILLAC_DB_PASSWORD=x"', "bypasses the rotated credential",
+                 id="unit-bypass"),
 ])
 def test_the_service_must_be_shown_to_run_on_the_rotated_credential(tmp_path, setup, refusal):
     done, _, log = cred_run(tmp_path, CONSUMED + setup + '\nruntime_credentials_consumed 1000 4242; echo "rc=$?"')

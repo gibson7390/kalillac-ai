@@ -20,8 +20,9 @@ What must hold, every check required:
    revision has is present), `prepared_transactions` (none).
 2. No service runs before qualification: every --fenced-role exists (`fenced_roles_present`); none of them, and no
    non-superuser login role that is a member of one, can log in (`fenced_roles_that_can_log_in`); no non-superuser
-   login role can execute any V1 account-security authority (`v1_authority_logins`: kalillac.v1_* functions, so the
-   V1 service S and operator P are NOLOGIN whatever --fenced-role names); no session of any non-superuser role is
+   login role can execute any V1 account-security authority, itself or through any role it is a member of, SET
+   ROLE-only memberships included (`v1_authority_logins`: kalillac.v1_* functions, so the V1 service S and operator
+   P are NOLOGIN, and reachable from no login, whatever --fenced-role names); no session of any non-superuser role is
    open in the database (`application_sessions_open`).
 3. Revived authentication material is invalid: no session that the application would accept (`usable_sessions`:
    unrevoked, unexpired, and created after its account's session epoch `users.sessions_valid_after`); no unconsumed,
@@ -209,11 +210,18 @@ def catalog_checks(args):
            "SELECT count(*) FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND"
            f" (r.rolname = ANY ({fenced}) OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = ANY ({fenced})"
            " AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')))", lambda v: v == "0")
+    # Through ANY role the login reaches: a grantee of EXECUTE (PUBLIC included) that is the login itself, inherited,
+    # or only reachable by SET ROLE (a membership WITH INHERIT FALSE, SET TRUE: has_function_privilege on the login
+    # alone misses it); or the functions' owner (the V1 executor), unless reached as a member of the schema's owner
+    # (the administrative migration login, which can redefine the schema anyway, like a superuser).
     yield ("v1_authority_logins",
            "SELECT count(*) FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND EXISTS ("
            "SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace"
-           f" WHERE n.nspname = '{SCHEMA}' AND p.proname LIKE 'v1\\_%'"
-           " AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE'))", lambda v: v == "0")
+           " CROSS JOIN LATERAL pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a"
+           f" WHERE n.nspname = '{SCHEMA}' AND p.proname LIKE 'v1\\_%' AND a.privilege_type = 'EXECUTE' AND ("
+           "(a.grantee <> p.proowner AND (a.grantee = 0 OR pg_catalog.pg_has_role(r.oid, a.grantee, 'MEMBER')))"
+           " OR (pg_catalog.pg_has_role(r.oid, p.proowner, 'MEMBER')"
+           " AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER'))))", lambda v: v == "0")
     yield ("application_sessions_open",
            "SELECT count(*) FROM pg_catalog.pg_stat_activity a JOIN pg_catalog.pg_roles r ON r.oid = a.usesysid"
            " WHERE a.datname = pg_catalog.current_database() AND a.pid <> pg_catalog.pg_backend_pid()"

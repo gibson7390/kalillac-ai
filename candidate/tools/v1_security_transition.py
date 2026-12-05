@@ -166,7 +166,7 @@ def refence(connection):
             connection.exec_driver_sql(f"ALTER ROLE {role} NOLOGIN PASSWORD NULL")
 
 
-def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
+def rebind(connection, *, environ, read_file, release_sha=None, apply=False, resumable=False):
     """A RESTORED, fenced database whose latch was active (deploy/release/restorecheck.py qualified it): bind it to
     this recovery deployment and release in one transaction, on the operator's administrative login (superuser:
     it reads the restored verifiers).
@@ -184,7 +184,16 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
     with only the SCRAM verifiers of their new passwords (and CONNECT); the latch keeps `active` and its authority
     version and gets a new activation id, this deployment, this release and the time. Inside the same transaction
     the classifier must accept the catalog as `active` with exactly that binding; otherwise everything rolls back.
-    Without apply it always rolls back."""
+    Without apply it always rolls back.
+
+    Interruption (resumable: the operator record holds an earlier rebind intent of THIS deployment, _rebind_begun).
+    A rebind that committed and was then interrupted before its service login was verified leaves the latch bound
+    to this deployment and release with S and P LOGIN; one whose verification failed was fenced again (S and P
+    NOLOGIN, no password). Rerun with the same deployment, either is resumed instead of refused: the first only if
+    the latch is exactly this deployment's binding and S's and P's stored verifiers accept exactly this
+    deployment's credential files (nothing is changed; the caller then verifies the service login, and fences
+    again on failure); the second only if S and P carry no password at all (no restored credential can remain),
+    and it is rebound as above with new verifiers. Any other state with this deployment is refused."""
     from sqlalchemy import text
     from sqlalchemy.orm import Session
     from kalillac_accounts.v1_schema import ACTIVE, AUTHORITY_VERSION, V1SchemaRefused, classify
@@ -205,8 +214,11 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
                                         " WHERE singleton_id = 1 FOR UPDATE")).one_or_none()
         if restored is None or restored[0] != ACTIVE:
             raise Refused(f"the latch is {restored[0] if restored else 'absent'}; rebind needs a restored active latch")
-        if not deployment or restored[1] == deployment:
-            raise Refused("KALILLAC_DEPLOYMENT_ID must name the recovery deployment, not the restored binding's")
+        resuming = bool(deployment) and restored[1] == deployment
+        if not deployment or (resuming and not resumable):
+            raise Refused("KALILLAC_DEPLOYMENT_ID must name the recovery deployment, not the restored binding's"
+                          " (a rebind of this deployment is resumed only with its own operator record)")
+        binding = _binding(session)
         receipt = json.loads(session.execute(text(
             "SELECT obj_description('kalillac.account_registration_activation'::regclass, 'pg_class')")).scalar_one())
         instance = session.execute(text("SELECT database_instance_id FROM kalillac.account_registration_activation"
@@ -216,15 +228,38 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
         fenced = [roles["service"], roles["operator"]]
         can_login = dict(session.execute(text("SELECT rolname, rolcanlogin FROM pg_catalog.pg_roles"
                                               " WHERE rolname = ANY(:r)"), {"r": fenced}).all())
-        if set(can_login) != set(fenced) or any(can_login.values()):
+        if set(can_login) != set(fenced):
             raise Refused("rebind runs under the restore fence: S and P must exist and be NOLOGIN")
-        if not _ingress_closed(session, logins):
-            raise Refused("an application login still has an open session: close ingress first")
         if not session.execute(text("SELECT has_table_privilege('pg_catalog.pg_authid', 'SELECT')")).scalar_one():
             raise Refused("the administrative login cannot read the restored verifiers (pg_authid): use a superuser")
-        service, operator = _passwords(environ, read_file, roles, instance, deployment)
         stored = dict(session.execute(text("SELECT rolname, rolpassword FROM pg_catalog.pg_authid"
                                            " WHERE rolname = ANY(:r)"), {"r": [roles["service"], roles["operator"]]}).all())
+        if resuming and all(can_login.values()):
+            # Committed, then interrupted before the service login was verified: resumed only if it is exactly
+            # this deployment's binding and credentials. Nothing changes; the caller verifies the service login.
+            service, operator = _passwords(environ, read_file, roles, instance, deployment)
+            if (binding != (ACTIVE, AUTHORITY_VERSION, deployment, release_sha)
+                    or not _verifier_accepts(service, stored.get(roles["service"]), roles["service"])
+                    or not _verifier_accepts(operator, stored.get(roles["operator"]), roles["operator"])):
+                raise Refused("S and P can log in, but not as this deployment's interrupted rebind left them")
+            connection.exec_driver_sql("SET LOCAL ROLE " + roles["owner"])
+            try:
+                after = classify(session)
+            except V1SchemaRefused as refused:
+                raise Failed(f"the classifier refused the interrupted rebind ({refused.reason})") from None
+            if after != ACTIVE:
+                raise Failed("the interrupted rebind did not verify")
+            transaction.rollback()
+            return {"command": "rebind", "from": "active_rebound_unverified", "to": after, "applied": bool(apply),
+                    "resumed": True}
+        if any(can_login.values()):
+            raise Refused("rebind runs under the restore fence: S and P must exist and be NOLOGIN")
+        if resuming and any(stored.get(role) for role in fenced):
+            # A fenced-again rebind leaves no password at all; anything else under this deployment is not ours.
+            raise Refused("S and P are fenced but still carry a password: not a rebind of this deployment fenced again")
+        if not _ingress_closed(session, logins):
+            raise Refused("an application login still has an open session: close ingress first")
+        service, operator = _passwords(environ, read_file, roles, instance, deployment)
         for password in (service, operator):
             for other in (roles["service"], roles["operator"]):
                 if _verifier_accepts(password, stored.get(other), other):
@@ -247,7 +282,8 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
             raise Failed(f"the classifier refused the result ({refused.reason})") from None
         if after != ACTIVE or _binding(session) != (ACTIVE, AUTHORITY_VERSION, deployment, release_sha):
             raise Failed("the result did not verify")
-        summary = {"command": "rebind", "from": "active_restored_fenced", "to": after, "applied": bool(apply)}
+        summary = {"command": "rebind", "from": "active_rebound_fenced" if resuming else "active_restored_fenced",
+                   "to": after, "applied": bool(apply)}
         if apply:
             transaction.commit()
         else:
@@ -259,7 +295,7 @@ def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
         raise
 
 
-def transition(connection, command, *, environ, read_file, release_sha=None, apply=False):
+def transition(connection, command, *, environ, read_file, release_sha=None, apply=False, resumable=False):
     """One transaction on connection (the operator's administrative login). Returns a summary; raises
     Refused (nothing changed) or Failed (rolled back)."""
     from sqlalchemy import text
@@ -267,7 +303,8 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
     from kalillac_accounts.v1_final_grants import e1a_statements, rollback_statements, user_columns
     from kalillac_accounts.v1_schema import ACTIVE, AUTHORITY_VERSION, PREPARED, V1SchemaRefused
     if command == "rebind":
-        return rebind(connection, environ=environ, read_file=read_file, release_sha=release_sha, apply=apply)
+        return rebind(connection, environ=environ, read_file=read_file, release_sha=release_sha, apply=apply,
+                      resumable=resumable)
     roles = _roles()
     deployment = environ.get("KALILLAC_DEPLOYMENT_ID", "")
     if command == "activate" and (not release_sha or not _SHA.fullmatch(release_sha)):
@@ -344,6 +381,26 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
         raise
 
 
+def _rebind_begun(record, deployment):
+    """Whether the operator record (one JSON object per line, _append) holds an earlier rebind intent of this
+    deployment: the only evidence that a binding to it was made by this procedure, so it may be resumed."""
+    if not record or not deployment:
+        return False
+    try:
+        lines = Path(record).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("action") == "v1_transition_rebind"
+                and entry.get("phase") == "intent" and entry.get("deployment_id") == deployment):
+            return True
+    return False
+
+
 def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     parser = argparse.ArgumentParser(prog="v1_security_transition.py", allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -371,6 +428,7 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     except Exception:
         print("refused: the administrative connection is not configured or not readable")
         return 2
+    resumable = args.command == "rebind" and _rebind_begun(record, entry["deployment_id"])
     try:
         if apply:
             try:
@@ -381,7 +439,8 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
         try:
             with engine.connect() as connection:
                 summary = transition(connection, args.command, environ=environ, read_file=read_file,
-                                     release_sha=getattr(args, "release_sha", None), apply=apply)
+                                     release_sha=getattr(args, "release_sha", None), apply=apply,
+                                     resumable=resumable)
         except Refused as refused:
             print(f"refused: {refused}")
             outcome, code = "refused", 2
@@ -390,6 +449,8 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
             outcome, code = "failed", 1
         else:
             outcome, code = "applied" if apply else ("checked" if args.command == "check" else "dry_run_passed"), 0
+            if apply and summary.get("resumed"):
+                outcome = "resumed"
             print(json.dumps(summary, sort_keys=True))
             if apply and args.command == "activate" and verify_service is not None and not verify_service():
                 print("failed: S could not log in through the application path; rolling back")

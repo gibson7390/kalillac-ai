@@ -404,7 +404,14 @@ def test_the_v1_login_check_counts_any_non_superuser_login_that_can_execute_an_a
     args = type("A", (), {"fenced_role": ["kalillac_app"]})()
     sql = dict((c, s) for c, s, _ in restorecheck.catalog_checks(args))["v1_authority_logins"]
     assert "r.rolcanlogin AND NOT r.rolsuper" in sql and r"p.proname LIKE 'v1\_%'" in sql
-    assert "pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')" in sql and "kalillac_app" not in sql
+    assert "kalillac_app" not in sql
+    # Every role the login reaches by membership (SET ROLE-only included), not only inherited privileges: an
+    # EXECUTE grantee other than the owner (PUBLIC included), or the owner outside the schema owner's membership.
+    assert "has_function_privilege(r.oid" not in sql
+    assert "aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner)))" in sql
+    assert "a.grantee = 0 OR pg_catalog.pg_has_role(r.oid, a.grantee, 'MEMBER')" in sql
+    assert ("pg_catalog.pg_has_role(r.oid, p.proowner, 'MEMBER')"
+            " AND NOT pg_catalog.pg_has_role(r.oid, n.nspowner, 'MEMBER')") in sql
     assert "kalillac." not in sql                       # catalog only: valid at every revision, 0015 included
 
 
