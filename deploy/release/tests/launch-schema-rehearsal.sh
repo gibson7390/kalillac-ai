@@ -751,11 +751,19 @@ SQL
         # Outstanding payments, before any service: the dry run lists them through R alone (no Stripe call); U's live
         # subscription and S's pending Checkout. The handoff applies it (--apply --expect-stripe-mode) in the service's
         # context; Stripe is never called here.
+        # On the qualified target only, read through R itself; every account examined (bounded pages, no limit).
         (cd candidate && migration_env env KALILLAC_DATABASE_URL="$runtime_url" "$(command -v python)" -B \
-            tools/billing_reconcile_all.py --include-active) | tee "$evidence/reconcile-dry-run.txt"
+            tools/billing_reconcile_all.py --include-active --expect-target "$target") | tee "$evidence/reconcile-dry-run.txt"
         grep -q "^$acct_u " "$evidence/reconcile-dry-run.txt"
         grep -q "^$acct_s .*checkout_pending" "$evidence/reconcile-dry-run.txt"
+        grep -Eq "^enumeration: complete scanned=([0-9]+) total=\\1 pages=[0-9]+ target=$target\$" "$evidence/reconcile-dry-run.txt"
         grep -q "^dry run: 2 accounts need attention" "$evidence/reconcile-dry-run.txt"
+        if (cd candidate && migration_env env KALILLAC_DATABASE_URL="$runtime_url" "$(command -v python)" -B \
+                tools/billing_reconcile_all.py --include-active --expect-target "${target%%:*}:1") \
+                >"$evidence/reconcile-other-target.txt"; then
+            echo "the reconciliation ran on another restore target than the qualified one"; exit 1
+        fi
+        grep -qx "REFUSED: target_mismatch" "$evidence/reconcile-other-target.txt"
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT state || ' ' || deployment_id || ' ' || release_sha
               FROM kalillac.account_security_activation") == "active $recovery $GITHUB_SHA" ]]
         for pair in "kalillac_v1_service:$s_new:$s_source" "kalillac_v1_operator:$p_new:$p_source"; do

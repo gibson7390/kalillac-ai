@@ -751,27 +751,100 @@ def test_a_fence_of_another_target_is_refused(change, capsys):
 
 
 A1, A2 = "11111111-2222-4333-8444-555555555555", "22222222-3333-4444-8555-666666666666"
-DRY = f"{A1} checkout_pending\n{A2} active\ndry run: 2 accounts need attention; add --apply --expect-stripe-mode <mode> to reconcile\n"
+ENUMERATED = f"enumeration: complete scanned=5 total=5 pages=1 target={IDENTITY}\n"
+DRY = (f"{A1} checkout_pending\n{A2} active\n{ENUMERATED}"
+       "dry run: 2 accounts need attention; add --apply --expect-stripe-mode <mode> to reconcile\n")
+APPLIED = (f"WARN: STRIPE_BILLING_CASE x\n{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\n{ENUMERATED}"
+           "summary: reconciled 1, unchanged 1\n")
 
 
 def test_a_reconciliation_is_accepted_only_per_account():
-    applied = f"WARN: STRIPE_BILLING_CASE x\n{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\nsummary: reconciled 1, unchanged 1\n"
-    assert restore_binding.reconciled(DRY, applied) == 2
+    assert restore_binding.reconciled(DRY, APPLIED, identity=IDENTITY) == (2, 5)
 
 
 @pytest.mark.parametrize("applied", [
-    f"{A1} pending (checkout_pending)\n{A2} unchanged (active)\nsummary: pending 1, unchanged 1\n",
-    f"{A1} escalated (checkout_pending)\n{A2} unchanged (active)\nsummary: escalated 1, unchanged 1\n",
-    f"{A1} outcome_unknown (checkout_pending)\n{A2} unchanged (active)\nsummary: outcome_unknown 1, unchanged 1\n",
-    f"{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\n",                       # no summary: interrupted
-    f"{A1} reconciled (checkout_pending)\nsummary: reconciled 1\n",                           # an account missing
-    f"{A1} reconciled (checkout_pending)\n{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\nsummary: x\n",
-    "summary: nothing to do\n",
+    f"{A1} pending (checkout_pending)\n{A2} unchanged (active)\n{ENUMERATED}summary: pending 1, unchanged 1\n",
+    f"{A1} escalated (checkout_pending)\n{A2} unchanged (active)\n{ENUMERATED}summary: escalated 1, unchanged 1\n",
+    f"{A1} outcome_unknown (checkout_pending)\n{A2} unchanged (active)\n{ENUMERATED}summary: outcome_unknown 1, unchanged 1\n",
+    f"{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\n{ENUMERATED}",            # no summary: interrupted
+    f"{A1} reconciled (checkout_pending)\n{ENUMERATED}summary: reconciled 1\n",              # an account missing
+    f"{A1} reconciled (checkout_pending)\n{A1} reconciled (checkout_pending)\n{A2} unchanged (active)\n{ENUMERATED}summary: x\n",
+    f"{ENUMERATED}summary: nothing to do\n",
     "",
 ])
 def test_a_held_or_incomplete_reconciliation_is_never_accepted(applied):
     with pytest.raises(restore_binding.Refused):
-        restore_binding.reconciled(DRY, applied)
+        restore_binding.reconciled(DRY, applied, identity=IDENTITY)
+
+
+def _population(size):
+    accounts = [f"{n:08x}-0000-4000-8000-{n:012x}" for n in range(size)]
+    enumerated = f"enumeration: complete scanned={size + 300} total={size + 300} pages={-(-(size + 300) // 500)} target={IDENTITY}"
+    dry = "".join(f"{a} subscription_unresolved\n" for a in accounts) + enumerated + (
+        f"\ndry run: {size} accounts need attention; add --apply --expect-stripe-mode <mode> to reconcile\n")
+    applied = "".join(f"{a} reconciled (subscription_unresolved)\n" for a in accounts) + enumerated + (
+        f"\nsummary: reconciled {size}\n")
+    return dry, applied
+
+
+def test_a_reconciliation_of_a_population_over_1000_is_judged_whole():
+    dry, applied = _population(1500)
+    assert restore_binding.reconciled(dry, applied, identity=IDENTITY) == (1500, 1800)
+    # One account of the 1,500 left unreconciled, or missing, still refuses.
+    with pytest.raises(restore_binding.Refused, match="not reconciled: pending"):
+        restore_binding.reconciled(dry, applied.replace(" reconciled (", " pending (", 1), identity=IDENTITY)
+    with pytest.raises(restore_binding.Refused, match="not exactly the listed ones"):
+        restore_binding.reconciled(dry, applied.split("\n", 1)[1], identity=IDENTITY)
+
+
+@pytest.mark.parametrize("case", ["dry_incomplete", "applied_incomplete", "dry_scanned_short", "applied_scanned_short",
+                                  "dry_missing", "applied_missing", "dry_other_target", "applied_other_target",
+                                  "no_target", "dry_twice", "applied_twice", "account_after_enumeration",
+                                  "unreadable"])
+def test_a_reconciliation_that_did_not_examine_every_account_of_the_qualified_target_is_refused(case):
+    other = "7311234567890123456:16999"
+    dry, applied = DRY, APPLIED
+    incomplete = ENUMERATED.replace("complete", "incomplete")
+    short = ENUMERATED.replace("scanned=5", "scanned=4")
+    if case == "dry_incomplete":
+        dry = dry.replace(ENUMERATED, incomplete)
+    elif case == "applied_incomplete":
+        applied = applied.replace(ENUMERATED, incomplete)
+    elif case == "dry_scanned_short":
+        dry = dry.replace(ENUMERATED, short)
+    elif case == "applied_scanned_short":
+        applied = applied.replace(ENUMERATED, short)
+    elif case == "dry_missing":
+        dry = dry.replace(ENUMERATED, "")
+    elif case == "applied_missing":
+        applied = applied.replace(ENUMERATED, "")
+    elif case == "dry_other_target":
+        dry = dry.replace(IDENTITY, other)
+    elif case == "applied_other_target":
+        applied = applied.replace(IDENTITY, other)
+    elif case == "no_target":
+        dry, applied = (text.replace(f" target={IDENTITY}", "") for text in (dry, applied))
+    elif case == "dry_twice":
+        dry = dry.replace(ENUMERATED, ENUMERATED * 2)
+    elif case == "applied_twice":
+        applied = applied.replace(ENUMERATED, ENUMERATED * 2)
+    elif case == "account_after_enumeration":
+        dry = dry.replace(f"{A2} active\n{ENUMERATED}", f"{ENUMERATED}{A2} active\n")
+    elif case == "unreadable":
+        dry = dry.replace("pages=1", "pages=one")
+    with pytest.raises(restore_binding.Refused):
+        restore_binding.reconciled(dry, applied, identity=IDENTITY)
+
+
+def test_the_judge_never_reads_a_reconciliation_in_part(tmp_path, capsys, monkeypatch):
+    dry, applied = tmp_path / "dry.txt", tmp_path / "applied.txt"
+    dry.write_text(DRY)
+    applied.write_text(APPLIED)
+    argv = ["reconciled", str(dry), str(applied), "--identity", IDENTITY]
+    assert restore_binding.main(argv) == 0 and capsys.readouterr().out == "reconciled=2 examined=5\n"
+    monkeypatch.setattr(restore_binding, "READ_LIMIT", len(DRY) - 1)
+    assert restore_binding.main(argv) == 2 and "never judged in part" in capsys.readouterr().out
+    assert restore_binding.main(argv[:3]) == 2                                   # --identity is required
 
 
 def test_the_judge_command_line_never_accepts_unreadable_or_mismatched_input(tmp_path, capsys):

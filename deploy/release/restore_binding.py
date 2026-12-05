@@ -12,9 +12,14 @@ whole output of the step it judges and accepts it only if every part agrees with
   fence <restorecheck --fence output> --database D --revision R --identity I
       the live restore fence before a step that changes the restore: every catalog fence check passes, exactly one
       outcome line {"identity": I, "revision": R, "status": "fence_holds", "target": D}, and FENCE_HOLDS.
-  reconciled <billing_reconcile_all dry run> <billing_reconcile_all --apply output>
-      every account the dry run listed has exactly one outcome, reconciled or unchanged; nothing else is listed;
-      both runs end with their summary lines. pending, escalated, outcome_unknown or any other word refuses.
+  reconciled <billing_reconcile_all dry run> <billing_reconcile_all --apply output> --identity I
+      both runs examined every account of the qualified target: each has exactly one enumeration line,
+      `enumeration: complete scanned=N total=N pages=P target=I` (all N accounts of its snapshot, on target I),
+      just before its summary; every account the dry run listed has exactly one outcome, reconciled or unchanged;
+      nothing else is listed; both runs end with their summary lines. pending, escalated, outcome_unknown, an
+      incomplete enumeration, another target or any other word refuses. Prints `reconciled=<n> examined=<N>`.
+
+An input larger than the judge reads (64 MiB) refuses: nothing is ever judged in part.
 
 Exit codes: 0 accepted; 2 refused (one line `refused: <reason>`, never a row or a secret); 1 unreadable input.
 """
@@ -34,6 +39,8 @@ QUALIFICATION_CHECKS = FENCE_CHECKS + (
     "open_registration_intents", "v1_latch", "accounts_unrestricted", "closed_accounts_active",
     "closing_accounts_active", "billing_obligations", "recovery_evidence")
 RECONCILED = frozenset({"reconciled", "unchanged"})
+ENUMERATION = re.compile(r"enumeration: ([a-z]+) scanned=([0-9]+) total=([0-9]+) pages=([0-9]+)(?: target=(\S+))?")
+READ_LIMIT = 64 * 1024 * 1024
 
 
 class Refused(Exception):
@@ -106,8 +113,22 @@ def fence(text, *, database, revision, identity):
         raise Refused("not FENCE_HOLDS exactly once")
 
 
-def reconciled(dry_run, applied):
-    listed, count = [], None
+def _enumeration(line, identity, what):
+    """The number of accounts a complete enumeration of the qualified target examined; anything else refuses."""
+    match = ENUMERATION.fullmatch(line)
+    if not match:
+        raise Refused(f"an unreadable enumeration line in the {what}")
+    status, scanned, total, _, target = match.groups()
+    if status != "complete" or scanned != total:
+        raise Refused(f"the {what} did not examine every account (incomplete enumeration)")
+    if target != identity:
+        raise Refused(f"the {what} did not run on the qualified restore target")
+    return int(total)
+
+
+def reconciled(dry_run, applied, *, identity):
+    """(accounts reconciled or unchanged, accounts examined)."""
+    listed, count, examined = [], None, None
     for line in dry_run.splitlines():
         if line.startswith("WARN: "):
             continue
@@ -119,13 +140,22 @@ def reconciled(dry_run, applied):
             continue
         if count is not None:
             raise Refused("output after the dry-run summary")
+        if line.startswith("enumeration: "):
+            if examined is not None:
+                raise Refused("two enumeration lines in the dry run")
+            examined = _enumeration(line, identity, "dry run")
+            continue
+        if examined is not None:
+            raise Refused("an account listed after the dry run's enumeration")
         parts = line.split(" ")
         if len(parts) != 2 or not UUID.fullmatch(parts[0]):
             raise Refused("an unreadable dry-run line")
         listed.append(parts[0])
     if count is None or count != len(listed) or len(set(listed)) != len(listed):
         raise Refused("the dry run is incomplete")
-    outcomes, summary = {}, None
+    if examined is None:
+        raise Refused("the dry run has no enumeration of the qualified target")
+    outcomes, summary, applied_examined = {}, None, None
     for line in applied.splitlines():
         if line.startswith("WARN: "):
             continue
@@ -136,6 +166,13 @@ def reconciled(dry_run, applied):
             continue
         if summary is not None:
             raise Refused("output after the summary")
+        if line.startswith("enumeration: "):
+            if applied_examined is not None:
+                raise Refused("two enumeration lines in the reconciliation")
+            applied_examined = _enumeration(line, identity, "reconciliation")
+            continue
+        if applied_examined is not None:
+            raise Refused("an account reconciled after the reconciliation's enumeration")
         match = re.fullmatch(r"(\S+) ([a-z_]+) \([a-z_,]*\)", line)
         if not match or not UUID.fullmatch(match.group(1)):
             raise Refused("an unreadable reconciliation line")
@@ -144,17 +181,22 @@ def reconciled(dry_run, applied):
         outcomes[match.group(1)] = match.group(2)
     if summary is None:
         raise Refused("the reconciliation did not finish (no summary)")
+    if applied_examined is None:
+        raise Refused("the reconciliation has no enumeration of the qualified target")
     if set(outcomes) != set(listed):
         raise Refused("the reconciled accounts are not exactly the listed ones")
     held = sorted({outcome for outcome in outcomes.values() if outcome not in RECONCILED})
     if held:
         raise Refused("not reconciled: " + " ".join(held))
-    return len(outcomes)
+    return len(outcomes), applied_examined
 
 
 def _read(path):
     with open(path, encoding="utf-8") as handle:
-        return handle.read(4 * 1024 * 1024)
+        text = handle.read(READ_LIMIT + 1)
+    if len(text) > READ_LIMIT:
+        raise Refused("the input is larger than the judge reads (64 MiB): it is never judged in part")
+    return text
 
 
 def main(argv=None):
@@ -173,6 +215,7 @@ def main(argv=None):
     r = commands.add_parser("reconciled")
     r.add_argument("dry_run")
     r.add_argument("applied")
+    r.add_argument("--identity", required=True)
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:
@@ -185,7 +228,8 @@ def main(argv=None):
             fence(_read(args.output), database=args.database, revision=args.revision, identity=args.identity)
             print("fence_holds")
         else:
-            print(f"reconciled={reconciled(_read(args.dry_run), _read(args.applied))}")
+            count, examined = reconciled(_read(args.dry_run), _read(args.applied), identity=args.identity)
+            print(f"reconciled={count} examined={examined}")
     except Refused as refused:
         print(f"refused: {refused}")
         return 2

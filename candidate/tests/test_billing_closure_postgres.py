@@ -625,3 +625,31 @@ def test_unreviewed_spending_hold_routine_is_refused_by_the_v1_classifier(world)
     admin_sql(world, f"ALTER FUNCTION {HOLD_FUNCTION} RESET search_path")
     with pytest.raises(v1_schema.V1SchemaRefused, match="inconsistent_schema"):
         classify(world.owner_factory)
+
+
+def test_bulk_reconciliation_identifies_its_restore_target_through_the_runtime_login(world, capsys):
+    """The restore handoff's --expect-target, read through the application's own (runtime) login exactly as the
+    handoff runs the tool: the same value restorecheck.py reports as target_identity; another database of the
+    cluster is refused before anything is read."""
+    import re
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    import billing_reconcile_all as tool
+    from test_billing_closure import CONFIG
+    w = world
+    with w.admin_engine.connect() as c:
+        qualified = c.scalar(text(tool.TARGET_SQL))
+    assert tool.identify_target(w.runtime_factory) == qualified
+
+    def run(argv, factory):
+        return tool.main(argv, open_database=lambda: (factory, lambda: None), billing_config=lambda mode: CONFIG,
+                         make_gateway=lambda config: Stripe())
+    assert run(["--expect-target", qualified], w.runtime_factory) == 0
+    line = capsys.readouterr().out.splitlines()[-2]
+    assert re.fullmatch(rf"enumeration: complete scanned=([0-9]+) total=\1 pages=[0-9]+ target={qualified}", line)
+    elsewhere = create_engine(w.admin_engine.url.set(database="postgres"), hide_parameters=True)
+    try:
+        assert run(["--expect-target", qualified], sessionmaker(bind=elsewhere)) == 2
+        assert capsys.readouterr().out == "REFUSED: target_mismatch\n"
+    finally:
+        elsewhere.dispose()

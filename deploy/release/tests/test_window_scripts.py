@@ -369,8 +369,10 @@ def test_the_restore_handoff_order_fenced_until_verified():
         'e2 rebind-dry rebind --release-sha "$RELEASE_COMMIT" --expect-target "$IDENTITY"',
         'e2 rebind rebind --release-sha "$RELEASE_COMMIT" --expect-target "$IDENTITY" --apply',
         "e2_settle", '"active $DEPLOYMENT_ID $RELEASE_COMMIT"',
-        "reconcile list --include-active", "reconcile apply --apply --expect-stripe-mode",
+        'reconcile list --include-active --expect-target "$IDENTITY"',
+        'reconcile apply --apply --expect-stripe-mode "$STRIPE_MODE" --include-active --expect-target "$IDENTITY"',
         "restore_binding reconciled",                                    # per account, not the exit code
+        '--identity "$IDENTITY") \\',                                  # every account, on the qualified target
         '[[ $(restore_identity) == "$IDENTITY" ]]',                     # still the qualified target
         'systemctl start "$SERVICE"', "wait_healthy", 'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID"',
         "verify_running", "verify_flags", "verify_process_isolation", "db_check",

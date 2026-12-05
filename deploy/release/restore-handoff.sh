@@ -41,9 +41,12 @@
 #      P again if it fails. A rebind this deployment committed before a halt is fenced again
 #      by the halt and redone by the next run, only with the same release, target and credential files (the
 #      tool's own record). The latch must then read active, DEPLOYMENT_ID, RELEASE_COMMIT.
-#   4. outstanding payments: billing_reconcile_all.py in the service's context: the dry run (accounts and
-#      categories, recorded in the state), then --apply --expect-stripe-mode <mode>; every listed account
-#      reconciled or unchanged (restore_binding.py reconciled), else halted.
+#   4. outstanding payments: billing_reconcile_all.py in the service's context, on the qualified target only
+#      (--expect-target: the application's own connection must reach it): the dry run (accounts and categories,
+#      recorded in the state), then --apply --expect-stripe-mode <mode>. Both examine EVERY account (bounded pages, no
+#      limit) and say so (`enumeration: complete scanned=N total=N ... target=<identity>`); every listed account
+#      reconciled or unchanged and both enumerations complete on this target (restore_binding.py reconciled), else
+#      halted with the traffic fence on.
 #   5. qualified startup: the service started on this release; healthy; runtime_credentials_consumed (typed
 #      configuration, the process environment, actual authentication through the application's configuration,
 #      the previous passwords refused); the effective unit, the running process, flags and process isolation;
@@ -336,12 +339,14 @@ echo "v1_rebound=$DEPLOYMENT_ID $RELEASE_COMMIT" >>"$ROLLBACK_DIR/state/state.tx
 
 # ================================================================ 4. outstanding payments
 PHASE=reconciliation
-reconcile list --include-active >"$ROLLBACK_DIR/state/reconcile-dry-run.txt" \
+reconcile list --include-active --expect-target "$IDENTITY" >"$ROLLBACK_DIR/state/reconcile-dry-run.txt" \
     || die "the outstanding obligations could not be listed (see $ROLLBACK_DIR/state/reconcile-dry-run.txt)"
 log "outstanding: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-dry-run.txt")"
-reconcile apply --apply --expect-stripe-mode "$STRIPE_MODE" --include-active >"$ROLLBACK_DIR/state/reconcile-apply.txt" \
+reconcile apply --apply --expect-stripe-mode "$STRIPE_MODE" --include-active --expect-target "$IDENTITY" \
+    >"$ROLLBACK_DIR/state/reconcile-apply.txt" \
     || die "not every outstanding obligation was reconciled with Stripe (see $ROLLBACK_DIR/state/reconcile-apply.txt)"
-judged=$(restore_binding reconciled "$ROLLBACK_DIR/state/reconcile-dry-run.txt" "$ROLLBACK_DIR/state/reconcile-apply.txt") \
+judged=$(restore_binding reconciled "$ROLLBACK_DIR/state/reconcile-dry-run.txt" "$ROLLBACK_DIR/state/reconcile-apply.txt" \
+         --identity "$IDENTITY") \
     || die "the outstanding obligations are not all reconciled: $judged"
 log "reconciled: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-apply.txt") ($judged)"
 

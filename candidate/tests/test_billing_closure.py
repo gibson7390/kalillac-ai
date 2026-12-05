@@ -1017,7 +1017,9 @@ def test_bulk_reconciliation_lists_attention_then_reconciles_each_account(db, st
         return tool.main(argv, open_database=lambda: (db, lambda: None), billing_config=lambda mode: CONFIG,
                          make_gateway=lambda config: stripe)
     assert run([]) == 0
-    listed = {line.split()[0]: line.split()[1] for line in capsys.readouterr().out.splitlines()[:-1]}
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2] == "enumeration: complete scanned=5 total=5 pages=1"       # every account examined
+    listed = {line.split()[0]: line.split()[1] for line in out[:-2]}
     assert listed == {str(unresolved): "subscription_unresolved", str(closed): "closed_account_live",
                       str(stale_paid): "paid_without_subscription", str(pending): "checkout_pending"}
     assert stripe.changes == [] and stripe.retrievals.count("sub_2") == 0       # A dry run calls nothing.
@@ -1026,7 +1028,8 @@ def test_bulk_reconciliation_lists_attention_then_reconciles_each_account(db, st
     code = run(["--apply", "--expect-stripe-mode", "test"])
     out = capsys.readouterr().out
     outcomes = {line.split()[0]: line.split()[1] for line in out.splitlines()
-                if line[:8] != "summary:" and not line.startswith("WARN: ")}
+                if line[:8] != "summary:" and not line.startswith(("WARN: ", "enumeration: "))}
+    assert "\nenumeration: complete scanned=5 total=5 pages=1\nsummary: " in out
     assert "WARN: STRIPE_BILLING_CASE closed_account cancellation_scheduled" in out
     # B3: the attempt-only account (no session, no fence) cannot be proven resolved: escalated (exit 8), never
     # "unchanged" success.
@@ -1038,6 +1041,103 @@ def test_bulk_reconciliation_lists_attention_then_reconciles_each_account(db, st
     stripe.fail_retrieve = True
     assert run(["--apply", "--expect-stripe-mode", "test", "--include-active"]) == 8
     assert " provider_unavailable (" in capsys.readouterr().out
+
+
+# --- every account of a recovery population, however large; only the qualified restore target -------------------
+
+
+def _population(db, stripe, needing, healthy):
+    """`needing` accounts whose linked subscription Stripe has since ended (subscription_unresolved, reconciled by
+    --apply) and `healthy` accounts with nothing to reconcile. Returns the needing accounts' ids."""
+    users = [User(id=uuid.uuid4(), email=f"bulk{n}@example.com", password_hash="!bulk", is_active=True)
+             for n in range(needing + healthy)]
+    with db() as session, session.begin():
+        session.add_all(users)
+        session.flush()
+        session.add_all([AccountBilling(user_id=user.id, stripe_customer_id=f"cus_b{n}",
+                                        stripe_subscription_id=f"sub_b{n}", stripe_price_id=PRICE,
+                                        subscription_status="incomplete") for n, user in enumerate(users[:needing])])
+    for n, user in enumerate(users[:needing]):
+        stripe.subscriptions[f"sub_b{n}"] = subscription(user.id, "incomplete_expired", subscription_id=f"sub_b{n}",
+                                                         customer_id=f"cus_b{n}")
+    return [user.id for user in users[:needing]]
+
+
+def _bulk(db, stripe, argv, **kwargs):
+    import billing_reconcile_all as tool
+    return tool.main(argv, open_database=lambda: (db, lambda: None), billing_config=lambda mode: CONFIG,
+                     make_gateway=lambda config: stripe, **kwargs)
+
+
+def test_bulk_reconciliation_examines_and_reconciles_every_account_of_a_population_over_1000(db, stripe, capsys):
+    needing = _population(db, stripe, 1205, 300)                   # 1,505 accounts: four pages of at most 500
+    assert _bulk(db, stripe, []) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2] == "enumeration: complete scanned=1505 total=1505 pages=4"
+    assert out[-1].startswith("dry run: 1205 accounts need attention;")
+    assert sorted(line.split()[0] for line in out[:-2]) == sorted(str(user) for user in needing)
+    assert _bulk(db, stripe, ["--apply", "--expect-stripe-mode", "test"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2:] == ["enumeration: complete scanned=1505 total=1505 pages=4", "summary: reconciled 1205"]
+    assert sorted(line.split()[0] for line in out[:-2]) == sorted(str(user) for user in needing)
+    assert _bulk(db, stripe, []) == 0                               # nothing left behind
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        "enumeration: complete scanned=1505 total=1505 pages=4",
+        "dry run: 0 accounts need attention; add --apply --expect-stripe-mode <mode> to reconcile"]
+
+
+def test_a_limited_enumeration_that_leaves_an_account_out_is_never_complete(db, stripe, capsys):
+    import re
+    _population(db, stripe, 1205, 300)
+    assert _bulk(db, stripe, ["--limit", "1000"]) == 9               # never silent, never success
+    out = capsys.readouterr().out.splitlines()
+    scanned = re.fullmatch(r"enumeration: incomplete scanned=([0-9]+) total=1505 pages=[0-9]+", out[-2])
+    assert scanned and 1000 <= int(scanned.group(1)) < 1505 and len(out[:-2]) == 1000
+    assert _bulk(db, stripe, ["--apply", "--expect-stripe-mode", "test", "--limit", "1000"]) == 9
+    out = capsys.readouterr().out.splitlines()
+    assert out[-2].startswith("enumeration: incomplete ") and out[-1] == "summary: reconciled 1000"
+    # A limit that leaves nothing out is complete.
+    assert _bulk(db, stripe, ["--limit", "205"]) == 0
+    assert capsys.readouterr().out.splitlines()[-2] == "enumeration: complete scanned=1505 total=1505 pages=4"
+    for bad in (["--limit", "0"], ["--limit", "-1"]):
+        assert _bulk(db, stripe, bad) == 2 and "REFUSED: invalid_arguments" in capsys.readouterr().out
+
+
+def test_the_enumeration_is_paged_and_exhaustive_at_every_boundary(db, stripe):
+    import billing_reconcile_all as tool
+    needing = _population(db, stripe, 7, 4)
+    for page_size in (1, 2, 3, 7, 10, 11, 12, 1000):
+        with db() as session:
+            listed, enumeration = tool.survey(session, page_size=page_size)
+        assert sorted(user for user, _ in listed) == sorted(needing)
+        assert enumeration == tool.Enumeration(11, 11, -(-11 // page_size), True)   # pages that held accounts
+
+
+QUALIFIED = "7311234567890123456:16384"
+
+
+def test_bulk_reconciliation_runs_only_on_the_qualified_restore_target(db, stripe, capsys):
+    _population(db, stripe, 3, 1)
+    for reached in ("7311234567890123456:16999", "7311234567890123457:16384"):      # another database; cluster
+        for argv in ([], ["--apply", "--expect-stripe-mode", "test"]):
+            assert _bulk(db, stripe, argv + ["--expect-target", QUALIFIED],
+                         identify_target=lambda factory, reached=reached: reached) == 2
+            assert capsys.readouterr().out == "REFUSED: target_mismatch\n"
+    assert stripe.changes == [] and stripe.retrievals == []
+
+    def unidentifiable(factory):
+        raise RuntimeError("permission denied for function pg_control_system")
+    assert _bulk(db, stripe, ["--expect-target", QUALIFIED], identify_target=unidentifiable) == 2
+    assert capsys.readouterr().out == "REFUSED: target_unidentified\n"
+    for malformed in ("db.example:5432", "1:2; DROP", ""):
+        assert _bulk(db, stripe, ["--expect-target", malformed], identify_target=lambda factory: QUALIFIED) == 2
+        assert capsys.readouterr().out == "REFUSED: invalid_arguments\n"
+    assert _bulk(db, stripe, ["--expect-target", QUALIFIED], identify_target=lambda factory: QUALIFIED) == 0
+    assert capsys.readouterr().out.splitlines()[-2] == f"enumeration: complete scanned=4 total=4 pages=1 target={QUALIFIED}"
+    assert _bulk(db, stripe, ["--apply", "--expect-stripe-mode", "test", "--expect-target", QUALIFIED],
+                 identify_target=lambda factory: QUALIFIED) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        f"enumeration: complete scanned=4 total=4 pages=1 target={QUALIFIED}", "summary: reconciled 3"]
 
 
 # B3: a hold, an escalation, an unknown result, or an account that still holds a Checkout or an escalation after
