@@ -329,8 +329,11 @@ restore target, revision, status), then either `RESTORE_QUALIFIED` with the stat
 never runs them either). `RECOVERY_OPERATOR_SIGNERS` must allow that namespace for the recovery operator.
 
 **An activated database** (latch `active`) needs one more audited step before any service starts:
-`tools/v1_security_transition.py rebind --release-sha <release> --apply` on the operator's administrative
-(superuser) login. Recovery never exports roles, passwords or memberships, so the operator recreates the cluster's
+`tools/v1_security_transition.py rebind --release-sha <release> --expect-target <target identity> --apply` on the
+operator's administrative (superuser) login. `--expect-target` is the `target_identity` restorecheck.py qualified
+(it prints the command with it): the administrative connection's own cluster and database are read first, and any
+other target is refused before anything is recorded or changed. The S and P credential files are read once each,
+through one protected file handle, and those bytes are what is installed and fingerprinted. Recovery never exports roles, passwords or memberships, so the operator recreates the cluster's
 roles first. The release window then rotates and unfences the runtime logins (R, A) behind the traffic fence, with
 the service stopped. `rebind` then runs with the recovery deployment's own S and P credential files. It is refused
 before any change unless all of these hold:
@@ -370,17 +373,20 @@ target's identity (`target_identity`: the cluster's system identifier and the da
 binding with the point, the database, the revision, `DEPLOYMENT_ID` and `RELEASE_COMMIT` in
 `$ROLLBACK_PARENT/restore-qualification-$DB_NAME` (root 600). Running it again continues a halted handoff only for
 exactly that binding; anything else is refused. A halt after this deployment's rebind committed fences S and P again
-(`v1_security_transition.py refence`, which refuses any other latch so restored verifiers are never erased), and the
-next run redoes the rebind with the same release, target and credential files.
+(`v1_security_transition.py refence --expect-target <identity> --apply`, which refuses any other latch or target
+so restored verifiers are never erased; without `--apply` it changes nothing and ends no session), and the next run
+redoes the rebind with the same release, target and credential files.
 
 1. Traffic fence on.
 2. The live restore fence holds for the qualified target (`restorecheck.py --fence`: every
    `POST_MIGRATION_LOGIN_ROLE`, S and P `NOLOGIN`, no application session). Then the runtime credentials are rotated
    (`rotate_runtime_credentials`: the stored verifier accepts the new password and refuses the old one), then `LOGIN`.
 3. The live V1 fence holds (S and P `NOLOGIN`, no application session). Then `rebind` in the service's context.
-4. Outstanding payments: `billing_reconcile_all.py --include-active`, the dry run, then
-   `--apply --expect-stripe-mode`. Every listed account must end reconciled or unchanged, judged per account:
-   `pending`, `escalated` or `outcome_unknown` halts fenced.
+4. Outstanding payments: `billing_reconcile_all.py --include-active --expect-target <identity>`, the dry run, then
+   `--apply --expect-stripe-mode`, through the application's own connection, which must reach the qualified target.
+   Both examine every account and say so (`enumeration: complete scanned=N total=N ... target=<identity>`); an
+   incomplete enumeration or another target halts fenced. Every listed account must end reconciled or unchanged,
+   judged per account: `pending`, `escalated` or `outcome_unknown` halts fenced.
 5. Qualified startup, on the same restore target: health, `runtime_credentials_consumed` (typed configuration,
    actual authentication, old passwords refused), the effective unit and process, the revision and the latch binding.
 6. The fence lifted. Prints `KALILLAC_RESTORE_HANDOFF_COMPLETE`.
@@ -580,7 +586,9 @@ plus Stripe billing). It moves no code, no schema and no release pointer.
   * `$ROLLBACK_PARENT/profile/recovery-readiness` (root 600) names this release and `DEPLOYMENT_ID`. reconfigure.sh
     writes it only after a recovery profile was verified: the restarted process serves
     `/api/account/recovery/confirm` (a malformed token answers `400 invalid_or_expired_token`, so no email is
-    sent), before the edge was opened;
+    sent), before the edge was opened. The probe sends the process's own `KALILLAC_SITE_ORIGIN` as `Origin`, as the
+    site does; the request-origin guard is unchanged, and the probe also proves it still answers
+    `403 origin_rejected` to a foreign Origin and to none;
   * the owner's `$ROLLBACK_PARENT/recovery-staging.approved` (root 600) holds exactly
     `kalillac-recovery-staging v1 <RELEASE_COMMIT> passed`, written after `recovery_staging.py` passed on staging
     for this commit (request, email, one-time token, reset, every session ended, old password refused, sign-in

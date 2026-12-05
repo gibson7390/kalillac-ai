@@ -150,6 +150,22 @@ run only hosted.
 
 Manifests: additions only (`manifest.py check`).
 
+## 0e. Workflow and recovery corrections (after `69f11d5`)
+
+Hosted run 47514528488 at `69f11d5` was rejected before any job started. The cause was `${{ runner.temp }}` in the
+launch-schema job's `env`, where GitHub does not provide the runner context. So 0 jobs ran, using about 0 runner
+minutes, and no evidence was produced. Each correction below is its own local commit; nothing was pushed.
+
+| Id | Source files | Correction | Local tests | Hosted or staging |
+| --- | --- | --- | --- | --- |
+| W1 Workflow | `.github/workflows/launch-schema-rehearsal.yml`, `deploy/release/tests/test_workflow_contexts.py` (new) | The first step, before the checkout, sets `EVIDENCE` from `RUNNER_TEMP` through `GITHUB_ENV`. A failing unit test keeps its sanitized output and pytest's exit status. The outcome record falls back to `RUNNER_TEMP`. The limits are unchanged: job 30 minutes, rehearsal step 23, script 20. A guard checks every workflow's expression contexts against GitHub's availability table and catches the original defect. **It is not actionlint**, which is not installed here and was not run. | `test_workflow_contexts.py` (18: all 15 workflows, the defect, the launch workflow's order and limits) | actionlint in an approved environment before the next hosted run |
+| R1 Target binding | `candidate/tools/v1_security_transition.py`, `candidate/tools/billing_reconcile_all.py`, `deploy/release/restore-handoff.sh`, `restorecheck.py` | `rebind` and `refence` require `--expect-target` (the qualified `target_identity`). The administrative connection's own cluster and database are read first. The reconciliation's `--expect-target` reads the application connection's target. Another target is refused before anything is recorded, read or changed. The handoff passes its qualified identity to all four. | `test_v1_transition.py` (another cluster or database, unidentifiable target, malformed identity), `test_billing_closure.py` (mismatch, unidentifiable, malformed; nothing sent to Stripe) | `test_v1_transition_postgres.py` (a substituted database of the cluster, another cluster or database named); `test_billing_closure_postgres.py` (the runtime login reads its target; another database refused); rehearsal step 7 (rebind on another database, another target; reconciliation on another target) |
+| R2 Exhaustive reconciliation | `billing_reconcile_all.py` (`survey`), `restore_binding.py` (`reconciled --identity`) | The silent 1,000-account limit is gone. The tool reads pages of at most 500 accounts, keyed on account id, in one REPEATABLE READ snapshot on PostgreSQL. Each run ends with `enumeration: complete scanned=N total=N pages=P target=I`. A limit that leaves an account out is `incomplete`, exit 9. The judge refuses an incomplete enumeration or another target in either run, and refuses input over 64 MiB instead of reading part of it. The traffic fence stays on. | `test_billing_closure.py` (1,505 accounts, 1,205 reconciled over 4 pages; limits; every page boundary), `test_window_helpers.py` (1,500-account judgement; 13 incomplete-evidence refusals; no partial read) | Rehearsal step 7 (the dry run's complete enumeration through R) |
+| R3 Interrupted rebinding | `v1_security_transition.py` (`_capture_credentials`, `refence`) | The S and P files are read once, through the protected handle. The installed credentials, the intent's fingerprint and the retry authorization all use those bytes. `refence` without `--apply` ends no session; it only counts them. With `--apply` it commits `NOLOGIN` first and then ends the sessions. | `test_v1_transition.py` (one read per file, a replaced file neither authorizes nor is installed, dry-run `refence` ends no session, sessions ended only after the commit) | `test_v1_transition_postgres.py` (a file replaced during the rebind and during a retry; files substituted before the check refused; a live S session kept by the dry run, ended by `--apply`) |
+| R4 Recovery activation | `deploy/release/reconfigure.sh` (`verify_recovery_route <pid>`) | The probe sends the running process's own `KALILLAC_SITE_ORIGIN` (an exact https origin, else refused) and expects `400 invalid_or_expired_token`. A foreign Origin and no Origin must both still answer `403 origin_rejected`. The guard and the C1 → C2 → C3 order are unchanged. | `test_window_scripts.py` (the real function: passes; 7 refusals, including a removed guard and an unmounted route), `test_unsafe_request_guard.py` (the exact probe through the real guard and route) | **Staging:** C2 then C3 on a host (RS-1) |
+
+Manifests: additions only (`manifest.py check`, digest `0b224bda`).
+
 ## 1. What was integrated
 
 | Commit | What | Notes |
@@ -413,7 +429,8 @@ otherwise.
 | B-15 | No hosted run at the candidate | Owner authorization of V1–V3 (§6) |
 | LS-1 | The launch-schema timeout at `a224f25`: root cause not established (§0c R1). The step 7 additions (SET ROLE-only refusal, interrupted rebind, dry-run reconciliation, customer reset) have never run hosted. | An authorized launch-schema run at the corrected checkpoint; its `progress.txt` and `failure/` evidence on any failure |
 | RH-1 | `restore-handoff.sh` (§0d B3) and C2/C3 never ran on a host: the live qualification and fence, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
-| CB-1 | The §0d PostgreSQL and Linux-only cases were collected, never run (B1, B3 `refence`, B4) | An authorized hosted commercial run (V2) |
+| CB-1 | The §0d and §0e PostgreSQL and Linux-only cases were collected, never run (B1, B3 `refence`, B4; §0e R1–R3) | An authorized hosted commercial run (V2) |
+| WF-1 | The corrected launch-schema workflow (§0e W1) has not been checked by actionlint; GitHub's own validation runs only on a push | actionlint in an approved environment, then the authorized launch-schema run |
 | RS-1 | The staging recovery exercise (§0d B5) has not run; C3 is refused without its attestation | Staging with the email provider; owner attestation |
 | C0 | Commercial acceptance (G2) | Hosted run, Stripe probes (owner key, outside the repository), Codex verdict |
 | E-1, E-2 | No encrypted volumes and no encrypted swap yet. Production now verifies the derived coverage, so `window.sh` refuses until they exist. | Operator maintenance window |
