@@ -1107,3 +1107,57 @@ def test_one_expired_session_never_clears_an_old_unfenced_attempt(db, stripe, mo
     assert deliver("evt_match", attempt).result == "processed"
     assert billing(db, user).checkout_attempt_id == attempt
     assert deliver("evt_match", attempt).result == "duplicate"
+
+
+# --- closure without a Stripe adapter (close_without_provider) ------------------------------------------------
+
+
+@pytest.mark.parametrize("evidence", [
+    {"stripe_customer_id": "cus_1"}, {"stripe_subscription_id": "sub_1", "subscription_status": "canceled"},
+    {"stripe_checkout_session_id": "cs_1"}, {"checkout_attempt_id": uuid.uuid4(), "checkout_attempt_created_at": NOW},
+    {"checkout_customer_id": "cus_1"},
+])
+def test_without_a_provider_any_billing_evidence_refuses_and_nothing_is_called(db, evidence):
+    user_id = account(db)
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=user_id, **evidence))
+    called = []
+    assert closure.close_without_provider(user_id, lambda: called.append(1) or "closed", session_factory=db) == (
+        "billing_unavailable", None)
+    assert called == []
+    assert closure.closure_refusal("billing_unavailable") == "billing_unavailable"
+
+
+def test_without_a_provider_an_account_stripe_cannot_know_is_closed(db):
+    no_row, empty_row = account(db), account(db, "empty@example.com")
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=empty_row))
+    for user_id in (no_row, empty_row):
+        assert closure.close_without_provider(user_id, lambda: "closed", session_factory=db) == (
+            "no_billing_evidence", "closed")
+
+
+def test_without_a_provider_failures_before_and_after_the_call_are_distinguished(db):
+    user_id = account(db)
+
+    def broken_factory():
+        raise RuntimeError("no connection")
+    assert closure.close_without_provider(user_id, lambda: "closed", session_factory=broken_factory) == (
+        "failed", None)
+
+    def lost():
+        raise RuntimeError("commit not confirmed")
+    assert closure.close_without_provider(user_id, lost, session_factory=db) == ("outcome_unknown", None)
+    assert closure.closure_refusal("outcome_unknown") == "outcome_unknown"
+
+
+@pytest.mark.parametrize("code", sorted(service.CLOSURE_RESOLUTION_CODES | closure.RESOLUTION_REFRESH_CODES))
+def test_every_obligation_code_is_billing_resolution_required(code):
+    assert closure.closure_refusal(code) == "billing_resolution_required"
+
+
+@pytest.mark.parametrize("code", sorted(service.CLOSURE_EVIDENCE_CODES | {
+    "provider_unavailable", "busy", "refused", "failed", "deadline_exceeded", "customer_closure_unconfirmed",
+    "not_configured", "database_disabled"}))
+def test_every_other_refusal_is_billing_unavailable(code):
+    assert closure.closure_refusal(code) == "billing_unavailable"

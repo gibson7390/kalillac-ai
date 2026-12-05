@@ -25,7 +25,7 @@ from kalillac_accounts.router import AccountSettings, build_account_router
 from kalillac_accounts.v1_authority import (DeletionRequested, PasswordChanged, SessionsRevoked,
                                             V1AuthorityUnavailable)
 from kalillac_accounts.v1_security import V1SecurityUnavailable
-from kalillac_db.models import AccountSession, Base, User
+from kalillac_db.models import AccountBilling, AccountSession, Base, User
 
 from account_test_db import make_session_factory, make_sqlite_engine
 
@@ -438,6 +438,43 @@ def test_the_customers_deletion_request_ends_this_session_and_sends_only_the_ver
         "operation_id", "session_id", "token_hash", "verified_password_hash"}
     assert limiter.calls == ["begin", "success"] and limiter.in_flight() == 0
     assert state(db) == before
+
+
+@pytest.mark.parametrize("evidence", [
+    {"stripe_customer_id": "cus_KNOWN"},
+    {"stripe_subscription_id": "sub_KNOWN", "subscription_status": "canceled"},
+    {"stripe_checkout_session_id": "cs_KNOWN"},
+    {"checkout_attempt_id": uuid.UUID(int=7), "checkout_customer_id": "cus_KNOWN",
+     "checkout_attempt_created_at": datetime(2026, 12, 1, tzinfo=timezone.utc)},
+], ids=["customer", "terminal-subscription", "checkout-session", "checkout-attempt"])
+def test_without_billing_a_customer_stripe_may_know_is_never_closed(db, evidence):
+    """Regression (closure bypass): with billing not configured in this process the route called the deletion
+    authority directly, so an account with a Stripe customer was closed on the database guard alone (which
+    judges only the linked subscription). It is now refused before the authority is called."""
+    user_id, _, token, _ = signed_in(db)
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=user_id, **evidence))
+    before = state(db)
+    limiter = RecordingLimiter()
+    authority = Authority(request_own_deletion=[DeletionRequested("requested", None, False)])
+    with v1_client(db, authority, limiter=limiter) as client:
+        response = post(client, "/api/account/deletion-request", token, json={"current_password": PASSWORD})
+    assert (response.status_code, response.json()) == (503, {"error": "billing_unavailable"})
+    assert "set-cookie" not in response.headers
+    assert [name for name, _ in authority.calls] == []
+    assert limiter.calls == ["begin", "release"] and limiter.in_flight() == 0
+    assert state(db) == before
+
+
+def test_without_billing_an_account_with_an_empty_billing_row_still_closes(db):
+    user_id, _, token, _ = signed_in(db)
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=user_id))       # Names nothing Stripe could know.
+    authority = Authority(request_own_deletion=[DeletionRequested("requested", None, False)])
+    with v1_client(db, authority) as client:
+        response = post(client, "/api/account/deletion-request", token, json={"current_password": PASSWORD})
+    assert (response.status_code, response.json()) == (200, {"ok": True}) and cleared(response)
+    assert [name for name, _ in authority.calls] == ["request_own_deletion"]
 
 
 PROVEN = {

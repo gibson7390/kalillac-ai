@@ -5,7 +5,9 @@ the customer's function as S and the operator's as P (each first through SET LOC
 disposable superuser, then through the application's own V1Authority and V1Operator logins, as the
 operator transition would give them); the policy matches closure_blockers exactly; the V1 classifier,
 guard_verified and startup accept exactly the reviewed objects and refuse any tampering; a webhook
-completing a purchase and a closure serialize on the account lock; the downgrade is safe. Every password
+completing a purchase and the application's closure serialize on the account's billing gate (a direct
+deletion call serializes at the billing commit: test_billing_signin_contention_postgres.py); the downgrade
+is safe. Every password
 and Stripe object is synthetic; no network.
 """
 from __future__ import annotations
@@ -461,7 +463,7 @@ def test_an_unconfirmed_commit_is_reported_as_unknown_not_unavailable(world, mon
 # --- the race with a webhook -----------------------------------------------------------------------------
 
 class HeldStripe(Stripe):
-    """Holds the webhook inside its locked transaction until released."""
+    """Holds the webhook inside its transaction (under the billing gate) until released."""
 
     def __init__(self):
         super().__init__()
@@ -495,11 +497,15 @@ def test_a_purchase_completing_first_makes_a_racing_closure_wait_and_then_refuse
     results = {}
     webhook = threading.Thread(target=lambda: results.update(webhook=deliver(w, stripe, "evt_race_1", user, sub)))
     webhook.start()
-    assert stripe.entered.wait(20)                     # The webhook holds the account lock.
+    assert stripe.entered.wait(20)                     # The webhook holds the account's billing gate.
 
     def close():
+        # The application's closure (customer route, owner API, support tool): the billing gate first.
+        operation = uuid.uuid4()
         try:
-            results["closure"] = own(w, uuid.uuid4(), k, stored)
+            results["closure"] = closure.refresh_before_closure(
+                user, operation, lambda: own(w, operation, k, stored), gateway=stripe,
+                session_factory=w.runtime_factory, allowed_price_ids=ALLOWED)
         except DBAPIError as error:
             results["closure"] = error.orig.sqlstate
     closing = threading.Thread(target=close)
@@ -507,11 +513,12 @@ def test_a_purchase_completing_first_makes_a_racing_closure_wait_and_then_refuse
     deadline = time.monotonic() + 10
     while not waiting_on_lock(w) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert waiting_on_lock(w) >= 1 and "closure" not in results       # Serialized on the users row.
+    assert waiting_on_lock(w) >= 1 and "closure" not in results       # Serialized on the billing gate.
     stripe.release.set()
     webhook.join(30)
     closing.join(30)
-    assert results == {"webhook": "processed", "closure": closure.BLOCKED_SQLSTATE}
+    # The purchase committed first; the closure then refreshed it and was refused, nothing closed.
+    assert results == {"webhook": "processed", "closure": ("billing_resolution_required", None)}
     assert requested_at(w, user) is None and authorized(w, user, k) is True
 
 

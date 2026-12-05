@@ -14,9 +14,13 @@ on an unexpected error, the exception class):
       Run as the migration login (reconfigure.sh: a transient unit as MIGRATION_OS_USER with MIGRATION_ENV_FILE,
       the URL resolved as candidate/migrations/env.py resolves it; a READ ONLY, REPEATABLE READ transaction). The
       database is at this release's head; the closure-guard and spending-hold routines and the whole commercial
-      catalog are exactly this release's (kalillac_db.commercial_catalog, classification `head`). It prints the
-      database's name, oid, port and postmaster start time, which reconfigure.sh compares with what it reads as
-      the database OS user: the check is of the production database, not of whatever the settings name.
+      catalog are exactly this release's (kalillac_db.commercial_catalog, classification `head`). The schema
+      belongs to the NOLOGIN owner role: the login (never a superuser, never the owner itself) assumes the
+      configured owner (KALILLAC_MIGRATION_OWNER_ROLE, validated) with SET LOCAL ROLE through its explicit
+      membership, inside the read-only transaction, and the session and effective roles are read back. It
+      prints the database's name, oid, port and postmaster start time and both roles, which reconfigure.sh
+      compares with what it reads as the database OS user and with MIGRATION_DB_ROLE / MIGRATION_OWNER_ROLE: the
+      check is of the production database, as the intended roles, not of whatever the settings name.
       (The V1 latch is read by reconfigure.sh itself; application startup and the E2 transition enforce its full
       classification.)
 
@@ -59,7 +63,9 @@ try:
     from kalillac_db import commercial_catalog
     from kalillac_db.admin_privileges import HOLD_FUNCTION, HOLD_SOURCE_SHA256
     from kalillac_db.config import load_database_config, load_database_url
+    from kalillac_db.migration_roles import migration_owner_role
     step = "settings"
+    owner = migration_owner_role()     # a validated plain identifier
     url = load_database_url()          # as candidate/migrations/env.py resolves it
     if not url:
         settings = load_database_config()
@@ -74,6 +80,15 @@ try:
     try:
         db = raw.driver_connection
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        step = "role"
+        login, superuser = db.execute(
+            "SELECT session_user::text, (SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = session_user)"
+        ).fetchone()
+        if superuser or login == owner:
+            fail("the login is a superuser or the owner role itself")
+        db.execute("SET LOCAL ROLE " + owner)
+        if tuple(db.execute("SELECT session_user::text, current_user::text").fetchone()) != (login, owner):
+            fail("the effective role is not the migration owner")
         step = "identity"
         identity = db.execute(
             "SELECT pg_catalog.current_database()::text,"
@@ -102,7 +117,7 @@ except SystemExit:
 except BaseException as exc:
     fail(step + ": " + type(exc).__name__, 4)
 print("COMMERCIAL_CHECK_OK catalog identity=" + ":".join(identity) + " head=" + commercial_catalog.HEAD_REVISION
-      + " commercial_catalog=head routines=reviewed", flush=True)
+      + " commercial_catalog=head routines=reviewed session_user=" + login + " effective_role=" + owner, flush=True)
 '''
 
 APP = r'''

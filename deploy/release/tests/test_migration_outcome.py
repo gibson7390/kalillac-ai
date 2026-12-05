@@ -208,3 +208,133 @@ def test_a_process_running_from_the_previous_release_is_found(tmp_path):
     finally:
         worker.kill()
         worker.wait()
+
+
+# ---------------------------------------------------------------- runtime access bound to the release
+# After `migrated`, LOGIN comes back only with a new password per POST_MIGRATION_LOGIN_ROLES role, written only to
+# that role's credential file; the database gets only the SCRAM verifier. The hosted schema rehearsal applies a
+# verifier from scram_verifier to a real PostgreSQL role: the new password logs in, the previous one does not.
+CRED = r'''
+command -v cygpath >/dev/null && T=$(cygpath -u "$T")
+ROLLBACK_DIR=$T/rollback; mkdir -p "$ROLLBACK_DIR/state" "$T/units"
+DB_OS_USER=postgres; RELEASE_COMMIT=$(printf 'c%.0s' {1..40}); RELEASE_SHORT=cccccccc
+DEPLOYMENT_ID=prod-1; SERVICE=kalillac; WRITER_UNITS="kalillac-jobs.service old-worker.service"
+POST_MIGRATION_LOGIN_ROLES=kalillac_app
+printf 'previous-password' >"$T/app.cred"
+RUNTIME_CREDENTIALS="kalillac_app:$T/app.cred"
+UNIT_DIRS=$T/units
+runuser() { shift 3; echo "ARGV $*" >>"$T/calls"; cat >>"$T/sql"; return "${KD_PSQL_RC:-0}"; }
+stat() { echo "root ${KD_MODE:-600}"; }
+writer_may_run_new() { [[ $1 != old-worker.service ]]; }
+die() { echo "DIE $*"; exit 3; }
+'''
+
+
+def cred_run(tmp_path, body, **env):
+    extra = dict(KD_PYTHON=sys.executable.replace("\\", "/"), **env)
+    old = dict(os.environ)
+    os.environ.update(extra)
+    try:
+        return run(tmp_path, CRED + body)
+    finally:
+        os.environ.clear()
+        os.environ.update(old)
+
+
+def _verifies(verifier, password):
+    import base64, hashlib, hmac
+    head, keys = verifier.split("$", 2)[1:]
+    rounds, salt = head.split(":")
+    stored, server = keys.split(":")
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(rounds))
+    client = hmac.new(salted, b"Client Key", "sha256").digest()
+    return (base64.b64decode(stored) == hashlib.sha256(client).digest()
+            and base64.b64decode(server) == hmac.new(salted, b"Server Key", "sha256").digest())
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")
+def test_runtime_access_gets_a_new_password_and_the_database_only_its_verifier(tmp_path):
+    done, calls, log = cred_run(tmp_path, 'rotate_runtime_credentials; echo "rc=$?"; cat "$T/app.cred"; echo')
+    rc, password = done.stdout.split()[:2]
+    assert rc == "rc=0", done.stderr + log
+    assert len(password) == 64 and all(c in "0123456789abcdef" for c in password)
+    sql = (tmp_path / "sql").read_text(encoding="utf-8")
+    verifier = sql.split("PASSWORD '", 1)[1].split("'", 1)[0]
+    assert sql.startswith("ALTER ROLE kalillac_app PASSWORD 'SCRAM-SHA-256$4096:") and _verifies(verifier, password)
+    assert not _verifies(verifier, "previous-password")
+    assert password not in sql and password not in calls and password not in log     # never on argv or in a log
+    assert "ARGV psql -X -A -t -q -v ON_ERROR_STOP=1 -d" in calls and "PASSWORD" not in calls
+    state = (tmp_path / "rollback" / "state" / "state.txt").read_text(encoding="utf-8")
+    assert state.strip() == "runtime_credential=kalillac_app release=" + "c" * 40 + " deployment=prod-1"
+    assert not (tmp_path / "app.cred.kalillac-new").exists()
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")
+def test_a_refused_password_change_leaves_the_credential_file_and_fails(tmp_path):
+    done, calls, log = cred_run(tmp_path, 'rotate_runtime_credentials; echo "rc=$?"; cat "$T/app.cred"; echo',
+                                KD_PSQL_RC="1")
+    assert done.stdout.split()[:2] == ["rc=1", "previous-password"]
+    assert "the password of kalillac_app was not replaced" in log
+    assert not (tmp_path / "rollback" / "state" / "state.txt").exists()
+
+
+@pytest.mark.parametrize("setup, refusal", [
+    ("", None),
+    ('echo "LoadCredential=kalillac_db_password:$T/app.cred" >"$T/units/stray.service"',
+     "stray.service loads the runtime credential"),
+    ('echo "LoadCredential=kalillac_db_password:$T/app.cred" >"$T/units/old-worker.service"',
+     "old-worker.service loads the runtime credential"),
+    ('rm "$T/units/kalillac.service"', "kalillac.service does not load"),
+    ('echo "Environment=X=$T/app.cred" >"$T/units/kalillac.service"', "is not handed to the service by a plain LoadCredential"),
+    ('RUNTIME_CREDENTIALS="$RUNTIME_CREDENTIALS kalillac_app:$T/other.cred"', "exactly one credential file for kalillac_app"),
+    ('RUNTIME_CREDENTIALS="$RUNTIME_CREDENTIALS kalillac_worker:$T/w.cred"', "names kalillac_worker, which is not in"),
+    ('RUNTIME_CREDENTIALS=', "exactly one credential file for kalillac_app"),
+    ("KD_MODE=644", "must be owned by root with mode 600 or 400"),
+    ('mkdir -p "$T/units/kalillac.service.d"; echo "LoadCredential=x:$T/app.cred" >"$T/units/kalillac.service.d/c.conf";'
+     ' mkdir -p "$T/units/cron-sync.service.d"; echo "LoadCredential=x:$T/app.cred" >"$T/units/cron-sync.service.d/c.conf"',
+     "cron-sync.service loads the runtime credential"),
+])
+def test_only_the_service_and_writers_on_the_new_release_may_load_the_runtime_credential(tmp_path, setup, refusal):
+    body = ('echo "LoadCredential=kalillac_db_password:$T/app.cred" >"$T/units/kalillac.service"\n'
+            + setup + '\nruntime_credentials_ok; echo PASSED')
+    done, _, _ = cred_run(tmp_path, body)
+    if refusal is None:
+        assert done.stdout.strip().splitlines()[-1] == "PASSED", done.stdout + done.stderr
+    else:
+        assert "PASSED" not in done.stdout and refusal in done.stdout, done.stdout + done.stderr
+
+
+# ---------------------------------------------------------------- the launcher, readable by a non-root service only
+LAUNCHER = r'''
+LAUNCHER_OWNER=root:root; LAUNCHER_MODE=600; SERVICE=kalillac
+systemctl() { case "$*" in *"-p User "*) echo "${KD_USER-}" ;; *"-p Group "*) echo "${KD_GROUP-}" ;; esac; }
+id() { echo kalillac; }
+getent() {
+    case $1 in
+        group) echo "kalillac:x:991:${KD_MEMBERS-}" ;;
+        passwd) printf 'root:x:0:0::/root:/bin/bash\nkalillac:x:991:991::/srv:/usr/sbin/nologin\n'
+                [[ -z ${KD_SHARED-} ]] || echo "other:x:992:991::/home/other:/bin/bash" ;;
+    esac
+}
+launcher_expected; echo " rc=$?"
+'''
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({"KD_USER": ""}, "root:root 600 rc=0"),                                   # a root service: unchanged
+    ({"KD_USER": "kalillac"}, "root:kalillac 640 rc=0"),                       # non-root: group-readable only
+    ({"KD_USER": "kalillac", "KD_GROUP": "kalillac"}, "root:kalillac 640 rc=0"),
+    ({"KD_USER": "kalillac", "KD_MEMBERS": "kalillac"}, "root:kalillac 640 rc=0"),
+    ({"KD_USER": "kalillac", "KD_MEMBERS": "deploy"}, "rc=1"),                 # another member could read it
+    ({"KD_USER": "kalillac", "KD_SHARED": "1"}, "rc=1"),                       # another user's primary group
+    ({"KD_USER": "kalillac", "KD_GROUP": "root"}, "rc=1"),
+])
+def test_the_launcher_is_readable_by_a_non_root_service_and_nobody_else(tmp_path, env, expected):
+    old = dict(os.environ)
+    os.environ.update(env)
+    try:
+        done, _, _ = run(tmp_path, LAUNCHER)
+    finally:
+        os.environ.clear()
+        os.environ.update(old)
+    assert done.stdout.strip() == expected, done.stdout + done.stderr

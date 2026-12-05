@@ -136,6 +136,43 @@ def test_snapshot_file_holds_counts_pools_identity_and_readiness(tmp_path):
     assert snapshot["readiness"]["overall"] == "ready" and snapshot["identity"]["deployment"] == "prod-1"
 
 
+def test_the_snapshot_publishes_the_serving_processs_own_spending_controls(tmp_path):
+    writer = metrics.SnapshotWriter(tmp_path / metrics.SNAPSHOT_NAME, metrics.Registry(), interval=5,
+                                    controls=lambda: {"financial_safeguards": "enforced"})
+    writer.write_once()
+    assert storefile.read_json(tmp_path / metrics.SNAPSHOT_NAME)["spending_controls"] == {
+        "financial_safeguards": "enforced"}
+
+    def broken():
+        raise RuntimeError("unreadable")
+    metrics.SnapshotWriter(tmp_path / metrics.SNAPSHOT_NAME, metrics.Registry(), interval=5,
+                           controls=broken).write_once()
+    assert storefile.read_json(tmp_path / metrics.SNAPSHOT_NAME)["spending_controls"] is None
+
+
+def test_serving_controls_come_from_the_loaded_admission_service_and_import_nothing():
+    from types import SimpleNamespace as NS
+    from kalillac_ops import serving_controls as sc
+    name = sc.SERVICE_MODULE
+    assert sc.spending_controls({}) is None                        # Not loaded: nothing published, never "on".
+    assert sc.spending_controls({name: NS()}) is None              # No SERVICE attribute: not evidence.
+    assert sc.spending_controls({name: NS(SERVICE=None)}) == {
+        "provider_attempt_ceilings": "off", "financial_safeguards": "off", "account_attempt_limits": "off"}
+    ceilings_only = NS(SERVICE=NS(finance=None, config=NS(accounts=None)))
+    assert sc.spending_controls({name: ceilings_only}) == {
+        "provider_attempt_ceilings": "enforced", "financial_safeguards": "off", "account_attempt_limits": "off"}
+    everything = NS(SERVICE=NS(finance=object(), config=NS(accounts=object())))
+    assert sc.spending_controls({name: everything}) == {
+        "provider_attempt_ceilings": "enforced", "financial_safeguards": "enforced",
+        "account_attempt_limits": "enforced"}
+    source = (CANDIDATE / "kalillac_ops" / "serving_controls.py").read_text(encoding="utf-8")
+    assert "import kalillac_routing" not in source and "from kalillac_routing" not in source
+    assert "importlib" not in source and "__import__" not in source
+    for forbidden in ("openai", "system_prompt", "stream_chat", "tavily", "brave", "app_fastapi_candidate"):
+        assert forbidden not in source.lower()
+    assert integration.spending_controls is sc.spending_controls
+
+
 def test_snapshot_failure_never_reaches_the_application(tmp_path):
     writer = metrics.SnapshotWriter(tmp_path / "missing-dir" / "s.json", metrics.Registry(), interval=1)
     writer.interval = 0.01

@@ -6,10 +6,12 @@ Checkout and webhooks, applies the same policy as webhooks, and rolls back
 on every failure. Every test injects a fake gateway; nothing contacts
 Stripe.
 
-SQLite cannot hold a row lock, so the lock tests install AccountLocks: a
-per-account lock taken inside lock_account and held to the end of that
-transaction, standing in for PostgreSQL's SELECT ... FOR UPDATE on the user
-row. Waiting is observed through the lock's own waiter count, never a fixed
+SQLite cannot hold PostgreSQL's locks, so the lock tests install AccountLocks:
+a per-account lock taken inside lock_billing_operations and held to the end
+of that transaction, standing in for the account's billing gate (the
+transaction-scoped advisory lock every billing transaction takes first). The
+account's user row is locked only at the commit (_defer_account_lock), so
+customer sign-in never waits on Stripe. Waiting is observed through the lock's own waiter count, never a fixed
 sleep; timeouts only stop a hung test. The real PostgreSQL behavior is
 checked by tools/verify_billing_postgres.py.
 """
@@ -29,7 +31,7 @@ import pytest
 
 os.environ.setdefault("GROQ_API_KEY", "test-not-real")
 
-from sqlalchemy import create_engine, delete, event, func, select
+from sqlalchemy import create_engine, delete, event, func, select, update
 from sqlalchemy.exc import OperationalError
 
 import kalillac_billing.service as service
@@ -247,17 +249,17 @@ def _assert_checkout_cleared(billing):
 
 
 class AccountLocks:
-    """Per-account locks taken by lock_account and held until that
-    transaction ends: PostgreSQL's row lock, on SQLite."""
+    """Per-account locks taken by lock_billing_operations and held until that
+    transaction ends: PostgreSQL's billing gate, on SQLite."""
 
     def __init__(self, monkeypatch):
         self._guard = threading.Condition()
         self._locks = {}
         self.waiting = Counter()
         self.requested = []
-        real = service.lock_account
+        real = service.lock_billing_operations
 
-        def lock_account(session, user_id):
+        def lock_billing_operations(session, user_id):
             with self._guard:
                 lock = self._locks.setdefault(user_id, threading.Lock())
                 self.waiting[user_id] += 1
@@ -281,7 +283,7 @@ class AccountLocks:
             event.listen(session, "after_transaction_end", release)
             return real(session, user_id)
 
-        monkeypatch.setattr(service, "lock_account", lock_account)
+        monkeypatch.setattr(service, "lock_billing_operations", lock_billing_operations)
 
     def wait_for_waiter(self, user_id):
         """Block until a transaction is waiting for this account's lock."""
@@ -1044,14 +1046,17 @@ def test_stored_checkout_never_replaces_a_live_linked_subscription(db, gateway):
 # --- locking and concurrency ---------------------------------------------------------
 
 
-def test_reconcile_locks_the_account_before_reading_or_calling_stripe(db, gateway, monkeypatch):
+def test_reconcile_takes_the_gate_before_reading_or_calling_stripe_and_the_row_lock_after(
+        db, gateway, monkeypatch):
     user_id = _add_user(db)
     _link(db, user_id)
     gateway.subscriptions["sub_1"] = _subscription(user_id)
     order = []
-    real_lock, real_get = service.lock_account, service.get_billing
+    real_gate, real_lock, real_get = service.lock_billing_operations, service.lock_account, service.get_billing
     real_retrieve = gateway.retrieve_subscription
 
+    monkeypatch.setattr(service, "lock_billing_operations",
+                        lambda s, u: order.append(("gate", u)) or real_gate(s, u))
     monkeypatch.setattr(service, "lock_account",
                         lambda s, u: order.append(("lock", u)) or real_lock(s, u))
     monkeypatch.setattr(service, "get_billing",
@@ -1061,11 +1066,12 @@ def test_reconcile_locks_the_account_before_reading_or_calling_stripe(db, gatewa
     )
 
     assert _reconcile(db, gateway, user_id) == "subscription_reconciled"
-    assert order[0] == ("lock", user_id)
+    assert order[0] == ("gate", user_id)
     assert order[1] == ("read", user_id)
-    assert ("stripe", "sub_1") in order
-    # Only this account's lock is ever requested.
-    assert {u for kind, u in order if kind == "lock"} == {user_id}
+    # The account row (which sign-in locks) only once Stripe has answered, at the commit.
+    assert order.index(("stripe", "sub_1")) < order.index(("lock", user_id)) == len(order) - 1
+    # Only this account's gate and row are ever requested.
+    assert {u for kind, u in order if kind in ("gate", "lock")} == {user_id}
 
 
 def test_webhook_holding_the_lock_makes_reconciliation_wait(wal_db, gateway, monkeypatch):
@@ -1345,9 +1351,11 @@ def test_an_unrecognized_database_is_refused_rather_than_unbounded():
     assert session.executed == []
 
 
-def test_limits_precede_the_lock_and_the_lock_precedes_reads_stripe_and_writes(
+def test_limits_and_the_gate_precede_reads_and_stripe_and_the_row_lock_follows_stripe(
     db, gateway, monkeypatch
 ):
+    """The billing gate orders the transaction before anything is read or fetched; the account's user row
+    (which customer sign-in also locks) is locked once, after every Stripe call, at the commit."""
     user_id = _add_user(db)
     session_id = _stored_checkout(db, gateway, user_id)
     gateway.set_checkout_status(session_id, "complete", "sub_1")
@@ -1363,6 +1371,7 @@ def test_limits_precede_the_lock_and_the_lock_precedes_reads_stripe_and_writes(
 
     for name, kind in (
         ("_apply_operator_limits", "limits"),
+        ("lock_billing_operations", "gate"),
         ("lock_account", "lock"),
         ("get_billing", "read"),
         ("upsert_billing_state", "write"),
@@ -1374,13 +1383,14 @@ def test_limits_precede_the_lock_and_the_lock_precedes_reads_stripe_and_writes(
 
     assert _reconcile(db, gateway, user_id) == "checkout_recovered"
 
-    assert order[:3] == ["limits", "lock", "read"]
-    assert order.count("limits") == order.count("lock") == 1
+    assert order[:3] == ["limits", "gate", "read"]
+    assert order.count("limits") == order.count("gate") == order.count("lock") == 1
     assert {"stripe", "write"} <= set(order[2:])
+    assert order[-1] == "lock"
 
 
 @TIMEOUT_SQLSTATES
-def test_a_database_timeout_on_the_lock_is_busy_before_any_read_or_stripe_call(
+def test_a_database_timeout_on_the_gate_is_busy_before_any_read_or_stripe_call(
     db, gateway, monkeypatch, sqlstate
 ):
     user_id = _add_user(db)
@@ -1395,7 +1405,7 @@ def test_a_database_timeout_on_the_lock_is_busy_before_any_read_or_stripe_call(
     def timed_out(session, locked_user):
         raise _database_timeout(sqlstate)
 
-    monkeypatch.setattr(service, "lock_account", timed_out)
+    monkeypatch.setattr(service, "lock_billing_operations", timed_out)
     monkeypatch.setattr(service, "get_billing",
                         lambda s, u: reads.append(u) or real_get(s, u))
 
@@ -1408,6 +1418,79 @@ def test_a_database_timeout_on_the_lock_is_busy_before_any_read_or_stripe_call(
     assert reads == []
     assert gateway.checkout_retrievals == gateway.retrieve_calls == []
     assert _snapshot(db, user_id) == before
+
+
+@TIMEOUT_SQLSTATES
+def test_a_database_timeout_on_the_account_row_at_commit_is_busy_and_keeps_nothing(
+    db, gateway, monkeypatch, sqlstate
+):
+    """The account row is locked only after Stripe answered: a timeout there (sign-in or a closure holding it)
+    is busy like any other, and nothing Stripe reported is kept."""
+    user_id = _add_user(db)
+    session_id = _stored_checkout(db, gateway, user_id)
+    gateway.set_checkout_status(session_id, "complete", "sub_1")
+    gateway.subscriptions["sub_1"] = _subscription(user_id)
+    gateway.checkout_retrievals.clear()
+    before = _snapshot(db, user_id)
+
+    def timed_out(session, locked_user):
+        raise _database_timeout(sqlstate)
+
+    monkeypatch.setattr(service, "lock_account", timed_out)
+
+    with pytest.raises(service.ReconciliationBusy) as busy:
+        _reconcile(db, gateway, user_id)
+
+    assert str(busy.value) == "" and busy.value.args == ()
+    assert gateway.checkout_retrievals == [session_id] and gateway.retrieve_calls == ["sub_1"]
+    assert _snapshot(db, user_id) == before
+
+
+def test_a_closure_committed_during_the_transaction_refuses_its_commit(db, gateway):
+    """Negative control for the deferred row lock: the account's deletion is requested (its closure) while this
+    transaction waits for Stripe. The commit re-checks under the row lock, refuses (busy) and keeps nothing:
+    never a paid entitlement or a link written from a decision made before the closure. The retry then sees
+    the closure and applies the closed-account policy. SQLite cannot hold two writers, so the closure is
+    written through the reconciling transaction's own connection, which is what its commit-time re-read
+    sees on PostgreSQL after another connection committed (test_billing_signin_contention_postgres.py runs
+    the two-connection race)."""
+    user_id = _add_user(db)
+    session_id = _stored_checkout(db, gateway, user_id)
+    gateway.set_checkout_status(session_id, "complete", "sub_1")
+    # Live and renewing. The refused attempt decides on the state it began with (not closed), so it sends no
+    # closed-account cancellation it could not record (this fake has none: any such call would fail here).
+    gateway.subscriptions["sub_1"] = _subscription(user_id)
+    assert not hasattr(gateway, "cancel_subscription")
+    before = _snapshot(db, user_id)
+    real_retrieve = gateway.retrieve_subscription
+    opened = []
+
+    def began(session, transaction, connection):
+        opened.append(session)
+    event.listen(db, "after_begin", began)
+
+    def retrieve_while_closing(subscription_id):
+        opened[-1].execute(update(User).where(User.id == user_id)
+                           .values(deletion_requested_at=datetime.now(timezone.utc)))
+        return real_retrieve(subscription_id)
+
+    gateway.retrieve_subscription = retrieve_while_closing
+    with pytest.raises(service.ReconciliationBusy):
+        _reconcile(db, gateway, user_id)
+    event.remove(db, "after_begin", began)
+    assert _snapshot(db, user_id) == before
+    with db() as session:
+        assert session.get(User, user_id).deletion_requested_at is None   # Rolled back with everything.
+
+    # The retry, after the closure committed, decides on the closed account: linked, never paid. (Already set
+    # to end here, so the safety net has nothing to send; its cancellation is test_billing_closure_postgres's.)
+    gateway.subscriptions["sub_1"] = _subscription(user_id, cancel_at_period_end=True)
+    with db() as session, session.begin():
+        session.get(User, user_id).deletion_requested_at = datetime.now(timezone.utc)
+    gateway.retrieve_subscription = real_retrieve
+    assert _reconcile(db, gateway, user_id) == "checkout_recovered"
+    assert _billing(db, user_id).stripe_subscription_id == "sub_1"
+    assert _entitlement(db, user_id)[0] == "free"
 
 
 @TIMEOUT_SQLSTATES

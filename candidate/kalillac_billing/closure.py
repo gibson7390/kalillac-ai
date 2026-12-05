@@ -125,6 +125,66 @@ def closure_blockers(billing, now: datetime | None = None) -> tuple[str, ...]:
     return tuple(found)
 
 
+def billing_evidence(billing) -> bool:
+    """Whether Stripe may know this account: an account_billing row naming a Stripe customer, a
+    subscription, a Checkout Session or a Checkout attempt (with its customer). Such an account is closed
+    only after refresh_before_closure's complete customer-wide reconciliation, never on the guard alone."""
+    return billing is not None and any((
+        billing.stripe_customer_id, billing.stripe_subscription_id, billing.stripe_checkout_session_id,
+        billing.checkout_attempt_id, billing.checkout_customer_id,
+    ))
+
+
+# Refresh codes that mean an obligation the customer resolves (409); the customer-wide ones are
+# service.CLOSURE_RESOLUTION_CODES.
+RESOLUTION_REFRESH_CODES = frozenset({
+    "billing_resolution_required", "checkout_attempt_unresolved", "checkout_attempt_pending",
+    "checkout_attempt_escalated",
+})
+
+
+def closure_refusal(code: str) -> str:
+    """The closure outcome of a refresh code whose closure was not attempted (result None), the same for
+    the customer route, the owner API and the support tool: billing_resolution_required (an obligation:
+    nothing changed, resolve billing and retry), outcome_unknown (sent, commit not confirmed), otherwise
+    billing_unavailable (nothing known to be settled, nothing closed)."""
+    from .service import CLOSURE_RESOLUTION_CODES
+    if code in RESOLUTION_REFRESH_CODES or code in CLOSURE_RESOLUTION_CODES:
+        return "billing_resolution_required"
+    if code == "outcome_unknown":
+        return "outcome_unknown"
+    return "billing_unavailable"
+
+
+def close_without_provider(user_id: uuid.UUID, close: Callable, *, session_factory) -> tuple[str, object]:
+    """The closure path of a process without billing configured (no Stripe adapter): the owner API, the
+    support tool or the customer route with billing off. Billing may still be live elsewhere (the
+    application, another process) or have been live before, so the stored state is read under the
+    account's billing gate, held until close() returns, exactly as refresh_before_closure holds it:
+    - an account with any billing evidence (billing_evidence) is refused, billing_unavailable, and nothing
+      is closed: its closure needs the customer-wide reconciliation only a configured Stripe adapter makes;
+    - an account Stripe cannot know (no billing row, or one naming nothing) is closed:
+      ("no_billing_evidence", close()). No Checkout can begin meanwhile: Kalillac creates a Checkout
+      attempt only under the gate this transaction holds, and the database guard still applies.
+    A failure before close() is "failed" (nothing closed); after it, "outcome_unknown"."""
+    from kalillac_db.repositories.billing import get_billing, lock_billing_operations
+    from .service import apply_billing_limits
+    sent = False
+    try:
+        with session_factory() as gate, gate.begin():
+            apply_billing_limits(gate)
+            lock_billing_operations(gate, user_id)
+            if billing_evidence(get_billing(gate, user_id)):
+                print("WARN: BILLING_CLOSURE_WITHOUT_PROVIDER billing_unavailable")
+                return "billing_unavailable", None
+            sent = True
+            return "no_billing_evidence", close()
+    except Exception:
+        code = "outcome_unknown" if sent else "failed"
+    print(f"WARN: BILLING_CLOSURE_WITHOUT_PROVIDER {code}")
+    return code, None
+
+
 # --- refreshing billing before a closure attempt ---------------------------------------------------------
 
 def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: Callable, *,

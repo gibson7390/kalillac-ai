@@ -26,6 +26,7 @@ import time
 from typing import Mapping
 
 from . import checks, health, metrics
+from .serving_controls import spending_controls
 
 TRUE = {"1", "true", "yes", "on"}
 FALSE = {"", "0", "false", "no", "off"}
@@ -129,7 +130,8 @@ def install(api, environ: Mapping | None = None):
         from kalillac_db.engine import get_engine
         writer = metrics.SnapshotWriter(os.path.join(directory, metrics.SNAPSHOT_NAME), interval=interval,
                                         pools={"db_pool": get_engine, "billing_pool": _billing_engine},
-                                        readiness=cached.get, identity=identity(environ), mode=mode)
+                                        readiness=cached.get, identity=identity(environ), mode=mode,
+                                        controls=spending_controls)
         # Added last, so it is the outermost middleware and also observes requests other middleware refuse.
         api.add_middleware(metrics.MetricsMiddleware)
 

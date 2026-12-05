@@ -149,7 +149,7 @@ class SnapshotWriter:
 
     def __init__(self, path, registry: Registry | None = None, *, interval: float = 15.0,
                  pools: Mapping[str, Callable] | None = None, readiness: Callable | None = None,
-                 identity: Mapping | None = None, mode: int = 0o600):
+                 identity: Mapping | None = None, mode: int = 0o600, controls: Callable | None = None):
         if interval < 1.0:
             raise ValueError("interval")
         if mode not in storefile.MODES:
@@ -159,6 +159,7 @@ class SnapshotWriter:
         self.pools = dict(pools or {})
         self.readiness = readiness           # () -> health.Report: the in-process checks, for ops_check.
         self.identity = dict(identity or {})
+        self.controls = controls             # () -> dict | None: what this process enforces (serving_controls).
         for name in self.pools:
             model.code(name)
         self._stop = threading.Event()
@@ -176,6 +177,11 @@ class SnapshotWriter:
                 pools[name] = None
         snapshot["pools"] = pools
         snapshot["identity"] = self.identity
+        if self.controls is not None:
+            try:
+                snapshot["spending_controls"] = self.controls()
+            except Exception:
+                snapshot["spending_controls"] = None
         if self.readiness is not None:
             try:
                 snapshot["readiness"] = self.readiness().as_dict()

@@ -113,7 +113,8 @@ alembic_current() {   # the revision the migration program reads, as one word
 set_nonce()   { psql_admin "ALTER DATABASE $DB_NAME SET kalillac.window_nonce = '$1'" >/dev/null && NONCE_SET=1; }
 clear_nonce() { psql_admin "ALTER DATABASE $DB_NAME RESET kalillac.window_nonce" >/dev/null && NONCE_SET=0; }
 
-# The migration login reaches exactly the fenced database, as exactly MIGRATION_DB_ROLE (migrationcheck.py).
+# The migration login reaches exactly the fenced database, as exactly MIGRATION_DB_ROLE (session) acting as exactly
+# MIGRATION_OWNER_ROLE (effective, by SET LOCAL ROLE through its explicit membership) (migrationcheck.py).
 verify_migration_login() {
     local nonce out
     nonce=$(hex32)
@@ -125,12 +126,13 @@ verify_migration_login() {
 lines=[l for l in sys.stdin.read().splitlines() if l.strip()]
 try: v=json.loads(lines[-1])
 except Exception: v={"error":"unreadable"}
-role,name,oid,nonce,rev=sys.argv[1:6]
-want={"session_user":role,"current_user":role,"database":name,"database_oid":oid,"nonce":nonce,"revision":rev}
+role,owner,name,oid,nonce,rev=sys.argv[1:7]
+want={"session_user":role,"login_superuser":False,"current_user":owner,"database":name,"database_oid":oid,"nonce":nonce,"revision":rev}
 bad=sorted(k for k in want if v.get(k)!=want[k])
-print("the migration login reaches the fenced database as "+role if not bad else "the migration login differs in: "+(" ".join(bad) or "error"))
-sys.exit(1 if bad or "error" in v else 0)' "$MIGRATION_DB_ROLE" "$DB_NAME" "$(identity_field "$DB_IDENTITY" 1)" "$nonce" \
-        "$PREVIOUS_DB_REVISION" <<<"$out" || die "the migration program does not reach exactly the fenced database as $MIGRATION_DB_ROLE"
+print("the migration login "+role+" reaches the fenced database as "+owner if not bad else "the migration login differs in: "+(" ".join(bad) or "error"))
+sys.exit(1 if bad or "error" in v or role==owner else 0)' "$MIGRATION_DB_ROLE" "$MIGRATION_OWNER_ROLE" "$DB_NAME" \
+        "$(identity_field "$DB_IDENTITY" 1)" "$nonce" "$PREVIOUS_DB_REVISION" <<<"$out" \
+        || die "the migration program does not reach exactly the fenced database as $MIGRATION_DB_ROLE acting as $MIGRATION_OWNER_ROLE"
 }
 
 # ---------------------------------------------------------------- recovery and halt
@@ -249,13 +251,17 @@ migrating_release || die "this release does not migrate the database (DB_REVISIO
 [[ $MIGRATION_HEAD == "$DB_REVISION" ]] || die "DB_REVISION $DB_REVISION is not the release's migration head $MIGRATION_HEAD"
 [[ $DB_CHECK == psql-peer ]] || die "the migration window needs DB_CHECK=psql-peer"
 [[ $DB_NAME =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "DB_NAME must be a plain database name"
-for key in DB_FENCE_ROLES MIGRATION_DB_ROLE MIGRATION_OS_USER MIGRATION_ENV_FILE REHEARSAL_RECEIPT POST_MIGRATION_LOGIN_ROLES; do
+for key in DB_FENCE_ROLES MIGRATION_DB_ROLE MIGRATION_OS_USER MIGRATION_ENV_FILE REHEARSAL_RECEIPT POST_MIGRATION_LOGIN_ROLES \
+           RUNTIME_CREDENTIALS; do
     [[ -n ${!key} ]] || die "production.env: $key is not set (a production fact still to be recorded); the window cannot run"
 done
 dr_inputs_ok
 for key in MIGRATION_ENV_FILE REHEARSAL_RECEIPT; do
     [[ ${!key} == /* && ${!key} != *[[:space:]]* ]] || die "$key must be an absolute path without spaces"
 done
+MIGRATION_OWNER_ROLE=${MIGRATION_OWNER_ROLE:-kalillac_owner}
+[[ $MIGRATION_OWNER_ROLE =~ ^[a-z_][a-z0-9_]{0,62}$ && $MIGRATION_OWNER_ROLE != "$MIGRATION_DB_ROLE" ]] \
+    || die "MIGRATION_OWNER_ROLE must be a plain role name other than the migration login"
 [[ $MIGRATION_OS_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ && $MIGRATION_OS_USER != root ]] || die "MIGRATION_OS_USER must be an unprivileged user name"
 id -u "$MIGRATION_OS_USER" >/dev/null 2>&1 || die "no OS user $MIGRATION_OS_USER"
 [[ -z "$(migration_user_processes)" ]] || die "processes of $MIGRATION_OS_USER are running: the migration's outcome could not be told apart from them"
@@ -335,6 +341,8 @@ for role in $POST_MIGRATION_LOGIN_ROLES; do
     [[ $role != "$MIGRATION_DB_ROLE" ]] || die "POST_MIGRATION_LOGIN_ROLES may not name the migration login"
 done
 for role in $FENCE_TARGETS; do [[ " $POST_MIGRATION_LOGIN_ROLES " == *" $role "* ]] || KEPT_FENCED+="${KEPT_FENCED:+ }$role"; done
+[[ -n $DEPLOYMENT_ID ]] || die "production.env: DEPLOYMENT_ID is not set: runtime access is bound to the release and deployment"
+runtime_credentials_ok
 log "after the migration only [$POST_MIGRATION_LOGIN_ROLES] may log in again; [${KEPT_FENCED:-none}] stay NOLOGIN"
 
 plan_pointer_swap
@@ -455,6 +463,7 @@ log "release and next-start configuration verified before start"
 
 PHASE=started
 traffic_fence_on || die "the traffic fence could not be set"
+rotate_runtime_credentials || die "runtime access could not be bound to this release: nothing logs in again"
 unfence_only $POST_MIGRATION_LOGIN_ROLES
 log "LOGIN restored for [$POST_MIGRATION_LOGIN_ROLES]; still NOLOGIN: [${KEPT_FENCED:-none}]"
 systemctl start "$SERVICE"
@@ -491,5 +500,6 @@ echo "new_pid=$NEW_PID" >>"$ROLLBACK_DIR/state/state.txt"
 echo "Running:          pid $NEW_PID, $NEW_CWD, HEAD $RELEASE_COMMIT, database $DB_REVISION (schema $RELEASE_SCHEMA)"
 echo "Recovery point:   $RECOVERY_POINT ($PREVIOUS_SHORT at $PREVIOUS_DB_REVISION, taken under this window's fence)"
 echo "Still NOLOGIN:    ${KEPT_FENCED:-none} (roles the new release does not use; an old worker cannot log in)"
+echo "Runtime access:   [$POST_MIGRATION_LOGIN_ROLES] with new passwords for $RELEASE_SHORT ($DEPLOYMENT_ID); the previous ones no longer log in"
 echo "Previous release: $OLD_RELEASE kept; it must not run on $DB_REVISION (rollback.sh refuses)"
 echo "KALILLAC_RELEASE_${RELEASE_SHORT^^}_ACTIVATED_MIGRATED"

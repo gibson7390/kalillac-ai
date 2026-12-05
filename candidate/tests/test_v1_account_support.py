@@ -171,3 +171,66 @@ def test_the_operator_connection_cannot_make_the_applications_calls():
         operator.operate("quarantine", operation_id=str(uuid.uuid4()), account_id=uuid.uuid4())
     # P's reviewed set is exactly the operator functions, disjoint from S's.
     assert len(_operator_functions()) == 3 and not set(_operator_functions()) & set(_reviewed_functions())
+
+
+# --- closure without a Stripe adapter, and the customer-wide obligations ------------------------------------
+
+
+def with_billing(db, account, **fields):
+    from kalillac_db.models import AccountBilling
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=account, **fields))
+
+
+@pytest.mark.parametrize("evidence", [
+    {"stripe_customer_id": "cus_KNOWN"},
+    {"stripe_subscription_id": "sub_KNOWN", "subscription_status": "canceled"},
+    {"stripe_checkout_session_id": "cs_KNOWN"},
+], ids=["customer", "terminal-subscription", "checkout-session"])
+def test_without_billing_an_account_stripe_may_know_is_refused_and_not_closed(db, tmp_path, capsys, evidence):
+    """Regression (closure bypass): with billing disabled (or its configuration invalid) the tool called
+    v1_request_deletion directly, so the database guard alone, which judges only the linked subscription,
+    decided the closure of an account with a Stripe customer."""
+    account = an_account(db)
+    with_billing(db, account, **evidence)
+    record = tmp_path / "record.jsonl"
+    operator = Operator(OperatorResult("requested", False))
+    code, _ = call(db, ["request-deletion", str(account), "--reason", "customer_request", "--apply"], operator,
+                   record=record)
+    out = capsys.readouterr().out
+    assert code == 1 and operator.calls == []
+    assert '"billing_refresh": "billing_unavailable"' in out and "billing_unavailable:" in out
+    assert json.loads(record.read_text().splitlines()[-1])["outcome"] == "billing_unavailable"
+
+
+def test_without_billing_an_account_with_no_billing_evidence_is_closed(db, tmp_path, capsys):
+    account = an_account(db)
+    with_billing(db, account)                     # A row naming nothing Stripe could know.
+    operator = Operator(OperatorResult("requested", False))
+    code, _ = call(db, ["request-deletion", str(account), "--reason", "customer_request", "--apply"], operator,
+                   record=tmp_path / "record.jsonl")
+    assert code == 0 and [c[0] for c in operator.calls] == ["request_deletion"]
+    assert '"billing_refresh": "no_billing_evidence"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("code", ["customer_subscription_live", "customer_invoice_outstanding",
+                                  "customer_payment_pending", "customer_checkout_completed",
+                                  "checkout_attempt_pending", "billing_resolution_required"])
+def test_a_customer_obligation_is_billing_resolution_required(db, tmp_path, capsys, code):
+    """The customer-wide obligations (A3) map as on the customer route and the owner API (before, the tool
+    reported them as billing_unavailable)."""
+    from kalillac_billing.service import CLOSURE_RESOLUTION_CODES
+    assert code in CLOSURE_RESOLUTION_CODES or code.startswith(("checkout_attempt_", "billing_resolution"))
+    account = an_account(db)
+    operator = Operator()
+    refreshed = []
+
+    def refresh(account_id, operation_id, close):
+        refreshed.append(account_id)
+        return code, None
+    environ = {tool.RECORD_FILE_ENV: str(tmp_path / "record.jsonl")}
+    status = tool.run(["request-deletion", str(account), "--reason", "customer_request", "--apply"],
+                      reader_factory=db, operator_factory=lambda: operator, environ=environ,
+                      billing_refresh=refresh)
+    assert status == 0 and refreshed == [account] and operator.calls == []
+    assert "billing_resolution_required:" in capsys.readouterr().out

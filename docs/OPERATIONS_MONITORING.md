@@ -183,6 +183,10 @@ The DR tool prints one JSON line per command. The operator, or the backup timer,
     attestation time and the exact outcome line, recorded within 15 minutes (`--attested-at`, `--attestation`,
     `--operator-signers`, principal `kalillac-recovery-operator`). The operator key is never on the service or
     monitoring user;
+  * `contents_verified` also needs the binding the backup window verified: the line's `source_system_id`,
+    `source_database`, `maintenance_id` and `deployment` must equal `--expect-system-id`, `--expect-database`,
+    `--expect-maintenance-id` and `--expect-deployment` (backup-window.sh passes them). `backup_created` alone
+    credits nothing: a point counts only once its bound, attested `contents_verified` is recorded;
   * a success without that evidence is refused (exit 2), recorded nowhere, and emits
     `recovery_outcome_refused`. Ledger entries written before this change are ignored for freshness, so after
     the upgrade the backup alerts stay open until the first evidenced backup and verification.
@@ -197,8 +201,11 @@ The DR tool prints one JSON line per command. The operator, or the backup timer,
 * **An isolated restore is not a recovery.** `restored_isolated_review_required` records that data was restored
   in isolation (`restore_awaiting_qualification` while it is newer than the last qualified rehearsal). Only a
   `qualify` success, the `{"status": "restore_qualified", ...}` line `deploy/release/restorecheck.py` prints,
-  attested like a restore and naming a point whose attested restore was recorded before, counts as a qualified
-  recovery rehearsal (`last_rehearsal_at`). `restore_refused` is a failed rehearsal, and only a later qualified
+  attested like a restore and naming exactly the point AND the restore target (`target`, the restored database)
+  of an attested restore recorded before, counts as a qualified recovery rehearsal (`last_rehearsal_at`). Matching
+  is by those identities (kept as one-way digests, `point_ref` and `binding`), never by time: two points created
+  in the same second, or another target, never credit each other. `restore` and `qualify` lines without a target
+  are refused. `restore_refused` is a failed rehearsal, and only a later qualified
   rehearsal clears it. A restore alone never satisfies the rehearsal requirement and never clears a failure.
 
 If the DR package changes its statuses, `recovery_status.SUCCESS/FAILURES/NEUTRAL` must follow. That is an

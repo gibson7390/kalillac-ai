@@ -14,9 +14,12 @@ Usage (from candidate/, with the application's database environment plus the ope
   the Stripe ids to look up in the dashboard. Never an email, an amount or a card detail.
 * request-deletion is refused by the database while billing is unresolved (migration 0030): the outcome
   is billing_resolution_required and nothing changed. With billing enabled (KALILLAC_BILLING_ENABLED), an
-  --apply first re-reads the account's subscription or pending Checkout from Stripe. outcome_unknown means
-  the request was sent but its commit was not confirmed: retry with the same --operation-id, which the
-  database reports as replayed if it took effect.
+  --apply first re-reads the account's subscription or pending Checkout from Stripe, and an account with a
+  Stripe customer closes only after the complete customer-wide reconciliation (an obligation found:
+  billing_resolution_required). With billing disabled or its configuration invalid, only an account Stripe
+  cannot know (no customer, subscription or Checkout recorded) is closed; any other is refused,
+  billing_unavailable, and stays open. outcome_unknown means the request was sent but its commit was not
+  confirmed: retry with the same --operation-id, which the database reports as replayed if it took effect.
 
 * suspend, reinstate and request-deletion call v1_quarantine, v1_reinstate and v1_request_deletion as P.
   Without --apply they are a dry run: P's connection and boundary are verified and the account's state
@@ -280,20 +283,20 @@ def run(argv, *, reader_factory, operator_factory, environ, billing_refresh=None
             return operator.operate(action, operation_id=operation_id, account_id=account_id)
 
         try:
-            if action == "request_deletion" and billing_refresh is not None:
-                code, result = billing_refresh(account_id, operation_id, operate)
+            from kalillac_billing.closure import close_without_provider, closure_refusal
+            if action == "request_deletion":
+                if billing_refresh is not None:
+                    code, result = billing_refresh(account_id, operation_id, operate)
+                else:
+                    # No Stripe adapter: never closed on the database guard alone (see the module notes).
+                    code, result = close_without_provider(account_id, operate, session_factory=reader_factory)
                 print(json.dumps({"billing_refresh": code}, sort_keys=True))
             else:
                 code, result = "not_configured", operate()
             if result is not None:
                 outcome, replayed = result.outcome, result.replayed
-            elif code in ("billing_resolution_required", "checkout_attempt_unresolved",
-                          "checkout_attempt_pending", "checkout_attempt_escalated"):
-                outcome, replayed = "billing_resolution_required", False
-            elif code == "outcome_unknown":
-                outcome, replayed = "outcome_unknown", False
             else:
-                outcome, replayed = "billing_unavailable", False
+                outcome, replayed = closure_refusal(code), False
         except V1AuthorityUnavailable:
             outcome, replayed = "unavailable", False
         append_record(record_path, {**entry, "at": _iso(datetime.now(timezone.utc)), "phase": "outcome",
@@ -340,14 +343,15 @@ def operator_from_settings(reader_factory, environ, *, read_file=None, productio
 
 def billing_refresh_from_settings(factory):
     """The pre-closure refresh when billing is enabled (configuration from the application's loader), else
-    None. A configuration error is printed by name only and leaves the guard to judge the stored state."""
+    None: run() then closes only an account with no billing evidence (close_without_provider). A
+    configuration error is printed by name only and is handled the same way."""
     from kalillac_billing.config import BillingConfigError, billing_enabled, load_billing_config
     if not billing_enabled():
         return None
     try:
         config = load_billing_config()
     except BillingConfigError:
-        print("warning: billing configuration invalid; no pre-closure refresh")
+        print("warning: billing configuration invalid; only an account without billing evidence can close")
         return None
     from kalillac_billing.closure import refresh_before_closure
     from kalillac_billing.stripe_gateway import StripeGateway

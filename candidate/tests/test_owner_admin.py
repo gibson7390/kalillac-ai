@@ -957,12 +957,50 @@ def test_a_refresh_that_raises_does_not_reach_the_authority(world, monkeypatch):
     assert world.operator.calls == []
 
 
-def test_a_closure_request_without_billing_still_goes_to_the_guard(world):
+def test_without_billing_an_account_stripe_may_know_is_never_closed(world):
+    """Regression (closure bypass): without a Stripe adapter the owner API closed any account on the database
+    guard alone, which judges only the linked subscription (a customer with an amount owed, another live
+    subscription or a payment in flight was closed). Any billing evidence now refuses, nothing is called."""
     client = world.build(billing=None)
-    body = post(world, f"/accounts/{world.paying}/request-closure",
-                {"operation_id": op(), "reason": "customer_request"}, client=client).json()
-    assert (body["billing_refresh"], body["outcome"]) == ("not_configured", "requested")
+    with world.factory() as session, session.begin():
+        checkout_only = _user(session, "checkout-only@example.test")
+        session.add(AccountBilling(user_id=checkout_only, checkout_attempt_id=uuid.uuid4(),
+                                   checkout_attempt_created_at=NOW))
+        customer_only = _user(session, "customer-only@example.test")
+        session.add(AccountBilling(user_id=customer_only, stripe_customer_id="cus_ONLY"))
+    for account in (world.paying, world.past_due, world.unpaid_access, checkout_only, customer_only):
+        body = post(world, f"/accounts/{account}/request-closure",
+                    {"operation_id": op(), "reason": "customer_request"}, client=client).json()
+        assert (body["billing_refresh"], body["outcome"], body["completed"]) == (
+            "billing_unavailable", "billing_unavailable", False)
+    assert world.operator.calls == [] and world.service.calls == []
+
+
+def test_without_billing_an_account_with_no_billing_evidence_still_closes(world):
+    client = world.build(billing=None)
+    with world.factory() as session, session.begin():
+        empty_row = _user(session, "empty-row@example.test")
+        session.add(AccountBilling(user_id=empty_row))      # A row naming nothing Stripe knows.
+    for account in (world.manual, empty_row):
+        operation = op()
+        body = post(world, f"/accounts/{account}/request-closure",
+                    {"operation_id": operation, "reason": "customer_request"}, client=client).json()
+        assert (body["billing_refresh"], body["outcome"], body["completed"]) == (
+            "no_billing_evidence", "requested", True)
+        assert world.operator.calls[-1] == ("request_deletion", uuid.UUID(operation), account)
     assert world.service.calls == []
+
+
+@pytest.mark.parametrize("code", sorted(billing_service.CLOSURE_RESOLUTION_CODES))
+def test_a_customer_obligation_is_billing_resolution_required(world, code):
+    """The customer-wide obligations (A3) are a 409-class refusal, as on the customer route and in the
+    support tool; before, the owner API reported them as billing_unavailable."""
+    world.service.reconcile_result = billing_service.ReconcileOutcome(code)
+    body = post(world, f"/accounts/{world.paying}/request-closure",
+                {"operation_id": op(), "reason": "customer_request"}).json()
+    assert (body["billing_refresh"], body["outcome"], body["completed"]) == (
+        code, "billing_resolution_required", False)
+    assert world.operator.calls == []
 
 
 def test_an_unverifiable_operator_is_refused_before_anything_is_recorded(world):
@@ -997,9 +1035,20 @@ def test_the_spending_hold_pauses_and_resumes_with_an_audit(world):
     assert [r.outcome for r in audit_rows(world) if r.phase == "outcome"] == ["paused", "unchanged", "resumed"]
 
 
+def serving_document(financial="enforced", ceilings="enforced", written=None, **changes):
+    """/ops/v1/spending as the loopback ops API serves it: the serving process's own published controls."""
+    document = {"checked_at": "2026-12-02T12:00:00Z", "report_age_seconds": 5, "report_stale": False,
+                "evidence": "current", "written_at": written or "2026-12-02T11:59:50Z", "release": "b" * 40,
+                "deployment": "prod-1", "financial_safeguards": financial, "provider_attempt_ceilings": ceilings,
+                "account_attempt_limits": ceilings}
+    document.update(changes)
+    return document
+
+
 def test_the_hold_status_separates_request_admissions_and_outstanding_work_and_never_claims_a_stop(world, monkeypatch):
     """Correction 9: a paused hold blocks new admissions only where Financial Safeguards are on; admitted
-    reservations may still spend; nothing reports that all provider spending stopped."""
+    reservations may still spend; nothing reports that all provider spending stopped. Whether they are on is
+    what the SERVING application published, never this server's configuration."""
     import kalillac_admin.app as admin_app
     from kalillac_db.models.finance_ledger import FinanceReservation
     with world.factory() as session, session.begin():
@@ -1007,24 +1056,82 @@ def test_the_hold_status_separates_request_admissions_and_outstanding_work_and_n
                                        month=NOW.date().replace(day=1), reserved_microusd=1500000, state="reserved",
                                        charged_microusd=None, overrun_microusd=0, bound_exceeded=False, basis=None,
                                        created_at=NOW, resolved_at=None, account_id=None))
+    published, calls = [serving_document()], []
+
+    def fetch(url, token):
+        calls.append((url, token))
+        return 200, published[0]
+    client = ops_client(world, fetch)
+    OPS = {**AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN}
     monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "on"))
-    control = world.client.get(P + "/spending-hold", headers=AUTH).json()["control"]
+    control = client.get(P + "/spending-hold", headers=OPS).json()["control"]
+    assert calls == [("http://127.0.0.1:8071/ops/v1/spending", OPS_TOKEN)]
     assert (control["state"], control["hold"], control["new_admissions"]) == ("open", "not_requested",
                                                                                "admitted_within_limits")
+    assert control["serving_evidence"]["release"] == "b" * 40 and control["provider_attempt_ceilings"] == "enforced"
     assert hold_change(world, "pause").json()["outcome"] == "paused"
-    body = world.client.get(P + "/spending-hold", headers=AUTH).json()
+    body = client.get(P + "/spending-hold", headers=OPS).json()
     control = body["control"]
     assert body["paused"] is True and isinstance(body["revision"], int)
     assert control["state"] == "admissions_blocked_operations_outstanding" and control["new_admissions"] == "blocked"
     assert control["outstanding"]["count"] == 1 and control["outstanding"]["microusd"] == 1500000
     assert control["provider_spending_stopped"] == "not_established"
-    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "off"))
-    control = world.client.get(P + "/spending-hold", headers=AUTH).json()["control"]
+    published[0] = serving_document(financial="off")
+    control = client.get(P + "/spending-hold", headers=OPS).json()["control"]
     assert (control["state"], control["new_admissions"]) == ("hold_requested_not_enforced", "not_controlled")
-    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "invalid"))
-    assert world.client.get(P + "/spending-hold", headers=AUTH).json()["control"]["state"] == "unknown"
-    finance = world.client.get(P + "/finance", headers=AUTH).json()
+    assert (control["admin_configuration"], control["admin_configuration_agrees"]) == ("on", False)
+    published[0] = serving_document(financial="off", ceilings="off")
+    control = client.get(P + "/spending-hold", headers=OPS).json()["control"]
+    assert (control["state"], control["provider_attempt_ceilings"]) == ("hold_requested_not_enforced", "off")
+    finance = client.get(P + "/finance", headers=OPS).json()
     assert finance["spending_control"]["provider_spending_stopped"] == "not_established"
+    assert finance["spending_control"]["protection"] == "disabled"
+
+
+@pytest.mark.parametrize("fetch_result, reason", [
+    ((200, serving_document(written="2026-12-02T11:44:59Z")), "serving_evidence_stale"),
+    ((200, serving_document(report_stale=True)), "ops_report_stale"),
+    ((200, serving_document(evidence="absent")), "serving_evidence_absent"),
+    ((200, serving_document(evidence="not_published")), "serving_evidence_not_published"),
+    ((200, serving_document(release=None)), "serving_identity_missing"),
+    ((200, serving_document(ceilings="off", account_attempt_limits="off")), "serving_evidence_contradictory"),
+    ((200, serving_document(financial="yes")), "serving_evidence_invalid"),
+    ((401, {"error": "unauthorized"}), "ops_token_refused"),
+    ((503, {"error": "no_report_yet"}), "ops_unavailable"),
+    ((200, ["not", "a", "document"]), "ops_unavailable"),
+    (OSError("refused"), "ops_unreachable"),
+])
+def test_unverifiable_serving_evidence_makes_protection_unknown_even_where_this_server_says_on(
+        world, monkeypatch, fetch_result, reason):
+    import kalillac_admin.app as admin_app
+    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "on"))
+
+    def fetch(url, token):
+        if isinstance(fetch_result, Exception):
+            raise fetch_result
+        return fetch_result
+    client = ops_client(world, fetch)
+    for path, key in (("/spending-hold", "control"), ("/finance", "spending_control")):
+        response = client.get(P + path, headers={**AUTH, "X-Kalillac-Ops-Token": OPS_TOKEN})
+        assert response.status_code == 200
+        control = response.json()[key]
+        assert (control["state"], control["protection"], control["provider_attempt_ceilings"]) == (
+            "unknown", "unknown", "unknown"), path
+        assert control["serving_evidence"] == {"status": "unknown", "reason": reason}, path
+
+
+def test_without_ops_or_an_ops_token_protection_is_unknown_and_nothing_is_fetched(world, monkeypatch):
+    import kalillac_admin.app as admin_app
+    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "on"))
+    never = lambda url, token: pytest.fail("fetched")  # noqa: E731
+    cases = ((world.build(ops_fetch=never), {"X-Kalillac-Ops-Token": OPS_TOKEN}, "ops_not_configured"),
+             (ops_client(world, never), {}, "ops_token_not_supplied"),
+             (ops_client(world, never), {"X-Kalillac-Ops-Token": "short"}, "ops_token_invalid"))
+    for client, extra, reason in cases:
+        control = client.get(P + "/spending-hold", headers={**AUTH, **extra}).json()["control"]
+        assert (control["state"], control["protection"]) == ("unknown", "unknown")
+        assert control["serving_evidence"]["reason"] == reason
+        assert control["admin_configuration"] == "on"
 
 
 def test_the_dashboard_never_claims_that_provider_spending_stopped():
@@ -1036,6 +1143,8 @@ def test_the_dashboard_never_claims_that_provider_spending_stopped():
                   "admissions_blocked_operations_outstanding", "admissions_blocked_outstanding_unknown", "unknown"):
         assert state + ":" in script, state
     assert '"All provider spending stopped", "not established by this view"' in script
+    assert "Provider attempt ceilings (separate control, not the hold)" in script
+    assert 'request("/spending-hold", { ops: true })' in script
 
 
 def test_an_interrupted_hold_transition_rolls_back_with_its_audit(world, monkeypatch):

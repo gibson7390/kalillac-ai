@@ -17,6 +17,11 @@ systems), a plain partition, or a device-mapper stack without a crypt layer on e
 hosting provider applies below the virtual disk is invisible from inside the machine; it is reported as
 not_encrypted and is the owner's decision to accept (docs/LAUNCH_ENCRYPTION_BOUNDARY.md, E-2).
 
+Every mount NESTED below a named path counts as part of it (a plain partition mounted at <FileStore>/uploads stores
+the uploads in clear even when the FileStore's own file system is encrypted): the path is encrypted only when its
+own mount and every non-pseudo mount below it are. Pseudo file systems that store nothing (proc, sysfs, cgroup and
+the like) are skipped; a nested memory file system follows --memory-ok.
+
 --memory-ok: a path on tmpfs or ramfs (process memory, gone at reboot) is accepted as `memory`; memory reaches a
 disk only through swap, so the caller passes --swap with it. --swap: every active swap area (/proc/swaps) must be
 encrypted the same way (a swap partition on a crypt device, or a swap file on an encrypted file system); no swap
@@ -37,6 +42,10 @@ import sys
 EXIT_OK, EXIT_REFUSED, EXIT_NOT_ENCRYPTED = 0, 2, 3
 MAX_DEPTH = 8
 MEMORY_FILESYSTEMS = {"tmpfs", "ramfs"}
+# Kernel interfaces that hold no stored data: never a place the application's data can land.
+PSEUDO_FILESYSTEMS = {"proc", "sysfs", "devtmpfs", "devpts", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs",
+                      "pstore", "bpf", "mqueue", "hugetlbfs", "configfs", "fusectl", "binfmt_misc", "autofs",
+                      "efivarfs", "nsfs", "rpc_pipefs", "selinuxfs"}
 
 
 def unescape(field: str) -> str:
@@ -183,6 +192,28 @@ def check(path: str, root: Path, table: list, memory_ok: bool = False):
     return True, "+".join(sorted(set(names)))
 
 
+def nested_mounts(real: str, table: list) -> list:
+    """Every mount point strictly below `real` that can store data, in order."""
+    prefix = real.rstrip("/") + "/"
+    return sorted({entry[0] for entry in table
+                   if entry[0] != real and entry[0].startswith(prefix) and entry[2] not in PSEUDO_FILESYSTEMS})
+
+
+def check_tree(path: str, root: Path, table: list, memory_ok: bool = False):
+    """check() for the path's own mount and every data-bearing mount nested below it."""
+    ok, detail = check(path, root, table, memory_ok)
+    if not ok:
+        return ok, detail
+    real = os.path.realpath(path) if root == Path("/") else posixpath.normpath(path)
+    below = []
+    for point in nested_mounts(real, table):
+        nested_ok, nested_detail = check(point, root, table, memory_ok)
+        if not nested_ok:
+            return False, f"nested:{point}:{nested_detail}"
+        below.append(f"{point}:{nested_detail}")
+    return True, detail + ("" if not below else " nested=" + ",".join(below))
+
+
 def swap_areas(root: Path):
     """[(name, type)] of every active swap area, from /proc/swaps."""
     lines = (root / "proc/swaps").read_text(encoding="utf-8").splitlines()
@@ -225,7 +256,7 @@ def main(argv=None, stdout=None) -> int:
         return EXIT_REFUSED
     every = True
     for path in options.paths:
-        ok, detail = check(path, root, table, options.memory_ok)
+        ok, detail = check_tree(path, root, table, options.memory_ok)
         every = every and ok
         print(f"{'ENCRYPTED' if ok else 'NOT_ENCRYPTED'} {path} {detail}", file=stdout)
     if options.swap:

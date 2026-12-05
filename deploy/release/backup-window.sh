@@ -109,13 +109,16 @@ evidence_prepare() {   # public copies only: the manifest, its signature, COMPLE
     install -m 600 -o "$OPS_USER" -- "$RECOVERY_ALLOWED_SIGNERS" "$EVIDENCE/allowed_signers"
     install -m 600 -o "$OPS_USER" -- "$RECOVERY_OPERATOR_SIGNERS" "$EVIDENCE/operator_signers"
 }
-record() {   # record <operation> <outcome text> [<attested at> <attestation file>]
-    local args=("$1") rc
+record() {   # record <operation> <outcome text> [<attested at> <attestation file> [--expect-* ...]]
+    local args=("$1") text=$2 rc
     if [[ -d $EVIDENCE/collection ]]; then
         args+=(--collection "$EVIDENCE/collection" --allowed-signers "$EVIDENCE/allowed_signers")
     fi
-    if [[ -n ${3:-} ]]; then args+=(--attested-at "$3" --attestation "$4" --operator-signers "$EVIDENCE/operator_signers"); fi
-    printf '%s\n' "$2" | runuser -u "$OPS_USER" -- env -i PATH=/usr/bin:/bin KALILLAC_OPS_STATE_DIR="$OPS_STATE_DIR" \
+    if [[ -n ${3:-} ]]; then
+        args+=(--attested-at "$3" --attestation "$4" --operator-signers "$EVIDENCE/operator_signers")
+        shift 4; args+=("$@")
+    fi
+    printf '%s\n' "$text" | runuser -u "$OPS_USER" -- env -i PATH=/usr/bin:/bin KALILLAC_OPS_STATE_DIR="$OPS_STATE_DIR" \
         "$VENV_PYTHON" -I -B "$RECORDER" "${args[@]}" >/dev/null
     rc=$?
     log "monitoring record $1: exit $rc (0 recorded, 2 refused, 1 not written)"
@@ -250,6 +253,11 @@ if ((SCHEDULED)); then
         || die "scheduled backups are approved for another release, not $RELEASE_COMMIT"
 fi
 dr_inputs_ok
+# The DR source profile's deployment label: monitoring credits a verified point only when the decrypted point names
+# it, this cluster and database, and this run's maintenance id (the binding dr_bound verified).
+DR_DEPLOYMENT=$("$SYSTEM_PYTHON" -I -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["deployment"])' \
+    "$BACKUP_SOURCE_PROFILE" 2>/dev/null) || die "the DR source profile names no deployment"
+[[ $DR_DEPLOYMENT =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "the DR source profile's deployment label is not a plain identifier"
 for key in BACKUP_ATTESTATION_KEY; do
     expect_file "${!key}"
     [[ "$(stat -c '%U' -- "${!key}")" == root && -z "$(find "${!key}" -maxdepth 0 -perm /077)" ]] \
@@ -323,7 +331,9 @@ dr_inspect_point "$POINT" || die "verification of $POINT failed"
 dr_bound "$POINT" "$LIVE_COMMIT" "$LIVE_REVISION" fence || die "the point is not bound to this deployment and this run's fence"
 inspect_line=$(grep -v '^[[:space:]]*$' <<<"$INSPECT_OUT" | tail -n 1)
 attest inspect "$inspect_line" || die "the verification could not be attested"
-record inspect "$inspect_line" "$ATTESTED_AT" "$ATTESTATION" || die "monitoring refused the contents_verified record"
+record inspect "$inspect_line" "$ATTESTED_AT" "$ATTESTATION" --expect-system-id "$(identity_field "$DB_IDENTITY" 0)" \
+    --expect-database "$(identity_field "$DB_IDENTITY" 2)" --expect-maintenance-id "$MAINTENANCE_ID" \
+    --expect-deployment "$DR_DEPLOYMENT" || die "monitoring refused the contents_verified record"
 VERIFY_RECORDED=1
 PHASE=verified
 rm -rf -- "$RUN_DIR" "$EVIDENCE"

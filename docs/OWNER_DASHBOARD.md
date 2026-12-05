@@ -27,7 +27,7 @@ routes, which the page calls with the token the owner types.
 | Customers, usage and support counts | `GET /admin/v1/overview` |
 | Subscriptions | `GET /admin/v1/subscriptions/summary` |
 | Financial limits, ledger, latches, account exposure | `GET /admin/v1/finance` |
-| Emergency spending hold, with *Pause* and *Resume* (confirmed, audited, revision-checked). The panel shows what the control has established, each fact on its own: protection disabled, hold requested (and whether anything enforces it), new admissions blocked, operations admitted before the hold still outstanding, or unknown. It never says that all spending stopped. | `GET/POST /admin/v1/spending-hold` (`control`) |
+| Emergency spending hold, with *Pause* and *Resume* (confirmed, audited, revision-checked). The panel shows what the control has established, each fact on its own: protection disabled, hold requested (and whether anything enforces it), new admissions blocked, operations admitted before the hold still outstanding, or unknown. Protection is the serving application's own published evidence (release, deployment, time), never this server's configuration; without current evidence (the ops token, ops metrics on, `ops_check` every 15 minutes) it is unknown. Provider attempt ceilings are a separate row, never the hold. It never says that all spending stopped. | `GET/POST /admin/v1/spending-hold` (`control`) |
 | Anomalies | `GET /admin/v1/anomalies` |
 | Billing cases needing review; unresolved support requests | `GET /admin/v1/billing-cases`, `/support-requests` |
 | System health, active incidents, backups, recovery readiness, encryption at rest, release | `GET /admin/v1/operations/*` (the monitoring API, with the ops token) |

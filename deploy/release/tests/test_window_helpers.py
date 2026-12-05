@@ -303,7 +303,11 @@ class FakeCatalog:
             return self.values.get("revision", self.args.revision)
         if sql == restorecheck.TABLES_SQL:
             return ",".join(sorted(self.present))
-        check = self.checks.get(sql) or ("accounts_unrestricted" if "users WHERE is_active AND id = ANY" in sql else None)
+        check = self.checks.get(sql)
+        if check is None and "users WHERE is_active" in sql and "id = ANY" in sql:
+            check = "accounts_unrestricted"            # evidence-specific forms of the same check
+        elif check is None and "users WHERE id = ANY" in sql and sql.endswith("AND is_active"):
+            check = "closed_accounts_active"
         assert check, sql
         if check == "fenced_roles_present":
             return self.values.get(check, str(len(self.args.fenced_role)))
@@ -393,16 +397,67 @@ def test_without_reliable_post_backup_security_every_account_stays_restricted(tm
     assert "UPDATE kalillac.users SET is_active = false WHERE is_active;" in out
 
 
+CLOSED = ACCOUNT.replace("1", "9")
+
+
 def test_with_complete_post_backup_security_only_the_affected_accounts_must_be_restricted(tmp_path, capsys):
+    # From 0022: a security-changed account is inactive or held RECOVERABLE (quarantined, the restore gate set, no
+    # usable stored credential); an account closed after the point must be inactive, which nothing reverses.
     document = evidence_document(post_backup_security="complete", security_changed_accounts=[ACCOUNT],
-                                 closed_accounts=[ACCOUNT.replace("1", "9")])
+                                 closed_accounts=[CLOSED])
     plan = {c: s for c, _, s, _ in restorecheck.relation_checks(type("A", (), {"empty_table": []})(), 34, document)}
-    assert ACCOUNT in plan["accounts_unrestricted"] and ACCOUNT.replace("1", "9") in plan["accounts_unrestricted"]
-    assert plan["accounts_unrestricted"].startswith("SELECT count(*) FROM kalillac.users WHERE is_active AND id = ANY")
-    path = write_evidence(tmp_path, post_backup_security="complete", security_changed_accounts=[ACCOUNT])
+    assert plan["accounts_unrestricted"] == (
+        "SELECT count(*) FROM kalillac.users WHERE is_active AND NOT (quarantined_at IS NOT NULL AND"
+        " password_reset_required AND password_hash = '!kalillac-restore-reset-required')"
+        f" AND id = ANY (ARRAY['{ACCOUNT}']::uuid[])")
+    assert plan["closed_accounts_active"] == (
+        f"SELECT count(*) FROM kalillac.users WHERE id = ANY (ARRAY['{CLOSED}']::uuid[]) AND is_active")
+    path = write_evidence(tmp_path, post_backup_security="complete", security_changed_accounts=[ACCOUNT],
+                          closed_accounts=[CLOSED])
     assert qualify_with(qualify_args(R0034, path), FakeCatalog()) == 0
+    capsys.readouterr()
     assert qualify_with(qualify_args(R0034, path), FakeCatalog(accounts_unrestricted="1")) == 2
-    assert "AND id = ANY (<the evidence's accounts>);" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert ("UPDATE kalillac.users SET quarantined_at = pg_catalog.now(), sessions_valid_after = greatest("
+            "coalesce(sessions_valid_after, pg_catalog.now()), pg_catalog.now()) + interval '1 microsecond'"
+            " WHERE is_active AND quarantined_at IS NULL AND id = ANY (<the evidence's security-changed accounts>);") in out
+    assert ("UPDATE kalillac.users SET password_reset_required = true, password_hash = '!kalillac-restore-reset-required'"
+            " WHERE is_active AND id = ANY (<the evidence's security-changed accounts>);") in out
+    assert "SET is_active = false" not in out
+
+
+def test_an_account_closed_after_the_point_is_never_held_recoverable(tmp_path, capsys):
+    # Negative control: quarantine is reversible by reinstatement, so a closed account that is merely quarantined
+    # (active) still refuses the restore; only is_active false qualifies it.
+    path = write_evidence(tmp_path, post_backup_security="complete", security_changed_accounts=[ACCOUNT],
+                          closed_accounts=[CLOSED])
+    assert qualify_with(qualify_args(R0034, path), FakeCatalog(closed_accounts_active="1")) == 2
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "RESTORE_REFUSED closed_accounts_active"
+    assert ("UPDATE kalillac.users SET is_active = false WHERE is_active AND id = ANY"
+            " (<the evidence's closed accounts>);") in out
+    assert "quarantined_at = " not in out
+
+
+def test_before_quarantine_exists_affected_accounts_must_be_inactive(tmp_path, capsys):
+    document = evidence_document(post_backup_security="complete", security_changed_accounts=[ACCOUNT],
+                                 closed_accounts=[CLOSED])
+    plan = {c: s for c, _, s, _ in restorecheck.relation_checks(type("A", (), {"empty_table": []})(), 15, document)}
+    assert plan["accounts_unrestricted"].startswith("SELECT count(*) FROM kalillac.users WHERE is_active AND id = ANY")
+    assert ACCOUNT in plan["accounts_unrestricted"] and CLOSED in plan["accounts_unrestricted"]
+    assert plan["closed_accounts_active"] is None and "quarantined_at" not in plan["accounts_unrestricted"]
+    path = write_evidence(tmp_path, post_backup_security="complete", security_changed_accounts=[ACCOUNT])
+    assert qualify_with(qualify_args(R0015, path), FakeCatalog(accounts_unrestricted="1")) == 2
+    assert "UPDATE kalillac.users SET is_active = false WHERE is_active AND id = ANY (<the evidence's accounts>);" \
+        in capsys.readouterr().out
+
+
+def test_without_complete_evidence_no_account_is_made_recoverable(tmp_path, capsys):
+    # Which accounts were closed after the point is unknown: none may be held reversibly.
+    plan = {c: s for c, _, s, _ in restorecheck.relation_checks(
+        type("A", (), {"empty_table": []})(), 34, evidence_document(post_backup_security="unavailable"))}
+    assert plan["accounts_unrestricted"] == "SELECT count(*) FROM kalillac.users WHERE is_active"
+    assert "quarantined_at" not in plan["accounts_unrestricted"]
 
 
 ACTIVATED = {"linked_subscriptions": "3", "pending_checkouts": "1", "unsettled_reservations": "2",
@@ -521,7 +576,8 @@ def test_every_query_is_read_only_and_names_only_validated_identifiers(tmp_path,
 def test_the_last_json_line_is_the_point_bound_outcome_monitoring_records(tmp_path, capsys):
     assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog()) == 0
     lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
-    assert json.loads(lines[-1]) == {"status": "restore_qualified", "point": POINT, "revision": R0034}
+    assert json.loads(lines[-1]) == {"status": "restore_qualified", "point": POINT, "target": DATABASE,
+                                     "revision": R0034}
     assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog(usable_sessions="1")) == 2
     lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     assert json.loads(lines[-1])["status"] == "restore_refused"

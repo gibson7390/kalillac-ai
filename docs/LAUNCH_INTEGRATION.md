@@ -3,7 +3,7 @@
 For the reviewer (Codex), the overseer and the owner. Nothing here has been run on a host, pushed, merged into
 `main` or dispatched. Branch `release/launch-0034` exists locally only.
 
-* **Release candidate:** the commit that adds §0 below (its full SHA accompanies its hand-over; call it `$V`). It
+* **Release candidate:** the commit that adds §0a below, superseding `eb1cb09` (its full SHA accompanies its hand-over; call it `$V`). It
   corrects every launch-blocking finding of the independent audit of `b0c01415a3ddf20775e4ead26ebb9440b0883bf9`,
   which it supersedes. Every hosted run and the N1 `RELEASE_COMMIT` use exactly `$V`.
 * **Launch schema:** 0034 (`0034_commercial_checkout_fence`), migrated from production's 0015 (`54e38ecf`). The
@@ -51,6 +51,39 @@ nothing here. "Runtime" is what only a real host (hosted runner, staging or prod
 
 **Pre-existing test fixes found during this work:** `test_preflight.py` (head 0015) and the seven stale billing pins
 the fork listed, each a test expectation, not code.
+
+## 0a. Accelerated launch correction (audit of `eb1cb09`)
+
+The commit that adds this section supersedes `eb1cb09` as `$V`. No migration beyond 0034, no AI behaviour, no
+redesign change. "Hosted" means it can only be shown on a Linux runner, staging or production.
+
+| Id | Source files | Correction | Local tests | Hosted or staging |
+| --- | --- | --- | --- | --- |
+| H1 Catalog role (V1 blocker) | `deploy/release/commercialcheck.py`, `migrationcheck.py`, `window.sh`, `reconfigure.sh`, `production.env` (`MIGRATION_OWNER_ROLE`), `tests/launch-schema-rehearsal.sh` | The migration login reads owner-protected catalog data only after `SET LOCAL ROLE <owner>` inside a READ ONLY transaction. It must not be a superuser or the owner itself. Both programs report `session_user` and `current_user`. `window.sh` and `reconfigure.sh` accept only exactly (migration login, configured owner). No privilege is granted. | `test_commercialcheck.py`: an invalid owner fails before connecting; ordering; the real `window.sh` predicate (8 cases) | Rehearsal step 5: the positive check, plus a direct read, a non-member, a superuser and other owner settings, all refused |
+| M1 Obsolete workers | `deploy/release/lib.sh` (`runtime_credentials_ok`, `scram_verifier`, `rotate_runtime_credentials`), `window.sh`, `production.env` (`RUNTIME_CREDENTIALS`) | Before unfencing, each post-migration login role gets a new random password. The database receives only its SCRAM verifier, and the credential file is replaced atomically. Only the service and writers that pass `writer_may_run_new` may load it. A state line binds the role, release and `DEPLOYMENT_ID`. A worker holding the restored or old credential cannot log in. | `test_migration_outcome.py`: rotation, a refused change leaves the file in place, which units may load it (10 cases) | Rehearsal step 8 (the new password logs in, the old one is refused). A staging window with `LoadCredential` |
+| CL1 Closure bypasses | `candidate/kalillac_billing/closure.py` (`billing_evidence`, `close_without_provider`, `closure_refusal`), `kalillac_admin/app.py` (closure block), `tools/v1_account_support.py`, `kalillac_accounts/router.py` | Without a billing adapter, the owner API, the support CLI and the customer route all take the billing gate and read the stored state. Any billing evidence (customer, subscription, Checkout Session or attempt) refuses the closure; only an account Stripe cannot know is closed. Obligation codes map to `billing_resolution_required` on every path, and a failure after the call is `outcome_unknown`. | `test_billing_closure.py`, `test_owner_admin.py` (the test asserting the bypass is replaced), `test_v1_account_routes.py`, `test_v1_account_support.py` | Hosted commercial V2. **Residual:** the 0033 guard alone does not refuse a direct SQL `v1_request_deletion` for an account with a Stripe customer and no live linked subscription. All application paths refuse it; enforcing it in the database needs a migration beyond 0034 (owner authorization) |
+| BC1 Billing and sign-in contention | `candidate/kalillac_billing/service.py` (`_defer_account_lock`), `tools/verify_billing_postgres.py` | Webhooks, refund and dispute cases, operator reconciliation, the closure's customer-wide listing and attempt resolution take the billing gate first. They lock the account row only at commit, after Stripe. The commit is refused (rolled back and retried) if the account or its deletion state changed. The deletion decision is the state at transaction start, so no Stripe change is sent for a decision the commit refuses. Uncertainty accounting is unchanged. | `test_billing_reconciliation.py`, `test_billing_concurrency.py`, `test_billing_reconcile_tool.py` (mutation checks: removing either re-check fails the race test); new `test_billing_signin_contention_postgres.py` (7 cases, collected) | Hosted commercial V2 (closure-wiring, required and never skipped): sign-in during a webhook, reconciliation or closure on the same account; the old lock as a negative control (55P03). **Residual:** the customer's own cancel and resume still hold the row across Stripe, bounded by `SUBSCRIPTION_CHANGE_DEADLINE_SECONDS` |
+| R1 Commercial recovery | `deploy/release/restorecheck.py`, `tests/launch-schema-rehearsal.sh`, `README.md` | From 0022, with complete evidence, a security-changed account is held recoverable: quarantined (epoch forward), the restore gate set, and the stored hash replaced by a marker nothing verifies. Accounts closed after the point must be inactive. The isolated restore prints the fenced statements and never runs them. Recovery runs only through the audited `v1_account_support.py reinstate` (P, `account_reinstate`), followed by a password reset. Closed accounts, revoked sessions and restored credentials are never revived. Without complete evidence, every account stays inactive. | `test_window_helpers.py` (closed never recoverable, pre-0022 form, unavailable evidence) | Rehearsal 5b and 7: a populated 0034 point, refused, invalidated under all guards, qualified; P reinstates the changed customer and is refused for the closed one |
+| C2 Billing exposure | `deploy/release/reconfigure.sh` | Before the edge opens with billing on, the billing authority (release, deployment, profile) is appended durably. From then on (phase `exposed`), failure handling keeps the service and writers running and prints `RECONFIGURE_HALTED_BILLING_LIVE`. It never restores the previous profile. A later profile with billing off is refused. | `test_window_scripts.py`: a failure right after exposure (4 cases), the pre-exposure rollback kept, authority ordering and refusal | Staging: C2 with a forced failure after exposure under systemd |
+| BK Backup crediting | `deploy/release/backup-window.sh`; `candidate/tools/ops_record_recovery.py` | `contents_verified` is recorded only with the binding the window verified (system id, database, maintenance id, deployment). `backup_created` alone credits nothing. | `test_ops_recovery_evidence.py` | Hosted DR and ops |
+| ST Storage | `deploy/release/volumecheck.py`, `lib.sh` (`storage_paths`, `launcher_expected`), `stage.sh` | Every mount nested below a checked path is checked too; pseudo file systems are skipped, memory file systems need `memory_ok`. Coverage adds the PostgreSQL log directory, temp directories, the service's State/Cache/Logs directories and the journal. The launcher is `root:<service group> 640` for a non-root service, and the group must have no other members. | `test_volumecheck.py` (22 via the Windows path mapper); launcher (7 cases) | Production host (E-1, E-2, ISO-1) |
+| D1 Dashboard | `candidate/kalillac_admin/spending.py`, `app.py`, `dashboard/app.js`; `kalillac_ops/serving_controls.py` (new), `metrics.py`, `api.py` (`/ops/v1/spending`) | Protection comes only from the serving process's own evidence (release, deployment, time, at most 900 s old); anything else is `unknown`. Provider attempt ceilings are a separate row, never the hold. | `test_owner_business.py`, `test_owner_admin.py`, `test_ops_metrics_integration.py`, `test_ops_collect_api.py` | Hosted ops; owner review on staging |
+| RM Recovery monitoring | `candidate/kalillac_ops/recovery_status.py`, `tools/ops_record_recovery.py` | Qualification is matched to the exact point and restore target, using digests (`point_ref`, `binding`), never time. Lines without a target are refused. | `test_ops_recovery_evidence.py`, including two points created in the same second | Hosted ops (441 + 18 pinned) |
+
+**Local results (Windows, no database):**
+* deploy/release: 304 passed, 5 skipped. The skips are Linux-only.
+* `test_volumecheck.py`: 22 passed.
+* ops-unit files plus owner admin: 655 passed, 7 skipped, 7 failed. The 7 failures (`grp` imports, the launcher lock and the monitoring-login test) fail identically at `eb1cb09` on Windows.
+* The billing, closure, account-route, support and owner files: 985 passed.
+* `ci/commercial/tests`: 32 passed. `manifest.py check`: digest `def60f3943f26d61b88e3c042e66ee41583e19def52f08c774b409f1c52d6f52`.
+
+**Still open:**
+* Moving production onto a restored cluster is a manual operator procedure.
+* Without complete post-backup evidence, no restored account is recoverable.
+* The restore target database name carries the first 16 hex characters of its id.
+* The live launcher needs chgrp/chmod when `User=` is set.
+* `RUNTIME_CREDENTIALS` and `MIGRATION_OWNER_ROLE` join the D-8/D-9 inventory.
+* Production must publish ops evidence: ops metrics on, `ops_check` every 15 minutes.
 
 ## 1. What was integrated
 
@@ -225,7 +258,7 @@ must show `headSha == $V`, `event == push`, `conclusion == success` and `attempt
   * pytest exit 0;
   * negative controls and evidence sanitization as before.
 * **ops:**
-  * exactly the pinned identities in `.github/ops-tests/ops-unit.ids` (402) and `ops-pg.ids` (18): none missing, extra
+  * exactly the pinned identities in `.github/ops-tests/ops-unit.ids` (441) and `ops-pg.ids` (18): none missing, extra
     or duplicated;
   * pytest exit status 0, now recorded and gated; it was previously discarded;
   * no failure, error or skip.
@@ -276,7 +309,7 @@ otherwise.
 | E-3, E-4 | Backup custody (signing key, age identity, attestation key) and off-host copy | Owner decisions |
 | B-18 | `window.sh`, `backup-window.sh` and the C1 path of `reconfigure.sh` (E2 in the service context) never ran end to end under systemd | Staging rehearsal (G4) |
 | D-8, D-9 | Production inventory values: `WRITER_UNITS`, `DB_FENCE_ROLES`, `POST_MIGRATION_LOGIN_ROLES`, `MIGRATION_*`, `RECOVERY_*`, `REHEARSAL_*`, `BACKUP_*`, `OPS_*`, `DEPLOYMENT_ID`, `V1_TRANSITION_ENV_FILE` | Operator, owner |
-| R-1 | A restored database qualifies only with every account restricted while post-backup security changes are `unavailable`; restored customers then cannot self-recover | A support procedure for restricted restored accounts (owner) |
+| R-1 | With `post_backup_security: unavailable` every restored account stays inactive (§0a R1: with complete evidence they are held recoverable through the audited reinstate and reset) | Owner: keep the post-backup evidence complete |
 | B-21 | External alert delivery | OPS-1 channel and OPS-11 outside check (owner) |
 | Commercial report §Remaining | Admin role before 0032 on PostgreSQL (`provision_roles.py`); refund, grace and dispute policy (D-4); account ceilings with `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true` | Owner decisions; C1 and C2 only |
 | AI-1 | The file assistant (F1) is not part of the launch; its activation is a protected AI-behaviour decision | Owner, separately supervised |

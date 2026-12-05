@@ -82,7 +82,7 @@
   function request(path, options) {
     options = options || {};
     var headers = { "Authorization": "Bearer " + adminToken, "Accept": "application/json" };
-    if (options.ops) { headers["X-Kalillac-Ops-Token"] = opsToken; }
+    if (options.ops && opsToken) { headers["X-Kalillac-Ops-Token"] = opsToken; }
     var init = { method: options.body ? "POST" : "GET", headers: headers, cache: "no-store",
                  credentials: "omit", redirect: "error", referrerPolicy: "no-referrer" };
     if (options.body) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(options.body); }
@@ -117,8 +117,14 @@
     clear(dl);
     if (!control || typeof control !== "object") { return; }
     var outstanding = control.outstanding;
+    var serving = control.serving_evidence && typeof control.serving_evidence === "object" ? control.serving_evidence : {};
     var rows = [
-      ["Spending protection", control.protection],
+      ["Financial Safeguards in the serving application", control.protection],
+      ["Serving evidence", serving.status === "verified"
+        ? "verified: release " + serving.release + ", deployment " + serving.deployment + ", written " + serving.written_at
+        : "unknown (" + (serving.reason || "no evidence") + ")"],
+      ["Provider attempt ceilings (separate control, not the hold)", control.provider_attempt_ceilings],
+      ["This admin server's own configuration (comparison only)", control.admin_configuration],
       ["Emergency hold", control.hold],
       ["New financial admissions", control.new_admissions],
       ["Previously admitted operations outstanding", outstanding && typeof outstanding === "object"
@@ -136,7 +142,7 @@
   }
 
   function loadHold() {
-    return request("/spending-hold").then(function (r) {
+    return request("/spending-hold", { ops: true }).then(function (r) {
       var body = r.body || {};
       var control = body.control;
       var known = control && HOLD_STATES[control.state] ? HOLD_STATES[control.state] : HOLD_STATES.unknown;
@@ -163,7 +169,7 @@
     request(path, { body: { operation_id: crypto.randomUUID(), expected_revision: holdRevision } }).then(function (r) {
       setStatus("Spending hold: " + ((r.body && (r.body.outcome || r.body.error)) || ("HTTP " + r.status)));
       loadHold();
-      load("finance", "Finance ledger, limits and latches", "/finance");
+      load("finance", "Finance ledger, limits and latches", "/finance", { ops: true });
     });
   }
 
@@ -187,7 +193,7 @@
         load("revenue", "Revenue, provider cost and margin (estimate)", "/revenue"),
         load("overview", "Customers, usage and support (counts)", "/overview"),
         load("subscriptions", "Subscriptions", "/subscriptions/summary"),
-        load("finance", "Finance ledger, limits and latches", "/finance"),
+        load("finance", "Finance ledger, limits and latches", "/finance", { ops: true }),
         load("anomalies", "Anomalies needing attention", "/anomalies"),
         load("billing-cases", "Billing cases needing review", "/billing-cases?status=open,acknowledged"),
         load("support-requests", "Unresolved support requests", "/support-requests?status=open,in_progress,waiting_on_customer"),

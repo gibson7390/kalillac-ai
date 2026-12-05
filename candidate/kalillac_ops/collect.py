@@ -277,6 +277,39 @@ def read_snapshot(path: Path, now: datetime, max_age_seconds: int):
     return snapshot, model.result("monitoring", model.OK, "app_snapshot_current", age_seconds=int(max(0, age)))
 
 
+SPENDING_CONTROL_KEYS = ("financial_safeguards", "provider_attempt_ceilings", "account_attempt_limits")
+SPENDING_CONTROL_VALUES = ("enforced", "off")
+SPENDING_EVIDENCE = ("current", "stale", "absent", "unreadable", "invalid", "not_published", "unidentified")
+SNAPSHOT_CLOCK_SKEW_SECONDS = 60
+
+
+def spending_evidence(snapshot: Mapping | None, snapshot_result, now: datetime, release, deployment) -> dict:
+    """The serving process's own spending controls (kalillac_ops.integration.spending_controls), as the owner
+    dashboard may rely on them: "current" only from a current snapshot that names its release and deployment and
+    holds exactly the known values. Anything else is a fixed code and no control value at all."""
+    if snapshot is None:
+        return {"evidence": {"app_snapshot_absent": "absent",
+                             "app_snapshot_unreadable": "unreadable"}.get(snapshot_result.code, "invalid")}
+    if snapshot_result.code != "app_snapshot_current":
+        return {"evidence": "stale"}
+    written = snapshot.get("written_at")
+    try:
+        if (now - model.parse_timestamp(written)).total_seconds() < -SNAPSHOT_CLOCK_SKEW_SECONDS:
+            return {"evidence": "invalid"}
+    except (TypeError, ValueError):
+        return {"evidence": "invalid"}
+    controls = snapshot.get("spending_controls")
+    if not isinstance(controls, dict):
+        return {"evidence": "not_published"}
+    if set(controls) != set(SPENDING_CONTROL_KEYS) or any(
+            controls[key] not in SPENDING_CONTROL_VALUES for key in SPENDING_CONTROL_KEYS):
+        return {"evidence": "invalid"}
+    if release is None or deployment is None:
+        return {"evidence": "unidentified"}
+    return {"evidence": "current", "written_at": written, "release": release, "deployment": deployment,
+            **{key: controls[key] for key in SPENDING_CONTROL_KEYS}}
+
+
 def app_components(snapshot: Mapping | None) -> list:
     """The application's in-process check results from its snapshot, re-validated; invalid ones dropped."""
     readiness = (snapshot or {}).get("readiness")
@@ -474,6 +507,7 @@ def _run_locked(settings: Settings, clock, engine_factory, probe, channel) -> Ru
     document = {"format": 1, "checked_at": model.utc_timestamp(now), "overall": overall, "ready": ready,
                 "components": [item.as_dict() for item in results],
                 "identity": {"release": release, "deployment": deployment},
+                "spending_controls": spending_evidence(snapshot, snapshot_result, now, release, deployment),
                 "admin_activity": activity, "active_alerts": outcome.active, "correlation": correlation}
     storefile.write_json(state_dir / REPORT_NAME, document)
     _safe_emit(events, "ops_check_completed", "info", "monitoring", "run_completed", correlation=correlation,

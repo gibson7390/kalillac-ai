@@ -43,7 +43,7 @@ from .adapters import (CANCEL_COMPLETED, CLOSURE_COMPLETED, RECONCILE_COMPLETED,
                        financial_limits, set_spending_hold, sqlstate)
 from .auth import TokenVerifier
 from .config import AdminSettings
-from .spending import spending_control
+from .spending import serving_evidence, spending_control, unverified
 
 PREFIX = "/admin/v1"
 MAX_BODY_BYTES = 16 * 1024
@@ -592,22 +592,22 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                 )
 
             def call():
-                if billing is None:
-                    code, result = "not_configured", close()
-                else:
-                    try:
+                from kalillac_billing.closure import close_without_provider, closure_refusal
+                try:
+                    if billing is None:
+                        # No Stripe adapter here: only an account Stripe cannot know closes, under the
+                        # billing gate; any other is refused (billing_unavailable), never closed on the
+                        # database guard alone.
+                        code, result = close_without_provider(account_id, close,
+                                                              session_factory=session_factory)
+                    else:
                         code, result = billing.confirmed_closure(account_id, body["operation_id"], close)
-                    except Exception:
-                        code, result = "outcome_unknown", None
+                except Exception:
+                    code, result = "outcome_unknown", None
                 if result is not None:
                     outcome, replayed = result
-                elif code in ("billing_resolution_required", "checkout_attempt_unresolved",
-                              "checkout_attempt_pending", "checkout_attempt_escalated"):
-                    outcome, replayed = "billing_resolution_required", False
-                elif code == "outcome_unknown":
-                    outcome, replayed = "outcome_unknown", False
                 else:
-                    outcome, replayed = "billing_unavailable", False
+                    outcome, replayed = closure_refusal(code), False
                 return outcome, {"billing_refresh": code, "authority_replayed": replayed}
             try:
                 return auditor.external(operation_id=body["operation_id"], action="account_closure_request",
@@ -641,7 +641,28 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
 
     # --- finance, anomalies and the spending hold ----------------------------------------------------------
 
-    def finance_section(session, now):
+    def serving_controls(request):
+        """The serving application's own spending controls, from the loopback ops API with the owner's ops token
+        (kalillac_admin.spending.serving_evidence). Fetched before any database work; every failure is a reason
+        code and makes the protection "unknown", never "enabled"."""
+        if settings.ops_url is None:
+            return unverified("ops_not_configured")
+        tokens = request.headers.getlist(OPS_TOKEN_HEADER)
+        if not tokens:
+            return unverified("ops_token_not_supplied")
+        if len(tokens) != 1 or not _OPS_TOKEN.fullmatch(tokens[0]):
+            return unverified("ops_token_invalid")
+        try:
+            status, document = ops_fetch(f"{settings.ops_url}/ops/v1/spending", tokens[0])
+        except Exception:
+            return unverified("ops_unreachable")
+        if status == 401:
+            return unverified("ops_token_refused")
+        if status != 200 or not isinstance(document, dict):
+            return unverified("ops_unavailable")
+        return serving_evidence(document, clock())
+
+    def finance_section(session, now, serving):
         from kalillac_db.repositories import finance_admin, finance_spending_hold
         limits, state = financial_limits()
 
@@ -656,7 +677,7 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                 "summary": summary,
                 "account_exposure": section(session, lambda: optional("account_exposure", limit=20)),
                 "spending_hold": hold,
-                "spending_control": spending_control(hold, state, summary.get("outstanding"))}
+                "spending_control": spending_control(hold, serving, summary.get("outstanding"), state)}
 
     def snapshot_read(work):
         """work(session) in the finance ledger's own REPEATABLE READ, READ ONLY snapshot."""
@@ -670,7 +691,8 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
     def finance(request: Request):
         _params(request, set())
         now = clock()
-        return json_response({"generated_at": now, **snapshot_read(lambda s: finance_section(s, now))})
+        serving = serving_controls(request)
+        return json_response({"generated_at": now, **snapshot_read(lambda s: finance_section(s, now, serving))})
 
     @app.get(PREFIX + "/revenue")
     def revenue(request: Request):
@@ -749,12 +771,13 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
     @app.get(PREFIX + "/spending-hold")
     def spending_hold(request: Request):
         _params(request, set())
+        serving = serving_controls(request)
 
         def work(session):
             from kalillac_db.repositories import finance_spending_hold
             hold = section(session, lambda: finance_spending_hold.status(session, include_revision=True))
             pending = section(session, lambda: outstanding_reservations(session))
-            return {**hold, "control": spending_control(hold, financial_limits()[1], pending)}
+            return {**hold, "control": spending_control(hold, serving, pending, financial_limits()[1])}
         return json_response(read(work))
 
     def hold_route(paused):

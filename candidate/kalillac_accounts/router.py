@@ -1048,14 +1048,31 @@ def build_account_router(
         async def run_confirmed_closure(request, user_id, arguments):
             from .v1_authority import DeletionRequested
             refresh = getattr(request.app.state, "billing_closure_refresh", None)
-            if refresh is None or v1_authority is None:
+            if v1_authority is None:
                 return await call_authority("request_own_deletion", **arguments)
+            from kalillac_billing.closure import close_without_provider, closure_refusal
+            if refresh is None:
+                # Billing is not configured in this process: only an account Stripe cannot know closes,
+                # under the billing gate; one with any billing evidence is refused (billing_unavailable),
+                # never closed on the database guard alone.
+                def refresh(user_id, operation_id, close):
+                    from .v1_authority import V1AuthorityUnavailable
+                    factory = session_factory()
+                    if factory is None:
+                        return "database_disabled", None
+
+                    def answered():
+                        # The authority's own answer, as call_authority gives it (unavailable: None).
+                        try:
+                            return close()
+                        except V1AuthorityUnavailable:
+                            return None
+                    return close_without_provider(user_id, answered, session_factory=factory)
 
             # On billing's own admitted worker thread, never the threadpool sign-in uses (A4): a closure
             # waiting on Stripe cannot hold a thread a sign-in needs, and past billing's admission limit it
             # is refused at once (billing_unavailable, nothing closed).
             from kalillac_billing.deadlines import BillingAdmissionRefused, run_billing
-            from kalillac_billing.service import CLOSURE_RESOLUTION_CODES
             try:
                 code, result = await run_billing(
                     refresh, user_id, arguments["operation_id"],
@@ -1063,17 +1080,13 @@ def build_account_router(
                 )
             except BillingAdmissionRefused:
                 return DeletionRequested("billing_unavailable", None, False)
-            if result is not None:
+            if result is not None or code == "no_billing_evidence":
+                # The authority's answer (None: it could not answer, 503 as without billing).
                 return result
-            if code in ("billing_resolution_required", "checkout_attempt_unresolved",
-                        "checkout_attempt_pending", "checkout_attempt_escalated") or code in CLOSURE_RESOLUTION_CODES:
-                # A3: an obligation of the customer (another live subscription, an amount owed, a payment
-                # in flight, a Checkout completed meanwhile). Nothing changed; the session stays so the
-                # customer can manage billing, pay or contact support, and retry.
-                return DeletionRequested("billing_resolution_required", None, False)
-            if code == "outcome_unknown":
-                return DeletionRequested("outcome_unknown", None, False)
-            return DeletionRequested("billing_unavailable", None, False)
+            # A3: billing_resolution_required is an obligation of the customer (another live subscription,
+            # an amount owed, a payment in flight, a Checkout completed meanwhile). Nothing changed; the
+            # session stays so the customer can manage billing, pay or contact support, and retry.
+            return DeletionRequested(closure_refusal(code), None, False)
 
         @router.post("/deletion-request")
         async def request_deletion(request: Request):

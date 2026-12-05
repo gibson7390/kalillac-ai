@@ -79,12 +79,12 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     LISTEN_HOST LISTEN_PORT HEALTH_PATH HEALTH_BODY HEALTH_TIMEOUT_SECONDS HEALTH_STABLE_CHECKS
     WEBROOT LAUNCHER_NAME LAUNCHER_OWNER LAUNCHER_MODE DEPLOY_ARTIFACTS PROCESS_ARGV LAUNCHER_ENV_VARS REQUIRED_UNITS
     PUBLIC_BASE APP_PREFLIGHT DB_CHECK DB_OS_USER DB_NAME DB_SCHEMA
-    ?WRITER_UNITS ?DB_FENCE_ROLES ?MIGRATION_DB_ROLE ?MIGRATION_OS_USER ?MIGRATION_ENV_FILE ?MIGRATION_LOCK_TIMEOUT
+    ?WRITER_UNITS ?DB_FENCE_ROLES ?MIGRATION_DB_ROLE ?MIGRATION_OWNER_ROLE ?MIGRATION_OS_USER ?MIGRATION_ENV_FILE ?MIGRATION_LOCK_TIMEOUT
     ?MIGRATION_STATEMENT_TIMEOUT ?RECOVERY_TOOL ?RECOVERY_COLLECTION ?RECOVERY_ALLOWED_SIGNERS ?RECOVERY_IDENTITY
     ?RECOVERY_CUSTODY ?ENCRYPTED_PATHS ?RECOVERY_OPERATOR_SIGNERS ?REHEARSAL_RECEIPT ?REHEARSAL_MAX_AGE_DAYS
     ?RECOVERY_OS_USER ?BACKUP_SOURCE_PROFILE ?BACKUP_RECIPIENTS ?BACKUP_SIGNING_KEY ?BACKUP_FILES_ROOT ?BACKUP_RO_MOUNT
     ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR
-    ?POST_MIGRATION_LOGIN_ROLES ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID)
+    ?POST_MIGRATION_LOGIN_ROLES ?RUNTIME_CREDENTIALS ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -141,6 +141,10 @@ load_all_conf() {
     [[ $DB_SCHEMA =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "DB_SCHEMA must be a plain schema name"
     for role in $POST_MIGRATION_LOGIN_ROLES; do
         [[ $role =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "POST_MIGRATION_LOGIN_ROLES: invalid role $role"
+    done
+    for path in $RUNTIME_CREDENTIALS; do
+        [[ $path =~ ^[a-z_][a-z0-9_]{0,62}:/[A-Za-z0-9._/-]+$ && $path != *..* ]] \
+            || die "RUNTIME_CREDENTIALS: expected <role>:<absolute path>, got $path"
     done
     [[ -z $EDGE_USER || $EDGE_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "EDGE_USER must be a user name"
     [[ -z $DEPLOYMENT_ID || $DEPLOYMENT_ID =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "DEPLOYMENT_ID must be a plain identifier"
@@ -367,7 +371,7 @@ verify_repo_hygiene() {
 verify_release_perms() {
     local dir=$1 owner bad
     owner=$(stat -c '%U' -- "$dir")
-    # The launcher is excluded: verify_launcher requires it to be exactly LAUNCHER_OWNER LAUNCHER_MODE.
+    # The launcher is excluded: verify_launcher requires it to be exactly what launcher_expected derives.
     bad=$(find "$dir" -path "$dir/$LAUNCHER_NAME" -prune -o \( \( ! -type l -perm /022 \) -o ! -user "$owner" \) -print -quit)
     [[ -z $bad ]] || die "$dir: entry not owned by $owner or writable by group/others: ${bad#"$dir"/}"
 }
@@ -420,11 +424,30 @@ verify_release_tree() {
     verify_release_perms "$dir"
 }
 
-# The launcher: an explicit deployment artifact. Never tracked, root-only, compared by content.
+# The launcher: an explicit deployment artifact. Never tracked, owned by root and never writable by the service,
+# compared by content. A service that runs as root (no User=) gets LAUNCHER_OWNER LAUNCHER_MODE (root:root 600). A
+# service that runs as an unprivileged user (production requires one: verify_process_isolation) must be able to READ
+# it and nothing more: root:<the service's group> 640, with that group private to the service user (no other member,
+# no other user's primary group), so no other account can read it either.
+launcher_expected() {   # prints "<owner:group> <mode>" for this service
+    local user group gid others
+    user=$(systemctl show -p User --value "$SERVICE" 2>/dev/null) || return 1
+    if [[ -z $user || $user == root ]]; then printf '%s' "$LAUNCHER_OWNER $LAUNCHER_MODE"; return 0; fi
+    [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || return 1
+    group=$(systemctl show -p Group --value "$SERVICE" 2>/dev/null) || return 1
+    [[ -n $group ]] || group=$(id -gn -- "$user" 2>/dev/null) || return 1
+    [[ $group =~ ^[a-z_][a-z0-9_-]{0,31}$ && $group != root ]] || return 1
+    gid=$(getent group "$group" | cut -d: -f3) && [[ $gid =~ ^[1-9][0-9]*$ ]] || return 1
+    others=$( { getent group "$group" | cut -d: -f4 | tr ',' '\n'; getent passwd | awk -F: -v g="$gid" '$4 == g {print $1}'; } \
+              | grep -vx -e "$user" -e '' || true)
+    [[ -z $others ]] || { log "the launcher group $group is shared with: $(echo $others)"; return 1; }
+    printf 'root:%s 640' "$group"
+}
 verify_launcher() {   # verify_launcher <release dir> [expected sha256]
-    local launcher=$1/$LAUNCHER_NAME
+    local launcher=$1/$LAUNCHER_NAME want
     expect_file "$launcher"
-    [[ "$(stat -c '%U:%G %a' "$launcher")" == "$LAUNCHER_OWNER $LAUNCHER_MODE" ]] || die "$launcher is not $LAUNCHER_OWNER $LAUNCHER_MODE"
+    want=$(launcher_expected) || die "the launcher's owner and mode cannot be derived from $SERVICE (User=, Group=, a group private to the service user)"
+    [[ "$(stat -c '%U:%G %a' "$launcher")" == "$want" ]] || die "$launcher is not $want"
     ! g "$1" ls-files --error-unmatch -- "$LAUNCHER_NAME" >/dev/null 2>&1 || die "$LAUNCHER_NAME is tracked in $1 (it must be a deployment artifact)"
     [[ -z ${2:-} || "$(sha256 "$launcher")" == "$2" ]] || die "$launcher sha256 is not the approved $2"
 }
@@ -785,6 +808,83 @@ unfence_only() {   # unfence_only <role>...
     psql_admin "$sql" >/dev/null
 }
 
+# ---------------------------------------------------------------- runtime access bound to the release (window.sh)
+# LOGIN comes back after a migration only together with a NEW password for each POST_MIGRATION_LOGIN_ROLES role,
+# generated by this window and written only to that role's credential file (RUNTIME_CREDENTIALS: role:/path ...),
+# a root-only file that systemd hands (LoadCredential=) to exactly the service and the writer units that run the new
+# release. A worker that still holds the previous password (a stale timer, another host, a copied configuration)
+# cannot log in again; the database receives only the SCRAM-SHA-256 verifier, on standard input, never the password.
+UNIT_DIRS="/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system"
+runtime_credential_path() {   # runtime_credential_path <role>
+    local entry
+    for entry in $RUNTIME_CREDENTIALS; do [[ ${entry%%:*} == "$1" ]] && { printf '%s' "${entry#*:}"; return 0; }; done
+    return 1
+}
+runtime_credential_units() {   # runtime_credential_units <path>: every unit whose unit file or drop-in names the path
+    local file dir
+    for file in $(grep -rlF -- "$1" $UNIT_DIRS 2>/dev/null); do
+        dir=$(basename -- "$(dirname -- "$file")")
+        if [[ $dir == *.d ]]; then echo "${dir%.d}"; else basename -- "$file"; fi
+    done | sort -u
+}
+runtime_credentials_ok() {   # preflight, read-only
+    local role path unit units entry n service=${SERVICE%.service}.service
+    for entry in $RUNTIME_CREDENTIALS; do
+        [[ " $POST_MIGRATION_LOGIN_ROLES " == *" ${entry%%:*} "* ]] \
+            || die "RUNTIME_CREDENTIALS names ${entry%%:*}, which is not in POST_MIGRATION_LOGIN_ROLES"
+    done
+    for role in $POST_MIGRATION_LOGIN_ROLES; do
+        n=0
+        for entry in $RUNTIME_CREDENTIALS; do [[ ${entry%%:*} == "$role" ]] && n=$((n + 1)); done
+        ((n == 1)) || die "RUNTIME_CREDENTIALS must name exactly one credential file for $role (it names $n)"
+        path=$(runtime_credential_path "$role")
+        expect_file "$path"
+        [[ "$(stat -c '%U %a' -- "$path")" =~ ^root\ [46]00$ ]] || die "$path must be owned by root with mode 600 or 400"
+        units=$(runtime_credential_units "$path")
+        [[ $'\n'$units$'\n' == *$'\n'"$service"$'\n'* ]] || die "$service does not load $path (LoadCredential=)"
+        grep -rqE "^[[:space:]]*LoadCredential=[A-Za-z0-9_.-]+:${path//./[.]}[[:space:]]*$" $UNIT_DIRS 2>/dev/null \
+            || die "$path is not handed to the service by a plain LoadCredential= line"
+        for unit in $units; do
+            [[ $unit == "$service" ]] && continue
+            [[ " $WRITER_UNITS " == *" $unit "* || " $WRITER_UNITS " == *" ${unit%.service} "* ]] \
+                || die "$unit loads the runtime credential $path but is neither $service nor a writer unit: it would receive the new password"
+            writer_may_run_new "$unit" || die "$unit loads the runtime credential $path but would run the previous release"
+        done
+    done
+}
+scram_verifier() {   # stdin: the password; stdout: the SCRAM-SHA-256 verifier PostgreSQL stores (a fresh salt)
+    "$SYSTEM_PYTHON" -I -B -c 'import base64, hashlib, hmac, os, sys
+password = sys.stdin.read().encode()
+if not password or password != password.strip():
+    raise SystemExit(1)
+salt, rounds = os.urandom(16), 4096
+salted = hashlib.pbkdf2_hmac("sha256", password, salt, rounds)
+client = hmac.new(salted, b"Client Key", "sha256").digest()
+server = hmac.new(salted, b"Server Key", "sha256").digest()
+b64 = lambda raw: base64.b64encode(raw).decode()
+sys.stdout.write("SCRAM-SHA-256$%d:%s$%s:%s" % (rounds, b64(salt), b64(hashlib.sha256(client).digest()), b64(server)))'
+}
+readonly SCRAM_RE='^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$'
+rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a new password per role, for this release
+    local role path new verifier
+    for role in $POST_MIGRATION_LOGIN_ROLES; do
+        path=$(runtime_credential_path "$role") || { log "CREDENTIAL: no credential file for $role"; return 1; }
+        new=$path.kalillac-new
+        rm -f -- "$new"
+        (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$new") || return 1
+        [[ $(wc -c <"$new") == 64 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
+        verifier=$(scram_verifier <"$new") && [[ $verifier =~ $SCRAM_RE ]] \
+            || { log "CREDENTIAL: could not derive the verifier for $role"; return 1; }
+        runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" >/dev/null \
+            <<<"ALTER ROLE $role PASSWORD '$verifier';" \
+            || { log "CREDENTIAL: the password of $role was not replaced; $new holds the new one"; return 1; }
+        mv -T -- "$new" "$path" \
+            || { log "CREDENTIAL: $role has the new password but $path was not replaced: $new holds it"; return 1; }
+        echo "runtime_credential=$role release=$RELEASE_COMMIT deployment=${DEPLOYMENT_ID:-none}" >>"$ROLLBACK_DIR/state/state.txt"
+        log "runtime access of $role bound to $RELEASE_SHORT (${DEPLOYMENT_ID:-no deployment id}): its previous password no longer logs in"
+    done
+}
+
 # ---------------------------------------------------------------- deployment identity (window.sh, backup-window.sh)
 # The cluster and database the tooling fences, as one line:
 #   <system identifier> <database oid> <database name> <data directory> <port>
@@ -1056,10 +1156,12 @@ verify_process_isolation() {   # verify_process_isolation <application pid> [req
 
 # ---------------------------------------------------------------- storage coverage (encryption at rest)
 # What must be encrypted is derived from the deployment, never only from a configured list: the PostgreSQL data
-# directory, the real location of its WAL and every tablespace (from the server itself); every KALILLAC_*_ROOT,
-# *_DIR and *_DIRECTORY directory the application process is configured with (its FileStore, its state); the
-# monitoring state; the tooling's own state; the FileStore the backups read; the backup collection; and the
-# ENCRYPTED_PATHS the owner adds. Memory file systems pass only with every swap area encrypted (volumecheck --swap).
+# directory, the real location of its WAL, every tablespace and an absolute log directory (from the server itself);
+# every KALILLAC_*_ROOT, *_DIR and *_DIRECTORY directory the application process is configured with (its FileStore,
+# its state); where the application spools uploads and temporary files (its TMPDIR, else /tmp, and /var/tmp); the
+# service's systemd State/Cache/Logs directories; the journal; the monitoring state; the tooling's own state; the
+# FileStore the backups read; the backup collection; and the ENCRYPTED_PATHS the owner adds. volumecheck also checks
+# every mount nested below each of them. Memory file systems pass only with every swap area encrypted (--swap).
 storage_paths() {   # storage_paths <application pid>: "<what> <path>" lines; fails if anything cannot be read
     local pid=$1 data wal spaces ts name value
     data=$(psql_ro "SELECT pg_catalog.current_setting('data_directory')") || return 1
@@ -1070,10 +1172,22 @@ storage_paths() {   # storage_paths <application pid>: "<what> <path>" lines; fa
     spaces=$(psql_ro "SELECT coalesce(string_agg(pg_catalog.pg_tablespace_location(oid), ' '), '') FROM pg_catalog.pg_tablespace
                       WHERE pg_catalog.pg_tablespace_location(oid) <> ''") || return 1
     for ts in $spaces; do echo "postgres-tablespace $ts"; done
+    value=$(psql_ro "SELECT pg_catalog.current_setting('log_directory')") || return 1
+    [[ $value != /* ]] || echo "postgres-log $value"
     [[ -r /proc/$pid/environ ]] || return 1
     for name in $(tr '\0' '\n' <"/proc/$pid/environ" | sed -nE 's/^(KALILLAC_[A-Z0-9_]*(_ROOT|_DIR|_DIRECTORY))=\/.*/\1/p' | LC_ALL=C sort -u); do
         value=$(proc_env "$pid" "$name"); echo "application:$name $value"
     done
+    value=$(proc_env "$pid" TMPDIR 2>/dev/null || true); [[ $value == /* ]] || value=/tmp
+    echo "application-temp $value"
+    echo "application-temp /var/tmp"
+    for name in StateDirectory:/var/lib CacheDirectory:/var/cache LogsDirectory:/var/log; do
+        for value in $(systemctl show -p "${name%%:*}" --value "$SERVICE" 2>/dev/null); do
+            [[ $value =~ ^[A-Za-z0-9._/-]+$ && $value != *..* ]] || return 1
+            echo "service-${name%%:*} ${name#*:}/$value"
+        done
+    done
+    if [[ -d /var/log/journal ]]; then echo "journal /var/log/journal"; else echo "journal /run/log/journal"; fi
     [[ -z $OPS_STATE_DIR ]] || echo "monitoring-state $OPS_STATE_DIR"
     echo "tooling-state $ROLLBACK_PARENT"
     [[ -z $BACKUP_FILES_ROOT ]] || echo "filestore $BACKUP_FILES_ROOT"

@@ -21,6 +21,8 @@ Endpoints (GET only; any query parameter other than `limit` is refused with 400)
     /ops/v1/events           recent operational events                               (?limit=1..200)
     /ops/v1/finance          financial safeguard status: counts and flags only
     /ops/v1/provider-cost    provider cost anomaly status: counts only
+    /ops/v1/spending         the serving process's own spending controls (Financial Safeguards, provider
+                             attempt ceilings, account attempt limits), as its last snapshot published them
     /ops/v1/backup           backup health
     /ops/v1/recovery         recovery readiness (rehearsal)
     /ops/v1/admin-actions    counts of recent administrative actions by action and outcome
@@ -191,6 +193,33 @@ def provider_cost_document(state: OpsState) -> dict:
             "latch_count": facts.get("latch_count"), "detail": ADMIN_DETAIL["anomalies"]}
 
 
+SPENDING_KEYS = ("financial_safeguards", "provider_attempt_ceilings", "account_attempt_limits")
+SPENDING_EVIDENCE = ("current", "stale", "absent", "unreadable", "invalid", "not_published", "unidentified")
+
+
+def spending_document(state: OpsState) -> dict:
+    """What the serving process itself published about its spending controls (kalillac_ops.collect
+    .spending_evidence), re-validated. Control values appear only with evidence "current"; the owner
+    dashboard (kalillac_admin.spending.serving_evidence) also requires report_stale false."""
+    report = state.report()
+    meta = {**_report_meta(state, report), "detail": ADMIN_DETAIL["spending_hold"]}
+    found = report.get("spending_controls")
+    if not isinstance(found, dict):
+        return {**meta, "evidence": "not_collected"}
+    evidence = found.get("evidence") if found.get("evidence") in SPENDING_EVIDENCE else "invalid"
+    if evidence != "current":
+        return {**meta, "evidence": evidence}
+    release, deployment = found.get("release"), found.get("deployment")
+    values = {key: found.get(key) for key in SPENDING_KEYS}
+    if not (isinstance(release, str) and re.fullmatch(r"[0-9a-f]{40}", release)
+            and isinstance(deployment, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", deployment)
+            and _stamp(found.get("written_at")) is not None
+            and all(value in ("enforced", "off") for value in values.values())):
+        return {**meta, "evidence": "invalid"}
+    return {**meta, "evidence": "current", "written_at": found["written_at"], "release": release,
+            "deployment": deployment, **values}
+
+
 def _single(state: OpsState, name: str) -> dict:
     report = state.report()
     found = _by_name(report).get(name)
@@ -269,6 +298,7 @@ ROUTES = {
     "/events": lambda s, n: events_document(s, n or 100),
     "/finance": lambda s, n: finance_document(s),
     "/provider-cost": lambda s, n: provider_cost_document(s),
+    "/spending": lambda s, n: spending_document(s),
     "/backup": lambda s, n: backup_document(s),
     "/recovery": lambda s, n: recovery_document(s),
     "/encryption": lambda s, n: encryption_document(s),

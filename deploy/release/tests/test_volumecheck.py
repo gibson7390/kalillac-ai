@@ -57,7 +57,7 @@ def run(root, *paths):
     return code, out.getvalue().splitlines()
 
 
-@pytest.mark.parametrize("path,layer", [("/", "root"), ("/var/lib/kalillac/files", "root"),
+@pytest.mark.parametrize("path,layer", [("/var/lib/kalillac/files", "root"),
                                         ("/var/lib/postgresql/16/main", "luks-pg"),
                                         ("/mnt/with space/backups", "root")])
 def test_a_path_on_a_crypt_layer_is_encrypted(root, path, layer):
@@ -161,3 +161,46 @@ def test_every_swap_area_must_be_encrypted(root, monkeypatch):
 def test_unreadable_swaps_fail_closed(root):
     code, lines = run(root, "--swap", "/var/lib/postgresql")
     assert code == 3 and "SWAP_NOT_VERIFIED /proc/swaps unreadable" in lines
+
+
+# ---------------------------------------------------------------- nested mounts
+NESTED = MOUNTINFO + "\n".join([
+    "40 31 8:2 / /var/lib/postgresql/16/main/pg_wal rw,relatime shared:9 - ext4 /dev/sda2 rw",
+    "41 22 253:1 / /var/lib/kalillac rw,relatime shared:10 - ext4 /dev/mapper/root rw",
+    "42 41 253:3 / /var/lib/kalillac/files rw,relatime shared:11 - xfs /dev/mapper/vg-pg rw",
+    "43 41 0:42 / /var/lib/kalillac/spool rw,nosuid shared:12 - tmpfs tmpfs rw",
+    "44 41 0:5 / /var/lib/kalillac/proc rw shared:13 - proc proc rw",
+]) + "\n"
+
+
+def nested_root(root):
+    (root / "proc/self/mountinfo").write_text(NESTED)
+    (root / "proc/swaps").write_text("Filename Type Size Used Priority\n")
+    return root
+
+
+def test_a_plain_mount_nested_below_an_encrypted_path_makes_it_not_encrypted(root):
+    # The data directory is on the encrypted LVM volume, but its WAL is a plain partition mounted below it.
+    code, lines = run(nested_root(root), "/var/lib/postgresql")
+    assert code == 3 and lines == ["NOT_ENCRYPTED /var/lib/postgresql nested:/var/lib/postgresql/16/main/pg_wal:no_crypt_layer:ext4",
+                                   "VOLUMES_NOT_ENCRYPTED"]
+
+
+def test_root_counts_every_mount_below_it(root):
+    code, lines = run(root, "/")
+    assert code == 3 and lines[0] == "NOT_ENCRYPTED / nested:/boot:no_crypt_layer:ext4"
+
+
+def test_nested_encrypted_mounts_pass_and_are_named_and_pseudo_file_systems_are_skipped(root):
+    out = io.StringIO()
+    code = volumecheck.main(["--root", str(nested_root(root)), "--swap", "--memory-ok", "/var/lib/kalillac"], stdout=out)
+    lines = out.getvalue().splitlines()
+    assert code == 0, lines
+    assert lines[0] == ("ENCRYPTED /var/lib/kalillac root nested=/var/lib/kalillac/files:luks-pg,"
+                        "/var/lib/kalillac/spool:memory:tmpfs")
+    assert "/var/lib/kalillac/proc" not in lines[0]
+
+
+def test_a_nested_memory_file_system_needs_memory_ok(root):
+    code, lines = run(nested_root(root), "/var/lib/kalillac")
+    assert code == 3 and lines[0] == "NOT_ENCRYPTED /var/lib/kalillac nested:/var/lib/kalillac/spool:no_block_device:tmpfs"

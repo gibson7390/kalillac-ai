@@ -160,7 +160,8 @@ def test_the_commercial_activation_order():
                    'e2 activate activate --release-sha "$RELEASE_COMMIT" --apply', "latch_is_bound",
                    "wait_healthy", 'env_check "$NEW_PID" "$ROLLBACK_DIR/env.approved"',
                    'verify_process_isolation "$NEW_PID" required', "verify_flags", "cc \"$SVC_USER\" app",
-                   "latch_is_bound", "traffic_fence_off", "verify_public", "start_writers", "active.env",
+                   "latch_is_bound", "record_billing_authority || die", "PHASE=exposed", "traffic_fence_off",
+                   "verify_public", "start_writers", 'record_active_profile || die "the profile could not be recorded as active"',
                    'echo "KALILLAC_PROFILE_${PROFILE_NAME}_ACTIVE"'])
     assert body.count("KALILLAC_PROFILE_${PROFILE_NAME}_ACTIVE") == 1
     assert 'ENV_EXPECT_NEXT="KALILLAC_RELEASE_SHA=$RELEASE_COMMIT KALILLAC_DEPLOYMENT_ID=$DEPLOYMENT_ID"' in body
@@ -231,3 +232,108 @@ def test_the_backup_evidence_is_public_material_only():
     assert re.findall(r"for name in ([^;]+);", prepare) == ["manifest.json manifest.json.sig COMPLETE"]
     for secret in ("RECOVERY_IDENTITY", "BACKUP_SIGNING_KEY", "BACKUP_ATTESTATION_KEY", "RECOVERY_CUSTODY"):
         assert secret not in prepare
+
+
+# ---------------------------------------------------------------- C2: a failure once billing has been exposed
+# reconfigure.sh's REAL on_exit and billing-authority functions, extracted and run in bash with the systemd, fence
+# and verification edges replaced by recorders. Immediately after the edge reaches a billing-on process, payment
+# obligations can exist: the failure handling must never turn billing off or stop reconciliation.
+import os
+import shutil as _shutil
+import subprocess as _subprocess
+
+_BASH = _shutil.which("bash")
+
+
+def _function(text, name):
+    start = text.index("\n" + name + "() {") + 1
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+EXPOSURE_STUBS = r'''
+set +e
+T=$KD_T
+command -v cygpath >/dev/null && T=$(cygpath -u "$T")
+log() { echo "LOG $*" >>"$T/calls"; }
+systemctl() { echo "systemctl $*" >>"$T/calls"; [[ $1 == is-active ]] && return "${KD_ACTIVE:-0}"; return 0; }
+traffic_fence_holds() { echo fence_holds >>"$T/calls"; return 1; }
+traffic_fence_on() { echo FENCE_ON >>"$T/calls"; }
+traffic_fence_off() { echo FENCE_OFF >>"$T/calls"; }
+restore_profile_dropin() { echo RESTORE_DROPIN >>"$T/calls"; }
+start_writers() { echo START_WRITERS >>"$T/calls"; }
+rollback_v1() { echo ROLLBACK_V1 >>"$T/calls"; }
+verify_started() { echo VERIFY_STARTED >>"$T/calls"; }
+env_check() { echo ENV_CHECK >>"$T/calls"; }
+policy_load() { echo "POLICY_LOAD $1" >>"$T/calls"; }
+main_pid() { echo 4242; }
+verify_public() { echo VERIFY_PUBLIC >>"$T/calls"; }
+v1_latch() { echo "active prod-1 cccc"; }
+health_ok() { :; }; verify_effective_unit() { :; }; verify_flags() { :; }; verify_ceilings() { :; }
+SERVICE=kalillac.service; WRITER_UNITS=kalillac-jobs.service; PROFILE_NAME=C2; PROFILE_FILE=/etc/kalillac/C2.env
+ROLLBACK_DIR=$T/rollback; ROLLBACK_PARENT=$T/parent; TRAFFIC_FENCED=1; DONE=0; FAILED_LINE=""; OLD_PID=1
+RESTARTED=1; TRANSITION=${KD_TRANSITION:-0}; PHASE=$KD_PHASE
+RELEASE_COMMIT=$(printf 'c%.0s' {1..40}); DEPLOYMENT_ID=prod-1
+'''
+
+
+def _on_exit(tmp_path, phase, **env):
+    text = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    script = tmp_path / "exposure.sh"
+    script.write_bytes((EXPOSURE_STUBS + _function(text, "on_exit") + "\non_exit 1\n").encode("utf-8"))
+    done = _subprocess.run([_BASH, str(script)], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, KD_T=str(tmp_path), KD_PHASE=phase, **env))
+    calls = (tmp_path / "calls").read_text(encoding="utf-8") if (tmp_path / "calls").exists() else ""
+    return done, calls
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("transition", ["0", "1"])
+@pytest.mark.parametrize("active", ["0", "3"])
+def test_a_failure_immediately_after_billing_exposure_never_turns_billing_off(tmp_path, transition, active):
+    done, calls = _on_exit(tmp_path, "exposed", KD_TRANSITION=transition, KD_ACTIVE=active)
+    assert done.returncode == 1
+    assert "RECONFIGURE_HALTED_BILLING_LIVE: MANUAL ACTION REQUIRED. Billing stays ON under profile C2" in done.stdout
+    assert "RECONFIGURE_ROLLED_BACK" not in done.stdout
+    # billing is not turned off: the profile's drop-in stays, no stop or restart, no previous policy, latch untouched
+    for forbidden in ("RESTORE_DROPIN", "systemctl stop", "systemctl restart", "POLICY_LOAD BEFORE_", "ROLLBACK_V1",
+                      "FENCE_OFF"):
+        assert forbidden not in calls, forbidden
+    # reconciliation keeps running: a stopped service is started again under the profile; stopped writers restart
+    assert ("systemctl start kalillac.service" in calls) == (active != "0")
+    assert ("START_WRITERS" in calls) == (transition == "1")
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+def test_before_exposure_the_failed_profile_is_still_rolled_back(tmp_path):
+    # Negative control: still fenced (no payment obligation can exist yet), the previous configuration returns.
+    done, calls = _on_exit(tmp_path, "restarted")
+    assert "RESTORE_DROPIN" in calls and "POLICY_LOAD BEFORE_" in calls
+    assert "RECONFIGURE_HALTED_BILLING_LIVE" not in done.stdout
+
+
+@pytest.mark.skipif(_BASH is None or os.name != "posix", reason="bash, POSIX modes (install -m 700)")
+def test_the_billing_authority_is_appended_and_kept(tmp_path):
+    text = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    body = (EXPOSURE_STUBS + 'BILLING_AUTHORITY=$ROLLBACK_PARENT/profile/billing-authority\n'
+            + _function(text, "record_billing_authority")
+            + 'record_billing_authority; echo "rc=$?"; PROFILE_NAME=C2b; record_billing_authority; echo "rc=$?"\n')
+    script = tmp_path / "authority.sh"
+    script.write_bytes(body.encode("utf-8"))
+    done = _subprocess.run([_BASH, str(script)], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, KD_T=str(tmp_path), KD_PHASE="exposed"))
+    assert done.stdout.split() == ["rc=0", "rc=0"], done.stderr
+    lines = (tmp_path / "parent" / "profile" / "billing-authority").read_text(encoding="utf-8").splitlines()
+    assert [l.split(" since=")[0] for l in lines] == [
+        "kalillac-billing-authority v1 release=" + "c" * 40 + " deployment=prod-1 profile=C2",
+        "kalillac-billing-authority v1 release=" + "c" * 40 + " deployment=prod-1 profile=C2b"]
+
+
+def test_billing_authority_is_persisted_before_the_edge_is_opened_and_refuses_billing_off():
+    text = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    main = text[text.index("# ================================================================ verification (still fenced)"):]
+    authority = main.index("record_billing_authority || die")
+    assert main.index("wait_healthy \"$NEW_CWD\" same") < authority < main.index("record_active_profile || die \"the profile could not be recorded before exposure\"") \
+        < main.index("PHASE=exposed") < main.index("traffic_fence_off || die") < main.index("verify_public")
+    assert 'if [[ -e $BILLING_AUTHORITY ]] && ! is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then' in text
+    # The refusal is part of the preflight (before any production change).
+    assert text.index("if [[ -e $BILLING_AUTHORITY ]]") < text.index("PHASE=backup\nROLLBACK_DIR=")

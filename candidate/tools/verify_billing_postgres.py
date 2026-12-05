@@ -83,7 +83,7 @@ from kalillac_db.models import (  # noqa: E402
     StripeWebhookEvent,
     User,
 )
-from kalillac_db.repositories.billing import account_lock_statement  # noqa: E402
+from kalillac_db.repositories.billing import account_lock_statement, lock_billing_operations  # noqa: E402
 from kalillac_db.repositories.entitlements import create_default_entitlement  # noqa: E402
 
 
@@ -394,6 +394,20 @@ def account_row_locked(ctx, user_id):
     finally:
         transaction.rollback()
         connection.close()
+
+
+@contextmanager
+def billing_gate_held(ctx, user_id):
+    """Hold the account's billing gate (lock_billing_operations) on a separate connection, released when the
+    block exits, including on failure."""
+
+    with ctx.factory() as session:
+        transaction = session.begin()
+        try:
+            lock_billing_operations(session, user_id)
+            yield
+        finally:
+            transaction.rollback()
 
 
 # --- checks -------------------------------------------------------------------------------
@@ -785,6 +799,8 @@ def check_operator_recovers_missed_webhook(ctx):
 
 
 def check_operator_waits_for_account_lock(ctx):
+    """The billing gate orders the operator before any Stripe call; the account's user row (which customer
+    sign-in locks) is locked only at its commit, after Stripe answered, never across the provider call."""
     user_id = add_user(ctx)
     stripe = FakeStripe()
     stripe.subscriptions[ctx.sub_id("op_wait")] = subscription(
@@ -794,15 +810,24 @@ def check_operator_waits_for_account_lock(ctx):
                    "customer.subscription.created") == "processed"
     calls_before = len(stripe.retrieve_calls)
 
-    with account_row_locked(ctx, user_id):
+    with billing_gate_held(ctx, user_id):
         thread, box = ctx.start(lambda: reconcile(ctx, stripe, user_id))
         wait_for_lock_waiter(ctx)
         assert thread.is_alive()
-        # Waiting on the row lock, before any Stripe call.
+        # Waiting on the billing gate, before any Stripe call.
         assert len(stripe.retrieve_calls) == calls_before
 
     assert finish(thread, box) == "subscription_reconciled"
     assert len(stripe.retrieve_calls) == calls_before + 1
+
+    with account_row_locked(ctx, user_id):
+        thread, box = ctx.start(lambda: reconcile(ctx, stripe, user_id))
+        wait_for_lock_waiter(ctx)
+        assert thread.is_alive()
+        # Stripe was read without the row; only the commit waits for it.
+        assert len(stripe.retrieve_calls) == calls_before + 2
+
+    assert finish(thread, box) == "subscription_reconciled"
 
 
 def check_webhook_and_operator_serialize(ctx):
@@ -967,8 +992,9 @@ def check_operator_transaction_limits(ctx):
 
 
 def check_operator_lock_timeout_is_bounded(ctx):
-    """A held account row lock ends the operator wait at its own 5s
-    lock_timeout with ReconciliationBusy, and nothing changes."""
+    """A held billing gate ends the operator wait at its own 5s lock_timeout with ReconciliationBusy before
+    any Stripe call; a held account row (taken only at the commit) ends it the same way after Stripe was
+    read. Nothing changes in either case."""
 
     user_id = add_user(ctx)
     stripe = FakeStripe()
@@ -977,22 +1003,26 @@ def check_operator_lock_timeout_is_bounded(ctx):
     checkout_calls = len(stripe.checkout_retrieve_calls)
     events_before = tagged_event_count(ctx)
 
-    with account_row_locked(ctx, user_id):
-        started = time.monotonic()
-        thread, box = ctx.start(lambda: reconcile(ctx, stripe, user_id))
-        # PostgreSQL itself reports the operator waiting on the lock.
-        wait_for_lock_waiter(ctx)
-        thread.join(timeout=WAIT_TIMEOUT)
-        assert not thread.is_alive(), "operator wait was not bounded"
-        elapsed = time.monotonic() - started
+    for held, read in ((billing_gate_held, False), (account_row_locked, True)):
+        with held(ctx, user_id):
+            started = time.monotonic()
+            thread, box = ctx.start(lambda: reconcile(ctx, stripe, user_id))
+            # PostgreSQL itself reports the operator waiting on the lock.
+            wait_for_lock_waiter(ctx)
+            thread.join(timeout=WAIT_TIMEOUT)
+            assert not thread.is_alive(), "operator wait was not bounded"
+            elapsed = time.monotonic() - started
 
-    assert isinstance(box.get("error"), ReconciliationBusy), box
-    # Ended by the operator's 5s limit, not the harness's own 10s.
-    assert elapsed < 9.0, elapsed
-    assert account_state(ctx, user_id) == before
-    assert len(stripe.checkout_retrieve_calls) == checkout_calls
-    assert stripe.retrieve_calls == []
-    assert tagged_event_count(ctx) == events_before
+        assert isinstance(box.get("error"), ReconciliationBusy), box
+        # Ended by the operator's 5s limit, not the harness's own 10s.
+        assert elapsed < 9.0, elapsed
+        assert account_state(ctx, user_id) == before
+        assert tagged_event_count(ctx) == events_before
+        if not read:
+            assert len(stripe.checkout_retrieve_calls) == checkout_calls
+            assert stripe.retrieve_calls == []
+        else:
+            assert len(stripe.checkout_retrieve_calls) > checkout_calls
 
 
 CHECKS = [

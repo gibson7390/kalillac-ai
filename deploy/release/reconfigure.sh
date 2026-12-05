@@ -44,6 +44,12 @@
 #                        policy BEHIND the traffic fence and verified (release, flags, ceilings, health,
 #                        process identity); only then the fence lifted and the writers restarted:
 #                        RECONFIGURE_ROLLED_BACK.
+#   exposed           -> (a profile with billing on, once the edge may reach the verified process) payment
+#                        obligations can exist: billing is NEVER turned off and reconciliation keeps running. The
+#                        billing authority and the profile were recorded before the edge was opened; the service
+#                        keeps running under the profile (started again if it stopped), the writers are started,
+#                        and the run ends RECONFIGURE_HALTED_BILLING_LIVE for the operator. The emergency stop is
+#                        the spending hold, not a rollback.
 # Otherwise RECONFIGURE_ROLLBACK_INCOMPLETE, with the service stopped or fenced from the edge. Names in
 # PROFILE_CHANGES stay in the EnvironmentFile after a rollback (their features are off again); the operator
 # removes them if wanted.
@@ -172,6 +178,8 @@ cc_catalog() {
     line=$(tail -n 1 <<<"$out"); log "$line"
     want="identity=$(identity_field "$DB_IDENTITY" 2):$(identity_field "$DB_IDENTITY" 1):$(identity_field "$DB_IDENTITY" 4):"
     [[ $line == COMMERCIAL_CHECK_OK\ catalog\ "$want"* ]] || { log "the commercial catalog was read from another database"; return 1; }
+    [[ $line == *" session_user=$MIGRATION_DB_ROLE effective_role=$MIGRATION_OWNER_ROLE" ]] \
+        || { log "the commercial catalog was not read as $MIGRATION_DB_ROLE acting as $MIGRATION_OWNER_ROLE"; return 1; }
 }
 
 # ---------------------------------------------------------------- writers (V1 transition only)
@@ -201,6 +209,25 @@ verify_started() {
         && (verify_flags "$pid") && (verify_ceilings "$pid") && [[ "$(ceiling_hash "$pid")" == "$OLD_CEILING_HASH" ]] \
         && (verify_process_isolation "$pid" required) && { STARTED_PID=$pid; return 0; }
     return 1
+}
+
+# The billing authority: once billing has been exposed, it stays the payment authority. Appended (one line per
+# exposure), root-only, synced, before the edge reaches the process; a profile that turns billing off is refused
+# while it exists (account closure and checkout reconciliation need the billing adapter).
+BILLING_AUTHORITY=$ROLLBACK_PARENT/profile/billing-authority
+record_billing_authority() {
+    local tmp=$ROLLBACK_PARENT/profile/.billing-authority.tmp
+    install -d -m 700 -- "$ROLLBACK_PARENT/profile" || return 1
+    rm -f -- "$tmp"
+    { [[ ! -f $BILLING_AUTHORITY ]] || cat -- "$BILLING_AUTHORITY"
+      printf 'kalillac-billing-authority v1 release=%s deployment=%s profile=%s since=%s\n' \
+          "$RELEASE_COMMIT" "$DEPLOYMENT_ID" "$PROFILE_NAME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; } >"$tmp" || return 1
+    chmod 600 -- "$tmp" && sync -- "$tmp" && mv -T -- "$tmp" "$BILLING_AUTHORITY" && sync -- "$ROLLBACK_PARENT/profile"
+}
+record_active_profile() {
+    install -d -m 700 -- "$ROLLBACK_PARENT/profile" || return 1
+    install -m 600 -- "$ROLLBACK_DIR/profile.env" "$ROLLBACK_PARENT/profile/.active.tmp" \
+        && mv -T -- "$ROLLBACK_PARENT/profile/.active.tmp" "$ROLLBACK_PARENT/profile/active.env"
 }
 
 rollback_v1() {   # the latch back to `prepared` when this run moved it; ingress is closed by the caller
@@ -238,6 +265,17 @@ on_exit() {
             else
                 echo "RECONFIGURE_ROLLBACK_INCOMPLETE: MANUAL ACTION REQUIRED (saved drop-in and state in $ROLLBACK_DIR)"
             fi
+            ;;
+        exposed)
+            # Payment obligations can exist: never turn billing off, never stop reconciliation. The profile's
+            # drop-in stays; the service keeps running under it (started again if it stopped); the writers run.
+            systemctl is-active --quiet "$SERVICE" || systemctl start "$SERVICE" || log "the service could not be started"
+            ((TRANSITION)) && { start_writers || log "WARNING: not every writer unit was restarted"; }
+            echo "RECONFIGURE_HALTED_BILLING_LIVE: MANUAL ACTION REQUIRED. Billing stays ON under profile $PROFILE_NAME"
+            echo "  (recorded in $BILLING_AUTHORITY before the edge was opened): payment obligations may exist, and"
+            echo "  turning billing off would leave them unreconciled. Service: $(systemctl is-active "$SERVICE" 2>/dev/null);"
+            echo "  edge: $(traffic_fence_holds && echo fenced || echo open). Fix the failure, then: bash reconfigure.sh check"
+            echo "  $PROFILE_FILE. To stop spending, use the spending hold (docs/OWNER_DASHBOARD.md). State: $ROLLBACK_DIR"
             ;;
         *)
             policy_load BEFORE_; ENV_EXPECT=""; ENV_ALLOW_CHANGES=""
@@ -325,6 +363,9 @@ fi
 if is_on BEFORE_ KALILLAC_BILLING_ENABLED && ! is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     die "the profile turns billing off; use the spending hold (docs/OWNER_DASHBOARD.md), not a profile"
 fi
+if [[ -e $BILLING_AUTHORITY ]] && ! is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
+    die "billing has been exposed ($BILLING_AUTHORITY): payment obligations may exist; a profile cannot turn it off"
+fi
 
 # The running release, exactly as identify_live proves it, except that the operator's added settings
 # (PROFILE_CHANGES) may already be pending for the next start.
@@ -366,7 +407,11 @@ if [[ -n $PROFILE_IMPORTS ]]; then
 fi
 if is_on PROFILE_POLICY_ KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED; then
     [[ -n $DEPLOYMENT_ID ]] || die "production.env: DEPLOYMENT_ID is required for a commercial profile"
-    [[ -n $MIGRATION_OS_USER && -n $MIGRATION_ENV_FILE ]] || die "production.env: MIGRATION_OS_USER and MIGRATION_ENV_FILE are required to read the commercial catalog"
+    [[ -n $MIGRATION_OS_USER && -n $MIGRATION_ENV_FILE && $MIGRATION_DB_ROLE =~ ^[a-z_][a-z0-9_]{0,62}$ ]] \
+        || die "production.env: MIGRATION_DB_ROLE, MIGRATION_OS_USER and MIGRATION_ENV_FILE are required to read the commercial catalog"
+    MIGRATION_OWNER_ROLE=${MIGRATION_OWNER_ROLE:-kalillac_owner}
+    [[ $MIGRATION_OWNER_ROLE =~ ^[a-z_][a-z0-9_]{0,62}$ && $MIGRATION_OWNER_ROLE != "$MIGRATION_DB_ROLE" ]] \
+        || die "MIGRATION_OWNER_ROLE must be a plain role name other than the migration login"
     DB_IDENTITY=${DB_IDENTITY:-$(db_identity)} || die "the database identity could not be read"
     cc_catalog || die "the production database is not exactly this release's commercial catalog"
 fi
@@ -465,14 +510,20 @@ if is_on PROFILE_POLICY_ "$V1_FLAG"; then latch_is_bound || die "the V1 latch ch
 verify_inactive_routes
 db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
+if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
+    # From the moment the edge reaches this process, payment obligations can exist: the billing authority and
+    # the profile are persisted first, and from here a failure never turns billing off (on_exit: exposed).
+    record_billing_authority || die "the billing authority could not be recorded before exposure"
+    record_active_profile || die "the profile could not be recorded before exposure"
+    PHASE=exposed
+    log "billing authority recorded for $RELEASE_COMMIT ($DEPLOYMENT_ID); the edge is opened next"
+fi
 traffic_fence_off || die "the traffic fence could not be lifted"
 verify_public
 if ((TRANSITION)); then start_writers || log "WARNING: not every writer unit was restarted (see above); the profile itself is verified"; fi
 
 # ================================================================ record the profile as active (last)
-install -d -m 700 -- "$ROLLBACK_PARENT/profile"
-install -m 600 -- "$ROLLBACK_DIR/profile.env" "$ROLLBACK_PARENT/profile/.active.tmp"
-mv -T -- "$ROLLBACK_PARENT/profile/.active.tmp" "$ROLLBACK_PARENT/profile/active.env"
+record_active_profile || die "the profile could not be recorded as active"
 echo "new_pid=$NEW_PID" >>"$ROLLBACK_DIR/state.txt"
 log "verified: pid $NEW_PID runs $RELEASE_COMMIT under profile $PROFILE_NAME; flags:"
 flag_report "$NEW_PID"

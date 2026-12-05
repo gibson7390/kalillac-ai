@@ -99,6 +99,28 @@ NONE_OUTSTANDING = {"count": 0, "microusd": 0, "oldest": None}
 TWO_OUTSTANDING = {"count": 2, "microusd": 1500000, "oldest": "2026-12-15T23:59:00+00:00"}
 
 
+RELEASE = "a" * 40
+WRITTEN = "2026-12-16T00:00:00Z"
+
+
+def ops_doc(financial="enforced", ceilings="enforced", accounts="enforced", **changes):
+    """An /ops/v1/spending document as the ops API serves it (kalillac_ops.api.spending_document)."""
+    document = {"checked_at": WRITTEN, "report_age_seconds": 10, "report_stale": False, "evidence": "current",
+                "written_at": WRITTEN, "release": RELEASE, "deployment": "prod-1", "financial_safeguards": financial,
+                "provider_attempt_ceilings": ceilings, "account_attempt_limits": accounts}
+    document.update(changes)
+    return {k: v for k, v in document.items() if v is not ...}
+
+
+def serving(protection):
+    """Verified serving evidence for "on"/"off"; unverifiable evidence for anything else."""
+    if protection == "on":
+        return spending.serving_evidence(ops_doc(), MID_MONTH)
+    if protection == "off":
+        return spending.serving_evidence(ops_doc(financial="off"), MID_MONTH)
+    return spending.unverified("ops_unreachable")
+
+
 @pytest.mark.parametrize("hold, protection, outstanding, state, admissions", [
     (OPEN, "off", NONE_OUTSTANDING, "protection_disabled", "not_controlled"),
     (PAUSED, "off", NONE_OUTSTANDING, "hold_requested_not_enforced", "not_controlled"),
@@ -112,7 +134,7 @@ TWO_OUTSTANDING = {"count": 2, "microusd": 1500000, "oldest": "2026-12-15T23:59:
     ({"paused": "yes"}, "on", NONE_OUTSTANDING, "unknown", "unknown"),
 ])
 def test_the_spending_control_distinguishes_every_state(hold, protection, outstanding, state, admissions):
-    found = spending.spending_control(hold, protection, outstanding)
+    found = spending.spending_control(hold, serving(protection), outstanding)
     assert (found["state"], found["new_admissions"]) == (state, admissions)
     assert found["state"] in spending.STATES
 
@@ -121,18 +143,88 @@ def test_the_spending_control_distinguishes_every_state(hold, protection, outsta
 @pytest.mark.parametrize("protection", ["on", "off", "invalid"])
 @pytest.mark.parametrize("outstanding", [NONE_OUTSTANDING, TWO_OUTSTANDING, None])
 def test_the_spending_control_never_claims_provider_spending_stopped(hold, protection, outstanding):
-    found = spending.spending_control(hold, protection, outstanding)
+    found = spending.spending_control(hold, serving(protection), outstanding)
     assert found["provider_spending_stopped"] == "not_established"
     assert "stopped" not in found["summary"].lower()
 
 
 def test_outstanding_operations_are_reported_with_their_count_and_amount():
-    found = spending.spending_control(PAUSED, "on", TWO_OUTSTANDING)
+    found = spending.spending_control(PAUSED, serving("on"), TWO_OUTSTANDING)
     assert found["outstanding"] == TWO_OUTSTANDING and "2 previously admitted" in found["summary"]
-    assert spending.spending_control(PAUSED, "on", {"count": -1, "microusd": 0})["outstanding"] == "unknown"
+    assert spending.spending_control(PAUSED, serving("on"), {"count": -1, "microusd": 0})["outstanding"] == "unknown"
 
 
 def test_a_hold_requested_with_protection_off_is_said_not_to_block_anything():
-    found = spending.spending_control(PAUSED, "off", NONE_OUTSTANDING)
+    found = spending.spending_control(PAUSED, serving("off"), NONE_OUTSTANDING)
     assert found["hold"] == "requested" and found["protection"] == "disabled"
     assert "NOT blocked" in found["summary"]
+
+
+# --- effective protection comes from the serving process's own evidence, never this server's configuration ---
+
+
+@pytest.mark.parametrize("own", ["on", "off", "invalid", None])
+def test_the_admin_servers_own_configuration_never_establishes_protection(own):
+    """Negative control: without serving evidence, "on" here is not "enabled"."""
+    for reason in ("ops_not_configured", "ops_token_not_supplied", "ops_unreachable", "ops_token_refused"):
+        found = spending.spending_control(OPEN, spending.unverified(reason), NONE_OUTSTANDING, own)
+        assert (found["state"], found["protection"], found["provider_attempt_ceilings"]) == (
+            "unknown", "unknown", "unknown")
+        assert found["serving_evidence"] == {"status": "unknown", "reason": reason}
+        assert found["admin_configuration"] == own
+
+
+@pytest.mark.parametrize("document, reason", [
+    (ops_doc(report_stale=True), "ops_report_stale"),
+    (ops_doc(report_stale=...), "ops_report_stale"),
+    (ops_doc(evidence="stale"), "serving_evidence_stale"),
+    (ops_doc(evidence="absent"), "serving_evidence_absent"),
+    (ops_doc(evidence="not_published"), "serving_evidence_not_published"),
+    (ops_doc(evidence="unidentified"), "serving_evidence_unidentified"),
+    (ops_doc(evidence="Current; enabled"), "serving_evidence_invalid"),
+    (ops_doc(written_at="2026-12-15T23:44:59Z"), "serving_evidence_stale"),          # 901 s before "now"
+    (ops_doc(written_at="2026-12-16T00:01:01Z"), "serving_evidence_from_future"),
+    (ops_doc(written_at=None), "serving_evidence_invalid"),
+    (ops_doc(release=None), "serving_identity_missing"),
+    (ops_doc(release="A" * 40), "serving_identity_missing"),
+    (ops_doc(deployment=...), "serving_identity_missing"),
+    (ops_doc(financial="on"), "serving_evidence_invalid"),
+    (ops_doc(financial=True), "serving_evidence_invalid"),
+    (ops_doc(ceilings=...), "serving_evidence_invalid"),
+    (ops_doc(ceilings="off"), "serving_evidence_contradictory"),
+    (ops_doc(financial="off", ceilings="off", accounts="enforced"), "serving_evidence_contradictory"),
+    ([], "serving_evidence_invalid"),
+    (None, "serving_evidence_invalid"),
+])
+def test_stale_absent_or_contradictory_serving_evidence_is_unknown_never_enabled(document, reason):
+    evidence = spending.serving_evidence(document, MID_MONTH)
+    assert evidence == {"status": "unknown", "reason": reason}
+    found = spending.spending_control(PAUSED, evidence, NONE_OUTSTANDING, "on")
+    assert (found["state"], found["protection"], found["new_admissions"]) == ("unknown", "unknown", "unknown")
+    assert found["provider_attempt_ceilings"] == "unknown" and found["admin_configuration_agrees"] is None
+
+
+def test_current_serving_evidence_names_the_release_and_keeps_ceilings_separate_from_the_hold():
+    evidence = spending.serving_evidence(ops_doc(financial="off", accounts="off"), MID_MONTH)
+    assert evidence == {"status": "verified", "financial_safeguards": "off", "provider_attempt_ceilings": "enforced",
+                        "account_attempt_limits": "off", "release": RELEASE, "deployment": "prod-1",
+                        "written_at": WRITTEN, "age_seconds": 0}
+    found = spending.spending_control(PAUSED, evidence, NONE_OUTSTANDING, "off")
+    # The ceilings are enforced, yet the hold is NOT enforced: the two controls are never merged.
+    assert (found["state"], found["protection"], found["provider_attempt_ceilings"]) == (
+        "hold_requested_not_enforced", "disabled", "enforced")
+    assert found["admin_configuration_agrees"] is True
+    on = spending.spending_control(PAUSED, serving("on"), NONE_OUTSTANDING, "on")
+    off_ceilings = spending.spending_control(PAUSED, spending.serving_evidence(
+        ops_doc(financial="off", ceilings="off", accounts="off"), MID_MONTH), NONE_OUTSTANDING, "off")
+    assert on["provider_attempt_ceilings"] == "enforced" and off_ceilings["provider_attempt_ceilings"] == "off"
+    assert off_ceilings["state"] == "hold_requested_not_enforced"
+
+
+def test_the_serving_application_decides_when_this_servers_configuration_disagrees():
+    found = spending.spending_control(PAUSED, serving("off"), NONE_OUTSTANDING, "on")
+    assert (found["state"], found["protection"], found["admin_configuration_agrees"]) == (
+        "hold_requested_not_enforced", "disabled", False)
+    assert "differs from the serving application's" in found["summary"]
+    found = spending.spending_control(PAUSED, serving("on"), NONE_OUTSTANDING, "off")
+    assert (found["state"], found["admin_configuration_agrees"]) == ("admissions_blocked", False)

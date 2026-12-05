@@ -407,13 +407,21 @@ def test_account_lock_is_select_for_update_on_the_user_row():
     assert sql.endswith("FOR UPDATE")
 
 
-def test_reconciliation_locks_before_fetching_stripe_truth(
+def test_reconciliation_takes_the_gate_before_stripe_and_the_account_row_only_at_commit(
     memory_db, gateway, monkeypatch
 ):
+    """The billing gate orders billing transactions (taken before Stripe's truth is fetched); the account's
+    user row, which customer sign-in also locks, is locked only once Stripe has answered, immediately before
+    the commit, and is never held across the provider call."""
     user_id = _add_user(memory_db, "a@example.com")
     order = []
+    original_gate = service.lock_billing_operations
     original_lock = service.lock_account
     original_retrieve = gateway.retrieve_subscription
+
+    def tracking_gate(session, locked_user_id):
+        order.append(("gate", locked_user_id))
+        return original_gate(session, locked_user_id)
 
     def tracking_lock(session, locked_user_id):
         order.append(("lock", locked_user_id))
@@ -423,6 +431,7 @@ def test_reconciliation_locks_before_fetching_stripe_truth(
         order.append(("retrieve", subscription_id))
         return original_retrieve(subscription_id)
 
+    monkeypatch.setattr(service, "lock_billing_operations", tracking_gate)
     monkeypatch.setattr(service, "lock_account", tracking_lock)
     monkeypatch.setattr(gateway, "retrieve_subscription", tracking_retrieve)
     gateway.subscriptions["sub_1"] = _subscription(user_id)
@@ -430,7 +439,7 @@ def test_reconciliation_locks_before_fetching_stripe_truth(
     assert _deliver(
         memory_db, gateway, "evt_1", "customer.subscription.created", user=user_id
     ) == "processed"
-    assert order == [("lock", user_id), ("retrieve", "sub_1")]
+    assert order == [("gate", user_id), ("retrieve", "sub_1"), ("lock", user_id)]
 
 
 def test_concurrent_events_cannot_commit_stale_stripe_state(file_db, gateway):

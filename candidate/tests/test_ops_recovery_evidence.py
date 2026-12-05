@@ -23,6 +23,11 @@ import ops_record_recovery  # noqa: E402
 NOW = datetime(2026, 12, 20, 3, 30, tzinfo=timezone.utc)
 POINT = "0123456789abcdef0123456789abcdef"
 OLD_POINT = "fedcba9876543210fedcba9876543210"
+SYSTEM_ID, DATABASE, MAINTENANCE, DEPLOYMENT = "7412345678901234567", "kalillac", "9" * 32, "prod-1"
+EXPECT = ["--expect-system-id", SYSTEM_ID, "--expect-database", DATABASE, "--expect-maintenance-id", MAINTENANCE,
+          "--expect-deployment", DEPLOYMENT]
+TARGET = "b" * 32
+TARGET_DATABASE = "kalillac_dr_" + "b" * 16
 
 
 class Signatures:
@@ -76,10 +81,12 @@ def attest(w, operation, line, at):
                          w["tmp"] / f"attestation-{operation}-{at.replace(':', '')}")
 
 
-def record(w, operation, line, *, evidence=True, attestation=None, attested_at=None, now=NOW):
+def record(w, operation, line, *, evidence=True, attestation=None, attested_at=None, now=NOW, expect=None):
     argv = [operation]
     if evidence:
         argv += ["--collection", str(w["collection"]), "--allowed-signers", str(w["signers"])]
+    if operation == "inspect":
+        argv += EXPECT if expect is None else expect
     if attestation is not None:
         argv += ["--attestation", str(attestation), "--attested-at", attested_at,
                  "--operator-signers", str(w["operators"])]
@@ -96,13 +103,24 @@ def created(point):
                        "source_sha": "a" * 40})
 
 
-def verified(point, created_at):
-    return json.dumps({"status": "contents_verified", "point": point, "created_at": created_at})
+def verified(point, created_at, **changes):
+    value = {"status": "contents_verified", "point": point, "created_at": created_at,
+             "source_system_id": SYSTEM_ID, "source_database": DATABASE, "deployment": DEPLOYMENT,
+             "maintenance_id": MAINTENANCE}
+    value.update(changes)
+    return json.dumps({k: v for k, v in value.items() if v is not None})
+
+
+def bound_inspect(w, point, created_at, at="2026-12-20T03:25:00Z", now=NOW):
+    line = verified(point, created_at)
+    return record(w, "inspect", line, attestation=attest(w, "inspect", line, at), attested_at=at, now=now)
 
 
 def test_a_backup_counts_with_its_signed_point_and_records_the_signed_time(world):
     make_point(world, POINT, "2026-12-20T03:00:00Z")
     assert record(world, "create", created(POINT)) == 0
+    assert status(world).last_created_at is None                 # Not credited before its binding is verified.
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z") == 0
     assert status(world).last_created_at == "2026-12-20T03:00:00Z"
 
 
@@ -128,12 +146,15 @@ def test_replaying_an_old_success_never_makes_the_backup_look_newer(world):
     make_point(world, OLD_POINT, "2026-12-01T03:00:00Z")
     make_point(world, POINT, "2026-12-20T03:00:00Z")
     assert record(world, "create", created(POINT)) == 0
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z") == 0
     assert record(world, "create", created(OLD_POINT), now=NOW + timedelta(days=3)) == 0
     assert status(world).last_created_at == "2026-12-20T03:00:00Z"
-    # And replaying the old point alone, later, still reports the old point's time.
+    # And replaying the old point alone, later, still reports the old point's time (once bound), never newer.
     other = dict(world, state=world["tmp"] / "state2")
     other["state"].mkdir()
-    assert record(other, "create", created(OLD_POINT), now=NOW + timedelta(days=3)) == 0
+    later = NOW + timedelta(days=3)
+    assert record(other, "create", created(OLD_POINT), now=later) == 0
+    assert bound_inspect(other, OLD_POINT, "2026-12-01T03:00:00Z", at="2026-12-23T03:25:00Z", now=later) == 0
     assert status(other).last_created_at == "2026-12-01T03:00:00Z"
 
 
@@ -160,12 +181,15 @@ def test_an_attestation_that_does_not_cover_this_outcome_now_is_refused(world, c
     assert status(world).last_verified_at is None
 
 
-def restored(point):
-    return json.dumps({"status": "restored_isolated_review_required", "point": point, "target": "b" * 32})
+def restored(point, target=TARGET):
+    value = {"status": "restored_isolated_review_required", "point": point, "target": target,
+             "revision": "0034_commercial_checkout_fence", "source_sha": "a" * 40}
+    return json.dumps({k: v for k, v in value.items() if v is not None})
 
 
-def qualified(point, status="restore_qualified"):
-    return json.dumps({"point": point, "revision": "0034_commercial_checkout_fence", "status": status})
+def qualified(point, status="restore_qualified", target=TARGET_DATABASE):
+    value = {"point": point, "target": target, "revision": "0034_commercial_checkout_fence", "status": status}
+    return json.dumps({k: v for k, v in value.items() if v is not None})
 
 
 def attested_record(w, operation, line, at, now=NOW):
@@ -271,3 +295,131 @@ def test_ledger_entries_without_evidence_are_ignored_for_freshness(world):
                                     "point_created_at": "2026-12-20T03:00:00Z"}) + "\n")
     found = status(world)
     assert found.last_created_at is None and found.last_verified_at is None
+
+
+# --- identity binding: deployment and fence for backups, exact point and target for rehearsals ---------------
+
+def test_a_backup_created_alone_is_credited_with_nothing_not_even_clearing_a_failure(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert record(world, "create", json.dumps({"status": "failed"}), evidence=False) == 0
+    assert record(world, "create", created(POINT)) == 0
+    found = status(world)
+    assert found.last_created_at is None and found.failed_since_success is True
+    # The verification of ANOTHER point does not bind this one.
+    make_point(world, OLD_POINT, "2026-12-20T02:00:00Z")
+    assert bound_inspect(world, OLD_POINT, "2026-12-20T02:00:00Z") == 0
+    found = status(world)
+    assert found.last_created_at is None and found.failed_since_success is True
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z", at="2026-12-20T03:26:00Z") == 0
+    found = status(world)
+    assert found.last_created_at == "2026-12-20T03:00:00Z" and found.failed_since_success is False
+
+
+@pytest.mark.parametrize("case", ["no_expectation", "partial_expectation", "line_without_maintenance",
+                                  "line_without_deployment", "other_cluster", "other_database",
+                                  "other_window", "other_deployment", "malformed_system_id"])
+def test_contents_verified_without_the_verified_deployment_binding_is_refused(world, case):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    changes = {"line_without_maintenance": {"maintenance_id": None}, "line_without_deployment": {"deployment": None},
+               "other_cluster": {"source_system_id": "7412345678901234568"},
+               "other_database": {"source_database": "kalillac_other"},
+               "other_window": {"maintenance_id": "8" * 32}, "other_deployment": {"deployment": "staging"},
+               "malformed_system_id": {"source_system_id": 7412345678901234567}}.get(case, {})
+    expect = {"no_expectation": [], "partial_expectation": EXPECT[:4]}.get(case)
+    line = verified(POINT, "2026-12-20T03:00:00Z", **changes)
+    at = "2026-12-20T03:25:00Z"
+    assert record(world, "inspect", line, attestation=attest(world, "inspect", line, at), attested_at=at,
+                  expect=expect) == 2
+    assert record(world, "create", created(POINT)) == 0
+    found = status(world)
+    assert found.last_verified_at is None and found.last_created_at is None
+
+
+def test_a_deployment_expectation_is_optional_but_the_line_must_still_name_one(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    line = verified(POINT, "2026-12-20T03:00:00Z")
+    at = "2026-12-20T03:25:00Z"
+    assert record(world, "inspect", line, attestation=attest(world, "inspect", line, at), attested_at=at,
+                  expect=EXPECT[:6]) == 0
+    assert status(world).last_verified_at == "2026-12-20T03:00:00Z"
+
+
+def test_two_points_created_in_the_same_second_are_never_confused(world):
+    """Negative control: the same signed creation time, two points. Only the exact point AND target count."""
+    same = "2026-12-20T03:00:00Z"
+    point_a, point_b = "a1" * 16, "b2" * 16
+    make_point(world, point_a, same)
+    make_point(world, point_b, same)
+    assert attested_record(world, "restore", restored(point_a), "2026-12-20T03:20:00Z") == 0
+    # Point B was never restored: its qualification is credited with nothing, though its time equals A's.
+    assert attested_record(world, "qualify", qualified(point_b), "2026-12-20T03:21:00Z") == 0
+    assert status(world).last_rehearsal_at is None
+    # Point A qualified in ANOTHER target than the one it was restored into: nothing.
+    assert attested_record(world, "qualify", qualified(point_a, target="kalillac_dr_" + "c" * 16),
+                           "2026-12-20T03:22:00Z") == 0
+    assert status(world).last_rehearsal_at is None
+    # Exactly A in its own target: credited.
+    assert attested_record(world, "qualify", qualified(point_a), "2026-12-20T03:23:00Z") == 0
+    assert status(world).last_rehearsal_at == "2026-12-20T03:23:00Z"
+    # And the other way round: B restored into another target, A's restore does not credit B there.
+    other_target = "d" * 32
+    assert attested_record(world, "restore", restored(point_b, other_target), "2026-12-20T03:24:00Z") == 0
+    assert attested_record(world, "qualify", qualified(point_b), "2026-12-20T03:25:00Z") == 0
+    assert status(world).last_rehearsal_at == "2026-12-20T03:23:00Z"
+    assert attested_record(world, "qualify", qualified(point_b, target="kalillac_dr_" + "d" * 16),
+                           "2026-12-20T03:26:00Z") == 0
+    assert status(world).last_rehearsal_at == "2026-12-20T03:26:00Z"
+
+
+def test_a_same_second_backup_is_bound_by_its_own_verification_only(world):
+    same = "2026-12-20T03:00:00Z"
+    point_a, point_b = "a1" * 16, "b2" * 16
+    make_point(world, point_a, same)
+    make_point(world, point_b, same)
+    assert record(world, "create", created(point_b)) == 0
+    assert bound_inspect(world, point_a, same) == 0           # A is verified; B is not.
+    assert record(world, "create", json.dumps({"status": "failed"}), evidence=False) == 0
+    assert record(world, "create", created(point_b), now=NOW) == 0
+    # B's create carries A's time, but B was never bound: the failure stands.
+    assert status(world).failed_since_success is True
+
+
+@pytest.mark.parametrize("operation, line", [
+    ("restore", restored(POINT, target=None)), ("restore", restored(POINT, target=TARGET_DATABASE)),
+    ("restore", restored(POINT, target="B" * 32)),
+    ("qualify", qualified(POINT, target=None)), ("qualify", qualified(POINT, target="kalillac")),
+    ("qualify", qualified(POINT, target="kalillac_dr_" + "B" * 16)),
+])
+def test_a_restore_or_qualification_without_its_target_is_refused(world, operation, line):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    if operation == "qualify":
+        assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    assert attested_record(world, operation, line, "2026-12-20T03:25:00Z") == 2
+    assert status(world).last_rehearsal_at is None
+
+
+def test_the_ledger_holds_digests_never_the_point_or_target_id(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert record(world, "create", created(POINT)) == 0
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z") == 0
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:26:00Z") == 0
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:27:00Z") == 0
+    text = (world["state"] / collect.LEDGER_NAME).read_text()
+    for identifier in (POINT, TARGET, TARGET_DATABASE, MAINTENANCE, SYSTEM_ID, DEPLOYMENT):
+        assert identifier not in text
+    assert status(world).last_rehearsal_at == "2026-12-20T03:27:00Z"
+
+
+def test_entries_matched_only_by_time_are_ignored(world):
+    """Entries from before identity binding (no point_ref / binding) count for nothing."""
+    ledger = world["state"] / collect.LEDGER_NAME
+    base = {"recorded_at": "2026-12-20T03:00:00Z", "point_created_at": "2026-12-20T03:00:00Z",
+            "attested_at": "2026-12-20T03:00:00Z", "evidence": True}
+    ledger.write_text("".join(json.dumps({**base, **item}) + "\n" for item in (
+        {"operation": "create", "status": "backup_created"},
+        {"operation": "inspect", "status": "contents_verified"},
+        {"operation": "restore", "status": "restored_isolated_review_required"},
+        {"operation": "qualify", "status": "restore_qualified"})))
+    found = status(world)
+    assert (found.last_created_at, found.last_verified_at, found.last_restore_at, found.last_rehearsal_at) == (
+        None, None, None, None)

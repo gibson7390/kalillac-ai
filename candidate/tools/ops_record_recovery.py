@@ -3,6 +3,8 @@
     ... recovery.py create ...  | python tools/ops_record_recovery.py create  --collection C --allowed-signers S
     ... recovery.py inspect ... | python tools/ops_record_recovery.py inspect --collection C --allowed-signers S
                                       --attested-at T --attestation SIG --operator-signers O
+                                      --expect-system-id I --expect-database D --expect-maintenance-id M
+                                      [--expect-deployment L]
     ... recovery.py restore ... | python tools/ops_record_recovery.py restore (same options as inspect)
     ... restorecheck.py ...     | python tools/ops_record_recovery.py qualify (same options as inspect)
 
@@ -20,9 +22,18 @@ code, the time it was recorded and the point's creation time, in <KALILLAC_OPS_S
 Every input line is passed through to standard output unchanged, so the operator still sees the tool's
 own result. The recovery tool itself is not imported, run or changed by this command.
 
-`restore` records isolated restore completion only. A recovery rehearsal counts as successful only through
-`qualify`: restorecheck.py's outcome line `{"status": "restore_qualified", "point": ...}` for a point whose
-attested restore was recorded before (kalillac_ops.recovery_status). `restore_refused` is a failed rehearsal.
+A `contents_verified` success also needs its deployment and fence binding: the line must name the cluster
+(source_system_id), database (source_database), deployment and maintenance id the point was taken under, and they
+must equal --expect-system-id, --expect-database, --expect-maintenance-id (and --expect-deployment when given): the
+values the window verified with recoverycheck.py. Without the expectations, or with a line that lacks or differs
+from them, the success is refused. A `backup_created` is recorded, but monitoring credits it only once a bound
+`contents_verified` of the same point is recorded (kalillac_ops.recovery_status).
+
+`restore` records isolated restore completion only, bound to its point and target (the DR tool's line names both).
+A recovery rehearsal counts as successful only through `qualify`: restorecheck.py's outcome line
+`{"status": "restore_qualified", "point": ..., "target": <restored database>}` for exactly the point AND target of
+an attested restore recorded before. Points and targets are matched by identity (one-way digests in the ledger),
+never by time. `restore_refused` is a failed rehearsal.
 
 Exit codes: 0 recorded, 2 refused (configuration, or a line that is not a known outcome: nothing recorded),
 1 failed (the ledger could not be written). With no outcome line at all (the recovery tool died before
@@ -50,13 +61,21 @@ def evidence_for(options, line, *, now, verify):
         return None
     if not options.collection or not options.allowed_signers:
         raise recovery_attest.EvidenceRefused("point_evidence_missing")
-    created = recovery_attest.point_created_at(options.collection, value.get("point"), options.allowed_signers,
-                                               verify=verify)
+    point = value.get("point")
+    created = recovery_attest.point_created_at(options.collection, point, options.allowed_signers, verify=verify)
+    bound, binding = False, None
+    if options.operation == "inspect":
+        bound = recovery_status.check_binding(value, recovery_status.Expected(
+            system_id=options.expect_system_id, database=options.expect_database,
+            maintenance_id=options.expect_maintenance_id, deployment=options.expect_deployment))
+    elif options.operation in ("restore", "qualify"):
+        binding = recovery_status.target_binding(options.operation, point, value.get("target"))
     attested = None
     if options.operation in recovery_status.ATTESTED:
         attested = recovery_attest.attested(options.operation, line, options.attested_at, options.attestation,
                                             options.operator_signers, now=now, verify=verify)
-    return recovery_status.Evidence(point_created_at=created, attested_at=attested)
+    return recovery_status.Evidence(point_created_at=created, attested_at=attested,
+                                    point_ref=recovery_status.point_reference(point), bound=bound, binding=binding)
 
 
 def main(argv=None, environ=os.environ, stdin=None, stdout=None, *, clock=None, verify=None) -> int:
@@ -72,6 +91,10 @@ def main(argv=None, environ=os.environ, stdin=None, stdout=None, *, clock=None, 
     parser.add_argument("--attested-at")
     parser.add_argument("--attestation")
     parser.add_argument("--operator-signers")
+    parser.add_argument("--expect-system-id")
+    parser.add_argument("--expect-database")
+    parser.add_argument("--expect-maintenance-id")
+    parser.add_argument("--expect-deployment")
     options = parser.parse_args(argv)
     state = (environ.get("KALILLAC_OPS_STATE_DIR", "") or "").strip()
     if not state or not os.path.isabs(state) or not os.path.isdir(state):

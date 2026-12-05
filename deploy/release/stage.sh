@@ -60,7 +60,8 @@ log "Live release"
 identify_live "$OLD_RELEASE_EXPECTED" "$PREVIOUS_COMMIT" "$PREVIOUS_APP_BLOB"
 verify_launcher "$LIVE_RELEASE" "$LAUNCHER_SHA256"
 log "running: pid $LIVE_PID, $LIVE_RELEASE at $PREVIOUS_COMMIT (tracked files exact, only [$DEPLOY_ARTIFACTS] untracked)"
-log "launcher: $LAUNCHER_OWNER $LAUNCHER_MODE, sha256 $LAUNCHER_SHA256 (approved)"
+LAUNCHER_WANT=$(launcher_expected) || die "the launcher's owner and mode cannot be derived from $SERVICE"
+log "launcher: $LAUNCHER_WANT, sha256 $LAUNCHER_SHA256 (approved)"
 
 # Atomic creation is the only existence test (no check-then-create window). This run owns the
 # release directory only if its own mkdir created it.
@@ -108,11 +109,12 @@ log "unchanged from $PREVIOUS_SHORT: $IDENTICAL_PATHS; migration head $MIGRATION
 
 log "Install the launcher (deployment artifact)"
 chown -R --reference="$LIVE_RELEASE/candidate" "$NEW_RELEASE"
-install -o "${LAUNCHER_OWNER%%:*}" -g "${LAUNCHER_OWNER#*:}" -m "$LAUNCHER_MODE" -- "$LIVE_RELEASE/$LAUNCHER_NAME" "$NEW_RELEASE/$LAUNCHER_NAME"
+LAUNCHER_OG=${LAUNCHER_WANT%% *}
+install -o "${LAUNCHER_OG%%:*}" -g "${LAUNCHER_OG#*:}" -m "${LAUNCHER_WANT#* }" -- "$LIVE_RELEASE/$LAUNCHER_NAME" "$NEW_RELEASE/$LAUNCHER_NAME"
 cmp -s "$LIVE_RELEASE/$LAUNCHER_NAME" "$NEW_RELEASE/$LAUNCHER_NAME" || die "launcher copy differs from the running launcher"
 verify_launcher "$NEW_RELEASE" "$LAUNCHER_SHA256"
 verify_release_tree "$NEW_RELEASE" "$RELEASE_COMMIT"
-log "release verified: tracked files exact; untracked exactly [$DEPLOY_ARTIFACTS] ($LAUNCHER_OWNER $LAUNCHER_MODE, sha256 matches)"
+log "release verified: tracked files exact; untracked exactly [$DEPLOY_ARTIFACTS] ($LAUNCHER_WANT, sha256 matches)"
 
 log "Web root (kept unchanged)"
 verify_webroot_policy "$NEW_RELEASE"

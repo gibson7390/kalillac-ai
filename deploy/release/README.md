@@ -3,7 +3,8 @@
 Reviewed, version-controlled tooling that stages, activates and rolls back one backend release on
 the production host. It keeps the existing architecture: immutable release directories
 `/opt/kalillac-release-<short>` (a Git checkout of exactly one commit), the shared Python environment
-`/opt/kalillac-venv-440924a9`, the root-only production launcher `launch-production.py`, and the
+`/opt/kalillac-venv-440924a9`, the root-owned production launcher `launch-production.py` (readable by the service's private group once the
+service runs as an unprivileged user), and the
 systemd service `kalillac-ai-fastapi-staging.service` pointed at a release by a drop-in.
 
 Only `window.sh` migrates the database, and only inside a fenced window after a verified recovery point
@@ -214,7 +215,10 @@ throughout. Its header lists every step; in short:
    * the identity is read again;
    * the migration program reads the revision;
    * `migrationcheck.py` proves the migration login reaches exactly the fenced database as exactly
-     `MIGRATION_DB_ROLE` (a per-window nonce set on the database is read back through that login).
+     `MIGRATION_DB_ROLE` (session user, never a superuser) acting as exactly `MIGRATION_OWNER_ROLE` (effective role,
+     by `SET LOCAL ROLE` through its explicit membership, inside a read-only transaction): the schema belongs to the
+     NOLOGIN owner, so the revision and a per-window nonce set on the database are read back as that role. Nothing
+     is granted.
 3. **Recovery point**, taken by the window itself under its fence (`dr_create_point`):
    * the FileStore bind-mounted read-only;
    * a fresh maintenance id;
@@ -239,6 +243,11 @@ throughout. Its header lists every step; in short:
 6. **Activation** (`migrated` only):
    * no process of the previous release may remain, and the pointer is swapped;
    * the edge traffic fence is set;
+   * runtime access is bound to this release and `DEPLOYMENT_ID` (`rotate_runtime_credentials`): each
+     `POST_MIGRATION_LOGIN_ROLES` role gets a new random password, written only to its root-only credential file
+     (`RUNTIME_CREDENTIALS`, handed to the service by `LoadCredential=`), and the database receives only its SCRAM
+     verifier, on standard input. The preflight refuses any unit other than the service and writers that run the
+     new release that loads that file. A worker still holding the previous password cannot log in again;
    * only `POST_MIGRATION_LOGIN_ROLES` log in again (`unfence_only`). Every other fenced role, including an old
      worker's login, stays `NOLOGIN`;
    * the new release is started and verified behind the traffic fence (content, configuration, isolation);
@@ -285,7 +294,11 @@ before it knows the revision has it. It proves:
   * no open registration intent;
   * the V1 latch still `prepared`;
 * credential and security changes made after the point are reconciled, or the accounts are restricted. Without
-  complete evidence, every account must be restricted;
+  complete evidence, every account must be inactive. With complete evidence (from 0022):
+  * an account closed after the point must be inactive, which nothing reverses (`closed_accounts_active`);
+  * an account whose credentials or security changed after the point is inactive or held RECOVERABLE: quarantined
+    (epoch moved forward), the restore gate `password_reset_required` set, and its stored hash replaced by a
+    marker no password verifies against. The printed statements do exactly that, within identity guard v3;
 * no closing account active;
 * subscription and financial obligations: none, or reconciled against the provider with exactly the restored
   counts;
@@ -294,9 +307,17 @@ before it knows the revision has it. It proves:
     (`--point`, `--reconciliation`, `--operator-signers`; the format is in the file's docstring);
   * at most 72 hours old.
 
-It prints one JSON line per check, the outcome line that `tools/ops_record_recovery.py qualify` records, then
-either `RESTORE_QUALIFIED` with the statements that would lift the fence (it never runs them) or
-`RESTORE_REFUSED <checks>`. `RECOVERY_OPERATOR_SIGNERS` must allow that namespace for the recovery operator.
+It prints one JSON line per check, the outcome line that `tools/ops_record_recovery.py qualify` records (point,
+restore target, revision, status), then either `RESTORE_QUALIFIED` with the statements that would lift the fence
+(it never runs them) or `RESTORE_REFUSED <checks>` with the invalidation statements for the isolated restore (it
+never runs them either). `RECOVERY_OPERATOR_SIGNERS` must allow that namespace for the recovery operator.
+
+**Customer-account recovery after a restore** is restricted and audited. A recoverable account comes back only by
+`tools/v1_account_support.py reinstate` (the operator role P, `v1_reinstate`, event `account_reinstate`, the
+operator's reason recorded with the operation id), after the operator has confirmed the customer's identity. Its
+sessions stay ended, and it can sign in only after a password reset by email (`v1_reset_password`, the only path
+that clears the restore gate, with a new credential): the restored credential is never accepted again. An account
+closed after the point is inactive and `v1_reinstate` refuses it (`not_quarantined`); no reset is issued to it.
 
 `tests/launch-schema-rehearsal.sh` runs the launch database path on the real schema in `window.sh`'s order. It is
 hosted, in `.github/workflows/launch-schema-rehearsal.yml`, and needs the DR tool and the full history in the tree.
@@ -307,12 +328,20 @@ The steps:
 3. a fenced DR point at 0015, bound by `recoverycheck.py`;
 4. a migration stopped by its lock timeout and left exactly in the source state; then 0015 → 0034 under the fence,
    with both schema digests;
-5. `commercialcheck.py catalog` through the migration login;
-6. a fenced DR point at 0034;
+5. `commercialcheck.py catalog` and `migrationcheck.py` through the migration login acting as the owner role, and
+   refused for a direct read, a login without the owner membership, a superuser login and another owner setting;
+   then three customers with live sessions seeded (unchanged, credentials changed after the point, closed after it);
+6. a fenced DR point at 0034, populated;
 7. both points restored in isolation and `RESTORE_QUALIFIED` with signed evidence, and refused for:
    * evidence for the other point;
    * tampered evidence;
    * a fenced role able to log in.
+
+   The populated 0034 restore is first refused (live sessions, unrestricted accounts, an active closed account);
+   the printed statements are run with every guard in force; it then qualifies. The operator role P reinstates the
+   changed customer (sessions still ended, restore gate and unusable credential kept) and is refused for the closed
+   one;
+8. a runtime password set through its SCRAM verifier logs in, and the previous one is refused.
 
 ### Restoration rehearsal before the migration window (`rehearsalcheck.py`)
 
@@ -384,6 +413,8 @@ maintenance window. `backup-window.sh --live release|previous [--check] [--sched
    A process that fails verification is stopped and the database re-fenced, and the traffic fence stays.
 5. **Verify**: inspect (`contents_verified`), bind the point to this cluster and this run's fence, sign the exact
    outcome line with `BACKUP_ATTESTATION_KEY`, and record `backup_created` and `contents_verified` as `OPS_USER`.
+   Monitoring credits nothing for `backup_created` alone: the point counts only with an attested `contents_verified`
+   whose cluster, database, maintenance id and DR deployment label equal what this run verified (`--expect-*`).
 
 `BACKUP_VERIFIED <point>` is printed only when monitoring accepted both records. On failure:
 * every failure, including a preflight failure, is recorded as the failure it was. A success line from a step that
@@ -410,11 +441,16 @@ Other owner decisions:
 In production, `window.sh`, `backup-window.sh`, `reconfigure.sh` and `check.sh` verify the storage the system
 actually uses, derived from the running processes. A configured list never substitutes for that coverage. The
 derived storage is:
-* PostgreSQL's data directory, its WAL directory (the realpath of `pg_wal`) and every tablespace;
+* PostgreSQL's data directory, its WAL directory (the realpath of `pg_wal`), every tablespace and an absolute
+  `log_directory`;
 * every `KALILLAC_*_ROOT|DIR|DIRECTORY` path in the application's live environment (the FileStore, the
-  application state);
+  application state), its temporary spool (`TMPDIR`, else `/tmp`, and `/var/tmp`), the service's systemd
+  State/Cache/Logs directories and the journal;
 * `OPS_STATE_DIR`, `ROLLBACK_PARENT`, `BACKUP_FILES_ROOT` and `RECOVERY_COLLECTION`;
 * every path in `ENCRYPTED_PATHS`, for staging and other paths the derivation cannot see.
+
+Every mount nested below one of these paths is part of it: a plain partition mounted inside the FileStore or at
+`pg_wal` fails the check (pseudo file systems such as proc and cgroup are skipped).
 
 A path counts as encrypted only if every block device under its mount reaches a `CRYPT-` device-mapper layer. A
 RAID or LVM stack mixing an encrypted and a plain member does not count, and neither does a btrfs file system
@@ -429,6 +465,11 @@ encrypted too (`volumecheck.py --swap`).
 
 A root application is never "isolated". Outside production, an empty list is reported, not required.
 
+The launcher stays root-owned and never writable by the service. With an unprivileged `User=` it must be
+`root:<the service's group> 640`, the group private to that user (no other member, no other user's primary group):
+the service can read it and no other account can (`launcher_expected`). `LAUNCHER_OWNER`/`LAUNCHER_MODE`
+(`root:root 600`) apply only while the service runs as root.
+
 ### Commercial activation N1 → C1 → C2 (`reconfigure.sh`)
 
 After N1 is active, `reconfigure.sh check|apply profiles/<C1|C2>.env` activates the commercial service. It moves
@@ -440,7 +481,8 @@ no code, no schema and no release pointer.
      is refused unless the profile changes only those flags. It must also say `PROFILE_AI_BEHAVIOUR=owner-supervised`,
      and the owner must have written `$ROLLBACK_PARENT/ai-behaviour.approved`. F1 is that profile, and it is not
      part of the launch.
-   * A profile that turns billing off again is refused; use the spending hold.
+   * A profile that turns billing off again is refused; use the spending hold. Once billing has been exposed
+     (`$ROLLBACK_PARENT/profile/billing-authority` exists), every profile without billing is refused.
    * Encryption, isolation, the traffic fence, the database and the service's execution context are checked.
    * **The V1 latch:**
      * a profile with V1 account security requires `PROFILE_V1_LATCH=active` and `DEPLOYMENT_ID`;
@@ -450,7 +492,8 @@ no code, no schema and no release pointer.
      * a latch active for another deployment or release is refused.
    * **The production commercial preflight**, `commercialcheck.py`:
      * `imports`: the profile's runtime modules import as the service user;
-     * `catalog`: through the migration login, the database is at this release's head with exactly its commercial
+     * `catalog`: through the migration login acting as the owner role (session `MIGRATION_DB_ROLE`, effective
+       `MIGRATION_OWNER_ROLE`, both checked), the database is at this release's head with exactly its commercial
        catalog and closure and spending-hold routines, and it is the same database the database OS user reads.
 
      `deploy/commercial/preflight.py` is the isolated development profile's check and refuses production.
@@ -468,9 +511,15 @@ no code, no schema and no release pointer.
      required account limits (and billing for C2) configured;
    * the latch, the inactive routes and the database.
 
-   Only then is the fence lifted, the public check run and the writers restarted.
+   Only then is the fence lifted, the public check run and the writers restarted. With billing on (C2), the
+   billing authority and the active profile are recorded (synced) BEFORE the fence is lifted: from that moment
+   payment obligations can exist.
 
-On failure after the drop-in, the rollback runs behind the fence:
+On failure after a billing profile's exposure (phase `exposed`), nothing is rolled back: billing stays on under
+the profile, the service keeps running (started again if it stopped), the writers run, and the run ends
+`RECONFIGURE_HALTED_BILLING_LIVE` for the operator. The emergency stop is the spending hold.
+
+On any other failure after the drop-in, the rollback runs behind the fence:
 1. the service and writers are stopped;
 2. the E2 unit is settled and, if the latch is this run's, `rollback --apply` runs (a V1-off process refuses an
    active latch);

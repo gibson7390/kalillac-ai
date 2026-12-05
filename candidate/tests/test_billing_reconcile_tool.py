@@ -535,9 +535,12 @@ def test_no_run_prints_an_identifier_secret_or_url(resources, db, gateway, capsy
 
 @pytest.mark.parametrize("sqlstate", ["55P03", "57014"],
                          ids=["lock-timeout", "statement-timeout"])
-@pytest.mark.parametrize("where", ["lock", "entitlement-write"])
+@pytest.mark.parametrize("where", ["gate", "account-row-at-commit", "entitlement-write"])
 def test_a_database_timeout_is_reconciliation_busy(resources, db, gateway, capsys,
                                                     monkeypatch, sqlstate, where):
+    """gate: the billing gate, taken before anything is read or fetched. account-row-at-commit: the account's
+    user row, locked only after Stripe answered, immediately before the commit (never across a provider
+    call, so customer sign-in never waits on Stripe); a timeout there still rolls everything back."""
     user_id = _completed_checkout(db, gateway)
     before = _snapshot(db, user_id)
     gateway.checkout_retrievals.clear()
@@ -545,9 +548,8 @@ def test_a_database_timeout_is_reconciliation_busy(resources, db, gateway, capsy
     def timed_out(*args, **kwargs):
         raise _database_timeout(sqlstate)
 
-    monkeypatch.setattr(
-        service, "lock_account" if where == "lock" else "set_entitlement_tier", timed_out
-    )
+    monkeypatch.setattr(service, {"gate": "lock_billing_operations", "account-row-at-commit": "lock_account",
+                                  "entitlement-write": "set_entitlement_tier"}[where], timed_out)
 
     exit_code = resources.run(str(user_id), "--expect-stripe-mode", "test", "--apply")
 
@@ -561,8 +563,11 @@ def test_a_database_timeout_is_reconciliation_busy(resources, db, gateway, capsy
     # Rolled back: billing, pending Checkout and entitlement as they were.
     assert _snapshot(db, user_id) == before
     assert resources.disposed == 1
-    if where == "lock":
+    if where == "gate":
         assert gateway.checkout_retrievals == gateway.retrieve_calls == []
+    if where == "account-row-at-commit":
+        # Stripe was read without the row lock; nothing it reported was kept.
+        assert gateway.checkout_retrievals and gateway.retrieve_calls == ["sub_1"]
 
 
 def test_timeouts_are_not_operator_arguments(resources, capsys):

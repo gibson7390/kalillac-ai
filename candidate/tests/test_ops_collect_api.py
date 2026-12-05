@@ -47,12 +47,13 @@ def settings(tmp_path, **environ):
     return collect.load_settings({**base, **environ})
 
 
-def write_snapshot(tmp_path, *, at=NOW, components=(), identity=None, requests=()):
+def write_snapshot(tmp_path, *, at=NOW, components=(), identity=None, requests=(), **extra):
     report = health.Report(model.utc_timestamp(at), "ready", True, True, tuple(components))
     storefile.write_json(tmp_path / metrics.SNAPSHOT_NAME, {
         "format": 1, "started_at": "2026-12-04T00:00:00Z", "written_at": model.utc_timestamp(at),
         "requests": list(requests), "durations": {}, "in_flight": {}, "pools": {},
-        "identity": identity or {"release": "b" * 40, "deployment": "prod-1"}, "readiness": report.as_dict()})
+        "identity": identity or {"release": "b" * 40, "deployment": "prod-1"}, "readiness": report.as_dict(),
+        **extra})
 
 
 # --- settings -------------------------------------------------------------------------------------------
@@ -290,6 +291,74 @@ def test_documents_report_the_incident(populated):
 ])
 def test_request_validation(populated, method, route, query, status):
     assert api.handle(populated, api.token_authorizer(DIGEST), method, api.PREFIX + route, query, BEARER)[0] == status
+
+
+# --- the serving process's spending controls, as the owner dashboard relies on them -----------------------
+
+CONTROLS = {"financial_safeguards": "enforced", "provider_attempt_ceilings": "enforced",
+            "account_attempt_limits": "off"}
+
+
+def spending_doc(tmp_path, *, read_at=NOW + timedelta(seconds=30)):
+    state = api.OpsState(tmp_path, clock=lambda: read_at)
+    code, body = api.handle(state, api.token_authorizer(DIGEST), "GET", api.PREFIX + "/spending", {}, BEARER)
+    assert code == 200
+    return body
+
+
+def test_current_serving_controls_reach_the_dashboard_with_the_serving_release(tmp_path):
+    from kalillac_admin import spending
+    write_snapshot(tmp_path, spending_controls=CONTROLS)
+    collect.run(settings(tmp_path), clock=lambda: NOW, probe=ok_probe)
+    body = spending_doc(tmp_path)
+    assert {k: body[k] for k in ("evidence", "release", "deployment", "written_at", "report_stale")} == {
+        "evidence": "current", "release": "b" * 40, "deployment": "prod-1", "written_at": "2026-12-04T12:00:00Z",
+        "report_stale": False}
+    assert {k: body[k] for k in CONTROLS} == CONTROLS
+    evidence = spending.serving_evidence(body, NOW + timedelta(seconds=30))
+    assert evidence["status"] == "verified" and evidence["financial_safeguards"] == "enforced"
+    # The same document read once the report is stale is no longer evidence.
+    late = spending_doc(tmp_path, read_at=NOW + timedelta(hours=1))
+    assert late["report_stale"] is True
+    assert spending.serving_evidence(late, NOW + timedelta(hours=1)) == {"status": "unknown",
+                                                                          "reason": "ops_report_stale"}
+
+
+@pytest.mark.parametrize("snapshot, expected", [
+    ({"at": NOW - timedelta(minutes=10), "spending_controls": CONTROLS}, "stale"),
+    ({"at": NOW + timedelta(minutes=5), "spending_controls": CONTROLS}, "invalid"),
+    ({}, "not_published"),
+    ({"spending_controls": None}, "not_published"),
+    ({"spending_controls": {**CONTROLS, "financial_safeguards": "on"}}, "invalid"),
+    ({"spending_controls": {**CONTROLS, "spending_stopped": "enforced"}}, "invalid"),
+    ({"spending_controls": {"financial_safeguards": "enforced"}}, "invalid"),
+    ({"spending_controls": CONTROLS, "identity": {"release": None, "deployment": "prod-1"}}, "unidentified"),
+    ({"spending_controls": CONTROLS, "identity": {"release": "b" * 40, "deployment": "no spaces!"}}, "unidentified"),
+    (None, "absent"),
+])
+def test_stale_absent_or_invalid_serving_controls_carry_no_value(tmp_path, snapshot, expected):
+    from kalillac_admin import spending
+    if snapshot is not None:
+        write_snapshot(tmp_path, **snapshot)
+    collect.run(settings(tmp_path), clock=lambda: NOW, probe=ok_probe)
+    body = spending_doc(tmp_path)
+    assert body["evidence"] == expected
+    assert not set(CONTROLS) & set(body) and "release" not in body
+    assert spending.serving_evidence(body, NOW)["status"] == "unknown"
+
+
+@pytest.mark.parametrize("tamper", [
+    {"release": "B" * 40}, {"deployment": None}, {"written_at": "yesterday"}, {"financial_safeguards": "yes"},
+    {"evidence": "trusted"},
+])
+def test_a_tampered_report_is_not_served_as_current_evidence(tmp_path, tamper):
+    write_snapshot(tmp_path, spending_controls=CONTROLS)
+    collect.run(settings(tmp_path), clock=lambda: NOW, probe=ok_probe)
+    report = storefile.read_json(tmp_path / api.REPORT_NAME)
+    report["spending_controls"] = {**report["spending_controls"], **tamper}
+    storefile.write_json(tmp_path / api.REPORT_NAME, report)
+    body = spending_doc(tmp_path)
+    assert body["evidence"] == "invalid" and not set(CONTROLS) & set(body)
 
 
 def test_a_missing_report_is_503_not_a_guess(tmp_path):

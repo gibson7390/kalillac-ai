@@ -28,11 +28,22 @@ What must hold, every check required:
    account-security latch still `prepared` (`v1_latch_not_active`). Invalidation reuses the application's own
    mechanisms (account_sessions.revoked_at, the tokens' consumed_at); on refusal the statements are printed, never run.
 4. Credential and account-security changes after the point are reconciled or the affected accounts restricted
-   (`accounts_unrestricted`). The restored database cannot know what changed in the live system after the point was
-   taken, so this comes from the reconciliation evidence (below). With `post_backup_security: complete` the evidence
-   lists every account whose credentials or security state changed after the point and every account closed; each
-   must be restricted (users.is_active false) or absent. With `unavailable`, or without verified evidence, EVERY
-   account must be restricted: restrictions are retained, never guessed away.
+   (`accounts_unrestricted`, `closed_accounts_active`). The restored database cannot know what changed in the live
+   system after the point was taken, so this comes from the reconciliation evidence (below). With
+   `post_backup_security: complete` the evidence lists every account whose credentials or security state changed
+   after the point and every account closed after it:
+   * a CLOSED account must be absent or inactive (users.is_active false), which nothing reverses: no reinstatement
+     (v1_reinstate refuses an account that is not quarantined) and no reset (only an active account gets a token);
+   * from 0022, a SECURITY-CHANGED account may instead be held RECOVERABLE: quarantined (identity guard v3's
+     quarantine transition: the epoch moves forward, so no restored session is accepted), with the restore gate
+     `password_reset_required` set and its stored password hash replaced by RESET_MARKER (not a hash: no password
+     verifies against it, on the V1 path or the legacy one). Its owner gets the account back only through the
+     restricted, audited path: the operator's `tools/v1_account_support.py reinstate` (role P, v1_reinstate,
+     event `account_reinstate`; sessions stay ended), then a password reset by email (v1_reset_password, the only
+     place that clears the gate, with a NEW credential). The restored credential is never accepted again;
+   * before 0022 (no quarantine), a security-changed account must be inactive.
+   With `unavailable`, or without verified evidence, EVERY account must be inactive: which accounts were closed
+   after the point is unknown, so none is made recoverable (restrictions are retained, never guessed away).
 5. Account closures are preserved: no account with a pending deletion request is active (`closing_accounts_active`).
 6. Subscription and financial obligations are reconciled (`billing_obligations`): the restored counts of linked
    live subscriptions, pending Checkouts, unsettled finance reservations, open billing cases (0017+) and closures in
@@ -62,10 +73,11 @@ Usage (as root; peer authentication, no password):
 or, in a rehearsal as the cluster's OS user, against a private socket:
     python3 -I -B restorecheck.py --socket /path/socket --port 55482 --database ... (same checks)
 
-Prints one JSON line per check (counts only), then one outcome line `{"point": ..., "revision": ..., "status":
-"restore_qualified" | "restore_refused"}` (the line monitoring records with `tools/ops_record_recovery.py qualify`:
-only a recorded, attested qualification counts as a successful recovery rehearsal; an isolated restore alone never
-does), then RESTORE_QUALIFIED or RESTORE_REFUSED <checks>. Exit codes: 0 qualified; 2 refused; 1 the check itself
+Prints one JSON line per check (counts only), then one outcome line `{"point": ..., "target": <the restored
+database>, "revision": ..., "status": "restore_qualified" | "restore_refused"}` (the line monitoring records with
+`tools/ops_record_recovery.py qualify`: only a recorded, attested qualification of exactly that point into exactly
+that restore target counts as a successful recovery rehearsal, never a match by time; an isolated restore alone
+never does), then RESTORE_QUALIFIED or RESTORE_REFUSED <checks>. Exit codes: 0 qualified; 2 refused; 1 the check itself
 failed. On RESTORE_QUALIFIED it prints the statements that lift the fence
 (ALTER ROLE ... LOGIN); it never runs them.
 """
@@ -108,6 +120,12 @@ TABLES_SINCE = {
 }
 # account_billing.closure_operation_id arrives with 0030, after its table.
 CLOSURE_COLUMNS_SINCE = 30
+# users.quarantined_at with its guarded transitions (identity guard v3, v1_reinstate) arrive with 0022.
+QUARANTINE_SINCE = 22
+# What a restored account's password hash becomes while it is held recoverable: not an Argon2 hash, so no password
+# ever verifies against it (kalillac_accounts.passwords.verify_password answers False on an invalid hash).
+RESET_MARKER = "!kalillac-restore-reset-required"
+RECOVERABLE = (f"quarantined_at IS NOT NULL AND password_reset_required AND password_hash = '{RESET_MARKER}'")
 
 REVISION_SQL = f"SELECT coalesce(string_agg(version_num, ','), '') FROM {SCHEMA}.alembic_version"
 TABLES_SQL = ("SELECT coalesce(string_agg(c.relname, ',' ORDER BY c.relname), '') FROM pg_catalog.pg_class c"
@@ -195,12 +213,22 @@ def relation_checks(args, level, evidence):
            f"SELECT count(*) FROM {SCHEMA}.account_security_activation WHERE state <> 'prepared'", zero)
     for check, tables, sql in AUTH_MATERIAL:
         yield (check, tables, sql, zero)
-    if evidence is not None and evidence["post_backup_security"] == "complete":
-        affected = sorted(set(evidence["security_changed_accounts"]) | set(evidence["closed_accounts"]))
-        where = f"is_active AND id = ANY ({uuid_array(affected)})"
+    complete = evidence is not None and evidence["post_backup_security"] == "complete"
+    if complete and level >= QUARANTINE_SINCE:
+        # Security-changed accounts: inactive, or held recoverable. Closed accounts: inactive (never recoverable).
+        changed = uuid_array(sorted(set(evidence["security_changed_accounts"])))
+        yield ("accounts_unrestricted", ("users",),
+               f"SELECT count(*) FROM {SCHEMA}.users WHERE is_active AND NOT ({RECOVERABLE}) AND id = ANY ({changed})", zero)
+        yield ("closed_accounts_active", ("users",), f"SELECT count(*) FROM {SCHEMA}.users WHERE id = ANY"
+               f" ({uuid_array(sorted(set(evidence['closed_accounts'])))}) AND is_active", zero)
     else:
-        where = "is_active"            # nothing reliable is known after the point: every account stays restricted
-    yield ("accounts_unrestricted", ("users",), f"SELECT count(*) FROM {SCHEMA}.users WHERE {where}", zero)
+        if complete:
+            affected = sorted(set(evidence["security_changed_accounts"]) | set(evidence["closed_accounts"]))
+            where = f"is_active AND id = ANY ({uuid_array(affected)})"
+        else:
+            where = "is_active"        # nothing reliable is known after the point: every account stays inactive
+        yield ("accounts_unrestricted", ("users",), f"SELECT count(*) FROM {SCHEMA}.users WHERE {where}", zero)
+        yield ("closed_accounts_active", ("users",), None, zero)
     yield ("closing_accounts_active", ("users",),
            f"SELECT count(*) FROM {SCHEMA}.users WHERE is_active AND deletion_requested_at IS NOT NULL"
            if level >= 12 else None, zero)
@@ -408,13 +436,25 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
     # The outcome line monitoring records (tools/ops_record_recovery.py qualify): the last JSON line, naming the
     # point so the recorder can bind it to the point's signed evidence and the operator's attestation.
     print(json.dumps({"status": "restore_refused" if refused else "restore_qualified", "point": args.point,
-                      "revision": args.revision}, sort_keys=True))
+                      "target": args.database, "revision": args.revision}, sort_keys=True))
     if refused:
         statements = [INVALIDATE[check] for check in refused if check in INVALIDATE]
-        if "accounts_unrestricted" in refused:
-            complete = evidence is not None and evidence["post_backup_security"] == "complete"
+        complete = evidence is not None and evidence["post_backup_security"] == "complete"
+        if "accounts_unrestricted" in refused and complete and REVISIONS[args.revision] >= QUARANTINE_SINCE:
+            # Held recoverable: quarantine (epoch forward), the restore gate, and no usable stored credential.
+            changed = " AND id = ANY (<the evidence's security-changed accounts>)"
+            statements.append(
+                f"UPDATE {SCHEMA}.users SET quarantined_at = {NOW}, sessions_valid_after ="
+                f" greatest(coalesce(sessions_valid_after, {NOW}), {NOW}) + interval '1 microsecond'"
+                f" WHERE is_active AND quarantined_at IS NULL{changed};"
+                f" UPDATE {SCHEMA}.users SET password_reset_required = true, password_hash = '{RESET_MARKER}'"
+                f" WHERE is_active{changed};")
+        elif "accounts_unrestricted" in refused:
             statements.append(f"UPDATE {SCHEMA}.users SET is_active = false WHERE is_active"
                               + (" AND id = ANY (<the evidence's accounts>);" if complete else ";"))
+        if "closed_accounts_active" in refused:
+            statements.append(f"UPDATE {SCHEMA}.users SET is_active = false"
+                              " WHERE is_active AND id = ANY (<the evidence's closed accounts>);")
         if statements:
             print("Invalidation in this isolated restore (not run here): " + " ".join(statements))
         print("RESTORE_REFUSED " + " ".join(refused))
