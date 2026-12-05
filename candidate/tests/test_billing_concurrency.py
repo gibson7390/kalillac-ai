@@ -1560,8 +1560,10 @@ def _changing(memory_db, monkeypatch, *, cancel_at_period_end=False, authorized=
 
     def provider(name, call):
         def run(*args, **kwargs):
-            # Nothing that ran the authorization is still open when Stripe is called.
-            order.append(name if not any(s.in_transaction() for s in sessions) else name + "-under-authorization")
+            # The admission's authorization is closed when Stripe is called. (The dispatch boundary's check is a
+            # SAVEPOINT of the change transaction on SQLite; its own committed transaction on PostgreSQL is
+            # asserted in test_billing_dispatch_authority_postgres.)
+            order.append(name if not any(s.in_transaction() for s in sessions[:1]) else name + "-under-authorization")
             return call(*args, **kwargs)
         return run
 
@@ -1583,8 +1585,9 @@ def _changing(memory_db, monkeypatch, *, cancel_at_period_end=False, authorized=
 def test_a_subscription_change_takes_the_account_row_only_after_stripe(memory_db, monkeypatch, action,
                                                                          authorized):
     """Customer cancel and resume (authorized by the V1 recheck, which locks the row itself) and the owner's
-    cancel: the authorization runs and commits in its own transaction before Stripe is read; the change
-    transaction holds the billing gate across Stripe and locks the account row only at its end."""
+    cancel: the authorization runs and commits in its own transaction before Stripe is read, and again at the
+    dispatch boundary (after the Stripe read, immediately before the change is sent), again committed before the
+    change; the change transaction holds the billing gate across Stripe and locks the account row only at its end."""
     user_id, stripe, order, kwargs = _changing(memory_db, monkeypatch, cancel_at_period_end=action == "resume",
                                                authorized=authorized)
     common = dict(gateway=stripe, session_factory=memory_db, allowed_price_ids=ALLOWED_PRICES | {"price_paid"},
@@ -1597,7 +1600,8 @@ def test_a_subscription_change_takes_the_account_row_only_after_stripe(memory_db
         change = "cancel"
     assert outcome in ("scheduled", "canceled", "resumed"), outcome
     authority = ["gate", "authorize"] if authorized else ["gate"]
-    assert order == authority + ["gate", "retrieve", change, "retrieve", "row"]
+    dispatch = ["authorize"] if authorized else []          # The dispatch boundary takes no gate.
+    assert order == authority + ["gate", "retrieve"] + dispatch + [change, "retrieve", "row"]
 
 
 def test_a_refused_authorization_sends_nothing(memory_db, monkeypatch):

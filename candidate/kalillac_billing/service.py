@@ -109,7 +109,7 @@ import uuid
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, object_session, sessionmaker
 
 from kalillac_db.models import AccountBilling, User
 from kalillac_db.models.account_entitlement import TIER_FREE, TIER_PAID
@@ -390,6 +390,11 @@ class _AccountSeal:
     def __enter__(self) -> "_AccountSeal":
         return self
 
+    @property
+    def deletion_at(self) -> datetime | None:
+        """The account's deletion state as read by defer() (the state every decision of the transaction is made on)."""
+        return self._began
+
     def defer(self, user_id: uuid.UUID) -> bool:
         """Read the account's deletion state now (after the billing gate) and defer its row lock to the end."""
         if self._user_id is not None:
@@ -523,12 +528,40 @@ def _plan_checkout(
     return work
 
 
-def _discard_session(session_id: str):
+def _keep_checkout_customer(billing: AccountBilling, state: CheckoutSessionState) -> None:
+    """Before a Checkout Session or attempt is cleared from the account: the Stripe customer the session names, as
+    Stripe reports it, is provider evidence and is kept. Stripe can create a customer for a session that then
+    expires (a payment attempted and failed): for an account without a stripe_customer_id that session is the only
+    record of the relationship, and clearing it would leave no footprint, so a closure would read no customer
+    (A3) and the 0039 guard would see nothing to confirm. The customer becomes the account's stripe_customer_id:
+    the closure must then read that customer whole, and its outstanding obligations refuse it.
+
+    Raises ReconciliationRefused(ownership_mismatch), with nothing cleared, when the customer is not this account's
+    to keep: another customer is linked here, or the customer is linked to another account (identity unresolved)."""
+    customer = state.customer_id
+    if not customer or customer == billing.stripe_customer_id:
+        return
+    if billing.stripe_customer_id is not None:
+        print("WARN: BILLING_CHECKOUT_CUSTOMER_MISMATCH")
+        raise ReconciliationRefused("ownership_mismatch")
+    session = object_session(billing)
+    other = get_billing_by_customer(session, customer) if session is not None else None
+    if session is None or (other is not None and other.user_id != billing.user_id):
+        print("WARN: BILLING_CHECKOUT_CUSTOMER_MISMATCH")
+        raise ReconciliationRefused("ownership_mismatch")
+    billing.stripe_customer_id = customer
+    print("WARN: BILLING_CHECKOUT_CUSTOMER_KEPT")
+
+
+def _discard_session(session_id: str, state: CheckoutSessionState):
     """Clear a stored session that can no longer be used (only if it is
-    still the stored one; a concurrent request may already have moved on)."""
+    still the stored one; a concurrent request may already have moved on).
+    state: the session as Stripe reported it; its customer is kept first
+    (_keep_checkout_customer)."""
 
     def work(billing: AccountBilling) -> None:
         if billing.stripe_checkout_session_id == session_id:
+            _keep_checkout_customer(billing, state)
             clear_pending_checkout(billing)
 
     return work
@@ -763,6 +796,12 @@ def _apply_attempt_finding(session, user_id, billing, attempt, finding, gateway,
     if finding.kind == "escalate":
         return _escalate(billing, finding.reason)
     if finding.kind == "absent":
+        # Every session of the attempt ended unpaid; a customer Stripe created for any of them is kept first.
+        try:
+            for state in finding.matches:
+                _keep_checkout_customer(billing, state)
+        except ReconciliationRefused:
+            return _escalate(billing, "identity_conflict")
         clear_pending_checkout(billing)
         print("WARN: BILLING_CHECKOUT_ATTEMPT_ABSENT")
         return ReconcileOutcome("checkout_attempt_absent")
@@ -777,7 +816,7 @@ def _apply_attempt_finding(session, user_id, billing, attempt, finding, gateway,
     if recover:
         return _recover_from_checkout(session, user_id, billing, gateway, allowed_price_ids, checkout)
     if checkout.status == "expired":
-        _discard_session(checkout.session_id)(billing)
+        _discard_session(checkout.session_id, checkout)(billing)
         return ReconcileOutcome("checkout_expired")
     return ReconcileOutcome("checkout_attempt_stored")
 
@@ -815,7 +854,11 @@ def start_checkout(
 
     authorize(session), when given (V1 account security), runs at the start
     of every planning transaction, so each pass that can reach Stripe was
-    authorized under the account lock; whatever it raises propagates."""
+    authorized under the account lock, and again at the dispatch boundary
+    (_authorize_dispatch: immediately before a Checkout Session is created or
+    an open one's URL is handed out, in a short transaction of its own); a
+    closing account is refused there too (LookupError). Whatever authorize
+    raises propagates."""
 
     gateway = bounded(gateway, CHECKOUT_DEADLINE_SECONDS)
     try:
@@ -872,6 +915,8 @@ def _start_checkout(user_id, *, gateway, session_factory, price_id, success_url,
             current = gateway.retrieve_checkout_session(plan.session_id)
 
             if current.status == "open" and current.url:
+                # A payable URL is handed out only on the authority decided after that read.
+                _authorize_dispatch(session_factory, user_id, authorize, refuse_closing=True)
                 return CheckoutResult("url", current.url)
 
             if current.status == "complete":
@@ -888,18 +933,25 @@ def _start_checkout(user_id, *, gateway, session_factory, price_id, success_url,
                         in REPLACEABLE_SUBSCRIPTION_STATUSES
                     )
                     if done:
-                        _discard_session(plan.session_id)(billing)
+                        _discard_session(plan.session_id, current)(billing)
                     return done
 
-                if _locked(session_factory, user_id, reconciled):
-                    continue
+                try:
+                    if _locked(session_factory, user_id, reconciled):
+                        continue
+                except ReconciliationRefused:
+                    # The session names a customer this account cannot keep: held for reconciliation.
+                    return CheckoutResult("billing_processing")
 
                 # Paid, but the webhook has not reconciled yet.
                 return CheckoutResult("billing_processing")
 
             if current.status == "expired":
-                # Confirmed expired: replace through the guarded path.
-                _locked(session_factory, user_id, _discard_session(plan.session_id))
+                # Confirmed expired: replace through the guarded path (its customer is kept, or it is held).
+                try:
+                    _locked(session_factory, user_id, _discard_session(plan.session_id, current))
+                except ReconciliationRefused:
+                    return CheckoutResult("billing_processing")
                 continue
 
             # Any other state is not proven usable or dead: hold.
@@ -910,6 +962,11 @@ def _start_checkout(user_id, *, gateway, session_factory, price_id, success_url,
         # pinned expires_at itself (I2), which Stripe enforces at creation time.
         if not _retry_window_open(plan.deadline, clock()):
             return CheckoutResult("billing_processing")
+
+        # The dispatch boundary: the planning pass above was authorized and committed; the authority is decided
+        # again now, in its own short transaction, so a sign-out, revocation, quarantine or deletion request that
+        # committed since sends nothing (the attempt is kept, pinned, for the next authorized request).
+        _authorize_dispatch(session_factory, user_id, authorize, refuse_closing=True)
 
         # No provider error clears the attempt: an earlier request under this
         # key may have succeeded, so the next request retries the same key
@@ -1351,7 +1408,7 @@ def process_webhook(
                             return WebhookOutcome("processed")
                         _store_session(billing.checkout_attempt_id, checkout)(billing)
                     if checkout.status == "expired":
-                        _discard_session(checkout.session_id)(billing)
+                        _discard_session(checkout.session_id, checkout)(billing)
                     elif checkout.status == "complete":
                         _recover_from_checkout(session, user_id, billing, gateway, allowed_price_ids, checkout)
                     else:
@@ -1746,7 +1803,11 @@ def _expire_stored_session_for_closure(billing: AccountBilling, gateway) -> None
         return
     state = _expire_for_closure(gateway, session_id)
     if state.status == "expired":
-        _discard_session(session_id)(billing)
+        try:
+            _discard_session(session_id, state)(billing)
+        except ReconciliationRefused:
+            # Its customer is not this account's to keep: the identity is unresolved, nothing is confirmed.
+            raise ClosureEvidenceIncomplete("customer_identity_mismatch") from None
 
 
 def _apply_operator_limits(session: Session) -> None:
@@ -1827,7 +1888,7 @@ def _settle_stored_session(billing: AccountBilling, gateway: BillingGateway) -> 
         checkout.status == "complete"
         and checkout.subscription_id == billing.stripe_subscription_id
     ):
-        _discard_session(session_id)(billing)
+        _discard_session(session_id, checkout)(billing)
 
 
 def _recover_from_checkout(
@@ -1852,7 +1913,7 @@ def _recover_from_checkout(
     if checkout.status == "expired":
         # Confirmed dead: clear only this stored attempt, so a later
         # Checkout can begin through the guarded path.
-        _discard_session(session_id)(billing)
+        _discard_session(session_id, checkout)(billing)
         return ReconcileOutcome("checkout_expired")
 
     if checkout.status != "complete" or not checkout.subscription_id:
@@ -2250,6 +2311,55 @@ def _authorize_change(session_factory: sessionmaker[Session], user_id: uuid.UUID
     checkpoint()
 
 
+# _authorize_dispatch: the deletion state is not compared (a Checkout passes refuse_closing instead).
+_ANY_DELETION_STATE = object()
+
+
+def _authorize_dispatch(session_factory: sessionmaker[Session], user_id: uuid.UUID, authorize, *,
+                        refuse_closing: bool = False, deletion_at=_ANY_DELETION_STATE,
+                        within: Session | None = None) -> None:
+    """The authorized dispatch boundary: decided again immediately before a payment request leaves for Stripe (a
+    Checkout Session created, an open Checkout URL handed out, a subscription change sent), after every Stripe read
+    and wait that came before it. An operation admitted earlier is never dispatched on that admission alone: a
+    sign-out, a session revocation, a credential change, a quarantine or a deletion request that committed in
+    between refuses it here, and nothing is sent.
+
+    One short transaction of its own, committed before the provider call, so the account's users row (which
+    authorize(session) locks FOR UPDATE: the V1 recheck of the same original session, refusing a revoked, expired or
+    superseded session, an inactive or quarantined account and an unverified email) is never held across Stripe. It
+    never takes the billing gate: a subscription change calls it while its own transaction holds that gate, on
+    another connection. The account's deletion state is read in the same transaction: refuse_closing (a Checkout)
+    refuses a closing account (LookupError); deletion_at (a subscription change) must still be the state its
+    transaction decided on, else ReconciliationBusy (nothing sent). A deletion request also revokes every session,
+    so the V1 recheck refuses it too. Raises LookupError for a missing account, and whatever authorize raises.
+
+    within: the caller's open transaction, used only on SQLite (development and tests): SQLite serializes
+    transactions database-wide (one shared connection in memory, a database write lock on file), so a second
+    transaction cannot open while the caller's is open, and none can commit in between either; the check then runs
+    in a SAVEPOINT of it. PostgreSQL (the only production database) always gets its own transaction."""
+    def decide(session: Session) -> None:
+        apply_billing_limits(session)
+        if authorize is not None:
+            authorize(session)
+        current = session.execute(select(User.deletion_requested_at).where(User.id == user_id)).first()
+        if current is None:
+            raise LookupError("account no longer exists")
+        if refuse_closing and current[0] is not None:
+            print("WARN: BILLING_DISPATCH_REFUSED account_closing")
+            raise LookupError("account closing")
+        if deletion_at is not _ANY_DELETION_STATE and current[0] != deletion_at:
+            print("WARN: BILLING_ACCOUNT_CHANGED_BEFORE_DISPATCH")
+            raise ReconciliationBusy()
+
+    if within is not None and within.get_bind().dialect.name == "sqlite":
+        with within.begin_nested():
+            decide(within)
+    else:
+        with session_factory() as session, session.begin():
+            decide(session)
+    checkpoint()
+
+
 @with_deadline(SUBSCRIPTION_CHANGE_DEADLINE_SECONDS)
 def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids,
                          action, authorize, operation_id, expected_subscription_id=None):
@@ -2276,9 +2386,12 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
     operation-bound confirmation: a closure refresh whose backend holds this same billing gate until its
     deletion request commits. While this transaction holds the gate, no closure of the account can commit,
     so the state the decision was made on is the state at the commit; the seal re-checks it all the same.
-    An operation authorized in step 1 is not re-authorized afterwards: like any request already admitted, a
-    sign-out or credential change that commits after its authorization is ordered after it (the operation
-    is bound to its operation id and, for the owner, to the subscription it was issued for)."""
+
+    3. The dispatch boundary (_authorize_dispatch): immediately before the change is sent, after the Stripe read,
+       the authority is decided again in its own short transaction (the V1 recheck of the same original session,
+       or the account's existence) and the deletion state must still be the one decided on. A sign-out, a session
+       revocation, a credential change or a quarantine that committed after step 1 therefore refuses the change
+       and nothing is sent; once sent, the outcome follows the uncertainty rules below (outcome_unknown)."""
     if not isinstance(user_id, uuid.UUID):
         raise TypeError("user_id must be a UUID.")
 
@@ -2324,6 +2437,9 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
             if action == "resume" and not current.cancel_at_period_end:
                 apply(current)
                 return CancellationOutcome("not_scheduled")
+            # 3. The dispatch boundary: the authority decided again after the Stripe read above, on a connection of
+            # its own (this transaction keeps the gate, never the row); a refusal sends nothing.
+            _authorize_dispatch(session_factory, user_id, authorize, deletion_at=seal.deletion_at, within=session)
             key = cancellation_idempotency_key(user_id, operation_id or uuid.uuid4(), action)
             attempted = True
             if action == "resume":
