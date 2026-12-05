@@ -536,9 +536,21 @@ def _keep_checkout_customer(billing: AccountBilling, state: CheckoutSessionState
     (A3) and the 0039 guard would see nothing to confirm. The customer becomes the account's stripe_customer_id:
     the closure must then read that customer whole, and its outstanding obligations refuse it.
 
+    The attempt's own customer snapshot (checkout_customer_id: the customer the session was created for) is the
+    same kind of evidence and is never erased with the attempt: Stripe's report of an expired session may carry no
+    customer, and that absence proves nothing. The snapshot and the reported customer must agree; a session that
+    names another customer than the one it was created for is an unresolved identity.
+
     Raises ReconciliationRefused(ownership_mismatch), with nothing cleared, when the customer is not this account's
-    to keep: another customer is linked here, or the customer is linked to another account (identity unresolved)."""
-    customer = state.customer_id
+    to keep: the session's customer and the attempt's snapshot differ, another customer is linked here, or the
+    customer is linked to another account (identity unresolved). The session and attempt then stay stored, so a
+    closure keeps refusing (a pending Checkout) until the identities are reconciled."""
+    reported = state.customer_id or None
+    snapshot = billing.checkout_customer_id or None
+    if reported and snapshot and reported != snapshot:
+        print("WARN: BILLING_CHECKOUT_CUSTOMER_MISMATCH")
+        raise ReconciliationRefused("ownership_mismatch")
+    customer = reported or snapshot
     if not customer or customer == billing.stripe_customer_id:
         return
     if billing.stripe_customer_id is not None:

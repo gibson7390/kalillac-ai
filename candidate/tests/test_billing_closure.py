@@ -1209,6 +1209,49 @@ def test_an_expired_checkout_webhook_never_erases_the_customer_it_created(db, st
         assert closure.billing_evidence(session.get(AccountBilling, user))
 
 
+# B2: the attempt's customer snapshot (checkout_customer_id, the customer the session was created for) is provider
+# identity evidence too. An expired report without a customer proves nothing and never erases it; a report naming
+# another customer than the snapshot is an unresolved identity: nothing is cleared, and the closure keeps refusing.
+@pytest.mark.parametrize("linked,snapshot,reported,outcome,kept_customer,session_kept", [
+    pytest.param(None, "cus_snap", None, "processed", "cus_snap", False, id="snapshot-only-missing-customer"),
+    pytest.param("cus_1", "cus_1", None, "processed", "cus_1", False, id="linked-and-snapshot-missing-customer"),
+    pytest.param(None, "cus_snap", "cus_snap", "processed", "cus_snap", False, id="snapshot-agrees"),
+    pytest.param(None, "cus_snap", "cus_other", "refused", None, True, id="snapshot-conflicting-customer"),
+    pytest.param("cus_1", "cus_1", "cus_other", "refused", "cus_1", True, id="linked-conflicting-customer"),
+    pytest.param("cus_1", "cus_snap", None, "refused", "cus_1", True, id="snapshot-conflicts-with-linked"),
+])
+def test_an_expired_checkout_never_erases_or_overwrites_the_attempts_customer(db, stripe, monkeypatch, linked,
+                                                                              snapshot, reported, outcome,
+                                                                              kept_customer, session_kept):
+    from kalillac_billing.gateway import CheckoutSessionState, WebhookEvent
+
+    user = account(db)
+    attempt = uuid.uuid4()
+    with db() as session, session.begin():
+        session.add(AccountBilling(user_id=user, stripe_customer_id=linked, checkout_attempt_id=attempt,
+                                   checkout_reference=attempt, checkout_attempt_created_at=NOW,
+                                   checkout_customer_id=snapshot, stripe_checkout_session_id="cs_exp"))
+    stripe.sessions["cs_exp"] = CheckoutSessionState("cs_exp", "expired", None, None, None, str(attempt),
+                                                     customer_id=reported)
+    monkeypatch.setattr(stripe, "parse_webhook", lambda *_: WebhookEvent(
+        "evt_expired", "checkout.session.expired", None, reported, str(user), False, "cs_exp", str(attempt)))
+    try:
+        result = service.process_webhook(bytes(), "signed", gateway=stripe, session_factory=db,
+                                         allowed_price_ids=ALLOWED, livemode=False).result
+    except service.ReconciliationRefused:
+        result = "refused"
+    assert result == outcome
+    row = billing(db, user)
+    assert row.stripe_customer_id == kept_customer
+    if session_kept:      # Nothing cleared: the session, the attempt and its snapshot stay for reconciliation.
+        assert (row.stripe_checkout_session_id, row.checkout_attempt_id, row.checkout_customer_id) == (
+            "cs_exp", attempt, snapshot)
+    else:                 # Cleared only after the customer it names was kept as the account's own.
+        assert row.stripe_checkout_session_id is None and row.checkout_attempt_id is None
+    with db() as session:
+        assert closure.billing_evidence(session.get(AccountBilling, user))
+
+
 # --- closure without a Stripe adapter (close_without_provider) ------------------------------------------------
 
 

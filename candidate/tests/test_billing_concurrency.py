@@ -842,10 +842,12 @@ def test_parameter_mismatch_would_be_caught(memory_db, gateway):
 
 
 def test_expired_attempt_is_replaced_with_a_fresh_snapshot(memory_db, gateway):
+    # The attempt was created without a customer; the account has linked one since. The expired session names
+    # none, so nothing is unresolved: the next attempt snapshots the account's current customer.
     user_id = _add_user(memory_db, "a@example.com")
-    _set_account_customer(memory_db, user_id, "cus_A")
     _checkout(user_id, gateway, memory_db)
     old_attempt = _billing(memory_db, user_id).checkout_attempt_id
+    assert _billing(memory_db, user_id).checkout_customer_id is None
 
     _set_account_customer(memory_db, user_id, "cus_B")
     gateway.set_checkout_status("cs_test_1", "expired")
@@ -856,6 +858,28 @@ def test_expired_attempt_is_replaced_with_a_fresh_snapshot(memory_db, gateway):
     assert billing.checkout_customer_id == "cus_B"
     assert gateway.checkout_calls[-1]["customer_id"] == "cus_B"
     assert gateway.conflicts == []
+
+
+def test_expired_attempt_whose_snapshot_conflicts_with_the_linked_customer_is_held(memory_db, gateway):
+    # B2: the attempt was created for cus_A and the account now links cus_B. The snapshot is identity evidence
+    # the account no longer records anywhere else: the expired attempt is not erased or replaced, and no new
+    # session is created, until the identities are reconciled.
+    user_id = _add_user(memory_db, "a@example.com")
+    _set_account_customer(memory_db, user_id, "cus_A")
+    _checkout(user_id, gateway, memory_db)
+    old_attempt = _billing(memory_db, user_id).checkout_attempt_id
+
+    _set_account_customer(memory_db, user_id, "cus_B")
+    gateway.set_checkout_status("cs_test_1", "expired")
+    result = _checkout(user_id, gateway, memory_db)
+
+    assert result.outcome == "billing_processing"
+    billing = _billing(memory_db, user_id)
+    assert billing.checkout_attempt_id == old_attempt
+    assert billing.checkout_customer_id == "cus_A"
+    assert billing.stripe_checkout_session_id == "cs_test_1"
+    assert billing.stripe_customer_id == "cus_B"
+    assert len(gateway.checkout_calls) == 1
 
 
 def test_reconciled_attempt_clears_the_snapshot(memory_db, gateway):
