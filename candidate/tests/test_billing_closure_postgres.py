@@ -37,7 +37,7 @@ from test_v1_schema_postgres import classify, migrate, version
 from test_v1_session_end_postgres import head_world
 
 DEPLOYMENT = "closure-test"
-HEAD = "0034_commercial_checkout_fence"
+HEAD = "0039_billing_closure_guard"
 CLOSURE = "0030_commercial_billing_closure"
 BEFORE = "0029_account_preferences"
 
@@ -345,19 +345,24 @@ def test_the_database_and_the_python_mirror_apply_one_policy(world, values):
         assert refused.value.orig.sqlstate == closure.CONFIRMATION_SQLSTATE
         assert requested_at(w, user) is None and authorized(w, user, k)
         stripe = Stripe()
-        sub = f"sub_{user.hex[:12]}"
-        stripe.subscriptions[sub] = subscription(
-            user, status=resolved["subscription_status"], subscription_id=sub,
-            customer_id=f"cus_{user.hex[:12]}", cancel_at_period_end=resolved.get("cancel_at_period_end", False),
-        )
+        linked = resolved.get("stripe_subscription_id")
+        if linked:
+            sub = f"sub_{user.hex[:12]}"
+            stripe.subscriptions[sub] = subscription(
+                user, status=resolved["subscription_status"], subscription_id=sub,
+                customer_id=f"cus_{user.hex[:12]}", cancel_at_period_end=resolved.get("cancel_at_period_end", False),
+            )
         code, result = closure.refresh_before_closure(
             user, operation, lambda: operate(w, operation, user), gateway=stripe,
             session_factory=w.runtime_factory, allowed_price_ids=ALLOWED,
         )
-        assert code == "subscription_reconciled" and result == ("requested", False)
+        # 0039: any footprint (a bare customer and an ended subscription included) closes only on this
+        # operation's confirmation, written by the complete customer-wide reconciliation.
+        assert code == ("subscription_reconciled" if linked else "nothing_to_reconcile")
+        assert result == ("requested", False)
     else:
-        # No subscription, or one Stripe already ended (0033): closes with no Stripe confirmation.
-        assert not resolved.get("stripe_subscription_id") or resolved["subscription_status"] in closure.TERMINAL_STATUSES
+        # No provider footprint at all: closes with no Stripe confirmation.
+        assert not closure.billing_evidence(row)
         assert operate(w, uuid.uuid4(), user) == ("requested", False)
 
 

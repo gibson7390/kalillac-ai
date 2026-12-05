@@ -1,4 +1,5 @@
-"""Migration 0033, the terminal-subscription closure rule, on real disposable PostgreSQL 16.
+"""Migration 0033, the terminal-subscription closure rule, on real disposable PostgreSQL 16 (0039 replaces its body
+at the head; the 0033 rule itself is exercised at 0034, the last revision that carries it).
 
 0033 replaces only the closure guard's body (CREATE OR REPLACE keeps its owner, ACL, configuration and single
 trigger) after requiring exactly 0030's reviewed guard, and admits the checkout_attempt_resolve audit action.
@@ -23,6 +24,7 @@ from test_v1_revocation_postgres import admin_sql
 from test_v1_schema_postgres import migrate, version
 
 SUPPORT = "0032_commercial_support_admin"
+FENCE = "0034_commercial_checkout_fence"           # The last revision that carries 0033's guard body.
 
 
 def _shape(w):
@@ -33,6 +35,16 @@ def _shape(w):
             "       p.proparallel, (SELECT array_agg(pg_get_triggerdef(t.oid, false) || ':' || t.tgenabled)"
             "                         FROM pg_trigger t WHERE t.tgfoid = p.oid)"
             "  FROM pg_proc p WHERE p.oid = to_regprocedure(:f)"), {"f": closure.GUARD_SIGNATURE}).one()
+
+
+def _terminal_digest():
+    import importlib.util
+    from pathlib import Path
+    path = Path(__file__).resolve().parents[1] / "migrations" / "versions" / "0033_commercial_closure_terminal.py"
+    spec = importlib.util.spec_from_file_location("migration_0033_for_terminal_tests", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.BODY_SHA256
 
 
 def _resolution_row(w):
@@ -85,7 +97,11 @@ def test_the_upgrade_requires_exactly_0030s_reviewed_guard(world, tamper):
 
 @pytest.mark.parametrize("status", sorted(closure.TERMINAL_STATUSES))
 def test_an_ended_subscription_closes_through_both_paths_without_stripe(world, status):
+    # 0033's rule, on 0033's body (0034 keeps it). 0039 refuses exactly this without the operation's
+    # confirmation: test_billing_closure_guard_postgres.
     w = world
+    migrate(w, FENCE, down=True)
+    assert installed_guard_digest(w) == _terminal_digest()
     user, stored, k = signed_in(w)
     set_billing(w, user, stripe_subscription_id="sub", subscription_status=status)
     assert own(w, uuid.uuid4(), k, stored) == ("requested", None, False)

@@ -1,4 +1,4 @@
-"""Qualify a RESTORED Kalillac database before any service may use it (schemas 0015 and 0034). Read-only.
+"""Qualify a RESTORED Kalillac database before any service may use it (schemas 0015, 0034 and 0039). Read-only.
 
 The disaster-recovery tool (deploy/recovery) restores a matched database and FileStore into a fresh, isolated
 cluster and stops there: its receipt says `restored_isolated_review_required`. A restore is data recovery only. It
@@ -6,8 +6,8 @@ may serve only when this check prints RESTORE_QUALIFIED, and this check changes 
 counts rows (never prints a row), verifies the operator's signed reconciliation evidence, and either qualifies or
 lists every check that keeps the restore fenced.
 
-Supported schemas: 0015_finance_ledger (the production source today) and 0034_commercial_checkout_fence (the launch
-release), including ACTIVATED commercial states (accounts, sessions, subscriptions, billing cases, closures and
+Supported schemas: 0015_finance_ledger (the production source today), 0034_commercial_checkout_fence and
+0039_billing_closure_guard (the launch release; 0039 changes only the closure guard body, no relation), including ACTIVATED commercial states (accounts, sessions, subscriptions, billing cases, closures and
 finance ledger rows present). Relations are never named in SQL before they are known to exist: the check first reads
 the revision and the list of tables in the schema, requires exactly the tables that revision has (`schema_tables`),
 and only then issues the queries that name them. (PostgreSQL resolves every relation of a statement before any
@@ -68,7 +68,7 @@ The reconciliation evidence (JSON, at most 4 MiB):
 
 Usage (as root; peer authentication, no password):
     python3 -I -B restorecheck.py --db-os-user postgres --database kalillac_dr_<id> \
-        --revision 0034_commercial_checkout_fence --fenced-role kalillac_app [--fenced-role ...] \
+        --revision 0039_billing_closure_guard --fenced-role kalillac_app [--fenced-role ...] \
         --point <32 hex> --reconciliation R.json --operator-signers O [--empty-table finance_ledger_buckets ...]
 or, in a rehearsal as the cluster's OS user, against a private socket:
     python3 -I -B restorecheck.py --socket /path/socket --port 55482 --database ... (same checks)
@@ -108,7 +108,7 @@ CLOCK_SKEW = timedelta(minutes=5)
 TOOL_PATH = os.defpath           # ssh-keygen from the system default path, never the caller's PATH
 
 # The schemas this check qualifies, by the migration number of their head.
-REVISIONS = {"0015_finance_ledger": 15, "0034_commercial_checkout_fence": 34}
+REVISIONS = {"0015_finance_ledger": 15, "0034_commercial_checkout_fence": 34, "0039_billing_closure_guard": 39}
 # The tables the checks read, by the migration that creates them. A revision must have every one at or below it.
 TABLES_SINCE = {
     "alembic_version": 1, "users": 1, "account_sessions": 1, "account_billing": 4, "stripe_webhook_events": 4,

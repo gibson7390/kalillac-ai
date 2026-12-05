@@ -52,7 +52,8 @@ def test_single_head_revision():
 
     script = ScriptDirectory.from_config(_config())
 
-    assert script.get_heads() == ["0034_commercial_checkout_fence"]
+    assert script.get_heads() == ["0039_billing_closure_guard"]
+    assert script.get_revision("0039_billing_closure_guard").down_revision == "0034_commercial_checkout_fence"
     assert script.get_revision("0034_commercial_checkout_fence").down_revision == "0033_commercial_closure_terminal"
     assert script.get_revision("0033_commercial_closure_terminal").down_revision == "0032_commercial_support_admin"
     assert script.get_revision("0032_commercial_support_admin").down_revision == "0031_finance_spending_controls"

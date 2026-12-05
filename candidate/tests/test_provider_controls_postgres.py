@@ -59,8 +59,9 @@ WORKFLOW_FILES = (WORKFLOW_FILE, ".github/workflows/commercial-backend-verificat
 CANDIDATE_DIR = Path(__file__).resolve().parents[1]
 HOST = "127.0.0.1"
 PORT = 5432
-HEAD = "0034_commercial_checkout_fence"
+HEAD = "0039_billing_closure_guard"
 CHAIN = (
+    "0039_billing_closure_guard",
     "0034_commercial_checkout_fence",
     "0033_commercial_closure_terminal",
     "0032_commercial_support_admin",

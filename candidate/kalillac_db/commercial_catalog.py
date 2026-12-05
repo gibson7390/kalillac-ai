@@ -1,4 +1,4 @@
-"""Read-only fingerprint of the commercial catalog that migrations 0030 to 0034 install.
+"""Read-only fingerprint of the commercial catalog that migrations 0030 to 0034 and 0039 install.
 
 Revisions 0030 and 0032 were redefined under the same ids (0031 was a placeholder at first), so the
 revision a database records does not say what it holds (docs/COMMERCIAL_MIGRATION_RECOVERY.md).
@@ -6,6 +6,7 @@ fingerprint() reads pg_catalog only (never table data; the caller supplies the a
 minimal read-only login can run it, and judges each component against every reviewed definition, exactly:
 
   0030 guard, closure columns, case kinds: absent | original (91fcfcc) | corrected | terminal (0033's body)
+                                           | complete (0039's body)
   0031 finance tables and grants:          absent | present
   0032 support tables, hold routine:       absent | original (eef5026) | corrected
   0032/0033 audit action check:            absent | 0032 | 0033
@@ -33,11 +34,13 @@ VERSIONS = Path(__file__).resolve().parents[1] / "migrations" / "versions"
 BEFORE_REVISION = "0029_account_preferences"
 COMMERCIAL_REVISIONS = ("0030_commercial_billing_closure", "0031_finance_spending_controls",
                         "0032_commercial_support_admin")
-# Revisions from 0033 on, in order. Each leaves the 0030-0033 objects exactly as 0033 installed them; a later
-# revision that changes none of them is appended here (with its own component when it adds objects, as 0034
-# does). The last is this release's head.
+# Revisions from 0033 on, in order. Each leaves the 0030-0033 objects exactly as 0033 installed them, except
+# the guard body, which 0039 replaces (GUARD_REVISION: from it on the guard must be COMPLETE, before it
+# TERMINAL); a later revision that changes none of them is appended here (with its own component when it adds
+# objects, as 0034 does). The last is this release's head.
 FENCE_REVISION = "0034_commercial_checkout_fence"
-TERMINAL_REVISIONS = ("0033_commercial_closure_terminal", FENCE_REVISION)
+GUARD_REVISION = "0039_billing_closure_guard"
+TERMINAL_REVISIONS = ("0033_commercial_closure_terminal", FENCE_REVISION, GUARD_REVISION)
 HEAD_REVISION = TERMINAL_REVISIONS[-1]
 
 # sha256 of the guard body 0030 installed at 91fcfcc (vendored in tests/fixtures/commercial_predecessors).
@@ -59,6 +62,7 @@ EARLY_ADMIN_MISSING_TABLES = ("account_usage_daily", "anonymous_usage_days")
 
 ABSENT, ORIGINAL, CORRECTED, TERMINAL, PRESENT, UNKNOWN = (
     "absent", "original", "corrected", "terminal", "present", "unknown")
+COMPLETE = "complete"                            # 0039's guard body.
 NONE, EARLY = "none", "early"
 ACTIONS_0032, ACTIONS_0033 = "0032", "0033"
 
@@ -226,7 +230,8 @@ def any_check(column: str, values) -> str:
 def guard_digests() -> dict:
     return {ORIGINAL: ORIGINAL_GUARD_SHA256,
             CORRECTED: migration("0030_commercial_billing_closure").BODY_SHA256,
-            TERMINAL: migration("0033_commercial_closure_terminal").BODY_SHA256}
+            TERMINAL: migration("0033_commercial_closure_terminal").BODY_SHA256,
+            COMPLETE: migration(GUARD_REVISION).BODY_SHA256}
 
 
 # --- catalog reads --------------------------------------------------------------------------------------
@@ -593,10 +598,13 @@ def classify(revisions, c0030, c0031, c0032, audit_actions, admin_grants, c0034=
         return UNKNOWN_STATE, unknown, None
     if (c0032 == ABSENT) != (audit_actions == ABSENT):
         return UNSUPPORTED_MIXED, ("audit_table_inconsistent",), None
-    if c0030 == TERMINAL or audit_actions == ACTIONS_0033 or c0034 != ABSENT:
-        fenced = (revision in TERMINAL_REVISIONS
-                  and TERMINAL_REVISIONS.index(revision) >= TERMINAL_REVISIONS.index(FENCE_REVISION))
-        if (c0030, c0031, c0032, audit_actions) == (TERMINAL, PRESENT, CORRECTED, ACTIONS_0033) \
+    if c0030 in (TERMINAL, COMPLETE) or audit_actions == ACTIONS_0033 or c0034 != ABSENT:
+        def at_least(target):
+            return (revision in TERMINAL_REVISIONS
+                    and TERMINAL_REVISIONS.index(revision) >= TERMINAL_REVISIONS.index(target))
+        fenced = at_least(FENCE_REVISION)
+        guard = COMPLETE if at_least(GUARD_REVISION) else TERMINAL
+        if (c0030, c0031, c0032, audit_actions) == (guard, PRESENT, CORRECTED, ACTIONS_0033) \
                 and revision in TERMINAL_REVISIONS and (c0034 == PRESENT) == fenced:
             if admin_grants == EARLY:
                 return EARLY_ADMIN_GRANTS, (), revision

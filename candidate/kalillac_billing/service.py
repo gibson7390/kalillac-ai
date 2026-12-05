@@ -1584,6 +1584,7 @@ CLOSURE_RESOLUTION_CODES = frozenset({
 })
 # The closure was refused because the evidence is incomplete: nothing is known to be owed, retry (503).
 CLOSURE_EVIDENCE_CODES = frozenset({
+    "customer_identity_missing",
     "customer_listing_unsupported",
     "customer_listing_unavailable",
     "customer_listing_incomplete",
@@ -1955,7 +1956,11 @@ def _reconcile_account(
                     return settled
                 result = ReconcileOutcome(settled.result, settled.closure or result.closure)
             if closure_confirmation is not None:
-                from .closure import closure_blockers
+                from .closure import billing_evidence, closure_blockers
+                if billing_evidence(billing) and not billing.stripe_customer_id:
+                    # Stripe may know this account, but not as a customer Kalillac can read whole: the
+                    # customer-wide reconciliation is impossible, so nothing is confirmed (0039 refuses too).
+                    raise ClosureEvidenceIncomplete("customer_identity_missing")
                 _expire_stored_session_for_closure(billing, gateway)
                 if closure_blockers(billing):
                     return ReconcileOutcome("billing_resolution_required")

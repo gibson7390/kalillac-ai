@@ -208,8 +208,8 @@ def _row(**values):
     (None, False, True), (None, True, True), ("some_future_status", True, True),
 ])
 def test_a_linked_subscription_blocks_closure_unless_terminal_or_ending_at_period_end(status, ending, blocked):
-    found = closure.closure_blockers(_row(stripe_subscription_id="sub_1", subscription_status=status,
-                                          cancel_at_period_end=ending), NOW)
+    found = closure.closure_blockers(_row(stripe_customer_id="cus_1", stripe_subscription_id="sub_1",
+                                          subscription_status=status, cancel_at_period_end=ending), NOW)
     assert found == (("subscription_unresolved",) if blocked else ())
 
 
@@ -240,17 +240,43 @@ def _migration(name="0030_commercial_billing_closure"):
 
 
 TERMINAL = "0033_commercial_closure_terminal"
+GUARD_REVISION = "0039_billing_closure_guard"
 GUARD_0030_SHA256 = "724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998"
+GUARD_0033_SHA256 = "041170306e71d9a01cc031b6ac66d0361d2054408e7f83ef19a3fd2a58b6f0e2"
 
 
 def test_the_head_migration_installs_exactly_the_reviewed_guard():
+    migration = _migration(GUARD_REVISION)
+    previous = _migration(TERMINAL)
+    assert (migration.revision, migration.down_revision) == (GUARD_REVISION, "0034_commercial_checkout_fence")
+    assert migration.BODY == closure.GUARD_BODY
+    assert migration.BODY_SHA256 == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    # 0033 itself is unchanged (it ran wherever 0034 did).
+    assert previous.BODY_SHA256 == GUARD_0033_SHA256 != closure.GUARD_SOURCE_SHA256
+    upgrade = migration.upgrade_statements()
+    # Requires exactly 0033's installed guard, replaces only its body, then verifies the same shape.
+    assert upgrade[0] == previous.postcondition()
+    assert upgrade[1] == previous._function(closure.GUARD_BODY)
+    assert upgrade[1].startswith("CREATE OR REPLACE FUNCTION kalillac.commercial_billing_closure_guard() RETURNS"
+                                 " trigger LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE"
+                                 " SET search_path = pg_catalog, pg_temp AS $closure_guard$")
+    assert closure.GUARD_SOURCE_SHA256 in upgrade[2] and GUARD_0033_SHA256 not in upgrade[2]
+    assert upgrade[2].replace(closure.GUARD_SOURCE_SHA256, GUARD_0033_SHA256) \
+        .replace("BILLING_CLOSURE_GUARD_POSTCONDITION_INVALID", "COMMERCIAL_CLOSURE_TERMINAL_POSTCONDITION_INVALID") \
+        .replace("$billing_closure_guard_postcondition$", "$closure_terminal_postcondition$") \
+        == previous.postcondition()
+    downgrade = migration.downgrade_statements()
+    assert downgrade == [upgrade[2], previous._function(previous.BODY), previous.postcondition()]
+    assert not any("GRANT" in statement or "OWNER" in statement for statement in upgrade + downgrade)
+
+
+def test_the_0033_migration_is_unchanged_and_still_installs_its_own_guard():
     migration = _migration(TERMINAL)
     original = _migration()
     assert (migration.revision, migration.down_revision) == (TERMINAL, "0032_commercial_support_admin")
-    assert migration.BODY == closure.GUARD_BODY
-    assert migration.BODY_SHA256 == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    assert migration.BODY_SHA256 == GUARD_0033_SHA256
     # 0030 itself is unchanged (it may have run on persistent development databases).
-    assert original.BODY_SHA256 == GUARD_0030_SHA256 != closure.GUARD_SOURCE_SHA256
+    assert original.BODY_SHA256 == GUARD_0030_SHA256
     assert migration.SIGNATURE == original.SIGNATURE == closure.GUARD_SIGNATURE
     upgrade = migration.upgrade_statements()
     # Requires exactly 0030's reviewed guard, replaces only its body, then verifies the same shape.
@@ -258,9 +284,9 @@ def test_the_head_migration_installs_exactly_the_reviewed_guard():
     assert upgrade[1].startswith("CREATE OR REPLACE FUNCTION kalillac.commercial_billing_closure_guard() RETURNS"
                                  " trigger LANGUAGE plpgsql VOLATILE SECURITY DEFINER PARALLEL UNSAFE"
                                  " SET search_path = pg_catalog, pg_temp AS $closure_guard$")
-    assert upgrade[1].endswith(closure.GUARD_BODY + "$closure_guard$")
-    assert closure.GUARD_SOURCE_SHA256 in upgrade[2] and GUARD_0030_SHA256 not in upgrade[2]
-    assert upgrade[2].replace(closure.GUARD_SOURCE_SHA256, GUARD_0030_SHA256)         .replace("COMMERCIAL_CLOSURE_TERMINAL_POSTCONDITION_INVALID", "COMMERCIAL_BILLING_CLOSURE_POSTCONDITION_INVALID")         .replace("$closure_terminal_postcondition$", "$closure_guard_postcondition$") == original.POSTCONDITION
+    assert upgrade[1].endswith(migration.BODY + "$closure_guard$")
+    assert GUARD_0033_SHA256 in upgrade[2] and GUARD_0030_SHA256 not in upgrade[2]
+    assert upgrade[2].replace(GUARD_0033_SHA256, GUARD_0030_SHA256)         .replace("COMMERCIAL_CLOSURE_TERMINAL_POSTCONDITION_INVALID", "COMMERCIAL_BILLING_CLOSURE_POSTCONDITION_INVALID")         .replace("$closure_terminal_postcondition$", "$closure_guard_postcondition$") == original.POSTCONDITION
     downgrade = migration.downgrade_statements()
     assert downgrade[0] == upgrade[2] and downgrade[2] == original.POSTCONDITION
     assert downgrade[1].endswith(original.BODY + "$closure_guard$")
@@ -272,7 +298,7 @@ def test_the_head_migration_installs_exactly_the_reviewed_guard():
 
 def test_the_terminal_rule_differs_from_0030_only_in_needing_no_confirmation():
     before = _migration().BODY
-    after = closure.GUARD_BODY
+    after = _migration(TERMINAL).BODY
     # Exactly the subscription branch changed: a terminal subscription skips both checks.
     assert before.replace(
         """ IF v_billing.stripe_subscription_id IS NOT NULL THEN
@@ -286,17 +312,58 @@ def test_the_terminal_rule_differs_from_0030_only_in_needing_no_confirmation():
     assert after.index("stripe_checkout_session_id IS NOT NULL") < after.index("stripe_subscription_id IS NOT NULL")
 
 
-@pytest.mark.parametrize("status,ending,required", [
-    ("canceled", False, False), ("incomplete_expired", False, False), ("canceled", True, False),
-    ("active", True, True), ("trialing", True, True), ("active", False, True), ("past_due", False, True),
-    ("unpaid", False, True), ("paused", False, True), ("incomplete", False, True), (None, False, True),
-    ("brand_new_status", False, True),
+def _normalized(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def test_the_0039_guard_keeps_0033s_lock_proof_and_applies_it_to_every_provider_footprint():
+    terminal, complete = _normalized(_migration(TERMINAL).BODY), _normalized(closure.GUARD_BODY)
+    # The two live-lock proofs (the billing gate held by the confirming backend, and the operation's proof lock)
+    # are exactly 0033's, token for token.
+    gate = terminal[terminal.index("OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l"):
+                    terminal.index(") THEN RAISE EXCEPTION USING ERRCODE = 'KLB02'")]
+    assert gate in complete
+    # Order: no footprint returns first; then a pending Checkout or a footprint without a customer (KLB01); then a
+    # subscription that can still charge (KLB01); then the proof, required for every footprint (KLB02).
+    order = [complete.index(part) for part in (
+        "v_billing.checkout_customer_id IS NULL THEN RETURN NEW;",
+        "OR v_billing.stripe_customer_id IS NULL THEN RAISE EXCEPTION USING ERRCODE = 'KLB01'",
+        "v_billing.cancel_at_period_end, false) THEN RAISE EXCEPTION USING ERRCODE = 'KLB01'",
+        "IF v_billing.closure_operation_id IS NULL OR v_billing.closure_backend_pid IS NULL OR"
+        " v_billing.closure_proof_id IS NULL OR v_billing.closure_operation_id IS DISTINCT FROM NEW.operation_id",
+        "THEN RAISE EXCEPTION USING ERRCODE = 'KLB02'")]
+    assert order == sorted(order)
+    assert complete.count("RETURN NEW;") == 4 and complete.count("ERRCODE = 'KLB02'") == 1
+
+
+@pytest.mark.parametrize("values", [
+    dict(stripe_customer_id="cus_1"),
+    dict(stripe_customer_id="cus_1", stripe_subscription_id="sub_1", subscription_status="canceled"),
+    dict(stripe_customer_id="cus_1", stripe_subscription_id="sub_1", subscription_status="incomplete_expired"),
+    dict(stripe_customer_id="cus_1", stripe_subscription_id="sub_1", subscription_status="active",
+         cancel_at_period_end=True),
+    dict(stripe_subscription_id="sub_1", subscription_status="canceled"),
+    dict(checkout_customer_id="cus_1"),
+    dict(stripe_checkout_session_id="cs_1"),
+    dict(checkout_attempt_id=uuid.uuid4()),
 ])
-def test_only_a_terminal_subscription_closes_without_a_stripe_confirmation(status, ending, required):
-    row = _row(stripe_subscription_id="sub_1", subscription_status=status, cancel_at_period_end=ending)
-    assert closure.confirmation_required(row) is required
+def test_any_provider_footprint_requires_the_stripe_confirmation(values):
+    # 0039: a terminal subscription or a bare customer no longer closes unconfirmed (it did under 0033).
+    assert closure.confirmation_required(_row(**values)) is True
     assert closure.confirmation_required(_row()) is False
     assert closure.confirmation_required(None) is False
+
+
+@pytest.mark.parametrize("values,blockers", [
+    (dict(stripe_subscription_id="sub_1", subscription_status="canceled"), ("customer_unknown",)),
+    (dict(checkout_customer_id="cus_1"), ("customer_unknown",)),
+    (dict(stripe_customer_id="cus_1"), ()),
+    (dict(stripe_customer_id="cus_1", stripe_subscription_id="sub_1", subscription_status="canceled"), ()),
+    (dict(checkout_attempt_id=uuid.uuid4()), ("checkout_pending",)),
+    (dict(), ()),
+])
+def test_a_footprint_without_a_stripe_customer_is_blocked(values, blockers):
+    assert closure.closure_blockers(_row(**values)) == blockers
 
 
 def test_the_0030_migration_is_unchanged_and_still_installs_its_own_guard():

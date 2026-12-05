@@ -11,15 +11,15 @@
 #      custody, bound by recoverycheck.py to this cluster, database, maintenance id and fence window;
 #   4. MD5 under the fence: a migration blocked by another session's lock fails within its lock_timeout (set
 #      through PGOPTIONS, as window.sh sets it) and leaves the database at 0015 with the source digest; unblocked
-#      it reaches 0034; the release digest recorded and different;
+#      it reaches 0039; the release digest recorded and different;
 #   5. the production commercial preflight (commercialcheck.py catalog) and migrationcheck.py through the migration
 #      login acting as the owner role (session and effective role checked): exactly this release's commercial
 #      catalog and routines, on this database; refused for a direct read without the owner role, a login that is
 #      not a member of the owner, a superuser login and another owner setting;
-#   6. a matched DR point at 0034 under the fence, bound the same way;
+#   6. a matched DR point at 0039 under the fence, bound the same way;
 #   7. both points restored into isolated, non-listening clusters whose application roles are NOLOGIN, and
 #      restorecheck.py run on each with the recovery operator's SIGNED reconciliation evidence: RESTORE_QUALIFIED
-#      at 0015 and at 0034; refused with evidence for another point, with tampered evidence, and once a fenced
+#      at 0015 and at 0039; refused with evidence for another point, with tampered evidence, and once a fenced
 #      role can log in (no service before qualification).
 #   8. runtime access bound to the release: the runtime role gets a new password through its SCRAM verifier only
 #      (lib.sh scram_verifier, as window.sh sets it); the new password logs in, the previous one is refused.
@@ -229,7 +229,7 @@ exec {hold}>"$fifo"
 printf 'BEGIN;\nLOCK TABLE kalillac.users IN ACCESS EXCLUSIVE MODE;\nSELECT 1;\n' >&"$hold"
 sleep 2
 started=$SECONDS
-if PGOPTIONS="-c lock_timeout=3s -c statement_timeout=0" alembic_at "$release" upgrade 0034_commercial_checkout_fence \
+if PGOPTIONS="-c lock_timeout=3s -c statement_timeout=0" alembic_at "$release" upgrade 0039_billing_closure_guard \
         >"$work/blocked.log" 2>&1; then
     echo "the migration passed a held lock"; exit 1
 fi
@@ -241,13 +241,13 @@ printf 'ROLLBACK;\n' >&"$hold"
 exec {hold}>&-
 wait "$holder"
 echo "step 4: blocked migration stopped after ${elapsed}s by lock_timeout; database still exactly the source state" | tee -a "$evidence/steps.txt"
-PGOPTIONS="-c lock_timeout=30s -c statement_timeout=0" alembic_at "$release" upgrade 0034_commercial_checkout_fence >"$work/migrate.log" 2>&1
-[[ $(revision) == 0034_commercial_checkout_fence ]]
+PGOPTIONS="-c lock_timeout=30s -c statement_timeout=0" alembic_at "$release" upgrade 0039_billing_closure_guard >"$work/migrate.log" 2>&1
+[[ $(revision) == 0039_billing_closure_guard ]]
 release_schema=$(digest)
 [[ $release_schema =~ ^[0-9a-f]{64}$ && $release_schema != "$source_schema" ]]
 [[ $("${pgsrc[@]}" -At -d postgres -c "SELECT count(*) FROM pg_roles WHERE rolname IN ('kalillac_app', 'kalillac_registration') AND rolcanlogin") == 0 ]]
 printf 'source_schema=%s\nrelease_schema=%s\n' "$source_schema" "$release_schema" >"$evidence/schema-digests.txt"
-echo "step 4: migrated to 0034 under the fence; release schema $release_schema" | tee -a "$evidence/steps.txt"
+echo "step 4: migrated to 0039 under the fence; release schema $release_schema" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 5. the production commercial preflight
 # The schema belongs to the NOLOGIN owner: the migration login reads it only by SET ROLE through its explicit
@@ -279,7 +279,7 @@ import json, sys
 v = json.loads(open(sys.argv[1]).read().splitlines()[-1])
 want = {"session_user": "kalillac_migrate", "current_user": "kalillac_owner", "login_superuser": False,
         "database": sys.argv[2], "database_oid": sys.argv[3], "nonce": sys.argv[4],
-        "revision": "0034_commercial_checkout_fence"}
+        "revision": "0039_billing_closure_guard"}
 bad = sorted(k for k in want if v.get(k) != want[k])
 assert not bad and "error" not in v, ("migrationcheck", bad, v.get("error"))
 PY
@@ -320,10 +320,10 @@ DROP ROLE kalillac_probe_super;
 SQL
 echo "step 5: the commercial catalog and routines are exactly this release's, on this database, read by kalillac_migrate acting as kalillac_owner (refused: direct read, non-member login, superuser login, another owner setting)" | tee -a "$evidence/steps.txt"
 
-# ---------------------------------------------------------------- 5b. a populated commercial state at 0034
+# ---------------------------------------------------------------- 5b. a populated commercial state at 0039
 # Three customers with live sessions, seeded by the disposable source's superuser (the registration provenance
 # guard is lifted for the seed only and restored to ENABLE ALWAYS in the same transaction): U unchanged after the
-# point, S whose credentials change after the point, C closed after the point. The 0034 restore must revive none
+# point, S whose credentials change after the point, C closed after the point. The 0039 restore must revive none
 # of their sessions, never S's restored credential, and never C.
 acct_u=00000000-0000-4000-8000-0000000000a1
 acct_s=00000000-0000-4000-8000-0000000000a2
@@ -342,11 +342,11 @@ SELECT ('00000000-0000-4000-8000-0000000000b' || n)::uuid, ('00000000-0000-4000-
 SQL
 [[ $("${pgsrc[@]}" -At -d "$db" -c "SELECT count(*) FROM kalillac.users WHERE is_active") == 3 ]]
 [[ $("${pgsrc[@]}" -At -d "$db" -c "SELECT tgenabled FROM pg_trigger WHERE tgname = 'trg_users_registration_provenance'") == A ]]
-echo "step 5b: three active customers with live sessions seeded at 0034 (the provenance guard restored)" | tee -a "$evidence/steps.txt"
+echo "step 5b: three active customers with live sessions seeded at 0039 (the provenance guard restored)" | tee -a "$evidence/steps.txt"
 
-# ---------------------------------------------------------------- 6. a recovery point at 0034
-take_point "$point34" "$GITHUB_SHA" 0034_commercial_checkout_fence "$release" "$(printf '34%.0s' $(seq 16))"
-echo "step 6: recovery point $point34 taken at 0034 under the fence and bound" | tee -a "$evidence/steps.txt"
+# ---------------------------------------------------------------- 6. a recovery point at 0039
+take_point "$point34" "$GITHUB_SHA" 0039_billing_closure_guard "$release" "$(printf '34%.0s' $(seq 16))"
+echo "step 6: recovery point $point34 taken at 0039 under the fence and bound" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 7. restores, qualified before any service
 reconciliation() {   # reconciliation <file> <point> <database> [complete <changed account> <closed account>]
@@ -463,8 +463,8 @@ SQL
 }
 restore_and_qualify "$point15" 0015_finance_ledger "$previous" "$dst15" "$dst15_port" "$target15" pg15
 echo "step 7: the 0015 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
-restore_and_qualify "$point34" 0034_commercial_checkout_fence "$release" "$dst34" "$dst34_port" "$target34" pg34
-echo "step 7: the 0034 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
+restore_and_qualify "$point34" 0039_billing_closure_guard "$release" "$dst34" "$dst34_port" "$target34" pg34
+echo "step 7: the 0039 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release
 # window.sh gives the runtime role LOGIN back only with a new password whose SCRAM verifier (lib.sh scram_verifier)

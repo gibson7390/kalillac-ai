@@ -17,7 +17,8 @@ from sqlalchemy.orm import Session
 from kalillac_billing import closure
 from kalillac_db import commercial_catalog as catalog
 from kalillac_db import commercial_repair as repair
-from kalillac_db.commercial_catalog import (ABSENT, CORRECTED, EARLY, NONE, ORIGINAL, PRESENT, TERMINAL, UNKNOWN,
+from kalillac_db.commercial_catalog import (ABSENT, COMPLETE, CORRECTED, EARLY, NONE, ORIGINAL, PRESENT, TERMINAL,
+                                             UNKNOWN,
                                             ACTIONS_0032 as A32, ACTIONS_0033 as A33)
 
 CANDIDATE = Path(__file__).resolve().parents[1]
@@ -33,7 +34,7 @@ sys.modules[_spec.name] = tool
 _spec.loader.exec_module(tool)
 
 R29, R30, R31, R32 = catalog.BEFORE_REVISION, *catalog.COMMERCIAL_REVISIONS
-R33, R34 = catalog.TERMINAL_REVISIONS
+R33, R34, R39 = catalog.TERMINAL_REVISIONS
 
 
 def fixture(name):
@@ -60,9 +61,10 @@ def test_the_original_guard_digest_is_the_vendored_body():
 
 def test_the_reviewed_guard_digests_come_from_the_migrations():
     digests = catalog.guard_digests()
-    assert digests[TERMINAL] == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    assert digests[COMPLETE] == closure.GUARD_SOURCE_SHA256 == closure.body_sha256()
+    assert digests[TERMINAL] == "041170306e71d9a01cc031b6ac66d0361d2054408e7f83ef19a3fd2a58b6f0e2"   # 0033's body
     assert digests[CORRECTED] == "724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998"
-    assert len(set(digests.values())) == 3
+    assert len(set(digests.values())) == 4
 
 
 def test_the_original_admin_grants_are_eef5026s():
@@ -108,15 +110,21 @@ def test_the_guard_repair_statements_replace_only_the_body():
 
 # --- the classification table ----------------------------------------------------------------------------
 
-HEAD_STATES = (TERMINAL, PRESENT, CORRECTED, A33)
+HEAD_STATES = (COMPLETE, PRESENT, CORRECTED, A33)      # 0039: the complete closure guard
+FENCE_STATES = (TERMINAL, PRESENT, CORRECTED, A33)     # 0033 and 0034: 0033's guard body
 
 CASES = [
-    ([R34], *HEAD_STATES, CORRECTED, PRESENT, catalog.HEAD),
-    ([R34], *HEAD_STATES, NONE, PRESENT, catalog.HEAD),
-    ([R34], *HEAD_STATES, EARLY, PRESENT, catalog.EARLY_ADMIN_GRANTS),
-    ([R33], *HEAD_STATES, NONE, ABSENT, catalog.TERMINAL_PREDECESSOR),
-    ([R33], *HEAD_STATES, NONE, PRESENT, catalog.UNSUPPORTED_MIXED),
-    ([R34], *HEAD_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R39], *HEAD_STATES, CORRECTED, PRESENT, catalog.HEAD),
+    ([R39], *HEAD_STATES, NONE, PRESENT, catalog.HEAD),
+    ([R39], *HEAD_STATES, EARLY, PRESENT, catalog.EARLY_ADMIN_GRANTS),
+    ([R34], *FENCE_STATES, NONE, PRESENT, catalog.TERMINAL_PREDECESSOR),
+    ([R33], *FENCE_STATES, NONE, ABSENT, catalog.TERMINAL_PREDECESSOR),
+    ([R33], *FENCE_STATES, NONE, PRESENT, catalog.UNSUPPORTED_MIXED),
+    ([R34], *FENCE_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R39], *HEAD_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
+    ([R39], *FENCE_STATES, NONE, PRESENT, catalog.UNSUPPORTED_MIXED),    # recorded 0039, 0033's guard body
+    ([R34], *HEAD_STATES, NONE, PRESENT, catalog.UNSUPPORTED_MIXED),     # 0039's body below 0039
+    ([R33], *HEAD_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
     ([R32], CORRECTED, PRESENT, CORRECTED, A32, NONE, ABSENT, catalog.CORRECTED_0032),
     ([R32], CORRECTED, PRESENT, CORRECTED, A32, CORRECTED, ABSENT, catalog.CORRECTED_0032),
     ([R32], CORRECTED, PRESENT, CORRECTED, A32, EARLY, ABSENT, catalog.EARLY_ADMIN_GRANTS),
@@ -143,10 +151,10 @@ CASES = [
     ([R32], *HEAD_STATES, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
     ([R32], CORRECTED, PRESENT, CORRECTED, ABSENT, NONE, ABSENT, catalog.UNSUPPORTED_MIXED),
     ([R32], UNKNOWN, PRESENT, CORRECTED, A32, NONE, ABSENT, catalog.UNKNOWN_STATE),
-    ([R34], *HEAD_STATES, UNKNOWN, PRESENT, catalog.UNKNOWN_STATE),
-    ([R34], TERMINAL, PRESENT, CORRECTED, A33, NONE, UNKNOWN, catalog.UNKNOWN_STATE),
+    ([R39], *HEAD_STATES, UNKNOWN, PRESENT, catalog.UNKNOWN_STATE),
+    ([R39], COMPLETE, PRESENT, CORRECTED, A33, NONE, UNKNOWN, catalog.UNKNOWN_STATE),
     ([], *HEAD_STATES, NONE, PRESENT, catalog.UNKNOWN_STATE),
-    ([R34, R33], *HEAD_STATES, NONE, PRESENT, catalog.UNKNOWN_STATE),
+    ([R39, R34], *HEAD_STATES, NONE, PRESENT, catalog.UNKNOWN_STATE),
 ]
 
 
@@ -160,7 +168,7 @@ def test_the_classification_table(revisions, c0030, c0031, c0032, actions, admin
 
 
 def test_the_head_is_the_last_terminal_revision():
-    assert catalog.HEAD_REVISION == R34
+    assert catalog.HEAD_REVISION == R39 == catalog.GUARD_REVISION
     preflight = importlib.util.spec_from_file_location("preflight_head",
                                                        CANDIDATE.parent / "deploy" / "commercial" / "preflight.py")
     module = importlib.util.module_from_spec(preflight)
@@ -199,13 +207,14 @@ def test_the_plan_for_placeholders_only_restamps(revision):
 
 
 def test_the_plan_for_incomplete_admin_grants_at_the_head():
-    plan = repair.plan(fp([R34], *HEAD_STATES, EARLY, PRESENT, role="kalillac_admin"))
+    plan = repair.plan(fp([R39], *HEAD_STATES, EARLY, PRESENT, role="kalillac_admin"))
     assert (plan.steps, plan.target_revision, plan.expected) == (
         [repair.GRANT_ADMIN_PRIVILEGES, repair.VERIFY], None, catalog.HEAD)
 
 
 @pytest.mark.parametrize("state", [
-    ([R34], *HEAD_STATES, NONE, PRESENT), ([R32], CORRECTED, PRESENT, CORRECTED, A32, NONE),
+    ([R39], *HEAD_STATES, NONE, PRESENT), ([R34], *FENCE_STATES, NONE, PRESENT),
+    ([R32], CORRECTED, PRESENT, CORRECTED, A32, NONE),
     ([R31], CORRECTED, PRESENT, ABSENT, ABSENT, NONE), ([R29], ABSENT, ABSENT, ABSENT, ABSENT, NONE)])
 def test_a_reviewed_state_needs_no_repair(state):
     found = fp(*state)

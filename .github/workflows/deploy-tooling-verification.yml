@@ -60,8 +60,8 @@ jobs:
           get() { sed -n "s/^$1=//p" "$t"; }
           blob="$(git rev-parse "$GITHUB_SHA:candidate/app_fastapi_candidate.py")"
           [ "$(get APP_BLOB)" = "$blob" ] || { echo "::error::N1 APP_BLOB $(get APP_BLOB) is not the candidate's $blob"; exit 1; }
-          grep -q "^MIGRATION_HEAD=0034_commercial_checkout_fence$" "$t" && grep -q "^DB_REVISION=0034_commercial_checkout_fence$" "$t"
-          test -f candidate/migrations/versions/0034_commercial_checkout_fence.py
+          grep -q "^MIGRATION_HEAD=0039_billing_closure_guard$" "$t" && grep -q "^DB_REVISION=0039_billing_closure_guard$" "$t"
+          test -f candidate/migrations/versions/0039_billing_closure_guard.py
           short="${GITHUB_SHA:0:8}"
           sed -e "s/^RELEASE_COMMIT=.*/RELEASE_COMMIT=$GITHUB_SHA/" -e "s/^RELEASE_SHORT=.*/RELEASE_SHORT=$short/" \
             "$t" > "deploy/release/releases/$short.env"

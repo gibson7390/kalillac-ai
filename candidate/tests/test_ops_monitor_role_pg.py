@@ -32,7 +32,7 @@ from test_v1_transition_postgres import world  # noqa: F401
 TEMPLATE = Path(__file__).resolve().parents[2] / "deploy" / "ops" / "monitor-role.sql.template"
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 # The launch release's migration head (test_account_migration pins the same lineage).
-RELEASE_HEAD = "0034_commercial_checkout_fence"
+RELEASE_HEAD = "0039_billing_closure_guard"
 NOW = datetime.now(timezone.utc)
 
 

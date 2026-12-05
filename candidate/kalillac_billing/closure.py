@@ -19,20 +19,19 @@ CONFIRMATION_SQLSTATE = "KLB02"
 
 # The V1 classifier checks the exact trigger and pinned source digest.
 #
-# Closure is refused (KLB01) while any Checkout is pending, or while a linked subscription can still
-# charge: anything but active/trialing set to end at period end, or explicitly terminal. A subscription
-# that can still renew or is ending at period end additionally needs the operation-bound confirmation
-# (KLB02): a Stripe refresh made by this very closure, whose backend still holds the account's billing
-# gate and the operation's proof lock.
+# 0039 (this body): an account Stripe may know (any provider footprint: a Stripe customer, a subscription, a
+# Checkout Session, a Checkout attempt or its customer snapshot; billing_evidence) is closed only on the
+# operation-bound confirmation (KLB02) that only refresh_before_closure's complete customer-wide
+# reconciliation writes: this very operation's id, written by a backend that still holds the account's
+# billing gate and the operation's proof lock. Missing, stale (another operation's, or one whose backend
+# released its locks) and mismatched proof are all KLB02. Before that, closure is refused (KLB01) while any
+# Checkout is pending, while the footprint has no Stripe customer (the customer-wide reading is impossible),
+# or while a linked subscription can still charge (anything but explicitly terminal, or active/trialing set
+# to end at period end). An account with no footprint (no row, or a row naming nothing) closes unconfirmed.
 #
-# A terminal subscription (canceled, incomplete_expired) needs no confirmation. Stripe never moves a
-# subscription out of either state: it cannot renew, charge or be resumed, and a new purchase is a new
-# subscription that needs a new Checkout, which blocks closure through the pending-Checkout check above.
-# Kalillac writes a terminal status only from a Stripe read made under the billing gate (webhook,
-# reconciliation, cancellation), never from a request body, and every writer of account_billing takes the
-# gate, so the terminal status read here cannot be older than a newer non-terminal one. Closure of such an
-# account therefore no longer depends on Stripe being reachable; the closed-account safety net still
-# applies to anything Stripe reports later.
+# 0033's body (digest 041170306e71d9a01cc031b6ac66d0361d2054408e7f83ef19a3fd2a58b6f0e2) required nothing for
+# an account whose subscription Stripe had ended, or that had only a customer: closing it directly through
+# either V1 deletion authority skipped the customer-wide reading. 0039 closes that path in the database.
 GUARD_BODY = """
 DECLARE
  v_billing kalillac.account_billing%ROWTYPE;
@@ -44,42 +43,48 @@ BEGIN
  IF NOT FOUND THEN
   RETURN NEW;
  END IF;
- IF v_billing.stripe_checkout_session_id IS NOT NULL OR v_billing.checkout_attempt_id IS NOT NULL THEN
+ IF v_billing.stripe_customer_id IS NULL AND v_billing.stripe_subscription_id IS NULL
+    AND v_billing.stripe_checkout_session_id IS NULL AND v_billing.checkout_attempt_id IS NULL
+    AND v_billing.checkout_customer_id IS NULL THEN
+  RETURN NEW;
+ END IF;
+ IF v_billing.stripe_checkout_session_id IS NOT NULL OR v_billing.checkout_attempt_id IS NOT NULL
+    OR v_billing.stripe_customer_id IS NULL THEN
   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
  END IF;
  IF v_billing.stripe_subscription_id IS NOT NULL
-    AND NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired'), false) THEN
-  IF NOT COALESCE(v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end, false) THEN
-   RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
-  END IF;
-  IF v_billing.closure_operation_id IS DISTINCT FROM NEW.operation_id
-     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
-                    WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
-                     AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
-                                       WHERE d.datname = pg_catalog.current_database())
-                     AND l.classid = 1263295538 AND l.objsubid = 2
-                     AND l.objid::bigint = (pg_catalog.hashtext(NEW.user_id::text)::bigint & 4294967295)
-                     AND l.mode = 'ExclusiveLock' AND l.granted)
-     OR NOT EXISTS (
-          SELECT 1 FROM pg_catalog.pg_locks l
-          CROSS JOIN LATERAL (SELECT pg_catalog.hashtextextended(v_billing.closure_proof_id::text, 1263295538) AS key) k
-          WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
-            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
-                              WHERE d.datname = pg_catalog.current_database())
-            AND l.objsubid = 1
-            AND l.classid::bigint = ((k.key >> 32) & 4294967295)
-            AND l.objid::bigint = (k.key & 4294967295)
-            AND l.mode = 'ExclusiveLock' AND l.granted) THEN
-   RAISE EXCEPTION USING ERRCODE = 'KLB02', MESSAGE = 'BILLING_CONFIRMATION_REQUIRED';
-  END IF;
+    AND NOT COALESCE(v_billing.subscription_status IN ('canceled', 'incomplete_expired'), false)
+    AND NOT COALESCE(v_billing.subscription_status IN ('active', 'trialing') AND v_billing.cancel_at_period_end, false) THEN
+  RAISE EXCEPTION USING ERRCODE = 'KLB01', MESSAGE = 'BILLING_CLOSURE_BLOCKED';
+ END IF;
+ IF v_billing.closure_operation_id IS NULL OR v_billing.closure_backend_pid IS NULL
+    OR v_billing.closure_proof_id IS NULL
+    OR v_billing.closure_operation_id IS DISTINCT FROM NEW.operation_id
+    OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks l
+                   WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
+                    AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
+                                      WHERE d.datname = pg_catalog.current_database())
+                    AND l.classid = 1263295538 AND l.objsubid = 2
+                    AND l.objid::bigint = (pg_catalog.hashtext(NEW.user_id::text)::bigint & 4294967295)
+                    AND l.mode = 'ExclusiveLock' AND l.granted)
+    OR NOT EXISTS (
+         SELECT 1 FROM pg_catalog.pg_locks l
+         CROSS JOIN LATERAL (SELECT pg_catalog.hashtextextended(v_billing.closure_proof_id::text, 1263295538) AS key) k
+         WHERE l.locktype = 'advisory' AND l.pid = v_billing.closure_backend_pid
+           AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d
+                             WHERE d.datname = pg_catalog.current_database())
+           AND l.objsubid = 1
+           AND l.classid::bigint = ((k.key >> 32) & 4294967295)
+           AND l.objid::bigint = (k.key & 4294967295)
+           AND l.mode = 'ExclusiveLock' AND l.granted) THEN
+  RAISE EXCEPTION USING ERRCODE = 'KLB02', MESSAGE = 'BILLING_CONFIRMATION_REQUIRED';
  END IF;
  RETURN NEW;
 END
 """
-# Installed by migration 0033 (0030 installed the previous body, digest
-# 724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998, which also required a live
-# confirmation for a terminal subscription).
-GUARD_SOURCE_SHA256 = "041170306e71d9a01cc031b6ac66d0361d2054408e7f83ef19a3fd2a58b6f0e2"
+# Installed by migration 0039 (0033 installed the previous body; 0030 the one before it, digest
+# 724e13751ead7bc0e44f9a020d2517b0c8565c7ea5a33b7f476716170922b998).
+GUARD_SOURCE_SHA256 = "d2b4373b55f58d5f371eab49386b50aa0cadd690f8bb5db4520df5895b0c651d"
 GUARD_CONFIG = ["search_path=pg_catalog, pg_temp"]
 
 
@@ -105,18 +110,22 @@ def subscription_resolved(status: str | None, cancel_at_period_end: bool | None)
 
 
 def confirmation_required(billing) -> bool:
-    """Whether the guard requires the operation-bound Stripe confirmation (KLB02) for this row: a linked
-    subscription that is not explicitly terminal. Mirrors the trigger body."""
-    return (billing is not None and billing.stripe_subscription_id is not None
-            and billing.subscription_status not in TERMINAL_STATUSES)
+    """Whether the guard requires the operation-bound Stripe confirmation (KLB02) for this row: any provider
+    footprint (billing_evidence). Mirrors the trigger body."""
+    return billing_evidence(billing)
 
 
 def closure_blockers(billing, now: datetime | None = None) -> tuple[str, ...]:
     """Why closure is refused for this account_billing row (empty when it is not): the stable codes
-    'subscription_unresolved' and 'checkout_pending'. Mirrors the trigger body exactly."""
+    'customer_unknown' (a footprint without a Stripe customer, other than a pending Checkout, which is
+    reported as such), 'subscription_unresolved' and 'checkout_pending'. Refuses exactly where the trigger
+    raises KLB01."""
     if billing is None:
         return ()
     found = []
+    pending = billing.stripe_checkout_session_id is not None or billing.checkout_attempt_id is not None
+    if billing_evidence(billing) and not billing.stripe_customer_id and not pending:
+        found.append("customer_unknown")
     if billing.stripe_subscription_id is not None and not subscription_resolved(
             billing.subscription_status, billing.cancel_at_period_end):
         found.append("subscription_unresolved")
@@ -204,8 +213,8 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
 
     When Stripe cannot be reached (or the refresh's deadline runs out), the
     closure is still attempted, unconfirmed, while the gate is held, but only
-    for an account with no Stripe customer, no pending Checkout and no
-    subscription (nothing Stripe could still charge). The code is then
+    for an account Stripe cannot know (no provider footprint: billing_evidence
+    false). The code is then
     provider_unavailable, with close()'s result beside it; for every other
     account the result is None.
 
@@ -262,8 +271,7 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
                 # and the guard re-checks the subscription rule itself.
                 print("WARN: BILLING_PRE_CLOSURE_REFRESH provider_unavailable")
                 billing = get_billing(gate, user_id)
-                if billing is not None and (billing.stripe_customer_id or confirmation_required(billing)
-                                            or closure_blockers(billing)):
+                if billing_evidence(billing):
                     return "provider_unavailable", None
                 if not admitted():
                     return "deadline_exceeded", None
@@ -277,7 +285,7 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
             # confirmation, which only a complete customer-wide reconciliation writes (A3).
             billing = gate.execute(select(AccountBilling).where(AccountBilling.user_id == user_id)
                                    .execution_options(populate_existing=True)).scalar_one_or_none()
-            if billing is not None and billing.stripe_customer_id and billing.closure_operation_id != operation_id:
+            if billing_evidence(billing) and billing.closure_operation_id != operation_id:
                 print("WARN: BILLING_PRE_CLOSURE_REFRESH customer_closure_unconfirmed")
                 return "customer_closure_unconfirmed", None
             if not admitted():

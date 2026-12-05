@@ -75,7 +75,7 @@ def test_production_shape_passes():
     status, line = run(environment())
     assert status == 0, line
     assert line.startswith("APP_PREFLIGHT_OK financial_safeguards=off provider_ceilings=on(openai,brave,tavily)")
-    assert HEAD == "0034_commercial_checkout_fence" and f"migration_head={HEAD}" in line
+    assert HEAD == "0039_billing_closure_guard" and f"migration_head={HEAD}" in line
 
 
 @pytest.mark.parametrize("changes, expected", [

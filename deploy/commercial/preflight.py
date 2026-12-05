@@ -12,7 +12,7 @@ import sys
 from urllib.parse import urlsplit
 
 CANDIDATE = Path(__file__).resolve().parents[2] / "candidate"
-HEAD = "0034_commercial_checkout_fence"
+HEAD = "0039_billing_closure_guard"
 ISOLATED_DB = re.compile(r"kalillac_commercial_dev_[a-z0-9_]+")
 ISOLATED_DEPLOYMENT = re.compile(r"kalillac-commercial-dev-[a-z0-9-]+")
 REPAIR_HINT = ("the installed commercial catalog is not this release's reviewed head; run"

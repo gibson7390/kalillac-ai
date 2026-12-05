@@ -85,6 +85,35 @@ redesign change. "Hosted" means it can only be shown on a Linux runner, staging 
 * `RUNTIME_CREDENTIALS` and `MIGRATION_OWNER_ROLE` join the D-8/D-9 inventory.
 * Production must publish ops evidence: ops metrics on, `ops_check` every 15 minutes.
 
+## 0b. Commercial blocker corrections (Checkpoint B, after Checkpoint A `4ed4833`)
+
+Checkpoint A (`4ed4833`) corrects only the hosted test and fixture defects found by V1 at `df002dd`. It verifies
+none of the corrections below. Each Checkpoint B correction is its own commit on top of it.
+
+| Id | Source files | Correction | Local tests | Hosted or staging |
+| --- | --- | --- | --- | --- |
+| B1 Governed listener | `candidate/kalillac_billing/service.py` (`_AccountSeal`) | The SQLAlchemy `before_commit` listener is gone. Each billing transaction that defers the account lock runs inside `with ... session.begin(), _AccountSeal(session) as seal:`. On a normal exit, still inside the transaction, the seal locks the account row and re-reads the deletion state. If the account is gone or its state changed, it raises `ReconciliationBusy` and the transaction rolls back. On an exception it does nothing. Concurrency protection and uncertainty accounting are unchanged. | `check_governed_boundary.py`: 0 violations (2 before). Billing: 921 passed. `test_governed_static_boundary.py`: 117 passed (its trigger-path assertion, which failed at HEAD, is fixed) | Hosted commercial V2 (closure-wiring) |
+| B2 Database-enforced closure | `candidate/migrations/versions/0039_billing_closure_guard.py` (new; parent `0034_commercial_checkout_fence`), `kalillac_billing/closure.py`, `service.py` (closure branch), `kalillac_db/commercial_catalog.py`, `commercial_repair.py`, `kalillac_admin/queries.py`; head pins in `tools/v1_security_transition.py`, `deploy/commercial/preflight.py`, `deploy/release/restorecheck.py`, `releases/N1-0034.env.template`, `tests/launch-schema-rehearsal.sh`, `deploy-tooling-verification.yml` | 0039 replaces only the guard body, and only from 0033's exact installed guard. Any provider footprint (a Stripe customer, a subscription, a Checkout Session, a Checkout attempt or its customer snapshot) closes only on this operation's own confirmation: the operation id, and a backend that still holds the account's billing gate and the operation's proof lock. Missing, stale and mismatched proof are refused (KLB02). A footprint without a Stripe customer, a pending Checkout, and a subscription that can still charge are refused even with valid proof (KLB01). The confirmation is written only after the complete customer-wide reading finds nothing; a footprint without a customer id stops the reading (`customer_identity_missing`). Without Stripe, only an account with no footprint closes. An account with no footprint closes as before. The downgrade restores 0033's body. This closes the §0a CL1 residual. | `test_billing_closure.py` (0039 body, 0033 unchanged, the footprint matrix), `test_commercial_catalog_unit.py` (COMPLETE at 0039, TERMINAL before), `test_billing_deadlines.py`, `test_owner_admin.py`, V1 head pins | Hosted commercial V2: new `test_billing_closure_guard_postgres.py` (closure-wiring, required): both deletion authorities (S `v1_request_own_deletion`, P `v1_request_deletion`), no proof, a valid proof, stale, another operation's, an unheld proof lock, missing identity, pending and live obligations, the upgrade refused over a tampered 0033 guard. Launch-schema rehearsal now targets 0039 |
+
+### The 0039 lineage and the reserved 0035–0038
+
+0039 is the release head: `0033 → 0034_commercial_checkout_fence → 0039_billing_closure_guard`. The reserved
+migrations (`0035_v1_mfa_authority` → `0036_v1_security_journal` → `0037_s4_service_gate_key_state` →
+`0038_s4_v1_service_gate`, branch `feat/crypto-account-security-integration`) still name
+`0034_commercial_checkout_fence` as 0035's parent. They are not imported into this release.
+
+Before any of them is activated, they need a reviewed change, not an Alembic merge revision:
+
+1. Set 0035's `down_revision` to `0039_billing_closure_guard`.
+2. Update 0035's precondition. It currently requires 0033's exact guard (`_terminal.postcondition()`, digest
+   `041170306e71…`). With 0039 installed, that check refuses, so a merge of the two heads would fail at 0035's
+   first statement. It must require 0039's guard: `0039_billing_closure_guard.postcondition()`, digest
+   `d2b4373b55f5…`. 0035's downgrade then returns to 0039.
+3. Add `0035`–`0038` after 0039 in `commercial_catalog.TERMINAL_REVISIONS`, `restorecheck.REVISIONS` and the
+   V1 head pins.
+
+None of these steps is taken here. No 0035–0038 code, S4 or MFA is part of this release.
+
 ## 1. What was integrated
 
 | Commit | What | Notes |

@@ -128,7 +128,7 @@ def account_detail(session, account_id, now):
         B.stripe_customer_id, B.stripe_subscription_id, B.stripe_price_id, B.subscription_status,
         B.cancel_at_period_end, B.current_period_end, B.checkout_attempt_id, B.checkout_attempt_created_at,
         B.checkout_session_expires_at, B.stripe_checkout_session_id, B.checkout_session_deadline,
-        B.checkout_escalation, B.updated_at).where(B.user_id == account_id)
+        B.checkout_escalation, B.checkout_customer_id, B.updated_at).where(B.user_id == account_id)
     ).one_or_none()
     blockers = closure_blockers(billing, now)
     entitlement = session.execute(select(E.tier, E.source, E.expires_at, E.updated_at)
@@ -186,7 +186,7 @@ def closures(session, now, *, after=None, limit=50):
     """Accounts whose deletion was requested, with their billing state: (items, next cursor)."""
     B, E = AccountBilling, AccountEntitlement
     query = (select(User.id, User.deletion_requested_at, User.quarantined_at, B.user_id.label("billing_row"),
-                    B.subscription_status, B.stripe_subscription_id, B.cancel_at_period_end, B.current_period_end,
+                    B.stripe_customer_id, B.checkout_customer_id, B.subscription_status, B.stripe_subscription_id, B.cancel_at_period_end, B.current_period_end,
                     B.checkout_attempt_id, B.checkout_attempt_created_at, B.stripe_checkout_session_id,
                     B.checkout_session_expires_at, E.tier, E.expires_at)
              .outerjoin(B, B.user_id == User.id).outerjoin(E, E.user_id == User.id)

@@ -4,7 +4,8 @@ Stripe is the authority for subscriptions. Cancel, resume, webhooks and reconcil
 same per-account provider gate before reading or changing Stripe. Kalillac records the current
 subscription under the account row lock and derives entitlement from that state.
 Code: `candidate/kalillac_billing/` (`service.py`, `closure.py`, `deadlines.py`, `router.py`,
-`stripe_gateway.py`), migrations `0030_commercial_billing_closure` and `0033_commercial_closure_terminal`.
+`stripe_gateway.py`), migrations `0030_commercial_billing_closure`, `0033_commercial_closure_terminal` and
+`0039_billing_closure_guard`.
 
 ## Closure policy (database-enforced)
 
@@ -34,17 +35,20 @@ The trigger is on the event table rather than `users` because startup pins the e
 `kalillac.users`.
 
 Customer, CLI and admin closure paths keep the provider gate through the deletion authority call.
-A linked subscription that is not terminal requires an operation-specific confirmation from the current
-gate holder. The database refuses missing or abandoned confirmations with SQLSTATE `KLB02`.
+Since migration 0039, any provider footprint requires an operation-specific confirmation from the current
+gate holder: a Stripe customer, a subscription (terminal or not), a Checkout Session, a Checkout attempt
+or its customer snapshot. Only `refresh_before_closure` writes that confirmation, and only after the
+complete customer-wide reading finds nothing that can still charge. The database refuses missing, stale
+and mismatched confirmations with SQLSTATE `KLB02`. A footprint without a Stripe customer id cannot be
+read customer-wide and is refused with `KLB01` even with a confirmation (`customer_unknown`;
+`customer_identity_missing` in the refresh).
 
-A terminal subscription (`canceled`, `incomplete_expired`) needs no confirmation (migration 0033). Stripe
-never moves a subscription out of either state: it cannot renew, charge or be resumed, and a new purchase
-is a new subscription that first needs a new Checkout, which blocks closure. Kalillac writes a terminal
-status only from a Stripe read made under the billing gate (webhook, reconciliation, cancellation), and
-every writer of `account_billing` takes that gate, so the stored terminal status cannot be older than a
-newer live one. An account that has a Stripe customer is never closed while Stripe cannot be reached,
-whatever its linked subscription's state: it keeps its session and gets `billing_unavailable`. Only an
-account Stripe never knew (no customer) closes without a provider call. The account with a live, past-due,
+Under 0033, a terminal subscription (`canceled`, `incomplete_expired`) or a bare customer needed no
+confirmation. The application already refused that path, but a direct call to either V1 deletion
+authority skipped the customer-wide reading; 0039 refuses it in the database. An account that has any
+footprint is never closed while Stripe cannot be reached: it keeps its session and gets
+`billing_unavailable`. Only an account Stripe cannot know (no billing row, or a row naming nothing)
+closes without a provider call. The account with a live, past-due,
 unpaid, paused, ending, unknown or missing-status subscription is never closed without a fresh,
 operation-bound Stripe confirmation. Residual: the owner and runtime database roles
 can write `subscription_status`; they are trusted as before.
@@ -221,6 +225,11 @@ the bounds above cap the hold instead. Checkout already calls Stripe without any
   on exactly those two columns. Attempts already present have no fence and are escalated, never cleared
   automatically. The downgrade is refused while any attempt is fenced or escalated. Databases that ran the
   original 0030/0032 definitions: `docs/COMMERCIAL_MIGRATION_RECOVERY.md`.
+* `0039_billing_closure_guard` (parent 0034) replaces only the guard body, and only after verifying 0033's
+  exact installed guard: every provider footprint needs this operation's live confirmation (above). Its
+  downgrade restores 0033's body. The commercial catalog reports the guard `complete` at 0039 and
+  `terminal` before it. The reserved 0035-0038 must be re-parented onto 0039 before activation
+  (`docs/LAUNCH_INTEGRATION.md` §0b).
 
 ## Webhooks handled
 

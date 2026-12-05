@@ -228,6 +228,8 @@ def _verify(session, fp, expected_revision):
         _ddl(session, catalog.migration("0030_commercial_billing_closure").POSTCONDITION)
     elif fp.c0030 == catalog.TERMINAL:
         _ddl(session, catalog.migration("0033_commercial_closure_terminal").postcondition())
+    elif fp.c0030 == catalog.COMPLETE:
+        _ddl(session, catalog.migration(catalog.GUARD_REVISION).postcondition())
     if fp.c0032 != catalog.ABSENT and not hold_function_verified(session):
         raise RepairRefused("postcondition_failed")
     after = _fingerprint(session)

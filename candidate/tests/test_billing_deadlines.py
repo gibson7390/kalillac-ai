@@ -286,13 +286,13 @@ def test_a_change_with_time_for_its_read_back_is_sent_and_read_back(gateway):
     assert sent == [1] and confirmed and gateway.retrieve_calls == ["sub_1"]
 
 
-# --- closure no longer depends on Stripe for an ended subscription ---------------------------------------
+# --- closure without Stripe: only an account Stripe cannot know --------------------------------------------
 
 
 @pytest.mark.parametrize("values,guard_admits", [
     (dict(), True),                                                                         # Never subscribed.
-    (dict(subscription_status="canceled"), True),
-    (dict(subscription_status="incomplete_expired"), True),
+    (dict(subscription_status="canceled"), False),                                         # 0039: a customer
+    (dict(subscription_status="incomplete_expired"), False),                               # needs Stripe.
     (dict(subscription_status="active", cancel_at_period_end=True), False),               # Still needs Stripe.
     (dict(subscription_status="active"), False),
     (dict(subscription_status="past_due"), False),
@@ -300,8 +300,8 @@ def test_a_change_with_time_for_its_read_back_is_sent_and_read_back(gateway):
     (dict(subscription_status="canceled", stripe_checkout_session_id="cs_test_1"), False),
 ])
 def test_an_unreachable_stripe_never_closes_a_known_customer(file_db, values, guard_admits, monkeypatch):
-    # A3: the database guard judges only the linked subscription (guard_admits), but an account Stripe knows
-    # (a customer) is never closed on that alone: without Stripe's complete customer-wide answer it stays open.
+    # A3 / 0039: an account Stripe knows (a customer, even with an ended subscription) is never closed without
+    # Stripe's complete customer-wide answer, and the database guard (guard_admits) now requires it as well.
     gateway = FakeGateway(fail_provider=True)
     user_id = _user(file_db)
     if values:
