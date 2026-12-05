@@ -21,6 +21,11 @@ on an unexpected error, the exception class):
       prints the database's name, oid, port and postmaster start time and both roles, which reconfigure.sh
       compares with what it reads as the database OS user and with MIGRATION_DB_ROLE / MIGRATION_OWNER_ROLE: the
       check is of the production database, as the intended roles, not of whatever the settings name.
+      Once the owner role is assumed, the revision, both routines and the fingerprint are all judged, and a refusal
+      names every one that failed in the same line (the first one's message, then `failed=`, `routines=` and
+      commercial_catalog.diagnostic(): the classification, each component's state, every reason and every
+      mismatch, all fixed identifiers from the release's own vocabulary, never a name or value the database holds).
+      Only the classification `head` is accepted, exactly as before.
       (The V1 latch is read by reconfigure.sh itself; application startup and the E2 transition enforce its full
       classification.)
 
@@ -54,6 +59,7 @@ CATALOG = r'''
 import hashlib, os, sys
 sys.path.insert(0, os.getcwd())
 step = "import"
+problems = []                          # (check, message) of every check that failed, in order
 def fail(what, code=3):
     print("COMMERCIAL_CHECK_FAILED catalog " + what, flush=True)
     raise SystemExit(code)
@@ -98,24 +104,35 @@ try:
         step = "revision"
         revisions = [r for (r,) in db.execute("SELECT version_num FROM kalillac.alembic_version").fetchall()]
         if revisions != [commercial_catalog.HEAD_REVISION]:
-            fail("the database is not at this release's head")
+            problems.append(("revision", "the database is not at this release's head"))
         step = "routines"
-        for signature, digest in ((GUARD_SIGNATURE, GUARD_SOURCE_SHA256), (HOLD_FUNCTION, HOLD_SOURCE_SHA256)):
+        routines = []
+        for name, signature, digest in (("closure_guard", GUARD_SIGNATURE, GUARD_SOURCE_SHA256),
+                                        ("spending_hold", HOLD_FUNCTION, HOLD_SOURCE_SHA256)):
             row = db.execute("SELECT prosrc FROM pg_catalog.pg_proc WHERE oid = pg_catalog.to_regprocedure(%s)",
                              (signature,)).fetchone()
-            if row is None or hashlib.sha256(row[0].encode()).hexdigest() != digest:
-                fail("a closure or spending-hold routine differs from this release")
+            if row is None:
+                routines.append(name + ".missing")
+            elif hashlib.sha256(row[0].encode()).hexdigest() != digest:
+                routines.append(name + ".body")
+        if routines:
+            problems.append(("routines", "a closure or spending-hold routine differs from this release"))
         step = "fingerprint"
-        if commercial_catalog.fingerprint(db, revisions).classification != commercial_catalog.HEAD:
-            fail("the commercial catalog is not exactly this release's head")
+        found = commercial_catalog.fingerprint(db, revisions)
+        if found.classification != commercial_catalog.HEAD:
+            problems.append(("fingerprint", "the commercial catalog is not exactly this release's head"))
         db.rollback()
+        if problems:
+            fail(problems[0][1] + " failed=" + ",".join(check for check, _message in problems)
+                 + " routines=" + (",".join(routines) or "reviewed") + " " + commercial_catalog.diagnostic(found))
     finally:
         raw.close()
         engine.dispose()
 except SystemExit:
     raise
 except BaseException as exc:
-    fail(step + ": " + type(exc).__name__, 4)
+    fail(step + ": " + type(exc).__name__
+         + (" failed=" + ",".join(check for check, _message in problems) if problems else ""), 4)
 print("COMMERCIAL_CHECK_OK catalog identity=" + ":".join(identity) + " head=" + commercial_catalog.HEAD_REVISION
       + " commercial_catalog=head routines=reviewed session_user=" + login + " effective_role=" + owner, flush=True)
 '''

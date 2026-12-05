@@ -14,7 +14,8 @@ minimal read-only login can run it, and judges each component against every revi
   administration role's grants:            none | original | early (incomplete reviewed) | corrected
 
 Anything else is 'unknown'. classify() combines the states with the revision into one fixed classification;
-only HEAD is a release head. Reasons are fixed, non-secret codes.
+only HEAD is a release head. Reasons are fixed, non-secret codes; details name every mismatch found, from a
+fixed vocabulary of the expectation's own names (diagnostic() renders both, and nothing read from the database).
 """
 from __future__ import annotations
 
@@ -167,6 +168,8 @@ class Fingerprint:
     classification: str
     installed: str | None           # The revision whose objects are installed (None when unknown).
     reasons: tuple[str, ...]
+    # Every mismatch found, as fixed identifiers from vocabulary() (empty for a reviewed state); see diagnostic().
+    details: tuple[str, ...] = ()
 
 
 # --- the reviewed definitions, from the migrations themselves --------------------------------------------
@@ -379,14 +382,119 @@ def _facts(rows) -> dict:
     return facts
 
 
+# --- diagnostics ------------------------------------------------------------------------------------------
+# Every mismatch the judges find is recorded as a detail: dot-separated tokens drawn only from vocabulary() (the
+# expectation's own reviewed names and the fixed aspect words below), never a name or value read from the database.
+# A judge reports every mismatch it can see, not only the first; the states, and so the classification, are
+# exactly what they were without the details: they only say why a component is not what it must be.
+
+ASPECTS = frozenset({
+    # components and subjects
+    "base", "c0030", "c0031", "c0032", "c0034", "audit_actions", "admin", "runtime", "column", "constraint", "index",
+    "table", "schema", "function",
+    # aspects of a relation, column, constraint, index or routine
+    "missing", "unexpected", "relkind", "owner", "type", "not_null", "default", "identity", "generated",
+    "column_unexpected", "constraint_unexpected", "index_unexpected", "kind", "definition", "count", "result",
+    "language", "volatility", "strict", "leakproof", "parallel", "definer", "config", "acl_default", "arguments",
+    "acl_entries", "body", "name", "enabled", "with_original_admin_grants",
+    # grants and roles
+    "public", "column_grant", "grant_option", "grantor", "no_grantee", "grantees", "privileges", "unexpected_grantee",
+    "grant_missing", "grant_unexpected", "role_not_isolated", "grantee_differs", "not_app_role",
+    "select", "insert", "update", "delete", "usage", "execute", "truncate", "references", "trigger",
+})
+# The fixed reason codes (Fingerprint.reasons).
+REASONS = frozenset({
+    "unsupported_database", "base_schema_unrecognized", "case_kinds_unrecognized", "guard_function_unrecognized",
+    "guard_trigger_unrecognized", "guard_body_unrecognized", "closure_columns_unrecognized",
+    "finance_controls_unrecognized", "support_tables_unrecognized", "hold_function_unrecognized",
+    "checkout_fence_unrecognized", "audit_actions_unrecognized", "admin_grants_unrecognized",
+    "admin_role_not_isolated", "runtime_grants_unrecognized", "revision_unreadable", "audit_table_inconsistent",
+    "terminal_objects_out_of_place", "revision_ahead_of_objects", "commercial_objects_not_in_order",
+    "objects_ahead_of_revision", "corrected_0030_with_original_0032",
+    *(f"{name}_unknown" for name in ("c0030", "c0031", "c0032", "audit_actions", "c0034", "admin_grants")),
+})
+STATES = frozenset({ABSENT, ORIGINAL, CORRECTED, TERMINAL, PRESENT, UNKNOWN, COMPLETE, NONE, EARLY, ACTIONS_0032,
+                    ACTIONS_0033})
+CLASSIFICATIONS = frozenset({HEAD, TERMINAL_PREDECESSOR, CORRECTED_0032, CORRECTED_PARTIAL, BEFORE_COMMERCIAL,
+                             ORIGINAL_0032, ORIGINAL_PARTIAL, EARLY_ADMIN_GRANTS, STUB_ONLY, UNSUPPORTED_MIXED,
+                             UNKNOWN_STATE})
+COMPONENTS = ("c0030", "c0031", "c0032", "audit_actions", "c0034", "admin_grants")
+DETAIL_LIMIT = 200          # At most this many details in one diagnostic line; the rest are counted.
+UNLISTED = "unlisted"
+
+
+@lru_cache(maxsize=None)
+def vocabulary() -> frozenset:
+    """Every token a detail may contain: the aspect words and the names the expectation itself reviews."""
+    m34 = migration(FENCE_REVISION)
+    names = set(ASPECTS) | set(BASE_TABLES) | set(FINANCE_TABLES) | set(SUPPORT_TABLES)
+    names |= {SCHEMA, GUARD, GUARD_TRIGGER, HOLD_NAME, KIND_CHECK, ACTION_CHECK, RESERVATION_FK, RESERVATION_INDEX,
+              m34.DEADLINE, m34.ESCALATION, m34.ESCALATION_CHECK, "finance_reservations", "account_id"}
+    names |= {name for name, _kind in CLOSURE_COLUMNS}
+    for table in COLUMNS:
+        names |= set(COLUMNS[table]) | set(CONSTRAINTS[table]) | set(INDEXES[table])
+    for entry in corrected_admin_grants(True) | original_admin_grants():
+        names |= {part.lower() for part in entry}
+    return frozenset(names)
+
+
+def listed(detail: str) -> bool:
+    """Whether a detail consists only of vocabulary tokens."""
+    return isinstance(detail, str) and all(token in vocabulary() for token in detail.split("."))
+
+
+class _Notes:
+    """The reasons and details one judgement collects (in order, each once)."""
+
+    def __init__(self):
+        self.reasons: list[str] = []
+        self.details: list[str] = []
+
+    def reason(self, code: str) -> None:
+        self.reasons.append(code)
+
+    def detail(self, *parts: str) -> None:
+        self.details.append(".".join(part if part in vocabulary() else UNLISTED for part in parts))
+
+
+def diagnostic(found: Fingerprint, limit: int = DETAIL_LIMIT) -> str:
+    """One line describing a fingerprint from the fixed vocabularies alone: the classification, the recorded
+    revision when it is one of this release's, every component's state, every reason and up to `limit` details.
+    Anything outside the vocabularies is printed as `unlisted`: no role, constraint or column name read from the
+    database, no row, URL or credential can appear."""
+    def word(value, allowed):
+        return value if isinstance(value, str) and value in allowed else UNLISTED
+    revisions = {path.stem for path in VERSIONS.glob("[0-9]*.py")}
+    revision = "none" if found.revision is None else word(found.revision, revisions)
+    states = ",".join(f"{name}:{word(getattr(found, name), STATES)}" for name in COMPONENTS)
+    reasons = ",".join(dict.fromkeys(word(code, REASONS) for code in found.reasons)) or "none"
+    details = list(dict.fromkeys(code if listed(code) else UNLISTED for code in found.details))
+    line = (f"classification={word(found.classification, CLASSIFICATIONS)} revision={revision} states={states}"
+            f" reasons={reasons} details={','.join(details[:limit]) or 'none'}")
+    return line + (f" details_omitted={len(details) - limit}" if len(details) > limit else "")
+
+
 # --- judging the components -------------------------------------------------------------------------------
 
+COLUMN_ASPECTS = ("type", "not_null", "default", "identity", "generated")
+
+
+def _function_mismatches(fn, keeper, *, trigger) -> list:
+    """The aspects in which a routine differs from the reviewed shape (empty: exactly the shape)."""
+    expected = (("result", "trigger" if trigger else "text"), ("language", "plpgsql"), ("volatility", "v"),
+                ("strict", False), ("leakproof", False), ("parallel", "u"), ("kind", "f"), ("definer", True),
+                ("owner", keeper), ("acl_null", False))
+    wrong = [("acl_default" if name == "acl_null" else name) for name, value in expected
+             if (fn[name] is not value if isinstance(value, bool) else fn[name] != value)]
+    if list(fn["config"] or []) != GUARD_CONFIG:
+        wrong.append("config")
+    if not (fn["arguments"] == "" if trigger else fn["hold_arguments"] is True):
+        wrong.append("arguments")
+    return wrong
+
+
 def _function_shape(fn, keeper, *, trigger) -> bool:
-    return (fn["result"] == ("trigger" if trigger else "text") and fn["language"] == "plpgsql"
-            and fn["volatility"] == "v" and fn["strict"] is False and fn["leakproof"] is False
-            and fn["parallel"] == "u" and fn["kind"] == "f" and fn["definer"] is True
-            and list(fn["config"] or []) == GUARD_CONFIG and fn["owner"] == keeper and fn["acl_null"] is False
-            and (fn["arguments"] == "" if trigger else fn["hold_arguments"] is True))
+    return not _function_mismatches(fn, keeper, trigger=trigger)
 
 
 def _acl_entries(facts, proname):
@@ -398,46 +506,101 @@ def _column_exact(actual, expected) -> bool:
     return actual is not None and actual == (*expected, "")
 
 
-def _tables_exact(facts, tables, keeper) -> bool:
+def _column_details(notes, component, table, name, actual, expected) -> None:
+    """Details of a column that is not exactly `expected` (a full catalog tuple, or None for absent)."""
+    if actual is None:
+        notes.detail(component, table, "column", name, "missing")
+    elif expected is None:
+        notes.detail(component, table, "column", name, "unexpected")
+    else:
+        for aspect, got, want in zip(COLUMN_ASPECTS, actual, expected):
+            if got != want:
+                notes.detail(component, table, "column", name, aspect)
+
+
+def _constraint_details(notes, component, table, name, actual, expected) -> bool:
+    """Whether a constraint is exactly (kind, definition) `expected`; its details when not."""
+    if actual == expected:
+        return True
+    aspect = "missing" if actual is None else "kind" if actual[0] != expected[0] else "definition"
+    notes.detail(component, table, "constraint", name, aspect)
+    return False
+
+
+def _tables_exact(facts, tables, keeper, notes, component) -> bool:
+    exact = True
     for table in tables:
-        if facts["relations"].get(table) != ("r", keeper):
-            return False
+        relation = facts["relations"].get(table)
+        if relation != ("r", keeper):
+            exact = False
+            notes.detail(component, table, "missing" if relation is None
+                         else "relkind" if relation[0] != "r" else "owner")
+            if relation is None:
+                continue
         columns = {name: value for (owner, name), value in facts["columns"].items() if owner == table}
         expected = COLUMNS[table]
-        if set(columns) != set(expected) or not all(_column_exact(columns[n], expected[n]) for n in expected):
-            return False
-        constraints = facts["constraints"].get(table, {})
-        if {name: kind for name, (kind, _definition) in constraints.items()} != CONSTRAINTS[table]:
-            return False
-        if facts["indexes"].get(table, set()) != INDEXES[table]:
-            return False
-    return True
+        for name, shape in expected.items():
+            if not _column_exact(columns.get(name), shape):
+                exact = False
+                _column_details(notes, component, table, name, columns.get(name), (*shape, ""))
+        if set(columns) - set(expected):
+            exact = False
+            notes.detail(component, table, "column_unexpected")
+        constraints = {name: kind for name, (kind, _definition) in facts["constraints"].get(table, {}).items()}
+        for name, kind in CONSTRAINTS[table].items():
+            if constraints.get(name) != kind:
+                exact = False
+                notes.detail(component, table, "constraint", name, "missing" if name not in constraints else "kind")
+        if set(constraints) - set(CONSTRAINTS[table]):
+            exact = False
+            notes.detail(component, table, "constraint_unexpected")
+        indexes = facts["indexes"].get(table, set())
+        for name in sorted(INDEXES[table] - indexes):
+            notes.detail(component, table, "index", name, "missing")
+        if indexes - INDEXES[table]:
+            notes.detail(component, table, "index_unexpected")
+        exact &= indexes == INDEXES[table]
+    return exact
 
 
-def _runtime(facts, expected, keeper, admin):
+def _runtime(facts, expected, keeper, admin, notes, component):
     """(ok, role): the one non-owner, non-administration grantee of these tables holds exactly `expected`
     ({table: {privilege}}), table-level, granted by the owner without grant option; no PUBLIC entry."""
-    held = {}
+    held, proper = {}, True
     for table, column, grantee, grantor, privilege, grantable, owner in facts["relation_acl"]:
         if table not in expected or grantee in (keeper, admin):
             continue
-        if grantee == "PUBLIC" or column or grantable or grantor != owner:
-            return False, None
+        wrong = [aspect for aspect, bad in (("public", grantee == "PUBLIC"), ("column_grant", bool(column)),
+                                            ("grant_option", bool(grantable)), ("grantor", grantor != owner)) if bad]
+        for aspect in wrong:
+            notes.detail(component, "runtime", table, aspect)
+        if wrong:
+            proper = False            # refused below; the privilege still counts, so only what is wrong is named
+            if grantee == "PUBLIC":
+                continue
         held.setdefault(grantee, {}).setdefault(table, set()).add(privilege)
     wanted = {table: set(privileges) for table, privileges in expected.items() if privileges}
     if not wanted:
-        return not held, None
+        if held:
+            notes.detail(component, "runtime", "unexpected_grantee")
+        return proper and not held, None
     if len(held) != 1:
+        notes.detail(component, "runtime", "no_grantee" if not held else "grantees")
         return False, None
     role, privileges = next(iter(held.items()))
-    return privileges == wanted, role
+    for table in sorted(set(wanted) | set(privileges)):
+        if privileges.get(table, set()) != wanted.get(table, set()):
+            notes.detail(component, "runtime", table, "privileges")
+    if privileges != wanted or not proper:
+        return False, None
+    return True, role
 
 
 def _privileges(spec: str) -> set:
     return {part.strip() for part in spec.split(",")}
 
 
-def _admin(facts, keeper, fenced, reasons):
+def _admin(facts, keeper, fenced, notes):
     """(state, role, isolated) of the administration role: the one non-owner grantee of the audit table or
     the hold routine, and everything it holds in schema kalillac (judged with 0034's columns when `fenced`)."""
     candidates = {row[2] for row in facts["relation_acl"] if row[0] == "admin_audit_events" and row[2] != keeper}
@@ -445,22 +608,33 @@ def _admin(facts, keeper, fenced, reasons):
     if not candidates:
         return NONE, None, None
     if len(candidates) != 1 or "PUBLIC" in candidates:
-        reasons.append("admin_grants_unrecognized")
+        notes.reason("admin_grants_unrecognized")
+        notes.detail("admin", "public" if "PUBLIC" in candidates else "grantees")
         return UNKNOWN, None, None
     role = next(iter(candidates))
-    held, valid = set(), True
+    held, grantors, options = set(), True, False
+
+    def entry(grantor, owner, grantable):
+        nonlocal grantors, options
+        grantors &= grantor == owner
+        options |= bool(grantable)
     for table, column, grantee, grantor, privilege, grantable, owner in facts["relation_acl"]:
         if grantee == role:
-            valid &= grantor == owner and not grantable
+            entry(grantor, owner, grantable)
             held.add(("column", table, column, privilege) if column else ("table", table, privilege))
     for grantee, grantor, privilege, grantable in facts["schema_acl"]:
         if grantee == role:
-            valid &= grantor == facts["schema_owner"] and not grantable
+            entry(grantor, facts["schema_owner"], grantable)
             held.add(("schema", SCHEMA, privilege))
     for proname, grantee, grantor, privilege, grantable, owner in facts["function_acl"]:
         if grantee == role:
-            valid &= grantor == owner and not grantable
+            entry(grantor, owner, grantable)
             held.add(("function", proname, privilege))
+    valid = grantors and not options
+    if not grantors:
+        notes.detail("admin", "grantor")
+    if options:
+        notes.detail("admin", "grant_option")
     isolated = facts["roles"].get(role)
     held, state = frozenset(held), UNKNOWN
     if valid:
@@ -471,14 +645,22 @@ def _admin(facts, keeper, fenced, reasons):
         elif held in incomplete_admin_grants(fenced):
             state = EARLY
     if state in (EARLY, CORRECTED) and isolated is not True:
-        reasons.append("admin_role_not_isolated")
+        notes.reason("admin_role_not_isolated")
+        notes.detail("admin", "role_not_isolated")
         state = UNKNOWN
     elif state == UNKNOWN:
-        reasons.append("admin_grants_unrecognized")
+        notes.reason("admin_grants_unrecognized")
+        if isolated is not True:
+            notes.detail("admin", "role_not_isolated")
+        reviewed = corrected_admin_grants(fenced)
+        for missing in sorted(reviewed - held):
+            notes.detail("admin", "grant_missing", *(part.lower() for part in missing))
+        if held - reviewed:
+            notes.detail("admin", "grant_unexpected")
     return state, role, isolated
 
 
-def _c0030(facts, keeper, reasons) -> str:
+def _c0030(facts, keeper, notes) -> str:
     m30 = migration("0030_commercial_billing_closure")
     functions = facts["functions"].get(GUARD, [])
     columns = [facts["columns"].get(("account_billing", name)) for name, _ in CLOSURE_COLUMNS]
@@ -486,31 +668,52 @@ def _c0030(facts, keeper, reasons) -> str:
     if not functions and not facts["triggers"] and columns == [None] * len(columns) \
             and kinds == ("c", any_check("kind", m30.KINDS_BEFORE)):
         return ABSENT
-    if kinds != ("c", any_check("kind", m30.KINDS)):
-        reasons.append("case_kinds_unrecognized")
-        return UNKNOWN
-    if len(functions) != 1 or not _function_shape(functions[0], keeper, trigger=True) or not all(
-            grantee == keeper and grantor == keeper and not grantable
-            for grantee, grantor, _privilege, grantable in _acl_entries(facts, GUARD)):
-        reasons.append("guard_function_unrecognized")
-        return UNKNOWN
-    if [tuple(t) for t in facts["triggers"]] != [(GUARD_TRIGGER, SCHEMA, "account_security_events", "O",
-                                                  m30.TRIGGER_DEFINITION, True)]:
-        reasons.append("guard_trigger_unrecognized")
-        return UNKNOWN
-    state = {digest: name for name, digest in guard_digests().items()}.get(functions[0]["digest"])
-    if state is None:
-        reasons.append("guard_body_unrecognized")
-        return UNKNOWN
-    expected = [None] * len(columns) if state == ORIGINAL else [
-        (kind, False, False, "", "") for _name, kind in CLOSURE_COLUMNS]
-    if columns != expected:
-        reasons.append("closure_columns_unrecognized")
-        return UNKNOWN
-    return state
+    known = True
+    if not _constraint_details(notes, "c0030", "billing_cases", KIND_CHECK, kinds, ("c", any_check("kind", m30.KINDS))):
+        notes.reason("case_kinds_unrecognized")
+        known = False
+    shape = ["missing"] if not functions else ["count"] if len(functions) != 1 else _function_mismatches(
+        functions[0], keeper, trigger=True)
+    if not all(grantee == keeper and grantor == keeper and not grantable
+               for grantee, grantor, _privilege, grantable in _acl_entries(facts, GUARD)):
+        shape.append("acl_entries")
+    if shape:
+        notes.reason("guard_function_unrecognized")
+        for aspect in shape:
+            notes.detail("c0030", "function", GUARD, aspect)
+        known = False
+    reviewed = (GUARD_TRIGGER, SCHEMA, "account_security_events", "O", m30.TRIGGER_DEFINITION, True)
+    triggers = [tuple(t) for t in facts["triggers"]]
+    if triggers != [reviewed]:
+        notes.reason("guard_trigger_unrecognized")
+        if len(triggers) != 1:
+            notes.detail("c0030", "trigger", GUARD_TRIGGER, "missing" if not triggers else "count")
+        else:
+            for aspect, got, want in zip(("name", "schema", "table", "enabled", "definition", "function"),
+                                         triggers[0], reviewed):
+                if got != want:
+                    notes.detail("c0030", "trigger", GUARD_TRIGGER, aspect)
+        known = False
+    state = None
+    if len(functions) == 1:
+        state = {digest: name for name, digest in guard_digests().items()}.get(functions[0]["digest"])
+        if state is None:
+            notes.reason("guard_body_unrecognized")
+            notes.detail("c0030", "function", GUARD, "body")
+            known = False
+    absent = [None] * len(columns)
+    present = [(kind, False, False, "", "") for _name, kind in CLOSURE_COLUMNS]
+    acceptable = (absent, present) if state is None else (absent,) if state == ORIGINAL else (present,)
+    if columns not in acceptable:
+        notes.reason("closure_columns_unrecognized")
+        for (name, _kind), got, want in zip(CLOSURE_COLUMNS, columns, acceptable[-1]):
+            if got != want:
+                _column_details(notes, "c0030", "account_billing", name, got, want)
+        known = False
+    return state if known else UNKNOWN
 
 
-def _c0031(facts, keeper, admin_role, reasons):
+def _c0031(facts, keeper, admin_role, notes):
     m31 = migration("0031_finance_spending_controls")
     parts = [table in facts["relations"] for table in FINANCE_TABLES]
     parts += [("finance_reservations", "account_id") in facts["columns"],
@@ -519,36 +722,59 @@ def _c0031(facts, keeper, admin_role, reasons):
     if not any(parts):
         return ABSENT, None
     expected = {table: _privileges(spec) for table, spec in m31.GRANTS.items()}
-    ok, role = _runtime(facts, expected, keeper, admin_role)
-    if (all(parts) and _tables_exact(facts, FINANCE_TABLES, keeper)
-            and facts["columns"][("finance_reservations", "account_id")] == ("uuid", False, False, "", "")
-            and facts["constraints"]["finance_reservations"][RESERVATION_FK][0] == "f" and ok):
+    ok, role = _runtime(facts, expected, keeper, admin_role, notes, "c0031")
+    exact = _tables_exact(facts, FINANCE_TABLES, keeper, notes, "c0031")
+    column = facts["columns"].get(("finance_reservations", "account_id"))
+    if column != ("uuid", False, False, "", ""):
+        _column_details(notes, "c0031", "finance_reservations", "account_id", column, ("uuid", False, False, "", ""))
+        exact = False
+    fk = facts["constraints"].get("finance_reservations", {}).get(RESERVATION_FK)
+    if fk is None or fk[0] != "f":
+        notes.detail("c0031", "finance_reservations", "constraint", RESERVATION_FK, "missing" if fk is None else "kind")
+        exact = False
+    if RESERVATION_INDEX not in facts["indexes"].get("finance_reservations", set()):
+        notes.detail("c0031", "finance_reservations", "index", RESERVATION_INDEX, "missing")
+        exact = False
+    if exact and ok:
         return PRESENT, role
-    reasons.append("finance_controls_unrecognized")
+    notes.reason("finance_controls_unrecognized")
     return UNKNOWN, None
 
 
-def _c0032(facts, keeper, admin, reasons):
+def _c0032(facts, keeper, admin, notes):
     hold = facts["functions"].get(HOLD_NAME, [])
     if not any(table in facts["relations"] for table in SUPPORT_TABLES) and not hold:
         return ABSENT, None
     m32 = migration("0032_commercial_support_admin")
     expected = {table: set() for table in SUPPORT_TABLES}
     expected.update({table: _privileges(spec) for table, spec in m32.RUNTIME_GRANTS})
-    ok, role = _runtime(facts, expected, keeper, admin[1])
-    if not (all(table in facts["relations"] for table in SUPPORT_TABLES)
-            and _tables_exact(facts, SUPPORT_TABLES, keeper) and ok):
-        reasons.append("support_tables_unrecognized")
+    ok, role = _runtime(facts, expected, keeper, admin[1], notes, "c0032")
+    tables = _tables_exact(facts, SUPPORT_TABLES, keeper, notes, "c0032") and ok
+    if not tables:
+        notes.reason("support_tables_unrecognized")
+    shape = []
+    if hold:
+        shape = ["count"] if len(hold) != 1 else _function_mismatches(hold[0], keeper, trigger=False)
+        if len(hold) == 1 and hold[0]["digest"] != HOLD_SOURCE_SHA256:
+            shape.append("body")
+        if not all(grantee in (keeper, admin[1]) and grantor == keeper and privilege == "EXECUTE" and not grantable
+                   for grantee, grantor, privilege, grantable in _acl_entries(facts, HOLD_NAME)):
+            shape.append("acl_entries")
+        if shape:
+            notes.reason("hold_function_unrecognized")
+            for aspect in shape:
+                notes.detail("c0032", "function", HOLD_NAME, aspect)
+    if not tables:
         return UNKNOWN, None
     if not hold:
-        return (ORIGINAL if admin[0] in (NONE, ORIGINAL) else UNKNOWN), role
-    fn = hold[0]
-    acl = _acl_entries(facts, HOLD_NAME)
-    if (len(hold) != 1 or not _function_shape(fn, keeper, trigger=False) or fn["digest"] != HOLD_SOURCE_SHA256
-            or not all(grantee in (keeper, admin[1]) and grantor == keeper and privilege == "EXECUTE"
-                       and not grantable for grantee, grantor, privilege, grantable in acl)):
-        reasons.append("hold_function_unrecognized")
+        if admin[0] not in (NONE, ORIGINAL):
+            notes.detail("c0032", "function", HOLD_NAME, "missing")
+            return UNKNOWN, role
+        return ORIGINAL, role
+    if shape:
         return UNKNOWN, None
+    if admin[0] == ORIGINAL:
+        notes.detail("c0032", "function", HOLD_NAME, "with_original_admin_grants")
     return (CORRECTED if admin[0] in (NONE, EARLY, CORRECTED) else UNKNOWN), role
 
 
@@ -559,20 +785,26 @@ def fence_check() -> str:
     return f"CHECK ((({m34.ESCALATION} IS NULL) OR {inner}))"
 
 
-def _c0034(facts, reasons) -> str:
+def _c0034(facts, notes) -> str:
     m34 = migration(FENCE_REVISION)
     columns = [facts["columns"].get(("account_billing", name)) for name in (m34.DEADLINE, m34.ESCALATION)]
     check = facts["constraints"].get("account_billing", {}).get(m34.ESCALATION_CHECK)
     if columns == [None, None] and check is None:
         return ABSENT
-    if (columns == [(TIMESTAMPTZ, False, False, "", ""), ("character varying(40)", False, False, "", "")]
-            and check == ("c", fence_check())):
+    present = True
+    for name, got, want in zip((m34.DEADLINE, m34.ESCALATION), columns,
+                               ((TIMESTAMPTZ, False, False, "", ""), ("character varying(40)", False, False, "", ""))):
+        if got != want:
+            _column_details(notes, "c0034", "account_billing", name, got, want)
+            present = False
+    present &= _constraint_details(notes, "c0034", "account_billing", m34.ESCALATION_CHECK, check, ("c", fence_check()))
+    if present:
         return PRESENT
-    reasons.append("checkout_fence_unrecognized")
+    notes.reason("checkout_fence_unrecognized")
     return UNKNOWN
 
 
-def _actions(facts, reasons) -> str:
+def _actions(facts, notes) -> str:
     if "admin_audit_events" not in facts["relations"]:
         return ABSENT
     check = facts["constraints"].get("admin_audit_events", {}).get(ACTION_CHECK)
@@ -580,7 +812,9 @@ def _actions(facts, reasons) -> str:
                         (ACTIONS_0033, "0033_commercial_closure_terminal")):
         if check == ("c", any_check("action", migration(name).ACTIONS)):
             return state
-    reasons.append("audit_actions_unrecognized")
+    notes.reason("audit_actions_unrecognized")
+    _constraint_details(notes, "audit_actions", "admin_audit_events", ACTION_CHECK, check,
+                        ("c", any_check("action", migration("0033_commercial_closure_terminal").ACTIONS)))
     return UNKNOWN
 
 
@@ -644,30 +878,47 @@ def fingerprint(db, revisions, app_role: str | None = None) -> Fingerprint:
     search_path of pg_catalog, pg_temp for the rest of that transaction). `revisions` are the recorded
     alembic revisions; `app_role`, when given, must be the runtime grantee."""
     revisions = list(revisions)
-    revision = revisions[0] if len(revisions) == 1 else None
     rows = _runner(db)
     if rows is None:
-        return _unknown(revision, "unsupported_database")
-    facts = _facts(rows)
-    reasons: list[str] = []
+        return _unknown(revisions[0] if len(revisions) == 1 else None, "unsupported_database")
+    return judge(_facts(rows), revisions, app_role)
+
+
+def judge(facts, revisions, app_role: str | None = None) -> Fingerprint:
+    """The fingerprint of catalog facts as _facts() reads them (no database: the judgement alone)."""
+    revisions = list(revisions)
+    revision = revisions[0] if len(revisions) == 1 else None
+    notes = _Notes()
     keeper = facts["relations"].get("users", (None, None))[1]
     if keeper is None or any(facts["relations"].get(t, (None, None))[1] != keeper for t in BASE_TABLES):
-        return _unknown(revision, "base_schema_unrecognized")
-    c0030 = _c0030(facts, keeper, reasons)
-    c0034 = _c0034(facts, reasons)
-    admin = _admin(facts, keeper, c0034 == PRESENT, reasons)
-    c0031, runtime31 = _c0031(facts, keeper, admin[1], reasons)
-    c0032, runtime32 = _c0032(facts, keeper, admin, reasons)
-    actions = _actions(facts, reasons)
+        for table in BASE_TABLES:
+            relation = facts["relations"].get(table)
+            if relation is None:
+                notes.detail("base", table, "missing")
+            elif keeper is not None and relation[1] != keeper:
+                notes.detail("base", table, "owner")
+        return _unknown(revision, "base_schema_unrecognized", notes.details)
+    c0030 = _c0030(facts, keeper, notes)
+    c0034 = _c0034(facts, notes)
+    admin = _admin(facts, keeper, c0034 == PRESENT, notes)
+    c0031, runtime31 = _c0031(facts, keeper, admin[1], notes)
+    c0032, runtime32 = _c0032(facts, keeper, admin, notes)
+    actions = _actions(facts, notes)
     runtime = runtime31 or runtime32
-    if (runtime31 and runtime32 and runtime31 != runtime32) or (app_role and runtime and runtime != app_role):
-        reasons.append("runtime_grants_unrecognized")
+    if runtime31 and runtime32 and runtime31 != runtime32:
+        notes.reason("runtime_grants_unrecognized")
+        notes.detail("runtime", "grantee_differs")
+        c0032 = UNKNOWN
+    if app_role and runtime and runtime != app_role:
+        notes.reason("runtime_grants_unrecognized")
+        notes.detail("runtime", "not_app_role")
         c0032 = UNKNOWN
     classification, combined, installed = classify(revisions, c0030, c0031, c0032, actions, admin[0], c0034)
     return Fingerprint(revision, c0030, c0031, c0032, actions, c0034, admin[0], admin[1], admin[2], runtime,
-                       classification, installed, tuple(dict.fromkeys(reasons + list(combined))))
+                       classification, installed, tuple(dict.fromkeys(notes.reasons + list(combined))),
+                       tuple(dict.fromkeys(notes.details)))
 
 
-def _unknown(revision, reason) -> Fingerprint:
+def _unknown(revision, reason, details=()) -> Fingerprint:
     return Fingerprint(revision, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, UNKNOWN, None, None, None,
-                       UNKNOWN_STATE, None, (reason,))
+                       UNKNOWN_STATE, None, (reason,), tuple(dict.fromkeys(details)))

@@ -282,3 +282,24 @@ an assumption is wrong, the fingerprint classifies the head as `unknown`. The pr
   stand-in for `op`. It refuses if that list differs from `CLOSURE_COLUMNS`.
 * A dry run does not count the entitlements the cap would change, because that needs a read-write
   transaction. `--apply` reports the count, and `--report` lists each capped entitlement.
+
+### Reading a refusal
+
+A refusal of the head names every mismatch, not only the first. The fingerprint's `details` (and the
+`commercialcheck.py catalog` refusal, which prints `commercial_catalog.diagnostic()` after `failed=` and
+`routines=`) are fixed identifiers built only from the expectation's own names and fixed aspect words.
+No role, value, URL or credential read from the database appears; anything else prints as `unlisted`.
+The states and the classification do not depend on the details, and only `head` is accepted. Each
+assumption above, if wrong, shows as:
+
+| Assumption | Detail identifier |
+| --- | --- |
+| 0031's constraint name | `c0031.finance_account_buckets.constraint.ck_finance_account_buckets_month_start_valid.missing` (and `…constraint_unexpected`) |
+| 0034's check rendering | `c0034.account_billing.constraint.ck_account_billing_checkout_escalation.definition` |
+| The kind or action check rendering | `c0030.billing_cases.constraint.ck_billing_cases_ck_billing_cases_kind.definition`, `audit_actions.admin_audit_events.constraint.ck_admin_audit_events_action.definition` |
+| Identity columns | `c0031.finance_spending_holds.column.id.default` or `….identity` |
+| The hold routine's argument types | `c0032.function.commercial_change_spending_hold.arguments` |
+| One runtime grantee | `c0031.runtime.grantees`, `c0032.runtime.grantees`, `….runtime.<table>.privileges` |
+
+Some details follow from others: an unrecognized 0034 fence judges the administration grants without
+0034's columns (`admin.grant_unexpected`). Read the first detail of each component first.

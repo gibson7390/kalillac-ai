@@ -1,5 +1,6 @@
 """The commercial catalog fingerprint and repair, without PostgreSQL: the vendored predecessor definitions,
-the reviewed digests and grant sets, the classification table, the repair plans and the operator command's
+the reviewed digests and grant sets, the classification table, the judgement of catalog facts and its diagnostics
+(every departure named, from the fixed vocabulary alone), the repair plans and the operator command's
 argument and report-path refusals. The catalog itself is exercised on PostgreSQL by
 test_commercial_migration_repair_postgres.py."""
 from __future__ import annotations
@@ -7,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import io
+import itertools
 from pathlib import Path
 import sys
 
@@ -14,6 +16,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
+import commercial_catalog_support as support
 from kalillac_billing import closure
 from kalillac_db import commercial_catalog as catalog
 from kalillac_db import commercial_repair as repair
@@ -302,3 +305,110 @@ def test_the_report_is_created_exclusively(tmp_path):
     assert path.read_bytes().endswith(b"}\n") and b"\r" not in path.read_bytes()
     with pytest.raises(FileExistsError):
         tool.write_report(path, outcome)
+
+
+# --- the judgement and its diagnostics, without PostgreSQL ------------------------------------------------
+# commercial_catalog_support.head_facts() is the head as the reviewed expectation describes it; each MUTATIONS
+# entry is one independent departure. The gate accepts only the classification `head`; the details name every
+# departure, from the fixed vocabulary alone (commercialcheck.py prints them in its refusal).
+
+# Two departures of the same fact (one column's catalog tuple) overwrite each other; every other pair is independent.
+SAME_FACT = {frozenset({"identity_default", "identity_missing"})}
+
+
+def judged(*names, revision=R39):
+    return catalog.judge(support.mutated(names), [revision])
+
+
+def test_the_reviewed_head_catalog_is_accepted_with_nothing_to_report():
+    found = judged()
+    assert (found.classification, found.reasons, found.details) == (catalog.HEAD, (), ())
+    assert (found.c0030, found.c0031, found.c0032, found.audit_actions, found.c0034, found.admin_grants) == (
+        COMPLETE, PRESENT, CORRECTED, A33, PRESENT, CORRECTED)
+    assert catalog.diagnostic(found) == (
+        "classification=head revision=0039_billing_closure_guard states=c0030:complete,c0031:present,"
+        "c0032:corrected,audit_actions:0033,c0034:present,admin_grants:corrected reasons=none details=none")
+
+
+@pytest.mark.parametrize("name", sorted(support.MUTATIONS))
+def test_each_departure_is_refused_and_named(name):
+    found = judged(name)
+    assert found.classification != catalog.HEAD and found.reasons
+    assert set(support.MUTATIONS[name][1]) <= set(found.details), found.details
+    assert all(catalog.listed(detail) for detail in found.details)
+    assert set(found.reasons) <= catalog.REASONS
+    line = catalog.diagnostic(found)
+    assert all(detail in line for detail in support.MUTATIONS[name][1]) and "unlisted" not in line
+
+
+def test_independent_departures_are_reported_together():
+    names = ("hold_arguments", "month_start_name", "identity_default", "kind_rendering", "action_rendering",
+             "second_runtime_grantee", "trigger_disabled", "admin_grant_missing", "index_missing")
+    found = judged(*names)
+    assert found.classification == catalog.UNKNOWN_STATE
+    wanted = [detail for name in names for detail in support.MUTATIONS[name][1]]
+    assert set(wanted) <= set(found.details)
+    for reason in ("hold_function_unrecognized", "finance_controls_unrecognized", "case_kinds_unrecognized",
+                   "audit_actions_unrecognized", "support_tables_unrecognized", "guard_trigger_unrecognized",
+                   "admin_grants_unrecognized"):
+        assert reason in found.reasons
+    line = catalog.diagnostic(found)
+    assert all(detail in line for detail in wanted) and "details_omitted" not in line
+
+
+@pytest.mark.parametrize("first,second", [pair for pair in itertools.combinations(sorted(support.MUTATIONS), 2)
+                                          if frozenset(pair) not in SAME_FACT])
+def test_any_two_departures_are_both_refused_and_both_named(first, second):
+    found = judged(first, second)
+    assert found.classification != catalog.HEAD
+    assert set(support.MUTATIONS[first][1] + support.MUTATIONS[second][1]) <= set(found.details)
+
+
+@pytest.mark.parametrize("revision", catalog.TERMINAL_REVISIONS[:-1] + catalog.COMMERCIAL_REVISIONS)
+def test_the_head_catalog_at_another_revision_is_refused(revision):
+    found = judged(revision=revision)
+    assert found.classification != catalog.HEAD and found.reasons
+
+
+def test_a_base_table_that_is_missing_or_owned_by_another_role_is_named():
+    facts = support.head_facts()
+    del facts["relations"]["billing_cases"]
+    facts["relations"]["finance_reservations"] = ("r", "kalillac_app")
+    found = catalog.judge(facts, [R39])
+    assert found.classification == catalog.UNKNOWN_STATE and found.reasons == ("base_schema_unrecognized",)
+    assert found.details == ("base.billing_cases.missing", "base.finance_reservations.owner")
+
+
+def test_the_diagnostic_names_nothing_the_database_holds():
+    found = catalog.judge(support.hostile(support.mutated(("hold_arguments", "month_start_name"))), [R39])
+    line = catalog.diagnostic(found)
+    assert found.classification != catalog.HEAD
+    assert "c0032.function.commercial_change_spending_hold.arguments" in line
+    assert "c0032.support_requests.constraint_unexpected" in line and "c0032.support_requests.index_unexpected" in line
+    for secret in support.SECRETS + ("@", "://", "CHECK", "kalillac_app", "kalillac_admin"):
+        assert secret not in line
+    # A Fingerprint carrying anything else (a role, a revision, a reason or a detail that is not a fixed identifier)
+    # is shown as `unlisted`.
+    forged = catalog.Fingerprint(support.SECRETS[2], support.SECRETS[0], PRESENT, "hunter2", A33, PRESENT, CORRECTED,
+                                 support.SECRETS[1], True, support.SECRETS[1], "hunter2", None,
+                                 (support.SECRETS[3], "c0032_unknown"),
+                                 (f"c0032.{support.SECRETS[1]}.missing", "admin.role_not_isolated"))
+    line = catalog.diagnostic(forged)
+    assert all(secret not in line for secret in support.SECRETS)
+    assert line == ("classification=unlisted revision=unlisted states=c0030:unlisted,c0031:present,c0032:unlisted,"
+                    "audit_actions:0033,c0034:present,admin_grants:corrected reasons=unlisted,c0032_unknown"
+                    " details=unlisted,admin.role_not_isolated")
+
+
+def test_the_vocabulary_is_fixed_identifiers_only():
+    for token in catalog.vocabulary() | catalog.REASONS | catalog.STATES | catalog.CLASSIFICATIONS:
+        assert token.replace("_", "").isalnum() and token == token.lower(), token
+    assert not catalog.listed("c0032.unknown_table.missing") and catalog.listed("admin.role_not_isolated")
+
+
+def test_the_diagnostic_line_is_bounded():
+    details = tuple(f"c0032.support_requests.column.{name}.type" for name in catalog.COLUMNS["support_requests"])
+    found = catalog.Fingerprint(R39, UNKNOWN, PRESENT, UNKNOWN, A33, PRESENT, CORRECTED, None, None, None,
+                                catalog.UNKNOWN_STATE, None, ("c0032_unknown",), details)
+    line = catalog.diagnostic(found, limit=3)
+    assert line.endswith(f" details_omitted={len(details) - 3}") and details[2] in line and details[3] not in line

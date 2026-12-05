@@ -3,7 +3,9 @@
     python -m pytest deploy/release/tests/test_commercialcheck.py -v
 
 No database is reached: the catalog mode is shown to refuse when the release's modules or settings are absent, and
-the application mode to refuse a process environment that is not bound to the release and deployment. The checks
+the application mode to refuse a process environment that is not bound to the release and deployment. The real
+catalog child also runs against a scripted connection: it accepts the reviewed head and, otherwise, names every
+failed check and every catalog departure in one line, from fixed identifiers only. The checks
 against a real database run in the hosted schema rehearsal and on staging.
 """
 import os
@@ -145,3 +147,131 @@ def test_window_and_reconfigure_bind_the_owner_role_from_configuration():
     assert '*" session_user=$MIGRATION_DB_ROLE effective_role=$MIGRATION_OWNER_ROLE"' in reconfigure
     assert "?MIGRATION_OWNER_ROLE" in (HERE / "lib.sh").read_text(encoding="utf-8")
     assert "\nMIGRATION_OWNER_ROLE=\n" in (HERE / "production.env").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- the catalog refusal names every failed check
+# The REAL catalog child, run as commercialcheck.run() runs it, with only its database driver replaced (the prelude
+# below: sqlalchemy.create_engine returns a scripted connection, and the fingerprint judges catalog facts from
+# candidate/tests/commercial_catalog_support.py with the real commercial_catalog.judge). The hosted rehearsal runs
+# the same child against PostgreSQL.
+PRELUDE = r'''
+import hashlib, json, os, sys
+sys.path.insert(0, os.getcwd())
+sys.path.insert(0, os.path.join(os.getcwd(), "tests"))
+import sqlalchemy
+from kalillac_billing import closure
+from kalillac_db import admin_privileges, commercial_catalog
+import commercial_catalog_support as support
+plan = json.loads(os.environ["KD_PLAN"])
+closure.GUARD_SOURCE_SHA256 = hashlib.sha256(b"reviewed guard").hexdigest()
+admin_privileges.HOLD_SOURCE_SHA256 = hashlib.sha256(b"reviewed hold").hexdigest()
+sources = {closure.GUARD_SIGNATURE: plan["guard"], admin_privileges.HOLD_FUNCTION: plan["hold"]}
+class Result:
+    def __init__(self, rows):
+        self.rows = rows
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+    def fetchall(self):
+        return self.rows
+class Database:
+    def execute(self, sql, params=None):
+        if "rolsuper" in sql:
+            return Result([("kalillac_migrate", False)])
+        if sql.startswith("SET "):
+            return Result([])
+        if "current_user::text" in sql:
+            return Result([("kalillac_migrate", "kalillac_owner")])
+        if "pg_postmaster_start_time" in sql:
+            return Result([("kalillac", "16384", "5432", "1700000000")])
+        if "alembic_version" in sql:
+            return Result([(revision,) for revision in plan["revisions"]])
+        if "to_regprocedure" in sql:
+            source = sources[params[0]]
+            return Result([] if source is None else [(source,)])
+        raise AssertionError("an unexpected query")
+    def rollback(self):
+        pass
+class Raw:
+    driver_connection = Database()
+    def close(self):
+        pass
+class Engine:
+    def raw_connection(self):
+        return Raw()
+    def dispose(self):
+        pass
+sqlalchemy.create_engine = lambda *args, **kwargs: Engine()
+def fingerprint(db, revisions):
+    if plan.get("raise"):
+        raise RuntimeError(support.SECRETS[0])
+    facts = support.mutated(plan["mutations"])
+    return commercial_catalog.judge(support.hostile(facts) if plan.get("hostile") else facts, revisions)
+commercial_catalog.fingerprint = fingerprint
+'''
+HEAD = "0039_billing_closure_guard"
+SECRET_URL = "postgresql+psycopg://kalillac_migrate:hunter2@db.internal:5432/kalillac"
+
+
+def _catalog(revisions=(HEAD,), guard="reviewed guard", hold="reviewed hold", mutations=(), **flags):
+    pytest.importorskip("sqlalchemy")
+    import json
+    from importlib.util import module_from_spec, spec_from_file_location
+    spec = spec_from_file_location("commercialcheck_catalog_under_test", TOOL)
+    module = module_from_spec(spec)
+    spec.loader.exec_module(module)
+    plan = {"revisions": list(revisions), "guard": guard, "hold": hold, "mutations": list(mutations), **flags}
+    env = dict(_no_database_env(KALILLAC_MIGRATION_OWNER_ROLE="kalillac_owner", KD_PLAN=json.dumps(plan)),
+               KALILLAC_DATABASE_URL=SECRET_URL)
+    return module.run(sys.executable, str(CANDIDATE), PRELUDE + module.CATALOG, [], env)
+
+
+def test_the_catalog_check_accepts_the_reviewed_head():
+    assert _catalog() == (0, "COMMERCIAL_CHECK_OK catalog identity=kalillac:16384:5432:1700000000"
+                             " head=0039_billing_closure_guard commercial_catalog=head routines=reviewed"
+                             " session_user=kalillac_migrate effective_role=kalillac_owner")
+
+
+def test_one_departure_is_refused_and_named():
+    code, line = _catalog(mutations=["hold_arguments"])
+    assert code == 1
+    assert line == ("COMMERCIAL_CHECK_FAILED catalog the commercial catalog is not exactly this release's head"
+                    " failed=fingerprint routines=reviewed classification=unknown revision=0039_billing_closure_guard"
+                    " states=c0030:complete,c0031:present,c0032:unknown,audit_actions:0033,c0034:present,"
+                    "admin_grants:corrected reasons=hold_function_unrecognized,c0032_unknown"
+                    " details=c0032.function.commercial_change_spending_hold.arguments")
+
+
+def test_every_failed_check_and_every_departure_is_reported_in_one_line():
+    code, line = _catalog(revisions=["0034_commercial_checkout_fence"], guard="another guard", hold=None,
+                          mutations=["hold_arguments", "month_start_name", "identity_default", "escalation_rendering",
+                                     "second_runtime_grantee"])
+    assert code == 1
+    assert line.startswith("COMMERCIAL_CHECK_FAILED catalog the database is not at this release's head"
+                           " failed=revision,routines,fingerprint routines=closure_guard.body,spending_hold.missing"
+                           " classification=unknown revision=0034_commercial_checkout_fence ")
+    for detail in ("c0032.function.commercial_change_spending_hold.arguments",
+                   "c0031.finance_account_buckets.constraint.ck_finance_account_buckets_month_start_valid.missing",
+                   "c0031.finance_spending_holds.column.id.default",
+                   "c0034.account_billing.constraint.ck_account_billing_checkout_escalation.definition",
+                   "c0032.runtime.grantees"):
+        assert detail in line
+
+
+@pytest.mark.parametrize("revisions,guard,hold,mutations,failed", [
+    pytest.param([], "reviewed guard", "reviewed hold", [], "revision,fingerprint", id="no-revision"),
+    pytest.param([HEAD], None, "reviewed hold", [], "routines", id="guard-missing"),
+    pytest.param([HEAD], "reviewed guard", "reviewed hold", ["guard_body_terminal"], "fingerprint",
+                 id="terminal-guard-at-head"),
+])
+def test_each_check_still_refuses_on_its_own(revisions, guard, hold, mutations, failed):
+    code, line = _catalog(revisions=revisions, guard=guard, hold=hold, mutations=mutations)
+    assert code == 1 and line.startswith("COMMERCIAL_CHECK_FAILED catalog ") and f" failed={failed} " in line
+
+
+def test_the_refusal_names_no_credential_or_customer_value():
+    code, line = _catalog(mutations=["hold_arguments"], hostile=True)
+    assert code == 1 and "c0032.function.commercial_change_spending_hold.arguments" in line
+    for secret in ("hunter2", "db.internal", "customer@example.com", "sk_live_secretvalue", "@", "://"):
+        assert secret not in line
+    code, line = _catalog(revisions=["0034_commercial_checkout_fence"], hostile=True, **{"raise": True})
+    assert (code, line) == (1, "COMMERCIAL_CHECK_FAILED catalog fingerprint: RuntimeError failed=revision")
