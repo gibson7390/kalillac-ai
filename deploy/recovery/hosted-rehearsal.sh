@@ -38,7 +38,7 @@ trap stop EXIT
 mkdir -p "$src/socket" "$dst/socket" "$vault" "$collection" "$snapshot" "$evidence" "$src/files/$owner"
 OS_USER=$(id -un)
 for root in "$src" "$dst"; do
-  "$bin/initdb" -D "$root/pg" -U "$OS_USER" --auth-local=peer --auth-host=scram-sha-256 --no-locale >/dev/null
+  "$bin/initdb" -D "$root/pg" -U "$OS_USER" --auth-local=peer --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
 done
 "$bin/pg_ctl" -D "$src/pg" -l "$src/postgres.log" -o "-c listen_addresses='' -k $src/socket -p $source_port" -w start >/dev/null
 "$bin/pg_ctl" -D "$dst/pg" -l "$work/target-postgres.log" -o "-c listen_addresses='' -k $dst/socket -p $target_port" -w start >/dev/null

@@ -617,7 +617,7 @@ db_revision() {
 # staged while the database is still at PREVIOUS_DB_REVISION). Financial Safeguards tables empty.
 db_check() {   # db_check [expected revision]
     if [[ $DB_CHECK == none ]]; then log "database check SKIPPED (disposable test environment)"; return 0; fi
-    local expected=${1:-$DB_REVISION} rev table n
+    local expected=${1:-$DB_REVISION} rev table n empty=0 absent=0
     rev=$(db_revision)
     [[ $rev == "$expected" ]] || die "database revision is '$rev', expected $expected"
     for table in $EMPTY_TABLES; do
@@ -625,12 +625,14 @@ db_check() {   # db_check [expected revision]
         # A migrating release names tables its migration creates: absent before the migration counts as empty.
         if [[ $n == t ]]; then
             [[ $expected != "$DB_REVISION" ]] || die "$DB_SCHEMA.$table does not exist at $DB_REVISION"
+            absent=$((absent + 1))
             continue
         fi
         n=$(psql_ro "SELECT count(*) FROM $DB_SCHEMA.$table") || die "cannot read $DB_SCHEMA.$table"
         [[ $n == 0 ]] || die "$DB_SCHEMA.$table has $n rows (expected 0 while Financial Safeguards are off)"
+        empty=$((empty + 1))
     done
-    log "database: revision $rev; Financial Safeguards tables empty or not yet created (read-only check)"
+    log "database: revision $rev; $empty Financial Safeguards tables empty, $absent not yet created (read-only check)"
 }
 
 # migrating_release: true when this release moves the schema (only window.sh may activate it).

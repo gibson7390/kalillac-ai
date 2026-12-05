@@ -160,7 +160,9 @@ class RecoveryTests(unittest.TestCase):
         info = target.stat()
         marker = {"format": 1, "id": TARGET, "purpose": "isolated-rehearsal", "database": "kalillac_dr_" + TARGET[:16],
                   "device": info.st_dev, "inode": info.st_ino, "user": "db_admin", "system_id": "1", "port": 8060}
-        (target / guard.IDENTITY_FILE).write_bytes(guard.encode(marker))
+        identity = target / guard.IDENTITY_FILE
+        identity.touch(mode=0o600)                 # private, as the recovery tool writes it (write_new)
+        identity.write_bytes(guard.encode(marker))
         with self.assertRaisesRegex(guard.Refused, "protected_database_port"):
             guard.target_identity(target, TARGET)
         with self.assertRaisesRegex(guard.Refused, "wrong_target_identity"):

@@ -456,7 +456,12 @@ def test_an_over_privileged_monitoring_login_is_refused(tmp_path, monkeypatch):
     s = settings(tmp_path, KALILLAC_OPS_DATABASE_URL="postgresql+psycopg://monitor@db/kalillac")
     result = collect.run(s, clock=lambda: NOW, probe=ok_probe,
                          engine_factory=lambda url: sqlalchemy.create_engine("sqlite://"))
-    monitoring = [c for c in result.report["components"] if c["code"] == "monitoring_login_refused"]
-    assert monitoring and monitoring[0]["status"] == "unsafe" and list(monitoring[0]["facts"]["problems"]) == ["write_privilege"]
+    refused = {c["component"]: c for c in result.report["components"] if c["code"] == "monitoring_login_refused"}
+    # Exactly two components carry the refusal: the login itself (unsafe, with its problems) and the schema, which
+    # the refused login must not read (unknown, with no facts of its own).
+    assert sorted(refused) == ["monitoring", "schema"]
+    assert refused["monitoring"]["status"] == "unsafe"
+    assert list(refused["monitoring"]["facts"]["problems"]) == ["write_privilege"]
+    assert refused["schema"]["status"] == "unknown" and refused["schema"]["facts"] == {}
     assert "deployment_configuration_unsafe" in result.outcome.opened
     assert not any(c["component"] == "finance" for c in result.report["components"])   # Nothing collected.

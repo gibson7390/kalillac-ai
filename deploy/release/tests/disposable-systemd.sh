@@ -664,7 +664,7 @@ if command -v psql >/dev/null && runuser -u postgres -- psql -XAtqc 'select 1' >
     sed -e 's/^DB_CHECK=.*/DB_CHECK=psql-peer/' -e "s/^DB_NAME=.*/DB_NAME=$DB/" -e 's/^DB_SCHEMA=.*/DB_SCHEMA=kalillac/' \
         "$T/test.env" >"$T/test-db.env"
     KDT_ENV=$T/test-db.env run check-db check.sh
-    check "revision 0015 and empty ledger: check passes" logged check-db "database: revision 0015_finance_ledger; 3 Financial Safeguards tables empty"
+    check "revision 0015 and empty ledger: check passes" logged check-db "database: revision 0015_finance_ledger; 3 Financial Safeguards tables empty, 0 not yet created (read-only check)"
     pg "UPDATE kalillac.alembic_version SET version_num = '0014_v1_session_issuance'"
     P=$(pid_now); SNAPD=$(snap)
     KDT_ENV=$T/test-db.env run act-db-revision activate.sh
@@ -677,7 +677,7 @@ if command -v psql >/dev/null && runuser -u postgres -- psql -XAtqc 'select 1' >
     pg "DELETE FROM kalillac.finance_unsafe_latches"
     KDT_ENV=$T/test-db.env run act-db activate.sh
     check "activation with the database checks: ACTIVATED" logged act-db KALILLAC_RELEASE_54E38ECF_ACTIVATED
-    check "  database checked before and after the restart" test "$(grep -c 'database: revision 0015_finance_ledger; 3 Financial Safeguards tables empty' "$LOGS/act-db.log")" -ge 2
+    check "  database checked before and after the restart" test "$(grep -c 'database: revision 0015_finance_ledger; 3 Financial Safeguards tables empty, 0 not yet created (read-only check)' "$LOGS/act-db.log")" -ge 2
     check "  revision unchanged and ledger still empty after activation" test "$(state)" == "0015_finance_ledger:0:0:0"
     RB4=$(sed -n 's/^Manual rollback: *ROLLBACK_DIR=\([^ ]*\) .*/\1/p' "$LOGS/act-db.log")
     KDT_ENV=$T/test-db.env run rollback-db rollback.sh ROLLBACK_DIR="$RB4"

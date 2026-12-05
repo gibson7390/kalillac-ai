@@ -30,7 +30,19 @@ from test_v1_revocation_postgres import admin_sql
 from test_v1_transition_postgres import world  # noqa: F401
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "deploy" / "ops" / "monitor-role.sql.template"
+MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+# The launch release's migration head (test_account_migration pins the same lineage).
+RELEASE_HEAD = "0034_commercial_checkout_fence"
 NOW = datetime.now(timezone.utc)
+
+
+def _head(w) -> str:
+    """The head the schema check must find: the release lineage's single head, which is the revision the world was
+    migrated to. A second head, or any other head, fails here instead of being accepted as `schema_at_head`."""
+    from alembic.script import ScriptDirectory
+    heads = ScriptDirectory(str(MIGRATIONS)).get_heads()
+    assert heads == [RELEASE_HEAD], heads
+    return RELEASE_HEAD
 
 
 def template_statements(login: str, database: str) -> list[str]:

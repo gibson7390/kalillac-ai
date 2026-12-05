@@ -66,7 +66,7 @@ trap stop EXIT
 mkdir -p "$src/socket" "$dst15/socket" "$dst34/socket" "$vault" "$collection" "$snapshot" "$evidence" "$src/files"
 git worktree add -q --detach "$previous" "$PREVIOUS"
 for root in "$src" "$dst15" "$dst34"; do
-    "$bin/initdb" -D "$root/pg" -U "$OS_USER" --auth-local=peer --auth-host=scram-sha-256 --no-locale >/dev/null
+    "$bin/initdb" -D "$root/pg" -U "$OS_USER" --auth-local=peer --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
 done
 # The source accepts the migration login over loopback (password); the targets never listen on TCP.
 "$bin/pg_ctl" -D "$src/pg" -l "$work/source.log" -o "-c listen_addresses=127.0.0.1 -k $src/socket -p $src_port" -w start >/dev/null

@@ -196,7 +196,9 @@ def test_a_held_singleton_exits_three_only_when_distinct_exits_are_on(launcher, 
     result, out = launcher.run(capsys)
     assert result == expected
     assert out == ["SINGLETON_LOCK_HELD"]                  # the marker never changes
-    assert launcher.events == ["database", "lease", "acquire"]
+    # The refused lease releases only its own handle, once (HostSingleton.close never unlinks the lock file;
+    # DatabaseSingleton.close discards its own connection), and nothing starts.
+    assert launcher.events == ["database", "lease", "acquire", "close"]
 
 
 @pytest.mark.parametrize("value", ["0", "2", "true", "yes", "on", " 1", "1 ", "01"])
