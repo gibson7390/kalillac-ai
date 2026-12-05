@@ -91,7 +91,9 @@ def test_the_0025_migration_adds_only_the_column_and_its_check():
 @pytest.mark.parametrize("argv, environ, message", [
     (["activate", "--release-sha", "a" * 40, "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
     (["rollback", "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
+    (["rebind", "--release-sha", "a" * 40, "--apply"], {}, "KALILLAC_V1_OPERATOR_RECORD_FILE"),
     (["activate"], {}, ""),
+    (["rebind"], {}, ""),
     (["deactivate"], {}, ""),
 ])
 def test_the_tool_refuses_before_connecting(argv, environ, message, capsys):
@@ -106,3 +108,29 @@ def test_an_unconfigured_administrative_connection_is_refused(tmp_path, capsys):
         raise OSError()
     code = transition.run(["check"], admin_engine_factory=missing, environ={}, read_file=lambda *a: b"")
     assert code == 2 and "administrative connection" in capsys.readouterr().out
+
+
+# --- rebind: a restored credential is recognised whatever form the server stored it in -----------------------
+
+@pytest.mark.parametrize("stored, accepted", [
+    (lambda: transition.scram_verifier("restored-password"), True),
+    (lambda: transition.scram_verifier("restored-password", iterations=8192), True),
+    (lambda: transition.scram_verifier("another-password"), False),
+    (lambda: "md5" + hashlib.md5(b"restored-passwordkalillac_s").hexdigest(), True),
+    (lambda: "md5" + hashlib.md5(b"restored-passwordkalillac_p").hexdigest(), False),   # md5 is salted by role
+    (lambda: None, False),
+    (lambda: "", False),
+    (lambda: "SCRAM-SHA-256$4096:not base64!$x:y", True),                                # unknown: never harmless
+    (lambda: "plain-text", True),
+])
+def test_a_restored_verifier_that_accepts_the_new_password_is_recognised(stored, accepted):
+    assert transition._verifier_accepts("restored-password", stored(), "kalillac_s") is accepted
+
+
+def test_rebind_refuses_a_malformed_release_before_any_statement():
+    class Connection:
+        def begin(self):
+            raise AssertionError("a transaction was begun")
+    for release in (None, "", "A" * 40, "a" * 39):
+        with pytest.raises(transition.Refused, match="release-sha"):
+            transition.rebind(Connection(), environ={}, read_file=None, release_sha=release)

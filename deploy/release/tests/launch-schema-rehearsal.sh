@@ -16,11 +16,20 @@
 #      login acting as the owner role (session and effective role checked): exactly this release's commercial
 #      catalog and routines, on this database; refused for a direct read without the owner role, a login that is
 #      not a member of the owner, a superuser login and another owner setting;
+#   5c. the C1/C2 commercial state: a live subscription, a pending Checkout and an open dispute, and V1 ACTIVATED
+#      by the real operator transition (tools/v1_security_transition.py activate: E1a, S and P logins, the latch
+#      bound to this deployment and release);
 #   6. a matched DR point at 0039 under the fence, bound the same way;
 #   7. both points restored into isolated, non-listening clusters whose application roles are NOLOGIN, and
 #      restorecheck.py run on each with the recovery operator's SIGNED reconciliation evidence: RESTORE_QUALIFIED
 #      at 0015 and at 0039; refused with evidence for another point, with tampered evidence, and once a fenced
-#      role can log in (no service before qualification).
+#      role can log in (no service before qualification). The activated 0039 point is restored with the source
+#      cluster's roles as an operator recreates them (pg_dumpall --roles-only: memberships and the OLD verifiers),
+#      fenced, and qualified only with evidence reconciling exactly its obligations (refused unreconciled,
+#      mismatched, or with S able to log in). Then its recovery: R and A rotated (the window's part), the latch
+#      rebound by tools/v1_security_transition.py rebind with the recovery deployment's NEW S and P credentials
+#      (refused with S's restored one), P reinstating the changed customer over its new login (the closed one
+#      refused); every restored credential (R, S, P) refused.
 #   8. runtime access bound to the release: lib.sh rotate_runtime_credentials (as window.sh runs it) gives each
 #      post-migration role a new password in its own credential file and only its SCRAM verifier to the server;
 #      per role, the new password logs in over TCP (libpq and psycopg), the previous one is refused on both, the
@@ -56,8 +65,10 @@ target34=26122000000000340000000000000002
 db=kalillac
 OS_USER=$(id -un)
 mounted=no
+conf=/etc/kalillac-rehearsal-${GITHUB_RUN_ID:-0}-$$
 stop() {
     [[ $mounted == yes ]] && sudo umount -- "$snapshot"
+    sudo rm -rf -- "$conf"
     for root in "$src" "$dst15" "$dst34"; do
         [[ -f $root/pg/postmaster.pid ]] && "$bin/pg_ctl" -D "$root/pg" -m immediate -w stop >/dev/null
     done
@@ -346,6 +357,64 @@ SQL
 [[ $("${pgsrc[@]}" -At -d "$db" -c "SELECT tgenabled FROM pg_trigger WHERE tgname = 'trg_users_registration_provenance'") == A ]]
 echo "step 5b: three active customers with live sessions seeded at 0039 (the provenance guard restored)" | tee -a "$evidence/steps.txt"
 
+# ---------------------------------------------------------------- 5c. obligations, and V1 activated as C1/C2 is
+# U holds a live subscription and an open dispute; S has a Checkout pending. These are the obligations the restored
+# state carries and the recovery evidence must reconcile exactly (restorecheck billing_obligations).
+"${pgsrc[@]}" -d "$db" -1 -f - >/dev/null <<'SQL'
+INSERT INTO kalillac.account_billing (user_id, stripe_customer_id, stripe_subscription_id, stripe_price_id,
+                                      subscription_status, cancel_at_period_end, current_period_end)
+VALUES ('00000000-0000-4000-8000-0000000000a1', 'cus_rehearsal_u', 'sub_rehearsal_u', 'price_rehearsal', 'active',
+        false, now() + interval '30 days');
+INSERT INTO kalillac.account_billing (user_id, stripe_customer_id, checkout_attempt_id, checkout_customer_id,
+                                      checkout_attempt_created_at, checkout_session_deadline)
+VALUES ('00000000-0000-4000-8000-0000000000a2', 'cus_rehearsal_s', '00000000-0000-4000-8000-0000000000d2',
+        'cus_rehearsal_s', now(), now() + interval '1 hour');
+INSERT INTO kalillac.billing_cases (user_id, kind, provider_object_id, customer_id, provider_status, last_event_id)
+VALUES ('00000000-0000-4000-8000-0000000000a1', 'dispute', 'dp_rehearsal_u', 'cus_rehearsal_u', 'needs_response',
+        'evt_rehearsal_dispute');
+SQL
+billing34='{"reconciled": true, "linked_subscriptions": 1, "pending_checkouts": 1, "unsettled_reservations": 0, "open_billing_cases": 1, "closures_in_progress": 0}'
+billing34_unreconciled='{"reconciled": false, "linked_subscriptions": 1, "pending_checkouts": 1, "unsettled_reservations": 0, "open_billing_cases": 1, "closures_in_progress": 0}'
+billing34_mismatched='{"reconciled": true, "linked_subscriptions": 0, "pending_checkouts": 1, "unsettled_reservations": 0, "open_billing_cases": 1, "closures_in_progress": 0}'
+# The operator transition reads only protected files: root-owned, the caller's group, 0440, in root-owned directories.
+sudo install -d -o root -g "$(id -g)" -m 0750 "$conf"
+protected() {   # protected <path>: stdin into a file the strict protected-file loader accepts
+    sudo sh -c 'umask 077; cat >"$1"; chown root:"$2" "$1"; chmod 0440 "$1"' sh "$1" "$(id -g)"
+}
+v1_password() { python -I -c 'import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("="))'; }
+v1_credential() {   # v1_credential <role> <database instance> <deployment> <password>
+    printf '{"format_version": 1, "role": "%s", "database_instance_id": "%s", "deployment_id": "%s", "password": "%s"}' "$@"
+}
+v1_transition() {   # <admin url file> <S file> <P file> <deployment> <runtime url> <command...>: the real tool, as run
+    local admin=$1 service=$2 operator=$3 deployment=$4 url=$5; shift 5
+    (cd candidate && migration_env env KALILLAC_DATABASE_URL="$url" KALILLAC_V1_TRANSITION_ADMIN_URL_FILE="$admin" \
+        KALILLAC_V1_SERVICE_CREDENTIALS_FILE="$service" KALILLAC_V1_OPERATOR_CREDENTIALS_FILE="$operator" \
+        KALILLAC_DEPLOYMENT_ID="$deployment" KALILLAC_V1_OPERATOR_RECORD_FILE="$work/v1-record.jsonl" \
+        "$(command -v python)" -B tools/v1_security_transition.py "$@")
+}
+deployment=launch-schema-rehearsal
+instance=$("${pgsrc[@]}" -At -d "$db" -c "SELECT database_instance_id FROM kalillac.account_registration_activation")
+s_source=$(v1_password)
+p_source=$(v1_password)
+v1_credential kalillac_v1_service "$instance" "$deployment" "$s_source" | protected "$conf/source-service.json"
+v1_credential kalillac_v1_operator "$instance" "$deployment" "$p_source" | protected "$conf/source-operator.json"
+printf '%s' "postgresql+psycopg://$OS_USER@/$db?host=$src/socket&port=$src_port" | protected "$conf/source-admin.url"
+# Activation happens with the runtime logins open behind the traffic fence (the classifier needs A to be a login, and
+# the tool's own S check reads through R); they are fenced again at once.
+"${pgsrc[@]}" -d postgres -c "ALTER ROLE kalillac_app LOGIN; ALTER ROLE kalillac_registration LOGIN" >/dev/null
+v1_transition "$conf/source-admin.url" "$conf/source-service.json" "$conf/source-operator.json" "$deployment" \
+    "postgresql+psycopg://kalillac_app:$password@127.0.0.1:$src_port/$db" activate --release-sha "$GITHUB_SHA" --apply \
+    | tee "$evidence/v1-activate.txt"
+"${pgsrc[@]}" -d postgres -c "ALTER ROLE kalillac_app NOLOGIN; ALTER ROLE kalillac_registration NOLOGIN" >/dev/null
+"${pgsrc[@]}" -At -d postgres -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+    WHERE usename IN ('kalillac_app', 'kalillac_registration', 'kalillac_v1_service', 'kalillac_v1_operator')" >/dev/null
+[[ $("${pgsrc[@]}" -At -d "$db" -c "SELECT state || ' ' || deployment_id || ' ' || release_sha
+      FROM kalillac.account_security_activation") == "active $deployment $GITHUB_SHA" ]]
+[[ $("${pgsrc[@]}" -At -d postgres -c "SELECT string_agg(rolname || ':' || rolcanlogin, ' ' ORDER BY rolname) FROM pg_roles
+      WHERE rolname IN ('kalillac_v1_service', 'kalillac_v1_operator')") == "kalillac_v1_operator:true kalillac_v1_service:true" ]]
+tail -n 1 "$work/v1-record.jsonl" | grep -q '"outcome":"applied"'
+echo "step 5c: a live subscription, a pending Checkout and an open dispute; V1 activated (latch active, bound to $deployment)" | tee -a "$evidence/steps.txt"
+
 # ---------------------------------------------------------------- 6. a recovery point at 0039
 take_point "$point34" "$GITHUB_SHA" 0039_billing_closure_guard "$release" "$(printf '34%.0s' $(seq 16))"
 echo "step 6: recovery point $point34 taken at 0039 under the fence and bound" | tee -a "$evidence/steps.txt"
@@ -355,15 +424,18 @@ reconciliation() {   # reconciliation <file> <point> <database> [complete <chang
     python -B - "$@" <<'PY'
 import json, sys
 from datetime import datetime, timezone
+import os
 out, point, database = sys.argv[1:4]
 complete = sys.argv[4:5] == ["complete"]
+billing = json.loads(os.environ.get("RECON_BILLING") or json.dumps({
+    "reconciled": False, "linked_subscriptions": 0, "pending_checkouts": 0, "unsettled_reservations": 0,
+    "open_billing_cases": 0, "closures_in_progress": 0}))
 open(out, "w").write(json.dumps({
     "format": "kalillac-restore-reconciliation v1", "point": point, "database": database,
     "prepared_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "post_backup_security": "complete" if complete else "unavailable",
     "security_changed_accounts": sys.argv[5:6] if complete else [], "closed_accounts": sys.argv[6:7] if complete else [],
-    "billing": {"reconciled": False, "linked_subscriptions": 0, "pending_checkouts": 0, "unsettled_reservations": 0,
-                "open_billing_cases": 0, "closures_in_progress": 0}}))
+    "billing": billing}))
 PY
     ssh-keygen -q -Y sign -n kalillac-restore-reconciliation -f "$vault/operator" "$1" >/dev/null 2>&1
 }
@@ -371,9 +443,25 @@ restore_and_qualify() {   # <point> <revision> <checkout> <target dir> <port> <t
     local point=$1 rev=$2 checkout=$3 dir=$4 port=$5 target_id=$6 target_db=kalillac_dr_${6:0:16} system
     local -n pgt=$7
     "${pgt[@]}" -d postgres -c "CREATE DATABASE $target_db" >/dev/null
-    for role in $roles kalillac_v1_operator kalillac_admin; do
-        "${pgt[@]}" -d postgres -c "CREATE ROLE $role NOLOGIN NOINHERIT" >/dev/null
-    done
+    local billing=""
+    if [[ $point == "$point34" ]]; then
+        # The source cluster's roles as an operator recreates them for a recovery (pg_dumpall --roles-only: attributes,
+        # memberships and the verifiers they had, the activated S and P logins included; recovery itself never
+        # exports or provisions roles), then every application login fenced.
+        billing=$billing34
+        "$bin/pg_dumpall" -h "$src/socket" -p "$src_port" -U "$OS_USER" --roles-only \
+            | grep -Ev "^(CREATE|ALTER) ROLE $OS_USER( |;)" >"$work/roles-$point.sql"
+        "${pgt[@]}" -d postgres -f "$work/roles-$point.sql" >/dev/null
+        for role in $roles kalillac_v1_operator kalillac_admin; do
+            "${pgt[@]}" -d postgres -c "ALTER ROLE $role NOLOGIN" >/dev/null
+        done
+        [[ $("${pgt[@]}" -At -d postgres -c "SELECT count(*) FROM pg_authid WHERE rolname IN ('kalillac_v1_service',
+              'kalillac_v1_operator', 'kalillac_app') AND rolpassword LIKE 'SCRAM-SHA-256\$%' AND NOT rolcanlogin") == 3 ]]
+    else
+        for role in $roles kalillac_v1_operator kalillac_admin; do
+            "${pgt[@]}" -d postgres -c "CREATE ROLE $role NOLOGIN NOINHERIT" >/dev/null
+        done
+    fi
     system=$("${pgt[@]}" -At -d postgres -c "SELECT system_identifier FROM pg_control_system()")
     local -a enroll=(register-target --target "$dir" --target-id "$target_id" --port "$port" --system-id "$system" --user "$OS_USER")
     "${dr[@]}" "${enroll[@]}" --apply --authorize "$(authorize "${enroll[@]}")" >"$evidence/target-$point.json"
@@ -384,12 +472,13 @@ restore_and_qualify() {   # <point> <revision> <checkout> <target dir> <port> <t
     [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT version_num FROM kalillac.alembic_version") == "$rev" ]]
     local -a facts=()
     [[ $point != "$point34" ]] || facts=(complete "$acct_s" "$acct_c")
-    reconciliation "$vault/reconciliation-$point.json" "$point" "$target_db" "${facts[@]}"
+    RECON_BILLING=$billing reconciliation "$vault/reconciliation-$point.json" "$point" "$target_db" "${facts[@]}"
+    local -a empty=(--empty-table finance_ledger_buckets --empty-table finance_reservations --empty-table finance_spending_holds)
+    [[ $point == "$point34" ]] || empty+=(--empty-table billing_cases)
     local -a qualify=(python -I -B deploy/release/restorecheck.py --socket "$dir/socket" --port "$port" --database "$target_db"
                       --revision "$rev" --fenced-role kalillac_app --fenced-role kalillac_registration
                       --fenced-role kalillac_migrate --point "$point" --operator-signers "$vault/operator_signers"
-                      --empty-table finance_ledger_buckets --empty-table finance_reservations
-                      --empty-table finance_spending_holds --empty-table billing_cases)
+                      "${empty[@]}")
     local check
     if [[ $point == "$point34" ]]; then
         # The populated state as restored (live sessions; the changed and the closed customer active): refused.
@@ -424,14 +513,15 @@ PY
         "$evidence/qualify-$point.txt"
     # Negative controls: evidence for the other point; tampered evidence; a fenced role able to log in.
     local other=$point34; [[ $point == "$point34" ]] && other=$point15
-    reconciliation "$vault/reconciliation-other-$point.json" "$other" "$target_db" "${facts[@]}"
+    RECON_BILLING=$billing reconciliation "$vault/reconciliation-other-$point.json" "$other" "$target_db" "${facts[@]}"
     if "${qualify[@]}" --reconciliation "$vault/reconciliation-other-$point.json" >"$evidence/qualify-other-$point.txt"; then
         echo "qualified with evidence for another point"; exit 1
     fi
     grep -q "^RESTORE_REFUSED .*recovery_evidence" "$evidence/qualify-other-$point.txt"
     cp "$vault/reconciliation-$point.json" "$vault/tampered-$point.json"
     cp "$vault/reconciliation-$point.json.sig" "$vault/tampered-$point.json.sig"
-    sed -i 's/"reconciled": false/"reconciled": true/' "$vault/tampered-$point.json"
+    sed -i -e 's/"reconciled": false/"reconciled": FLIP/' -e 's/"reconciled": true/"reconciled": false/' \
+        -e 's/"reconciled": FLIP/"reconciled": true/' "$vault/tampered-$point.json"
     if cmp -s "$vault/reconciliation-$point.json" "$vault/tampered-$point.json"; then echo "the evidence was not tampered"; exit 1; fi
     if "${qualify[@]}" --reconciliation "$vault/tampered-$point.json" >"$evidence/qualify-tampered-$point.txt"; then
         echo "qualified with tampered evidence"; exit 1
@@ -444,11 +534,75 @@ PY
     grep -q "^RESTORE_REFUSED .*fenced_roles_that_can_log_in" "$evidence/qualify-unfenced-$point.txt"
     "${pgt[@]}" -d postgres -c "ALTER ROLE kalillac_app NOLOGIN" >/dev/null
     if [[ $point == "$point34" ]]; then
-        # The restricted, audited customer recovery: the operator role P reinstates S (v1_reinstate, event
+        # The activated point: qualified with its latch active and the audited rebind named; refused when the
+        # evidence does not reconcile exactly its obligations, and when S can log in (not a --fenced-role).
+        grep -q '"check": "v1_latch", "ok": true, "value": "active"' "$evidence/qualify-$point.txt"
+        grep -q "v1_security_transition.py rebind" "$evidence/qualify-$point.txt"
+        grep -q '"linked_subscriptions": "1", "open_billing_cases": "1", "pending_checkouts": "1"' "$evidence/qualify-$point.txt"
+        local wrong n=0
+        for wrong in "$billing34_unreconciled" "$billing34_mismatched"; do
+            n=$((n + 1))
+            RECON_BILLING=$wrong reconciliation "$vault/reconciliation-billing$n-$point.json" "$point" "$target_db" "${facts[@]}"
+            if "${qualify[@]}" --reconciliation "$vault/reconciliation-billing$n-$point.json" >"$evidence/qualify-billing$n-$point.txt"; then
+                echo "qualified with obligations the evidence does not reconcile exactly"; exit 1
+            fi
+            grep -qx "RESTORE_REFUSED billing_obligations" "$evidence/qualify-billing$n-$point.txt"
+        done
+        "${pgt[@]}" -d postgres -c "ALTER ROLE kalillac_v1_service LOGIN" >/dev/null
+        if "${qualify[@]}" --reconciliation "$vault/reconciliation-$point.json" >"$evidence/qualify-s-login-$point.txt"; then
+            echo "qualified while S could log in"; exit 1
+        fi
+        grep -qx "RESTORE_REFUSED v1_authority_logins" "$evidence/qualify-s-login-$point.txt"
+        "${pgt[@]}" -d postgres -c "ALTER ROLE kalillac_v1_service NOLOGIN" >/dev/null
+
+        # Recovery, after qualification and before any service. The target now listens on loopback only.
+        "$bin/pg_ctl" -D "$dir/pg" -m fast -w restart -o "-c listen_addresses=127.0.0.1 -k $dir/socket -p $port" >/dev/null
+        # The release window's part (lib.sh rotate_runtime_credentials, unfence_only): R and A get NEW passwords, only
+        # their SCRAM verifiers sent, and LOGIN; R's restored password is refused.
+        local r_new a_new verifier pair role new old recovery=launch-schema-recovery
+        r_new=$(openssl rand -hex 32)
+        a_new=$(openssl rand -hex 32)
+        for pair in "kalillac_app:$r_new" "kalillac_registration:$a_new"; do
+            verifier=$(printf '%s' "${pair#*:}" | bash -c 'source deploy/release/lib.sh; scram_verifier')
+            "${pgt[@]}" -d postgres >/dev/null <<<"ALTER ROLE ${pair%%:*} LOGIN PASSWORD '$verifier';"
+        done
+        if PGPASSWORD=$password "$bin/psql" -X -h 127.0.0.1 -p "$port" -U kalillac_app -d "$target_db" -c 'SELECT 1' >/dev/null 2>&1; then
+            echo "the restored runtime password logs in"; exit 1
+        fi
+        # S and P: the audited rebind with the recovery deployment's NEW credential files; refused with S's restored one.
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT database_instance_id FROM kalillac.account_registration_activation") == "$instance" ]]
+        local s_new p_new runtime_url="postgresql+psycopg://kalillac_app:$r_new@127.0.0.1:$port/$target_db"
+        s_new=$(v1_password)
+        p_new=$(v1_password)
+        v1_credential kalillac_v1_service "$instance" "$recovery" "$s_new" | protected "$conf/recovery-service.json"
+        v1_credential kalillac_v1_operator "$instance" "$recovery" "$p_new" | protected "$conf/recovery-operator.json"
+        v1_credential kalillac_v1_service "$instance" "$recovery" "$s_source" | protected "$conf/restored-service.json"
+        printf '%s' "postgresql+psycopg://$OS_USER@/$target_db?host=$dir/socket&port=$port" | protected "$conf/target-admin.url"
+        if v1_transition "$conf/target-admin.url" "$conf/restored-service.json" "$conf/recovery-operator.json" "$recovery" \
+                "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply >"$evidence/v1-rebind-restored.txt"; then
+            echo "rebind accepted S's restored credential"; exit 1
+        fi
+        grep -q "restored with the database" "$evidence/v1-rebind-restored.txt"
+        v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+            "$runtime_url" rebind --release-sha "$GITHUB_SHA" | tee "$evidence/v1-rebind-dry.txt"
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT deployment_id FROM kalillac.account_security_activation") == "$deployment" ]]
+        v1_transition "$conf/target-admin.url" "$conf/recovery-service.json" "$conf/recovery-operator.json" "$recovery" \
+            "$runtime_url" rebind --release-sha "$GITHUB_SHA" --apply | tee "$evidence/v1-rebind.txt"
+        tail -n 1 "$work/v1-record.jsonl" | grep -q '"action":"v1_transition_rebind".*"outcome":"applied"'
+        [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT state || ' ' || deployment_id || ' ' || release_sha
+              FROM kalillac.account_security_activation") == "active $recovery $GITHUB_SHA" ]]
+        for pair in "kalillac_v1_service:$s_new:$s_source" "kalillac_v1_operator:$p_new:$p_source"; do
+            IFS=: read -r role new old <<<"$pair"
+            PGPASSWORD=$new "$bin/psql" -X -At -h 127.0.0.1 -p "$port" -U "$role" -d "$target_db" -c 'SELECT current_user' | grep -qx "$role"
+            if PGPASSWORD=$old "$bin/psql" -X -h 127.0.0.1 -p "$port" -U "$role" -d "$target_db" -c 'SELECT 1' >/dev/null 2>&1; then
+                echo "$role: the restored credential logs in"; exit 1
+            fi
+        done
+        # The restricted, audited customer recovery, by P over its NEW login: P reinstates S (v1_reinstate, event
         # account_reinstate); S's sessions stay ended and its restored credential stays unusable until a reset. C,
         # closed after the point, is refused: nothing revives it.
-        [[ $("${pgt[@]}" -At -d "$target_db" -f - <<SQL
-SET ROLE kalillac_v1_operator;
+        [[ $(PGPASSWORD=$p_new "$bin/psql" -X -q -v ON_ERROR_STOP=1 -At -h 127.0.0.1 -p "$port" -U kalillac_v1_operator \
+              -d "$target_db" -f - <<SQL
 SELECT outcome FROM kalillac.v1_reinstate('00000000-0000-4000-8000-0000000000c2', '$acct_s');
 SELECT outcome FROM kalillac.v1_reinstate('00000000-0000-4000-8000-0000000000c3', '$acct_c');
 SQL
@@ -466,7 +620,7 @@ SQL
 restore_and_qualify "$point15" 0015_finance_ledger "$previous" "$dst15" "$dst15_port" "$target15" pg15
 echo "step 7: the 0015 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
 restore_and_qualify "$point34" 0039_billing_closure_guard "$release" "$dst34" "$dst34_port" "$target34" pg34
-echo "step 7: the 0039 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
+echo "step 7: the activated 0039 point restored in isolation and QUALIFIED with its obligations reconciled; refused for other evidence, tampering, unreconciled or mismatched obligations, an open login and S able to log in; recovered by rotation and the audited rebind, every restored credential refused, P reinstating only the changed customer" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release
 # window.sh gives each post-migration role LOGIN back only after rotate_runtime_credentials wrote a new password to

@@ -19,14 +19,22 @@ What must hold, every check required:
 1. Schema: `revision` (alembic_version equals --revision, one of the two above), `schema_tables` (every table that
    revision has is present), `prepared_transactions` (none).
 2. No service runs before qualification: every --fenced-role exists (`fenced_roles_present`); none of them, and no
-   non-superuser login role that is a member of one, can log in (`fenced_roles_that_can_log_in`); no session of any
-   non-superuser role is open in the database (`application_sessions_open`).
+   non-superuser login role that is a member of one, can log in (`fenced_roles_that_can_log_in`); no non-superuser
+   login role can execute any V1 account-security authority (`v1_authority_logins`: kalillac.v1_* functions, so the
+   V1 service S and operator P are NOLOGIN whatever --fenced-role names); no session of any non-superuser role is
+   open in the database (`application_sessions_open`).
 3. Revived authentication material is invalid: no session that the application would accept (`usable_sessions`:
    unrevoked, unexpired, and created after its account's session epoch `users.sessions_valid_after`); no unconsumed,
    unexpired password-reset (`live_password_reset_tokens`) or email-verification token
    (`live_email_verification_tokens`); no open registration intent (`open_registration_intents`); the V1
-   account-security latch still `prepared` (`v1_latch_not_active`). Invalidation reuses the application's own
-   mechanisms (account_sessions.revoked_at, the tokens' consumed_at); on refusal the statements are printed, never run.
+   account-security latch `prepared` or `active` (`v1_latch`). An ACTIVE latch (an activated C1/C2 database) is still
+   bound to the deployment and release it was taken from, and with S and P NOLOGIN (`v1_authority_logins`) the V1
+   classifier refuses it, so neither startup nor any transition command accepts it while fenced. Only the audited
+   `tools/v1_security_transition.py rebind` leaves that state: after the release window has rotated the runtime
+   logins and before the service starts, with the recovery deployment's own S and P credential files (never the
+   restored ones; refused if a restored verifier accepts them), it gives S and P new logins and binds the latch to
+   the recovery deployment and release, verified by the classifier in the same transaction. Invalidation reuses the application's own mechanisms (account_sessions.revoked_at, the tokens'
+   consumed_at); on refusal the statements are printed, never run.
 4. Credential and account-security changes after the point are reconciled or the affected accounts restricted
    (`accounts_unrestricted`, `closed_accounts_active`). The restored database cannot know what changed in the live
    system after the point was taken, so this comes from the reconciliation evidence (below). With
@@ -120,6 +128,8 @@ TABLES_SINCE = {
 }
 # account_billing.closure_operation_id arrives with 0030, after its table.
 CLOSURE_COLUMNS_SINCE = 30
+# The V1 latch states a restore may carry: never activated, or activated (then fenced by v1_authority_logins).
+LATCH_STATES = ("prepared", "active")
 # users.quarantined_at with its guarded transitions (identity guard v3, v1_reinstate) arrive with 0022.
 QUARANTINE_SINCE = 22
 # What a restored account's password hash becomes while it is held recoverable: not an Argon2 hash, so no password
@@ -199,6 +209,11 @@ def catalog_checks(args):
            "SELECT count(*) FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND"
            f" (r.rolname = ANY ({fenced}) OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles g WHERE g.rolname = ANY ({fenced})"
            " AND pg_catalog.pg_has_role(r.oid, g.oid, 'MEMBER')))", lambda v: v == "0")
+    yield ("v1_authority_logins",
+           "SELECT count(*) FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND NOT r.rolsuper AND EXISTS ("
+           "SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace"
+           f" WHERE n.nspname = '{SCHEMA}' AND p.proname LIKE 'v1\\_%'"
+           " AND pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE'))", lambda v: v == "0")
     yield ("application_sessions_open",
            "SELECT count(*) FROM pg_catalog.pg_stat_activity a JOIN pg_catalog.pg_roles r ON r.oid = a.usesysid"
            " WHERE a.datname = pg_catalog.current_database() AND a.pid <> pg_catalog.pg_backend_pid()"
@@ -209,8 +224,9 @@ def relation_checks(args, level, evidence):
     """(check, tables, sql, expectation); sql None where the revision lacks a column. Tables are named only here."""
     def zero(value):
         return value == "0"
-    yield ("v1_latch_not_active", ("account_security_activation",),
-           f"SELECT count(*) FROM {SCHEMA}.account_security_activation WHERE state <> 'prepared'", zero)
+    yield ("v1_latch", ("account_security_activation",),
+           f"SELECT coalesce(string_agg(state, ','), 'absent') FROM {SCHEMA}.account_security_activation",
+           lambda value: value in LATCH_STATES)
     for check, tables, sql in AUTH_MATERIAL:
         yield (check, tables, sql, zero)
     complete = evidence is not None and evidence["post_backup_security"] == "complete"
@@ -461,6 +477,11 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
         return 2
     print("RESTORE_QUALIFIED")
     print("To lift the fence (not run here): " + " ".join(f"ALTER ROLE {r} LOGIN;" for r in args.fenced_role))
+    if next((r["value"] for r in results if r["check"] == "v1_latch"), "n/a") == "active":
+        print("The V1 latch was active, so S and P stay NOLOGIN: after the release window has rotated the runtime logins"
+              " and before the service starts (traffic fenced, no application session), bind it to the recovery"
+              " deployment with its NEW S and P credential files (not run here):"
+              " python tools/v1_security_transition.py rebind --release-sha <release> --apply")
     return 0
 
 

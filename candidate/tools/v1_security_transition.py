@@ -4,6 +4,7 @@ Usage (from candidate/, with the application's settings, during a maintenance wi
     python tools/v1_security_transition.py check
     python tools/v1_security_transition.py activate --release-sha <40 hex> [--apply]
     python tools/v1_security_transition.py rollback [--apply]
+    python tools/v1_security_transition.py rebind --release-sha <40 hex> [--apply]    (a restored database only)
 
 activate, in ONE transaction on the operator's administrative connection:
   1. the database is at this release's head and the classifier accepts it as `prepared` (exact catalog,
@@ -21,7 +22,12 @@ activate, in ONE transaction on the operator's administrative connection:
   application path; if that fails, the rollback runs automatically.
 
 rollback is the exact inverse (legacy grants, S and P NOLOGIN without passwords, CONNECT grants removed,
-latch back to `prepared`), verified the same way. A V1-off or older binary refuses to start against an
+latch back to `prepared`), verified the same way.
+
+rebind is only for a RESTORED database whose latch was active (deploy/release/restorecheck.py qualified it under
+the fence, S and P NOLOGIN): S and P get new logins from the recovery deployment's own credential files, never
+the restored ones, and the latch is bound to that deployment and release, verified the same way (see rebind()).
+If S then cannot log in through the application path, S and P are NOLOGIN again and nothing V1 can start. A V1-off or older binary refuses to start against an
 active latch, so redeploying an older application is never a rollback: this command is.
 
 Settings: KALILLAC_V1_TRANSITION_ADMIN_URL_FILE (a protected file holding the operator's administrative
@@ -134,6 +140,125 @@ def _passwords(environ, read_file, roles, instance, deployment):
     return service, operator
 
 
+def _verifier_accepts(password, verifier, role):
+    """Whether the password the server stores as verifier (rolpassword) would log in: SCRAM-SHA-256
+    recomputed with the stored salt and iteration count, or md5(password + role). NULL accepts nothing."""
+    if not verifier:
+        return False
+    if verifier.startswith("md5"):
+        return hmac.compare_digest(verifier, "md5" + hashlib.md5((password + role).encode("utf-8")).hexdigest())
+    match = re.fullmatch(r"SCRAM-SHA-256\$([0-9]+):([A-Za-z0-9+/=]+)\$[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+", verifier)
+    if not match:
+        return True              # an unknown form: never assumed harmless
+    try:
+        salt = base64.b64decode(match.group(2), validate=True)
+    except ValueError:
+        return True
+    return hmac.compare_digest(scram_verifier(password, int(match.group(1)), salt), verifier)
+
+
+def refence(connection):
+    """S and P back to NOLOGIN without passwords (a failed rebind's fail-closed state: the classifier then refuses
+    the active latch again, so nothing that needs V1 can start)."""
+    roles = _roles()
+    with connection.begin():
+        for role in (roles["service"], roles["operator"]):
+            connection.exec_driver_sql(f"ALTER ROLE {role} NOLOGIN PASSWORD NULL")
+
+
+def rebind(connection, *, environ, read_file, release_sha=None, apply=False):
+    """A RESTORED, fenced database whose latch was active (deploy/release/restorecheck.py qualified it): bind it to
+    this recovery deployment and release in one transaction, on the operator's administrative login (superuser:
+    it reads the restored verifiers).
+
+    The restore fence leaves S and P NOLOGIN while the latch says `active`, and the classifier accepts an active
+    latch only with S and P logins, so no V1 binary and no other transition command accepts the restored catalog.
+    That stays so: nothing here relaxes the classifier. Refused before any change unless the database is at this
+    release's head; the latch is `active`; KALILLAC_DEPLOYMENT_ID is set and differs from the restored binding (a
+    recovery is a new deployment, with credential files of its own); S and P exist and are NOLOGIN (the restore
+    fence) and R, A, S and P have no open session; the S and P files are bound to this database instance and this
+    deployment; and neither password is accepted by the verifier restored with S or P (a restored or reused
+    credential never logs in again). R and A are the release window's: it rotates their passwords and gives them
+    LOGIN behind the traffic fence with the service stopped (deploy/release/window.sh), and the classifier needs
+    the registration login A to be a login role, so rebind runs after that and before the service starts. Then: S and P get LOGIN
+    with only the SCRAM verifiers of their new passwords (and CONNECT); the latch keeps `active` and its authority
+    version and gets a new activation id, this deployment, this release and the time. Inside the same transaction
+    the classifier must accept the catalog as `active` with exactly that binding; otherwise everything rolls back.
+    Without apply it always rolls back."""
+    from sqlalchemy import text
+    from sqlalchemy.orm import Session
+    from kalillac_accounts.v1_schema import ACTIVE, AUTHORITY_VERSION, V1SchemaRefused, classify
+    if not release_sha or not _SHA.fullmatch(release_sha):
+        raise Refused("--release-sha must be the release's full 40-character commit")
+    roles = _roles()
+    deployment = environ.get("KALILLAC_DEPLOYMENT_ID", "")
+    transaction = connection.begin()
+    try:
+        connection.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
+        connection.exec_driver_sql("SET LOCAL statement_timeout = '120s'")
+        connection.exec_driver_sql("SET LOCAL ROLE " + roles["owner"])
+        session = Session(bind=connection)
+        version = session.execute(text("SELECT version_num FROM kalillac.alembic_version")).scalar_one()
+        if version != HEAD:
+            raise Refused(f"the database is at {version}, not this release's head {HEAD}")
+        restored = session.execute(text("SELECT state, deployment_id FROM kalillac.account_security_activation"
+                                        " WHERE singleton_id = 1 FOR UPDATE")).one_or_none()
+        if restored is None or restored[0] != ACTIVE:
+            raise Refused(f"the latch is {restored[0] if restored else 'absent'}; rebind needs a restored active latch")
+        if not deployment or restored[1] == deployment:
+            raise Refused("KALILLAC_DEPLOYMENT_ID must name the recovery deployment, not the restored binding's")
+        receipt = json.loads(session.execute(text(
+            "SELECT obj_description('kalillac.account_registration_activation'::regclass, 'pg_class')")).scalar_one())
+        instance = session.execute(text("SELECT database_instance_id FROM kalillac.account_registration_activation"
+                                        " WHERE singleton_id = 1")).scalar_one()
+        connection.exec_driver_sql("RESET ROLE")
+        logins = [roles["runtime"], receipt["registration_role"], roles["service"], roles["operator"]]
+        fenced = [roles["service"], roles["operator"]]
+        can_login = dict(session.execute(text("SELECT rolname, rolcanlogin FROM pg_catalog.pg_roles"
+                                              " WHERE rolname = ANY(:r)"), {"r": fenced}).all())
+        if set(can_login) != set(fenced) or any(can_login.values()):
+            raise Refused("rebind runs under the restore fence: S and P must exist and be NOLOGIN")
+        if not _ingress_closed(session, logins):
+            raise Refused("an application login still has an open session: close ingress first")
+        if not session.execute(text("SELECT has_table_privilege('pg_catalog.pg_authid', 'SELECT')")).scalar_one():
+            raise Refused("the administrative login cannot read the restored verifiers (pg_authid): use a superuser")
+        service, operator = _passwords(environ, read_file, roles, instance, deployment)
+        stored = dict(session.execute(text("SELECT rolname, rolpassword FROM pg_catalog.pg_authid"
+                                           " WHERE rolname = ANY(:r)"), {"r": [roles["service"], roles["operator"]]}).all())
+        for password in (service, operator):
+            for other in (roles["service"], roles["operator"]):
+                if _verifier_accepts(password, stored.get(other), other):
+                    raise Refused("an S or P credential is the one restored with the database: issue new ones")
+        for role, password in ((roles["service"], service), (roles["operator"], operator)):
+            # The verifier is base64 and '$'/':' only: it cannot end the literal.
+            connection.exec_driver_sql(f"ALTER ROLE {role} LOGIN PASSWORD '{scram_verifier(password)}'")
+            if not connection.execute(text("SELECT has_database_privilege(:r, current_database(), 'CONNECT')"),
+                                      {"r": role}).scalar_one():
+                connection.exec_driver_sql(f'GRANT CONNECT ON DATABASE "{connection.engine.url.database}" TO {role}')
+        connection.exec_driver_sql("SET LOCAL ROLE " + roles["owner"])
+        connection.execute(text(
+            "UPDATE kalillac.account_security_activation SET authority_version = :v, activation_id = :a,"
+            " deployment_id = :d, release_sha = :r, activated_at = clock_timestamp()"
+            " WHERE singleton_id = 1 AND state = 'active'"),
+            {"v": AUTHORITY_VERSION, "a": uuid.uuid4(), "d": deployment, "r": release_sha})
+        try:
+            after = classify(session)
+        except V1SchemaRefused as refused:
+            raise Failed(f"the classifier refused the result ({refused.reason})") from None
+        if after != ACTIVE or _binding(session) != (ACTIVE, AUTHORITY_VERSION, deployment, release_sha):
+            raise Failed("the result did not verify")
+        summary = {"command": "rebind", "from": "active_restored_fenced", "to": after, "applied": bool(apply)}
+        if apply:
+            transaction.commit()
+        else:
+            transaction.rollback()
+        return summary
+    except BaseException:
+        if transaction.is_active:
+            transaction.rollback()
+        raise
+
+
 def transition(connection, command, *, environ, read_file, release_sha=None, apply=False):
     """One transaction on connection (the operator's administrative login). Returns a summary; raises
     Refused (nothing changed) or Failed (rolled back)."""
@@ -141,6 +266,8 @@ def transition(connection, command, *, environ, read_file, release_sha=None, app
     from sqlalchemy.orm import Session
     from kalillac_accounts.v1_final_grants import e1a_statements, rollback_statements, user_columns
     from kalillac_accounts.v1_schema import ACTIVE, AUTHORITY_VERSION, PREPARED, V1SchemaRefused
+    if command == "rebind":
+        return rebind(connection, environ=environ, read_file=read_file, release_sha=release_sha, apply=apply)
     roles = _roles()
     deployment = environ.get("KALILLAC_DEPLOYMENT_ID", "")
     if command == "activate" and (not release_sha or not _SHA.fullmatch(release_sha)):
@@ -225,6 +352,9 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
     activate.add_argument("--release-sha", required=True)
     activate.add_argument("--apply", action="store_true")
     commands.add_parser("rollback").add_argument("--apply", action="store_true")
+    restored = commands.add_parser("rebind")
+    restored.add_argument("--release-sha", required=True)
+    restored.add_argument("--apply", action="store_true")
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:
@@ -266,6 +396,11 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
                 with engine.connect() as connection:
                     transition(connection, "rollback", environ=environ, read_file=read_file, apply=True)
                 outcome, code = "failed_and_rolled_back", 1
+            elif apply and args.command == "rebind" and verify_service is not None and not verify_service():
+                print("failed: S could not log in through the application path; S and P are NOLOGIN again")
+                with engine.connect() as connection:
+                    refence(connection)
+                outcome, code = "failed_and_refenced", 1
         if apply:
             _append(record, {**entry, "at": datetime.now(timezone.utc).isoformat(), "phase": "outcome",
                              "outcome": outcome})

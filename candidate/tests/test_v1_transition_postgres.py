@@ -346,3 +346,137 @@ def test_a_migration_cannot_run_down_past_an_active_latch(world):
     with pytest.raises(DBAPIError):
         migrate(w, PREVIOUS, down=True)
     assert version(w) == HEAD and latch(w)[0] == "active"
+
+
+# --- rebind: recovery of a restored database whose latch was active (B3) ----------------------------------------
+
+RECOVERY = "e2-recovery"
+RECOVERED_RELEASE = "b" * 40
+
+
+@pytest.fixture
+def restored(world):
+    """An ACTIVATED database as a restore leaves it under the fence (deploy/release/restorecheck.py): the latch
+    active and bound to the deployment it was taken from, E1a's grants, S and P NOLOGIN but still carrying the
+    verifiers they had (a restored credential), no application session. R and A are as the release window leaves
+    them before the service starts (rotated, LOGIN behind the traffic fence)."""
+    w = world
+    assert run(w, "activate", "--release-sha", RELEASE, "--apply") == 0
+    w.restored_passwords = dict(w.passwords)
+    w.runtime_engine.dispose()
+    admin_sql(w, *[f"ALTER ROLE {w.names[role]} NOLOGIN" for role in ("service", "operator")])
+    w.passwords = {"service": secret(), "operator": secret()}
+    w.environ = {**w.environ, "KALILLAC_DEPLOYMENT_ID": RECOVERY, "KALILLAC_RELEASE_SHA": RECOVERED_RELEASE}
+    yield w
+
+
+def recovery_files(w, **changes):
+    return {role: {"deployment_id": RECOVERY, **changes.get(role, {})} for role in ("service", "operator")}
+
+
+def can_log_in(w, role, password):
+    engine = create_engine(w.runtime_engine.url.set(username=w.names[role], password=password),
+                           hide_parameters=True, poolclass=__import__("sqlalchemy.pool", fromlist=["NullPool"]).NullPool)
+    try:
+        with engine.connect() as c:
+            return c.scalar(text("SELECT current_user")) == w.names[role]
+    except DBAPIError:
+        return False
+    finally:
+        engine.dispose()
+
+
+def test_a_fenced_restore_of_an_active_latch_is_refused_by_the_classifier_and_every_other_command(restored, capsys):
+    # The incompatibility this command resolves: the classifier accepts an active latch only with S and P logins,
+    # so the fenced restore is refused by startup, check, activate and rollback alike, and stays refused.
+    w = restored
+    with pytest.raises(Exception, match="inconsistent_schema"):
+        classify(w.owner_factory)
+    for argv in (("check",), ("activate", "--release-sha", RECOVERED_RELEASE, "--apply"), ("rollback", "--apply")):
+        assert run(w, *argv, overrides=recovery_files(w)) == 2
+    assert "the classifier refuses the catalog (inconsistent_schema)" in capsys.readouterr().out
+    with pytest.raises(Exception):
+        qualifies(w)
+
+
+def test_rebind_binds_the_restore_to_the_recovery_deployment_with_new_credentials_only(restored, capsys):
+    w = restored
+    before = (privileges(w), latch(w), logins(w))
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, overrides=recovery_files(w)) == 0    # dry run
+    assert (privileges(w), latch(w), logins(w)) == before
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w)) == 0
+    assert latch(w) == ("active", v1_schema.AUTHORITY_VERSION, RECOVERY, RECOVERED_RELEASE)
+    assert logins(w) == {w.names["service"]: True, w.names["operator"]: True, w.names["executor"]: False}
+    assert privileges(w) == before[0] and runtime_state(w) == (FINAL, FINAL)       # E1a untouched
+    assert classify(w.owner_factory) == v1_schema.ACTIVE
+    for role in ("service", "operator"):
+        assert can_log_in(w, role, w.passwords[role])
+        assert not can_log_in(w, role, w.restored_passwords[role])                 # the restored credential is dead
+    assert qualifies(w) is not None                                                # the recovery binding qualifies
+    for change in ({"KALILLAC_DEPLOYMENT_ID": DEPLOYMENT}, {"KALILLAC_RELEASE_SHA": RELEASE}):
+        with pytest.raises(Exception, match="authority_binding_mismatch"):        # the restored binding does not
+            qualifies(w, change)
+    records = [json.loads(line) for line in w.record.read_text().splitlines()]
+    assert records[-1]["action"] == "v1_transition_rebind" and records[-1]["outcome"] == "applied"
+    assert records[-1]["deployment_id"] == RECOVERY and records[-1]["release_sha"] == RECOVERED_RELEASE
+    assert not any(p in w.record.read_text() for p in (*w.passwords.values(), *w.restored_passwords.values()))
+
+
+@pytest.mark.parametrize("case, message", [
+    ("same_deployment", "recovery deployment"),
+    ("restored_service_password", "restored with the database"),
+    ("restored_password_in_the_other_file", "restored with the database"),
+    ("service_login_open", "restore fence"),
+    ("operator_login_open", "restore fence"),
+    ("application_session_open", "close ingress"),
+    ("credential_for_another_deployment", "credential"),
+])
+def test_rebind_refusals_change_nothing(restored, case, message, capsys):
+    w = restored
+    overrides = recovery_files(w)
+    if case == "same_deployment":
+        w.environ = {**w.environ, "KALILLAC_DEPLOYMENT_ID": DEPLOYMENT}
+        overrides = {}
+    elif case == "restored_service_password":
+        w.passwords["service"] = w.restored_passwords["service"]
+    elif case == "restored_password_in_the_other_file":
+        w.passwords["operator"] = w.restored_passwords["service"]
+    elif case == "service_login_open":
+        admin_sql(w, f"ALTER ROLE {w.names['service']} LOGIN")
+    elif case == "operator_login_open":
+        admin_sql(w, f"ALTER ROLE {w.names['operator']} LOGIN")
+    elif case == "credential_for_another_deployment":
+        overrides = recovery_files(w, operator={"deployment_id": DEPLOYMENT})
+    before = (privileges(w), latch(w), logins(w))
+    if case == "application_session_open":
+        with w.runtime_engine.connect() as held:
+            held.execute(text("SELECT 1"))
+            assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=overrides) == 2
+    else:
+        assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=overrides) == 2
+    assert message in capsys.readouterr().out
+    assert (privileges(w), latch(w), logins(w)) == before
+    assert json.loads(w.record.read_text().splitlines()[-1])["outcome"] == "refused"
+
+
+def test_rebind_refuses_a_latch_that_was_never_active(world, capsys):
+    w = world
+    w.runtime_engine.dispose()
+    w.environ = {**w.environ, "KALILLAC_DEPLOYMENT_ID": RECOVERY}
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply",
+               overrides={r: {"deployment_id": RECOVERY} for r in ("service", "operator")}) == 2
+    assert "rebind needs a restored active latch" in capsys.readouterr().out
+    assert latch(w)[0] == "prepared" and not any(logins(w).values())
+
+
+def test_a_rebind_whose_service_login_then_fails_is_fenced_again(restored, capsys):
+    w = restored
+    assert run(w, "rebind", "--release-sha", RECOVERED_RELEASE, "--apply", overrides=recovery_files(w),
+               verify_service=lambda: False) == 1
+    assert "NOLOGIN again" in capsys.readouterr().out
+    assert logins(w) == {w.names["service"]: False, w.names["operator"]: False, w.names["executor"]: False}
+    for role in ("service", "operator"):
+        assert not can_log_in(w, role, w.passwords[role])
+    with pytest.raises(Exception, match="inconsistent_schema"):                    # nothing V1 can start
+        classify(w.owner_factory)
+    assert json.loads(w.record.read_text().splitlines()[-1])["outcome"] == "failed_and_refenced"

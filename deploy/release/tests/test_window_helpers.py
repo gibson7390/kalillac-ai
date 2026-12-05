@@ -311,6 +311,8 @@ class FakeCatalog:
         assert check, sql
         if check == "fenced_roles_present":
             return self.values.get(check, str(len(self.args.fenced_role)))
+        if check == "v1_latch":
+            return self.values.get(check, "prepared")
         return self.values.get(check, "0")
 
 
@@ -355,7 +357,10 @@ def test_a_schema_missing_a_table_of_its_revision_is_refused_without_naming_it(t
     ("fenced_roles_present", "0"),
     ("fenced_roles_that_can_log_in", "1"),
     ("application_sessions_open", "2"),
-    ("v1_latch_not_active", "1"),
+    ("v1_latch", "absent"),
+    ("v1_latch", "prepared,active"),
+    ("v1_latch", "legacy"),
+    ("v1_authority_logins", "1"),
     ("usable_sessions", "3"),
     ("live_password_reset_tokens", "1"),
     ("live_email_verification_tokens", "1"),
@@ -371,6 +376,36 @@ def test_any_unqualified_fact_refuses_and_prints_no_fence_lift(check, value, tmp
     assert refused[0] == "RESTORE_REFUSED" and check in refused[1:] and "ALTER ROLE" not in out
     if check == "revision":           # a different schema: nothing that names its tables is guessed
         assert "not_checked" in out
+
+
+@pytest.mark.parametrize("latch", ["prepared", "active"])
+def test_an_activated_restore_qualifies_only_fenced_and_names_the_audited_rebind_first(latch, tmp_path, capsys):
+    # B3: an ACTIVE latch (an activated C1/C2 database) qualifies under the fence; nothing but the audited rebind,
+    # with the recovery deployment's new S and P credentials, binds it again, and it is printed before any LOGIN.
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog(v1_latch=latch)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-3 if latch == "active" else -2] == "RESTORE_QUALIFIED"
+    rebind = [i for i, line in enumerate(out) if "v1_security_transition.py rebind" in line]
+    lift = [i for i, line in enumerate(out) if line.startswith("To lift the fence")]
+    assert len(lift) == 1 and (rebind == [lift[0] + 1] if latch == "active" else rebind == [])
+    if latch == "active":
+        assert "NEW S and P credential files" in out[rebind[0]] and "before the service starts" in out[rebind[0]]
+
+
+def test_an_activated_restore_with_a_v1_login_open_is_refused_whatever_the_fenced_roles_name(tmp_path, capsys):
+    # S or P able to log in is refused even when --fenced-role names neither (v1_authority_logins).
+    catalog = FakeCatalog(v1_latch="active", v1_authority_logins="1")
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), catalog) == 2
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1].split()[1:] == ["v1_authority_logins"] and "rebind" not in out
+
+
+def test_the_v1_login_check_counts_any_non_superuser_login_that_can_execute_an_authority():
+    args = type("A", (), {"fenced_role": ["kalillac_app"]})()
+    sql = dict((c, s) for c, s, _ in restorecheck.catalog_checks(args))["v1_authority_logins"]
+    assert "r.rolcanlogin AND NOT r.rolsuper" in sql and r"p.proname LIKE 'v1\_%'" in sql
+    assert "pg_catalog.has_function_privilege(r.oid, p.oid, 'EXECUTE')" in sql and "kalillac_app" not in sql
+    assert "kalillac." not in sql                       # catalog only: valid at every revision, 0015 included
 
 
 def test_revived_sessions_are_refused_with_the_invalidation_statements_printed_not_run(tmp_path, capsys):

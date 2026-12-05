@@ -291,16 +291,20 @@ altering it. Run `plan` in the inventory and `apply` before the window; `KALILLA
 
 The DR tool restores into a fresh cluster and stops (`restored_isolated_review_required`). A restore is data
 recovery only. Nothing may serve from a restored database until `restorecheck.py` prints `RESTORE_QUALIFIED`. It
-is read-only and supports schemas 0015 and 0034, including activated commercial states. It never names a relation
+is read-only and supports schemas 0015, 0034 and 0039, including activated commercial states. It never names a relation
 before it knows the revision has it. It proves:
 
 * the expected revision, exactly that revision's tables, and no prepared transaction;
-* the application's login roles (and every member login) still `NOLOGIN`, and no non-superuser session open;
+* the application's login roles (and every member login) still `NOLOGIN`, no non-superuser login able to execute
+  any V1 account-security authority (`v1_authority_logins`: S and P are `NOLOGIN` whatever `--fenced-role`
+  names), and no non-superuser session open;
 * no live authentication material:
   * no session the application would accept;
   * no unconsumed, unexpired password-reset or email-verification token;
   * no open registration intent;
-  * the V1 latch still `prepared`;
+  * the V1 latch `prepared`, or `active` for an activated (C1/C2) database (`v1_latch`). An active latch is still
+    bound to the deployment and release it was taken from, and with S and P `NOLOGIN` the V1 classifier refuses
+    it, so neither startup nor any transition command accepts it while fenced;
 * credential and security changes made after the point are reconciled, or the accounts are restricted. Without
   complete evidence, every account must be inactive. With complete evidence (from 0022):
   * an account closed after the point must be inactive, which nothing reverses (`closed_accounts_active`);
@@ -320,6 +324,23 @@ restore target, revision, status), then either `RESTORE_QUALIFIED` with the stat
 (it never runs them) or `RESTORE_REFUSED <checks>` with the invalidation statements for the isolated restore (it
 never runs them either). `RECOVERY_OPERATOR_SIGNERS` must allow that namespace for the recovery operator.
 
+**An activated database** (latch `active`) needs one more audited step before any service starts:
+`tools/v1_security_transition.py rebind --release-sha <release> --apply` on the operator's administrative
+(superuser) login. Recovery never exports roles, passwords or memberships, so the operator recreates the cluster's
+roles first. The release window then rotates and unfences the runtime logins (R, A) behind the traffic fence, with
+the service stopped. `rebind` then runs with the recovery deployment's own S and P credential files. It is refused
+before any change unless all of these hold:
+
+* the latch is active;
+* `KALILLAC_DEPLOYMENT_ID` names a deployment other than the restored binding's;
+* S and P are `NOLOGIN`, and none of R, A, S and P has a session;
+* the files are bound to this database instance and that deployment;
+* no restored S or P verifier accepts either new password.
+
+In one transaction, S and P get `LOGIN` with only the new verifiers, and the latch is bound to the recovery
+deployment and release. The unchanged classifier must accept the result inside that transaction. If S then cannot
+log in through the application path, S and P are `NOLOGIN` again. Every outcome is appended to the operator record.
+
 **Customer-account recovery after a restore** is restricted and audited. A recoverable account comes back only by
 `tools/v1_account_support.py reinstate` (the operator role P, `v1_reinstate`, event `account_reinstate`, the
 operator's reason recorded with the operation id), after the operator has confirmed the customer's identity. Its
@@ -334,22 +355,29 @@ The steps:
 1. every mandatory role, with 0015 built by the previous release's own migrations;
 2. the login fence before anything changes, with an open application session ended;
 3. a fenced DR point at 0015, bound by `recoverycheck.py`;
-4. a migration stopped by its lock timeout and left exactly in the source state; then 0015 → 0034 under the fence,
+4. a migration stopped by its lock timeout and left exactly in the source state; then 0015 → 0039 under the fence,
    with both schema digests;
 5. `commercialcheck.py catalog` and `migrationcheck.py` through the migration login acting as the owner role, and
    refused for a direct read, a login without the owner membership, a superuser login and another owner setting;
    then three customers with live sessions seeded (unchanged, credentials changed after the point, closed after it);
-6. a fenced DR point at 0034, populated;
+   then the C1/C2 commercial state: a live subscription, a pending Checkout and an open dispute, and V1 activated by
+   the real `v1_security_transition.py activate`;
+6. a fenced DR point at 0039, populated and activated;
 7. both points restored in isolation and `RESTORE_QUALIFIED` with signed evidence, and refused for:
    * evidence for the other point;
    * tampered evidence;
    * a fenced role able to log in.
 
-   The populated 0034 restore is first refused (live sessions, unrestricted accounts, an active closed account);
-   the printed statements are run with every guard in force; it then qualifies. The operator role P reinstates the
-   changed customer (sessions still ended, restore gate and unusable credential kept) and is refused for the closed
-   one;
-8. a runtime password set through its SCRAM verifier logs in, and the previous one is refused.
+   The populated, activated 0039 restore is made with the source's roles as an operator recreates them
+   (`pg_dumpall --roles-only`, with their old verifiers) and fenced. It is first refused (live sessions,
+   unrestricted accounts, an active closed account); the printed statements are run with every guard in force; it
+   then qualifies with evidence reconciling exactly its obligations (the latch `active`), and is refused for
+   unreconciled or mismatched obligations and with S able to log in. Recovery: R and A get new passwords and
+   `LOGIN`. `rebind` is refused with S's restored credential, then binds the latch with new S and P credentials.
+   Every restored credential (R, S, P) is refused. P, over its new login, reinstates the changed customer (sessions
+   still ended, restore gate and unusable credential kept) and is refused for the closed one;
+8. `rotate_runtime_credentials` for both post-migration roles: per role, the new password logs in (libpq, psycopg);
+   the previous one, the stored verifier and the unix socket are refused.
 
 ### Restoration rehearsal before the migration window (`rehearsalcheck.py`)
 
