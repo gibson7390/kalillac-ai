@@ -88,3 +88,51 @@ def test_the_ops_url_must_be_loopback(value, ok):
 def test_both_are_optional():
     settings = load_admin_settings({"KALILLAC_ADMIN_TOKEN_SHA256": DIGEST})
     assert settings.plan_price_cents is None and settings.ops_url is None
+
+
+# --- the emergency spending control as the owner may rely on it (kalillac_admin.spending) ------------------------
+from kalillac_admin import spending  # noqa: E402
+
+PAUSED = {"paused": True, "changed_at": "2026-12-16T00:00:00+00:00", "revision": 4}
+OPEN = {"paused": False, "changed_at": None, "revision": 0}
+NONE_OUTSTANDING = {"count": 0, "microusd": 0, "oldest": None}
+TWO_OUTSTANDING = {"count": 2, "microusd": 1500000, "oldest": "2026-12-15T23:59:00+00:00"}
+
+
+@pytest.mark.parametrize("hold, protection, outstanding, state, admissions", [
+    (OPEN, "off", NONE_OUTSTANDING, "protection_disabled", "not_controlled"),
+    (PAUSED, "off", NONE_OUTSTANDING, "hold_requested_not_enforced", "not_controlled"),
+    (OPEN, "on", TWO_OUTSTANDING, "open", "admitted_within_limits"),
+    (PAUSED, "on", NONE_OUTSTANDING, "admissions_blocked", "blocked"),
+    (PAUSED, "on", TWO_OUTSTANDING, "admissions_blocked_operations_outstanding", "blocked"),
+    (PAUSED, "on", {"unavailable": "not_readable"}, "admissions_blocked_outstanding_unknown", "blocked"),
+    (PAUSED, "on", None, "admissions_blocked_outstanding_unknown", "blocked"),
+    ({"unavailable": "not_readable"}, "on", NONE_OUTSTANDING, "unknown", "unknown"),
+    (PAUSED, "invalid", NONE_OUTSTANDING, "unknown", "unknown"),
+    ({"paused": "yes"}, "on", NONE_OUTSTANDING, "unknown", "unknown"),
+])
+def test_the_spending_control_distinguishes_every_state(hold, protection, outstanding, state, admissions):
+    found = spending.spending_control(hold, protection, outstanding)
+    assert (found["state"], found["new_admissions"]) == (state, admissions)
+    assert found["state"] in spending.STATES
+
+
+@pytest.mark.parametrize("hold", [PAUSED, OPEN, {"unavailable": "x"}])
+@pytest.mark.parametrize("protection", ["on", "off", "invalid"])
+@pytest.mark.parametrize("outstanding", [NONE_OUTSTANDING, TWO_OUTSTANDING, None])
+def test_the_spending_control_never_claims_provider_spending_stopped(hold, protection, outstanding):
+    found = spending.spending_control(hold, protection, outstanding)
+    assert found["provider_spending_stopped"] == "not_established"
+    assert "stopped" not in found["summary"].lower()
+
+
+def test_outstanding_operations_are_reported_with_their_count_and_amount():
+    found = spending.spending_control(PAUSED, "on", TWO_OUTSTANDING)
+    assert found["outstanding"] == TWO_OUTSTANDING and "2 previously admitted" in found["summary"]
+    assert spending.spending_control(PAUSED, "on", {"count": -1, "microusd": 0})["outstanding"] == "unknown"
+
+
+def test_a_hold_requested_with_protection_off_is_said_not_to_block_anything():
+    found = spending.spending_control(PAUSED, "off", NONE_OUTSTANDING)
+    assert found["hold"] == "requested" and found["protection"] == "disabled"
+    assert "NOT blocked" in found["summary"]

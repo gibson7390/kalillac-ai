@@ -1051,14 +1051,25 @@ def build_account_router(
             if refresh is None or v1_authority is None:
                 return await call_authority("request_own_deletion", **arguments)
 
-            code, result = await run_in_threadpool(
-                refresh, user_id, arguments["operation_id"],
-                lambda: v1_authority.request_own_deletion(**arguments),
-            )
+            # On billing's own admitted worker thread, never the threadpool sign-in uses (A4): a closure
+            # waiting on Stripe cannot hold a thread a sign-in needs, and past billing's admission limit it
+            # is refused at once (billing_unavailable, nothing closed).
+            from kalillac_billing.deadlines import BillingAdmissionRefused, run_billing
+            from kalillac_billing.service import CLOSURE_RESOLUTION_CODES
+            try:
+                code, result = await run_billing(
+                    refresh, user_id, arguments["operation_id"],
+                    lambda: v1_authority.request_own_deletion(**arguments),
+                )
+            except BillingAdmissionRefused:
+                return DeletionRequested("billing_unavailable", None, False)
             if result is not None:
                 return result
             if code in ("billing_resolution_required", "checkout_attempt_unresolved",
-                        "checkout_attempt_pending", "checkout_attempt_escalated"):
+                        "checkout_attempt_pending", "checkout_attempt_escalated") or code in CLOSURE_RESOLUTION_CODES:
+                # A3: an obligation of the customer (another live subscription, an amount owed, a payment
+                # in flight, a Checkout completed meanwhile). Nothing changed; the session stays so the
+                # customer can manage billing, pay or contact support, and retry.
                 return DeletionRequested("billing_resolution_required", None, False)
             if code == "outcome_unknown":
                 return DeletionRequested("outcome_unknown", None, False)

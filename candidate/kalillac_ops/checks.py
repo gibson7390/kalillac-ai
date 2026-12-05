@@ -502,8 +502,11 @@ def recovery(status_provider: Callable, *, rehearsal_max_age_days: int,
         status = status_provider()
         if status is None:
             return result("recovery", DISABLED, "recovery_monitoring_not_configured")
+        # Only a QUALIFIED rehearsal satisfies or clears anything; an isolated restore is reported apart.
         facts = {"last_rehearsal_at": status.last_rehearsal_at,
-                 "rehearsal_failed": status.rehearsal_failed_since_success}
+                 "rehearsal_failed": status.rehearsal_failed_since_success,
+                 "last_restore_at": getattr(status, "last_restore_at", None),
+                 "restore_awaiting_qualification": getattr(status, "restore_awaiting_qualification", False)}
         if status.unreadable:
             return result("recovery", UNKNOWN, "ledger_unreadable", **facts)
         if status.rehearsal_failed_since_success:

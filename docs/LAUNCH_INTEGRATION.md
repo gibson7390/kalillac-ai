@@ -3,13 +3,54 @@
 For the reviewer (Codex), the overseer and the owner. Nothing here has been run on a host, pushed, merged into
 `main` or dispatched. Branch `release/launch-0034` exists locally only.
 
-* **Release candidate (code-complete) commit:** `b0c01415a3ddf20775e4ead26ebb9440b0883bf9` (`b0c0141`). Every
-  hosted run and the N1 `RELEASE_COMMIT` use exactly this commit. Later commits on the branch change only
-  `docs/`: `git diff b0c0141 HEAD -- . ':!docs'` is empty.
+* **Release candidate:** the commit that adds §0 below (its full SHA accompanies its hand-over; call it `$V`). It
+  corrects every launch-blocking finding of the independent audit of `b0c01415a3ddf20775e4ead26ebb9440b0883bf9`,
+  which it supersedes. Every hosted run and the N1 `RELEASE_COMMIT` use exactly `$V`.
 * **Launch schema:** 0034 (`0034_commercial_checkout_fence`), migrated from production's 0015 (`54e38ecf`). The
   requirement files are identical to production's: the venv `/opt/kalillac-venv-440924a9` is kept.
-* **Not at launch:** MFA (0035/0036) and S4 keys (0037/0038). Their work is preserved untouched in its own
-  checkpoints and worktrees.
+* **Not at launch:** MFA (0035/0036), S4 keys (0037/0038) and the file assistant (profile F1, protected AI
+  behaviour, owner-supervised). Their work is preserved untouched in its own checkpoints and worktrees.
+
+## 0. Final release defect correction (audit of `b0c0141`)
+
+Every row below is corrected **in code with a regression test** in `$V`. Documentation changes alone count for
+nothing here. "Runtime" is what only a real host (hosted runner, staging or production) can still show.
+
+| Id | Source files | Safety invariant | Regression tests (local result) | Remaining runtime verification |
+| --- | --- | --- | --- | --- |
+| 1 Migration window | `deploy/release/window.sh`, `lib.sh` (`migration_settle`, `migration_outcome`, `unfence_only`, `writer_may_run_new`, `old_release_processes`, `db_identity`, `schema_digest`, traffic fence), `migrationcheck.py` | The previous release runs again only when the exact migration unit has ended, no migration process or session or prepared transaction remains, and the database is this cluster at exactly the source revision and schema digest. `migrated` requires exactly the rehearsed release digest. Anything else is `unknown`: nothing starts, nothing unfences. The exit status decides nothing. After `migrated`, only `POST_MIGRATION_LOGIN_ROLES` log in again. No previous-release process or writer that references it may run. The migration login is proven to reach exactly the fenced database. Failure handling ignores INT/TERM/HUP. | `tests/test_migration_outcome.py`: interruption (stop → settle → read), the revision never read while unsettled, delayed commit → `migrated`, unknown outcome (processes, sessions, prepared transactions, identity, digest, revision), old writers kept stopped, only named roles unfenced (20 pass, 1 Linux-only). `test_window_scripts.py` order and outcome invariants (30 pass). | Hosted `launch-schema-rehearsal` (the fence before the migration, lock-timeout abort left in the source state). A staging window with a forced interruption and a forced failure, under real systemd. |
+| 2 Closure (A3) | `candidate/kalillac_billing/service.py`, `closure.py`, `gateway.py`, `stripe_gateway.py`, `router.py`; `kalillac_accounts/router.py` | A customer is closed only after a complete customer-wide reading, taken under the billing gate, finds nothing they can still be charged for. The reading covers open Checkout Sessions (expired and read back), subscriptions, owed invoices and non-final PaymentIntents. Incomplete listings, provider failures, page limits, mismatched identities, unconfirmed expiries and no remaining time all refuse. A late subscription after closure is cancelled and opens a `closed_account` case. Cancellation, billing access and support are unchanged. No refund or dispute policy. Billing cannot be turned off again by a profile. | `test_billing_closure_account_wide.py` (rewritten: 64 cases; the unsafe "unreachable closes" expectations replaced); `test_billing_deadlines.py`; `test_billing_closure.py`; fakes in `test_billing.py`. With the other billing files: 444 + 251 pass (fork run); the changed set 490 pass here. | Hosted commercial V2 (PostgreSQL closure suites). Stripe test-mode probes for the customer invoice, PaymentIntent and open-session listings (extend P5). |
+| 3 Recovery point binding | `deploy/release/recoverycheck.py`, `rehearsalcheck.py` (receipt v2), `lib.sh` (`dr_create_point`, `dr_inspect_point`, `dr_bound`, `dr_profile_user`, `filestore_bound`), `window.sh`, `backup-window.sh`; `deploy/recovery/recovery.py` (inspect reports the inventory's binding fields) | A point counts only when decrypted and bound to: this cluster's system id and database; this run's maintenance id; creation inside this run's fence window; the commit and revision; and the FileStore the application actually uses. The DR profile must name this cluster. The rehearsal receipt is signed and binds the source system id and both schema digests; equal digests are refused. Revision strings and timestamps alone are refused. | `test_rehearsalcheck.py` (26 pass, substitutions included); `test_window_helpers.py` recoverycheck binding cases (106 pass with the preflight file). | Hosted DR and launch-schema runs; the operator's real rehearsal receipt. |
+| 4 Restore qualification | `deploy/release/restorecheck.py`; `deploy/release/tests/launch-schema-rehearsal.sh` | Per-revision queries for 0015 and 0034 that never name an absent relation. Activated commercial states are supported. A restore stays refused until fenced roles cannot log in and no session is open, no live authentication material remains, the latch is still `prepared`, credential changes are reconciled or every account is restricted, closures are preserved, and obligations are reconciled. All of this needs operator-signed evidence for this point and database, at most 72 h old. No 0035–0038, S4 or MFA. | `test_window_helpers.py` restorecheck section (fixed: the outcome line is not a check line). The rehearsal script qualifies 0015 and 0034, with negative controls for other-point evidence, tampering and an open login. | Hosted `launch-schema-rehearsal`. A support procedure for restored accounts while `post_backup_security` is unavailable (open, below). |
+| 5 Commercial activation | `deploy/release/reconfigure.sh`, `commercialcheck.py`, `lib.sh` (`read_profile`: `PROFILE_V1_LATCH`, `PROFILE_IMPORTS`, `PROFILE_AI_BEHAVIOUR`), `envcheck.py --expect`, `profiles/C1`, `C2`, new `F1-files` | C1 applies the E2 latch transition itself, behind the traffic fence with the service and writers stopped, in the service's own context, and reads it back bound to `DEPLOYMENT_ID` and the release. The next start must carry exactly `KALILLAC_RELEASE_SHA` and `KALILLAC_DEPLOYMENT_ID`. The production preflight checks runtime imports, the catalog through the migration login on the same database, and the live process binding. On failure the latch is rolled back (E2 `rollback --apply`) before the previous policy starts behind the fence. The file assistant and other protected AI flags are refused outside an owner-supervised profile with the owner's approval file; C1 and C2 keep them off. | `test_profiles.py` (24 pass: C1/C2 keep protected AI off, F1 alone, latch and import validation); `test_commercialcheck.py` (8 pass, 1 Linux-only: usage, imports, fail-closed catalog, no value printed, unbound process refused); `test_window_scripts.py` activation order and rollback order. The rehearsal script runs `commercialcheck.py catalog` on the real 0034 schema. | Staging run of C1 (E2 under systemd with the service context, `LoadCredential` pass-through) including a forced failure after E2. Then C2 after the Stripe probes. |
+| 6 Backup window | `deploy/release/backup-window.sh`, `lib.sh` (`restore_service` helpers, traffic fence, `dr_*`), `deploy/ops/kalillac-backup.service.template`, `.timer.template` | No traffic and no DB login reach an unverified process. A restarted service is verified by identity, configuration, approved environment and isolation behind the traffic fence. A failure stops it and re-fences, and the traffic fence stays. Every failure, preflight included, is recorded truthfully; success lines are never replayed. The recorder comes from the release being backed up. `--scheduled` refuses without the owner's per-release approval, and the timer stays disabled. | `test_window_scripts.py` (backup order, failure handling, recorder path, schedule approval). | Staging: one `BACKUP_VERIFIED`, and one forced failure showing `BACKUP_FAILED_SERVICE_RESTORED` and `MONITORING_FAILURE_RECORDED`; only then the owner's approval file. |
+| 7 Storage and isolation | `deploy/release/volumecheck.py`, `lib.sh` (`storage_paths`, `verify_volume_encryption`, `verify_process_isolation`), `check.sh`, `stage.sh` | Production coverage is derived from the running processes: PostgreSQL data, WAL and tablespaces; the application's live `KALILLAC_*` storage; the ops state, rollback, FileStore and collection paths; and every swap area. A configured list only adds. Every member of a RAID, LVM or btrfs stack must reach `CRYPT-`. The application must run non-root, with all UIDs equal, no capabilities, a matching unit `User=`, a user distinct from the ops, recovery, DB and migration users, and quiet units running as their own users. | `test_volumecheck.py` (19 pass via the Windows path mapper; the direct run errors only on `:` in Windows paths): mixed stack, RAID, btrfs, swap, memory file systems. | Production host: the app as a non-root user; encrypted volumes and swap; `EDGE_USER` and nft. All three are blockers today. |
+| 8 Billing deadlines (A4) | `candidate/kalillac_billing/deadlines.py`, `closure.py`, `service.py`, `router.py`; `kalillac_accounts/router.py` | One 120 s closure deadline covers the gate transaction, lock waits (limits reset after each), provider calls and closure admission (25 s left). Provider-uncertainty accounting and the 16 call slots are unchanged, and the slot-release defect is fixed. Billing HTTP work runs on its own threads (at most 6, refused at once past that), so billing exhaustion never blocks sign-in. | `test_billing_admission.py` (3, including real routes: billing exhausted, sign-in 200; negative control fails on the shared threadpool); `test_billing_deadlines.py`; `test_billing_elapsed_bounds.py`. | Hosted commercial V2 (PostgreSQL deadline behaviour). Connection acquisition stays bounded by billing's 2 s pool timeout, not the remaining deadline (documented). |
+| 9 Spending display | `candidate/kalillac_admin/spending.py` (new), `app.py`, `dashboard/app.js`, `index.html` | The emergency control reports each fact separately: disabled, hold requested (and whether anything enforces it), admissions blocked, operations outstanding, or unknown. `provider_spending_stopped` is always `not_established`. | `test_owner_business.py` (65 pass), `test_owner_admin.py`. | Owner review of the dashboard on staging. |
+| 10 Recovery monitoring | `candidate/kalillac_ops/recovery_status.py`, `checks.py`, `tools/ops_record_recovery.py` (`qualify`) | An isolated restore is data recovery only. Only an attested `restore_qualified` on a point with a recorded restore is a qualified rehearsal. `restore_refused` is a failed one. A restore never clears a failure. | `test_ops_recovery_evidence.py` (25 pass), `test_ops_checks.py`. | Hosted ops-monitoring (402 + 18 pinned cases). |
+| 11 Hosted verification | `.github/workflows/*` (13 workflows), `.github/scripts/ops_junit_gate.py`, `.github/ops-tests/*.ids`, `ci/commercial/catalogue.py` and manifests, `deploy/release/tests/launch-schema-rehearsal.sh`, `test_preflight.py` | Deploy-tooling packages and checks the actual candidate (`APP_BLOB`, head, bundle, sums). Every `verify/<name>/**` branch triggers exactly its workflow, with no path filter, at `head_sha == $V`. The rehearsal fences before migrating, provisions every mandatory role (including `KALILLAC_ADMIN_ROLE`), and qualifies 0015 and 0034. The ops gates fail on a non-zero pytest status and pin exact test identities. All 24 commercial manifests regenerated, with negative controls and sanitization unchanged. | `ci/commercial/tests` (32 pass); `manifest.py check` (digest `22996a0e0a1b44ee03d4b987343d32fd78ddcfcf94d894e582c6b266baa950ba`); ops gate negative controls (status, missing, extra, skip); candidate packaging rehearsed locally; `test_preflight.py` fixed (it pinned head 0015, so hosted would have failed). | The hosted runs themselves (§6), not initiated. |
+
+**A1–A7 and C0.**
+* **A1/A2** (Checkout fencing and resolution): unchanged; the C0.3 audit is still open.
+* **A3**: corrected in row 2. The earlier provider-unavailable rule is removed.
+* **A4**: corrected in row 8.
+* **A5** (operation binding): unchanged.
+* **A6** (owner-admin privileges): unchanged; C1.3 follow-ups stay post-launch.
+* **A7** (migration predecessors): unchanged; its PostgreSQL tests run in V2.
+
+**C0 stays open:**
+* C0.1, the hosted commercial run at `$V`;
+* C0.2, the Stripe probes, now including the A3 listings;
+* C0.3, Codex's verdict on A1–A7 including the A3/A4 corrections.
+
+**Independent review required (inherited or Codex-authored components):**
+* `deploy/recovery/recovery.py`: the DR tool generally, and this candidate's additive `inspect` fields;
+* `kalillac_ops/recovery_attest.py` (F-2), still under independent review;
+* `candidate/tools/v1_security_transition.py` (E2), which `reconfigure.sh` now runs in production;
+* `deploy/release/restorecheck.py`, as rewritten here.
+
+**Pre-existing test fixes found during this work:** `test_preflight.py` (head 0015) and the seven stale billing pins
+the fork listed, each a test expectation, not code.
 
 ## 1. What was integrated
 
@@ -41,11 +82,12 @@ enforcement, Spaces, file management, and document, spreadsheet and presentation
 (`kalillac_files`: docx, xlsx, pptx and decks), support requests, owner administration, monitoring and
 disaster recovery. `kalillac_files`, `kalillac_spaces` and `kalillac_accounts` are unchanged since `9a29737`.
 
-**Activation path.** N1 is a dormant migration release (every new flag off). Then C1 turns on accounts, Spaces,
-files, usage, support and safeguards, with billing still off. C2 turns on billing after Stripe verification. Both
-go through `reconfigure.sh`, which has automatic rollback.
+**Activation path.** N1 is a dormant migration release (every new flag off). Then C1 turns on accounts with the
+V1 latch transition, Spaces, usage, support and safeguards, with billing still off. C2 turns on billing after Stripe
+verification. Both go through `reconfigure.sh`, which has automatic rollback. The file assistant (F1) is a separate,
+owner-supervised profile and not part of the launch (§0, row 5).
 
-## 2. Integration defects found and fixed in `b0c0141`
+## 2. Integration defects found and fixed in `b0c0141` (earlier; see §0 for the audit corrections)
 
 1. **`window.sh` could never accept a recovery point.** It ran `recovery.py inspect` as root, and the DR tool
    refuses root (`root_execution_refused`) and any collection not private to its user. It now runs as
@@ -98,6 +140,9 @@ go through `reconfigure.sh`, which has automatic rollback.
 
 ## 5. Release safety (Package 4)
 
+As integrated in `b0c0141`. Where §0 corrects a mechanism (the window's outcome and fence, point binding,
+encryption coverage, restore qualification, the backup window), §0 is what holds in `$V`.
+
 | Requirement | Mechanism | State |
 | --- | --- | --- |
 | Verified encrypted storage | `volumecheck.py`. `window.sh`, `reconfigure.sh` and `backup-window.sh` refuse an empty `ENCRYPTED_PATHS` in production; `check.sh` reports it | Enforced. Volumes still to be provisioned (E-1, E-2). |
@@ -111,7 +156,7 @@ go through `reconfigure.sh`, which has automatic rollback.
 | Unqualified restore never serves | The DR tool never starts anything; `restorecheck.py` requires NOLOGIN roles and no live authentication material; the rehearsal environment is discarded | Enforced |
 | Explicit owner authorization before cutover | The typed `MIGRATE <point>`, after `READY_FOR_WINDOW` | Enforced |
 
-## 6. Hosted verification (Package 5), all at `b0c01415a3ddf20775e4ead26ebb9440b0883bf9`
+## 6. Hosted verification, all at `$V`
 
 **Rules:**
 * Nothing is pushed or dispatched without the owner's authorization.
@@ -119,98 +164,122 @@ go through `reconfigure.sh`, which has automatic rollback.
 * Runners are `ubuntu-24.04` (1x minutes).
 * *Expected* is a recorded median or an estimate (E). *Maximum* is the sum of `timeout-minutes`.
 
-**Trigger isolation.** Each `verify/<name>/**` branch triggers exactly one workflow. No other workflow listens on
-`verify/**`: the `feat/**` co-triggers (S2, S3, encryption foundation, Spaces) and `ops/**` do not match. This
-commit adds the `verify/deploy-tooling/**` trigger.
+**Exact attribution.**
+* Every workflow below runs from a push of `$V` to its own `verify/<name>/**` branch. Its run's `head_sha` is `$V`
+  itself, never a pull-request merge commit.
+* No other workflow listens on those branches. `feat/**` and `ops/**` do not match `verify/**`.
+* Push triggers carry no path filter. After the first push, `$V` is already on the remote and later pushes carry no
+  new commits, so a path filter would have skipped those runs silently.
+* No pull request is needed: V3 is thirteen pushes in total, not a draft PR.
 
-`V=b0c01415a3ddf20775e4ead26ebb9440b0883bf9`
+```
+V=<full SHA of the candidate>; S=${V:0:8}
+```
 
 ### Wave V1: changed areas, isolated
 
 | Workflow | Command | Expected / max (min) |
 | --- | --- | --- |
-| `deploy-tooling-verification` | `git push origin $V:refs/heads/verify/deploy-tooling/launch-b0c0141` | 8 (E) / 40 |
-| `ops-monitoring-verification` | `git push origin $V:refs/heads/verify/ops-monitoring/launch-b0c0141` | 10 / 60 |
-| `disaster-recovery-verification` | `git push origin $V:refs/heads/verify/disaster-recovery/launch-b0c0141` | 6 / 20 |
-| `launch-schema-rehearsal` | `git push origin $V:refs/heads/verify/launch-schema/launch-b0c0141` | 8 (E) / 20 |
+| `deploy-tooling-verification` | `git push origin $V:refs/heads/verify/deploy-tooling/launch-$S` | 10 (E) / 40 |
+| `ops-monitoring-verification` | `git push origin $V:refs/heads/verify/ops-monitoring/launch-$S` | 10 / 60 |
+| `disaster-recovery-verification` | `git push origin $V:refs/heads/verify/disaster-recovery/launch-$S` | 6 / 20 |
+| `launch-schema-rehearsal` | `git push origin $V:refs/heads/verify/launch-schema/launch-$S` | 12 (E) / 30 |
 
-**V1 total:** 32 / 140.
+**V1 total:** 38 / 150 (was 32 / 140: two restores and a 0015 point added to the rehearsal).
 
 ### Wave V2: the commercial backend
 
 | Workflow | Command | Expected / max (min) |
 | --- | --- | --- |
-| `commercial-backend-verification` (15 jobs, 4 PostgreSQL shards) | `git push origin $V:refs/heads/verify/commercial-backend/launch-b0c0141` | 150 (E) / 815 |
+| `commercial-backend-verification` (15 jobs, 4 PostgreSQL shards) | `git push origin $V:refs/heads/verify/commercial-backend/launch-$S` | 150 (E) / 815 |
 
 ### Wave V3: previously accepted functionality, regression
 
-One draft pull request `release/launch-0034 → main`, opened and never merged without separate authorization. It
-triggers the pull-request workflows once. Expected / max (min):
+| Workflow | Command | Expected / max (min) |
+| --- | --- | --- |
+| `code-structure-frontend-verification` | `git push origin $V:refs/heads/verify/code-structure/launch-$S` | 12 / 90 |
+| `safety-helpfulness-regression` | `git push origin $V:refs/heads/verify/safety-helpfulness/launch-$S` | 2 / 30 |
+| `subscription-foundation-verification` | `git push origin $V:refs/heads/verify/subscription-foundation/launch-$S` | 16 / 75 |
+| `file-generation-verification` | `git push origin $V:refs/heads/verify/file-generation/launch-$S` | 10 / 15 |
+| `encryption-s2-governed-verification` | `git push origin $V:refs/heads/verify/encryption-s2/launch-$S` | 15 / 45 |
+| `encryption-foundation-verification` | `git push origin $V:refs/heads/verify/encryption-foundation/launch-$S` | 1 / 20 |
+| `encryption-s3-verification` | `git push origin $V:refs/heads/verify/encryption-s3/launch-$S` | 46 / 90 |
+| `spaces-verification` | `git push origin $V:refs/heads/verify/spaces/launch-$S` | 4 / 30 |
 
-* `code-structure-frontend-verification` 12 / 90
-* `safety-helpfulness-regression` 2 / 30
-* `subscription-foundation-verification` 16 / 75
-* `file-generation-verification` 10 / 15
-* `encryption-s2-governed-verification` 15 / 45
-* `encryption-foundation-verification` 1 / 20
-* `encryption-s3-verification` 46 / 90
-* `spaces-verification` 4 / 30
+**V3 total:** 106 / 395. **Total:** about 294 expected, 1,360 maximum (V1+V2+V3).
 
-**V3 total:** 106 / 395.
+**Side effect of removing the push path filters.** `encryption-s2`, `spaces` and `file-generation` now also run on
+every push to their `feat/**` branches, not only when their paths change. That costs at most 45 + 30 + 15 minutes per
+such push. It does not affect this release.
 
-Opening a PR is outward-facing and needs authorization. Without it, `git push origin $V:refs/heads/feat/launch-b0c0141`
-runs S2, S3, encryption foundation and Spaces only (66 / 185).
-
-**Total:** about 288 expected, 1,350 maximum (V1+V2+V3).
+**Gate G1 per run:** `gh run list --workflow <file> --branch verify/<name>/launch-$S --json headSha,event,conclusion,attempt`
+must show `headSha == $V`, `event == push`, `conclusion == success` and `attempt == 1`.
 
 ### Mandatory coverage (the gates fail closed)
 
 * **commercial:**
-  * every suite's JUnit equals its committed manifest (24 suites; commercial-unit has 40 files, 1,109 tests and
-    a 2,045-case minimum);
-  * manifest digest `5ce71c0b0e756fb97b028bda2dc832d92faf1645f9d98f967f0e9aacc5e3a686`;
-  * no skip in no-skip files (`test_owner_admin.py` included) or outside `skip-allowlist.txt`.
-* **ops:** at least 322 unit cases (was 300; `test_ops_encryption_at_rest.py` added) and 14 PostgreSQL cases;
-  no failure, error or skip.
+  * every suite's JUnit equals its committed manifest (24 suites, regenerated for the A3/A4 tests, with
+    `test_billing_admission.py` added to commercial-unit and the required files);
+  * manifest digest `22996a0e0a1b44ee03d4b987343d32fd78ddcfcf94d894e582c6b266baa950ba`;
+  * no skip in no-skip files or outside `skip-allowlist.txt`;
+  * pytest exit 0;
+  * negative controls and evidence sanitization as before.
+* **ops:**
+  * exactly the pinned identities in `.github/ops-tests/ops-unit.ids` (402) and `ops-pg.ids` (18): none missing, extra
+    or duplicated;
+  * pytest exit status 0, now recorded and gated; it was previously discarded;
+  * no failure, error or skip.
 * **deploy-tooling:**
-  * `test_preflight`, `test_verifiers`, `test_window_helpers`, `test_volumecheck`, `test_profiles`, and the new
-    `test_rehearsalcheck` (real OpenSSH signatures, including negative controls) and `test_window_scripts`;
-  * the package build;
+  * the checked-out commit is `$V`;
+  * N1's `APP_BLOB` and head are `$V`'s;
+  * a package built for `$V` carries `$V` in `PACKAGE.txt` and its bundle, and its sums verify;
+  * shellcheck;
   * git provenance;
-  * the disposable systemd activation.
+  * the disposable systemd activation;
+  * `test_preflight` (now at head 0034), `test_verifiers`, `test_window_helpers`, `test_volumecheck`, `test_profiles`,
+    `test_rehearsalcheck`, `test_window_scripts`, `test_migration_outcome`, `test_commercialcheck`.
 * **DR:** `deploy/recovery/test_recovery.py`.
-* **launch-schema:**
-  * 0015 → 0034 on the real schema;
-  * a lock-timeout abort left at 0015;
-  * the fence;
-  * a DR backup and restore;
-  * `restorecheck.py` qualified with the fence and refused without it.
+* **launch-schema**, in this order:
+  1. every mandatory role, including the admin role 0032 needs;
+  2. 0015 built by `54e38ecf`;
+  3. the fence before anything changes, with an open session ended;
+  4. a fenced 0015 point, bound;
+  5. a lock-timeout abort left in the source state;
+  6. 0015 → 0034, with digests;
+  7. `commercialcheck.py catalog`;
+  8. a fenced 0034 point, bound;
+  9. both restores qualified with signed evidence, and refused for other-point evidence, tampered evidence and an
+     open login.
 
 ### Independent acceptance gates
 
 | Gate | Condition | Owner of the verdict |
 | --- | --- | --- |
-| G1 | Every V1–V3 run green on its first attempt, with `head_sha == $V` | Codex |
-| G2 | Commercial C0 (`docs/ENGINEERING_ROADMAP.md`): C0.1 the hosted commercial run green (V2); C0.2 Stripe test-mode probes P1, P2, P3, P5 match; C0.3 Codex reports no open finding on A1–A7 (`a3cd3bb`…`c160f6b`), with every earlier finding answered in a commit and re-reviewed | Codex, owner |
-| G3 | Independent review of `bbbe912..b0c0141`: the dashboard privacy boundary, the backup window's failure paths, the rehearsal gate, and the two fixes in §2 | Codex |
+| G1 | Every V1–V3 run green on its first attempt, from a push, with `head_sha == $V` | Codex |
+| G2 | Commercial C0: C0.1 the hosted commercial run green (V2); C0.2 the Stripe test-mode probes P1, P2, P3, P5 match, plus the A3 customer listings (invoices, PaymentIntents, open sessions); C0.3 Codex reports no open finding on A1–A7, including the A3/A4 corrections in `$V` | Codex, owner |
+| G3 | Independent review of the corrections (§0) and of the inherited components listed there | Codex |
 | G4 | The staging rehearsal (§8, step 6) under real systemd | Operator, Codex reviews the logs |
 | G5 | The owner's typed cutover authorization | Owner |
 
 **The commercial backend is not accepted.** C0.1, C0.2 and C0.3 are all open. Nothing in this branch claims
 otherwise.
 
-## 7. Remaining launch blockers
+## 7. Remaining launch blockers (genuinely unresolved)
 
 | Id | Blocker | Needs |
 | --- | --- | --- |
-| B-15 | No hosted run at the candidate | Owner authorization of V1–V3 |
+| B-15 | No hosted run at the candidate | Owner authorization of V1–V3 (§6) |
 | C0 | Commercial acceptance (G2) | Hosted run, Stripe probes (owner key, outside the repository), Codex verdict |
-| E-1, E-2 | No encrypted volumes yet; data still to be moved onto dm-crypt | Operator maintenance window; `ENCRYPTED_PATHS` set |
+| E-1, E-2 | No encrypted volumes and no encrypted swap yet. Production now verifies the derived coverage, so `window.sh` refuses until they exist. | Operator maintenance window |
+| ISO-1 | The production application must run as a dedicated non-root user (`verify_process_isolation` refuses otherwise in `window.sh`, `backup-window.sh` and `reconfigure.sh`) | Operator: unit `User=`, file ownership |
+| EDGE-1 | `EDGE_USER` and nft on the host, for the traffic fence | Operator |
 | E-3, E-4 | Backup custody (signing key, age identity, attestation key) and off-host copy | Owner decisions |
-| B-18 | `window.sh` and `backup-window.sh` never ran end to end under systemd | Staging rehearsal (G4) |
-| D-8, D-9 | Production inventory values: `WRITER_UNITS`, `DB_FENCE_ROLES`, `MIGRATION_*`, `RECOVERY_*`, `REHEARSAL_*`, `BACKUP_*`, `OPS_*` | Operator, owner |
+| B-18 | `window.sh`, `backup-window.sh` and the C1 path of `reconfigure.sh` (E2 in the service context) never ran end to end under systemd | Staging rehearsal (G4) |
+| D-8, D-9 | Production inventory values: `WRITER_UNITS`, `DB_FENCE_ROLES`, `POST_MIGRATION_LOGIN_ROLES`, `MIGRATION_*`, `RECOVERY_*`, `REHEARSAL_*`, `BACKUP_*`, `OPS_*`, `DEPLOYMENT_ID`, `V1_TRANSITION_ENV_FILE` | Operator, owner |
+| R-1 | A restored database qualifies only with every account restricted while post-backup security changes are `unavailable`; restored customers then cannot self-recover | A support procedure for restricted restored accounts (owner) |
 | B-21 | External alert delivery | OPS-1 channel and OPS-11 outside check (owner) |
-| Commercial report §Remaining | Admin role before 0032 on PostgreSQL; refund, grace and dispute policy (D-4); account ceilings with `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true` | Owner decisions; C1 and C2 only |
+| Commercial report §Remaining | Admin role before 0032 on PostgreSQL (`provision_roles.py`); refund, grace and dispute policy (D-4); account ceilings with `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true` | Owner decisions; C1 and C2 only |
+| AI-1 | The file assistant (F1) is not part of the launch; its activation is a protected AI-behaviour decision | Owner, separately supervised |
 
 Not blockers at 0034: B-3, B-4, B-6 to B-10, B-16, B-17, B-19, B-20 (they apply to 0035+), B-22 (redesign),
 PR #40.
@@ -218,40 +287,50 @@ PR #40.
 ## 8. Remaining production preparation (in order)
 
 1. **Owner decisions:** E-1 to E-4, OPS-1, OPS-11, OPS-12, OPS-B1 (backup schedule), D-4, the account ceilings,
-   the dashboard price.
-2. **Hosted verification:** V1, then V2, then V3 at `$V`. Then Codex gates G1 to G3 and the Stripe probes (C0.2).
+   the dashboard price, R-1.
+2. **Hosted verification:** V1, then V2, then V3 at `$V` (§6). Then Codex gates G1 to G3 and the Stripe probes
+   (C0.2).
 3. **Host preparation** (operator; no application change):
-   * dm-crypt volumes for the database, file store, state and backup collection, with data moved in its own
-     window;
+   * dm-crypt volumes for the database (data, WAL, tablespaces), file store, state and backup collection, and
+     encrypted swap, with data moved in its own window;
+   * the application under its own non-root user; `EDGE_USER` and nft;
    * `RECOVERY_OS_USER`, owning a mode-700 collection, with the signing key, recipients, custody and identity;
+     `RECOVERY_OPERATOR_SIGNERS` allowing `kalillac-restore-rehearsal`, `kalillac-recovery-outcome` and
+     `kalillac-restore-reconciliation` for the recovery operator;
    * `<OPS_USER>` and its state directory;
-   * `provision_roles.py plan`, then `apply` if needed;
-   * the admin role before 0032;
-   * `production.env` completed.
-4. **Package:** commit `deploy/release/releases/b0c01415.env` from the N1 template, with
-   `RELEASE_COMMIT=$V`. Then run `package.sh b0c01415 <dir>`.
+   * `provision_roles.py plan`, then `apply` if needed (P and the admin role before 0032);
+   * `production.env` completed, including the new keys.
+4. **Package:** commit `deploy/release/releases/$S.env` from the N1 template, with `RELEASE_COMMIT=$V` (the
+   deploy-tooling run already proved that file's facts for `$V`). Then run `package.sh $S <dir>`.
 5. **Rehearsal before migration** (required by `window.sh`), on an isolated host:
    * take a point of production at 0015;
-   * restore it, run `restorecheck.py` at 0015, migrate with `$V`'s migrations, run `restorecheck.py` at 0034;
-   * sign the receipt (`deploy/release/README.md`, "Restoration rehearsal before the migration window");
-   * set `REHEARSAL_RECEIPT`.
+   * restore it, then run `restorecheck.py` at 0015 with signed reconciliation evidence;
+   * record `source_schema`, migrate with `$V`'s migrations, run `restorecheck.py` at 0034, and record
+     `release_schema`;
+   * sign the v2 receipt (`deploy/release/README.md`) and set `REHEARSAL_RECEIPT`.
 6. **Staging rehearsal** of the full sequence on a disposable host built from that point:
-   * `stage.sh`, `check.sh` (`READY_FOR_WINDOW`), `window.sh` with `MIGRATE`, and
-     `KALILLAC_RELEASE_B0C01415_ACTIVATED_MIGRATED`;
-   * `ABORT` and a forced failure, each ending `WINDOW_ABORTED_RECOVERED`;
+   * `stage.sh`, `check.sh` (`READY_FOR_WINDOW`), `window.sh` with `MIGRATE <point>`, and
+     `KALILLAC_RELEASE_<S>_ACTIVATED_MIGRATED`;
+   * `ABORT`, a forced failure before the migration (`WINDOW_ABORTED_RECOVERED`), and an interruption during the
+     migration (settled to `migrated` or `not_migrated`, never a restart on an unsettled database);
    * `backup-window.sh --check`, then one real run (`BACKUP_VERIFIED`) and one forced failure
-     (`BACKUP_FAILED_SERVICE_RESTORED`).
+     (`BACKUP_FAILED_SERVICE_RESTORED`, `MONITORING_FAILURE_RECORDED`);
+   * `reconfigure.sh` C1, including a forced failure after E2 (`RECONFIGURE_ROLLED_BACK`, latch back to
+     `prepared`).
 7. **Production cutover:**
    * `stage.sh`, then `check.sh`, which must give `READY_FOR_WINDOW`;
    * the owner authorizes the cutover;
    * `window.sh`, typing `MIGRATE <point>`.
 8. **After activation:**
    * enable `ops-check`, `ops-api` and `ops-forward` (still `none` until OPS-1);
-   * run `backup-window.sh --live release --check`, then enable `kalillac-backup.timer`;
+   * run `backup-window.sh --live release --check`;
+   * the owner writes `backup-schedule.approved` for `$V` only after step 6's backup results, then enable
+     `kalillac-backup.timer`;
    * confirm the backup alerts close;
    * start the admin server with the dashboard settings.
 9. **Commercial activation:**
-   * `reconfigure.sh check|apply` with C1;
-   * after the Stripe verification and the owner's authorization to take payments, C2.
+   * `reconfigure.sh check|apply` with C1 (the E2 latch transition included);
+   * after the Stripe verification and the owner's authorization to take payments, C2;
+   * F1 (the file assistant) is not part of the launch.
 
 Each applies with automatic rollback.

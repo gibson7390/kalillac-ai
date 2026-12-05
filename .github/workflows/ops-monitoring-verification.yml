@@ -49,7 +49,7 @@ jobs:
         tests/test_ops_recovery_evidence.py tests/test_ops_access_boundaries.py tests/test_ops_forward_outbox.py
         tests/test_ops_encryption_at_rest.py
         tests/test_launcher_restart_policy.py tests/test_kalillac_server.py tests/test_preview_supervisor.py
-      OPS_UNIT_MINIMUM: "322"
+      OPS_UNIT_MINIMUM: "402"
     steps:
       - name: Validate the commit SHA and prepare the private directory
         run: |
@@ -86,9 +86,11 @@ jobs:
           set +e
           python -I -B -m pytest -q -p no:cacheprovider $OPS_UNIT_FILES --junitxml="$RAW/ops-unit.xml" \
             > "$RAW/ops-unit.txt" 2>&1
-          echo "pytest exit status $?"
-      - name: Gate (no failure, no error, no skip, minimum count)
-        run: python -I -B .github/scripts/ops_junit_gate.py "$RAW/ops-unit.xml" "$OPS_UNIT_MINIMUM"
+          status=$?; echo "$status" > "$RAW/ops-unit.status"; echo "pytest exit status $status"
+      - name: Gate (exit status 0, exactly the pinned tests, no failure, error or skip)
+        run: >-
+          python -I -B .github/scripts/ops_junit_gate.py "$RAW/ops-unit.xml" "$OPS_UNIT_MINIMUM"
+          --status "$RAW/ops-unit.status" --expected .github/ops-tests/ops-unit.ids
 
   ops-postgres:
     runs-on: ubuntu-24.04
@@ -99,7 +101,7 @@ jobs:
       KALILLAC_V1_SECURITY_SERVICE_ROLE: kalillac_v1_service
       KALILLAC_V1_SECURITY_EXECUTOR_ROLE: kalillac_v1_executor
       KALILLAC_V1_SECURITY_OPERATOR_ROLE: kalillac_v1_operator
-      OPS_PG_MINIMUM: "14"
+      OPS_PG_MINIMUM: "18"
     steps:
       - name: Validate the commit SHA and prepare the private directory
         run: |
@@ -140,6 +142,8 @@ jobs:
           python -I -B tools/run_with_disposable_postgres.py -- \
             python -I -B -m pytest -q -p no:cacheprovider tests/test_ops_monitor_role_pg.py \
               --junitxml="$RAW/ops-pg.xml" > "$RAW/ops-pg.txt" 2>&1
-          echo "exit status $?"
-      - name: Gate (no failure, no error, no skip, minimum count)
-        run: python -I -B .github/scripts/ops_junit_gate.py "$RAW/ops-pg.xml" "$OPS_PG_MINIMUM"
+          status=$?; echo "$status" > "$RAW/ops-pg.status"; echo "exit status $status"
+      - name: Gate (exit status 0, exactly the pinned tests, no failure, error or skip)
+        run: >-
+          python -I -B .github/scripts/ops_junit_gate.py "$RAW/ops-pg.xml" "$OPS_PG_MINIMUM"
+          --status "$RAW/ops-pg.status" --expected .github/ops-tests/ops-pg.ids

@@ -33,6 +33,10 @@ from .gateway import (
     CheckoutSessionPage,
     CheckoutSessionState,
     DisputeState,
+    InvoicePage,
+    InvoiceState,
+    PaymentIntentPage,
+    PaymentIntentState,
     SubscriptionPage,
     InvalidWebhookSignature,
     SubscriptionState,
@@ -453,6 +457,54 @@ class StripeGateway:
             has_more=has_more,
             last_id=subscriptions[-1].subscription_id if subscriptions else None,
         )
+
+    def _customer_listing(self, resource: Any, customer_id: str, starting_after: str | None,
+                          **filters: Any) -> tuple[list, bool]:
+        """One page (at most 100) of a customer listing (every status unless filtered): (items, has_more). A
+        malformed page is a provider error: the caller never takes a partial answer as complete."""
+        params: dict[str, Any] = {"customer": customer_id, "limit": 100, **filters}
+        if starting_after:
+            params["starting_after"] = starting_after
+        try:
+            page = resource.list(params=params)
+        except stripe.StripeError as exc:
+            raise _provider_error(exc) from exc
+        data = _field(page, "data")
+        has_more = _field(page, "has_more")
+        if not isinstance(data, list) or not isinstance(has_more, bool):
+            raise BillingProviderError()
+        if any(not isinstance(_field(item, "id"), str) or not _field(item, "status") for item in data):
+            raise BillingProviderError()
+        return data, has_more
+
+    def list_customer_open_checkout_sessions_page(self, *, customer_id: str,
+                                                  starting_after: str | None) -> CheckoutSessionPage:
+        data, has_more = self._customer_listing(self._client.v1.checkout.sessions, customer_id, starting_after,
+                                                status="open")
+        sessions = tuple(checkout_session_state_from_stripe(item) for item in data)
+        return CheckoutSessionPage(sessions=sessions, has_more=has_more,
+                                   last_id=sessions[-1].session_id if sessions else None)
+
+    def list_customer_invoices_page(self, *, customer_id: str, starting_after: str | None) -> InvoicePage:
+        data, has_more = self._customer_listing(self._client.v1.invoices, customer_id, starting_after)
+        invoices = []
+        for item in data:
+            remaining = _field(item, "amount_remaining")
+            if isinstance(remaining, bool) or not isinstance(remaining, int):
+                raise BillingProviderError()
+            invoices.append(InvoiceState(invoice_id=_field(item, "id"), customer_id=_id_of(_field(item, "customer")),
+                                         status=_field(item, "status"), amount_remaining=remaining))
+        return InvoicePage(invoices=tuple(invoices), has_more=has_more,
+                           last_id=invoices[-1].invoice_id if invoices else None)
+
+    def list_customer_payment_intents_page(self, *, customer_id: str,
+                                           starting_after: str | None) -> PaymentIntentPage:
+        data, has_more = self._customer_listing(self._client.v1.payment_intents, customer_id, starting_after)
+        intents = tuple(PaymentIntentState(payment_intent_id=_field(item, "id"),
+                                           customer_id=_id_of(_field(item, "customer")),
+                                           status=_field(item, "status")) for item in data)
+        return PaymentIntentPage(payment_intents=intents, has_more=has_more,
+                                 last_id=intents[-1].payment_intent_id if intents else None)
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         try:

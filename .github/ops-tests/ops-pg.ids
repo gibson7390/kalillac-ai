@@ -1,0 +1,21 @@
+# The exact test identities ops-monitoring-verification must report (ops-postgres), one per line: the module, then
+# any class, then the test with its parameters. Regenerate only with a reviewed change of the suite:
+#   cd candidate && python -m pytest --collect-only -q -p no:cacheprovider <files>
+test_ops_monitor_role_pg::test_a_blocked_schema_check_returns_within_its_bound
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[ALTER ROLE {login} CREATEROLE-role_attribute_createrole]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT CREATE ON SCHEMA kalillac TO {login}-schema_create]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT INSERT ON kalillac.finance_reservations TO {login}-write_privilege]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT SELECT (account_id) ON kalillac.finance_account_buckets TO {login}-account_identifier_readable]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT SELECT (actor, target_id) ON kalillac.admin_audit_events TO {login}-audit_column_beyond_allowlist]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT SELECT ON kalillac.conversations TO {login}-read_beyond_allowlist]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT SELECT ON kalillac.finance_reservations TO {login}-account_identifier_readable]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT SELECT ON kalillac.messages TO {login}-read_beyond_allowlist]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT SELECT ON kalillac.users TO {login}-read_beyond_allowlist]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT UPDATE ON kalillac.alembic_version TO {login}-write_privilege]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[GRANT {app} TO {login}-member_of_forbidden_role]
+test_ops_monitor_role_pg::test_each_excess_privilege_is_refused[REVOKE SELECT (scope) ON kalillac.finance_account_buckets FROM {login}-allowlisted_column_missing]
+test_ops_monitor_role_pg::test_the_login_is_read_only
+test_ops_monitor_role_pg::test_the_monitoring_login_cannot_read_customer_content
+test_ops_monitor_role_pg::test_the_monitoring_login_never_reads_which_account_spent_what
+test_ops_monitor_role_pg::test_the_runtime_role_is_denied_the_schema_check_by_design
+test_ops_monitor_role_pg::test_the_template_login_verifies_clean_and_every_check_works

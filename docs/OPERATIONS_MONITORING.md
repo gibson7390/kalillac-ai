@@ -171,7 +171,7 @@ Bounds:
 ## 6. Backup and recovery integration
 
 The DR tool prints one JSON line per command. The operator, or the backup timer, pipes it through
-`tools/ops_record_recovery.py <create|inspect|restore>`, run as the monitoring user (§3a):
+`tools/ops_record_recovery.py <create|inspect|restore|qualify>`, run as the monitoring user (§3a):
 * The output passes through unchanged.
 * **A success counts only with evidence** (finding F-2, closed; `kalillac_ops.recovery_attest`):
   * every success must name a point that exists in the collection (`--collection`), is COMPLETE, and carries a
@@ -189,11 +189,17 @@ The DR tool prints one JSON line per command. The operator, or the backup timer,
 * Failures need no evidence: a forged failure can only raise an alert.
 * Only `{operation, status, recorded_at, point_created_at, attested_at, evidence}` is kept, and only for the DR
   tool's fixed statuses:
-  * success: `backup_created`, `contents_verified`, `restored_isolated_review_required`;
-  * failure: `incomplete_backup`, `refused`, `interrupted`, `failed`;
+  * success: `backup_created`, `contents_verified`, `restored_isolated_review_required`, `restore_qualified` (qualify);
+  * failure: `incomplete_backup`, `refused`, `interrupted`, `failed`, `restore_refused` (qualify);
   * neutral: `dry_run`, `ciphertext_verified`, `target_registered`, `retention_plan`.
 * An unknown status is refused. No outcome line at all is recorded as `interrupted`.
 * `ciphertext_verified` alone is never counted as verified: only `contents_verified` counts.
+* **An isolated restore is not a recovery.** `restored_isolated_review_required` records that data was restored
+  in isolation (`restore_awaiting_qualification` while it is newer than the last qualified rehearsal). Only a
+  `qualify` success, the `{"status": "restore_qualified", ...}` line `deploy/release/restorecheck.py` prints,
+  attested like a restore and naming a point whose attested restore was recorded before, counts as a qualified
+  recovery rehearsal (`last_rehearsal_at`). `restore_refused` is a failed rehearsal, and only a later qualified
+  rehearsal clears it. A restore alone never satisfies the rehearsal requirement and never clears a failure.
 
 If the DR package changes its statuses, `recovery_status.SUCCESS/FAILURES/NEUTRAL` must follow. That is an
 acceptance check for both packages.

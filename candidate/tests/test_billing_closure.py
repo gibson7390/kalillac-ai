@@ -26,8 +26,9 @@ from kalillac_billing import closure, service
 from kalillac_accounts import v1_schema
 from kalillac_billing.config import BillingConfig
 from kalillac_billing.gateway import (BillingOutcomeUnknown, BillingProviderError, BillingRequestRefused,
-                                      CheckoutSessionState, InvalidWebhookSignature, SubscriptionPage,
-                                      SubscriptionState, WebhookEvent)
+                                      CheckoutSessionPage, CheckoutSessionState, InvalidWebhookSignature,
+                                      InvoicePage, PaymentIntentPage, SubscriptionPage, SubscriptionState,
+                                      WebhookEvent)
 from kalillac_billing.router import build_billing_router
 from kalillac_db.models import AccountBilling, AccountEntitlement, Base, BillingCase, StripeWebhookEvent, User
 
@@ -81,6 +82,24 @@ class Stripe:
             raise BillingProviderError()
         found = tuple(s for s in self.subscriptions.values() if s.customer_id == customer_id and s.status != "canceled")
         return SubscriptionPage(subscriptions=found, has_more=False, last_id=found[-1].subscription_id if found else None)
+
+    # A3: the rest of the customer-wide reading before a closure; this customer owes nothing and has no open
+    # Checkout unless a test says otherwise.
+    def list_customer_open_checkout_sessions_page(self, *, customer_id, starting_after):
+        if self.fail_retrieve:
+            raise BillingProviderError()
+        found = tuple(s for s in self.sessions.values() if s.customer_id == customer_id and s.status == "open")
+        return CheckoutSessionPage(sessions=found, has_more=False, last_id=found[-1].session_id if found else None)
+
+    def list_customer_invoices_page(self, *, customer_id, starting_after):
+        if self.fail_retrieve:
+            raise BillingProviderError()
+        return InvoicePage(invoices=(), has_more=False, last_id=None)
+
+    def list_customer_payment_intents_page(self, *, customer_id, starting_after):
+        if self.fail_retrieve:
+            raise BillingProviderError()
+        return PaymentIntentPage(payment_intents=(), has_more=False, last_id=None)
 
     def _change(self, subscription_id, key, **values):
         self.changes.append((subscription_id, key, values))
@@ -1057,7 +1076,10 @@ def test_operator_does_not_call_authority_on_failed_confirmation(db, tmp_path):
     assert "billing_unavailable" in record.read_text()
 
 
-def test_only_a_matching_provider_checkout_can_clear_an_old_unknown_attempt(db, stripe, monkeypatch):
+def test_one_expired_session_never_clears_an_old_unfenced_attempt(db, stripe, monkeypatch):
+    # I5 (docs/COMMERCIAL_LIFECYCLE_DESIGN.md, A1): an attempt without its fence deadline can still have another
+    # session that no one recorded, so neither a stray event nor its own expired session clears it; it stays
+    # (holding the closure) for the escalation path.
     from kalillac_billing.gateway import CheckoutSessionState, WebhookEvent
 
     user = account(db)
@@ -1083,5 +1105,5 @@ def test_only_a_matching_provider_checkout_can_clear_an_old_unknown_attempt(db, 
     assert billing(db, user).checkout_attempt_id == attempt
     stripe.sessions["cs_recovered"] = CheckoutSessionState("cs_recovered", "expired", None, None, None, str(attempt))
     assert deliver("evt_match", attempt).result == "processed"
-    assert billing(db, user).checkout_attempt_id is None
+    assert billing(db, user).checkout_attempt_id == attempt
     assert deliver("evt_match", attempt).result == "duplicate"

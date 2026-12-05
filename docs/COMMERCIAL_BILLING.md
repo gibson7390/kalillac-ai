@@ -42,20 +42,31 @@ never moves a subscription out of either state: it cannot renew, charge or be re
 is a new subscription that first needs a new Checkout, which blocks closure. Kalillac writes a terminal
 status only from a Stripe read made under the billing gate (webhook, reconciliation, cancellation), and
 every writer of `account_billing` takes that gate, so the stored terminal status cannot be older than a
-newer live one. When Stripe cannot be reached, the closure refresh therefore still closes an account with
-no subscription or a terminal one and nothing pending (`billing_refresh: provider_unavailable` beside the
-closure result); every other account keeps its session and gets `billing_unavailable`, exactly as before.
-The account with a live, past-due, unpaid, paused, ending, unknown or missing-status subscription is never
-closed without a fresh, operation-bound Stripe confirmation. Residual: the owner and runtime database roles
+newer live one. An account that has a Stripe customer is never closed while Stripe cannot be reached,
+whatever its linked subscription's state: it keeps its session and gets `billing_unavailable`. Only an
+account Stripe never knew (no customer) closes without a provider call. The account with a live, past-due,
+unpaid, paused, ending, unknown or missing-status subscription is never closed without a fresh,
+operation-bound Stripe confirmation. Residual: the owner and runtime database roles
 can write `subscription_status`; they are trusted as before.
 
-Account-wide check (A3). Before the refresh writes a confirmation, it lists every subscription of the
-account's Stripe customer that Stripe has not canceled (up to 5 pages of 100). If any subscription other
-than the linked one is not terminal, the closure is refused with `billing_resolution_required` (409). The
-closed-account safety net covers only the linked subscription, so an untracked one needs an operator.
-Only a complete listing counts as evidence. A failed page, a page naming another customer, or a longer
-listing is treated as Stripe being unreachable, and the rule above applies unchanged. An account with no
-Stripe customer is not listed.
+Account-wide check (A3). Holding the billing gate, before any confirmation is written, the closure reads the
+whole customer (each listing up to 5 pages of 100):
+1. every open Checkout Session of the customer, and the account's own stored one, is expired and read back
+   (one that completed meanwhile refuses: `customer_checkout_completed`);
+2. every subscription: any other than the linked one that is not terminal refuses
+   (`customer_subscription_live`);
+3. every invoice that is draft, open or uncollectible with an amount still owed, or of an unknown status,
+   refuses (`customer_invoice_outstanding`);
+4. every PaymentIntent that is not succeeded or canceled refuses (`customer_payment_pending`).
+These four answer 409 `billing_resolution_required`. Only a complete reading counts as evidence: a provider
+failure, a malformed page, more than 5 pages or a page with more and no cursor, an item of another customer,
+an unconfirmed expiry, a missing listing, or a reconciliation that wrote no confirmation refuses with its own
+code and 503 `billing_unavailable`. The close step is admitted only while `CLOSURE_ADMISSION_SECONDS` (25 s)
+of the 120 s closure deadline remain. After a closure, a subscription that conflicts with the linked one, or
+arrives under a new customer naming the account, is cancelled and opens a `closed_account` case (the safety
+net); it is never linked. No refund or dispute policy is implied. Billing is never turned off again by a
+configuration profile (`deploy/release/reconfigure.sh`): with billing unconfigured, closure would rest on the
+database guard alone, which sees only the linked subscription.
 
 Closed-account safety net: if a subscription is found still live on an account whose deletion was
 requested (a webhook, reconciliation, Checkout recovery, or a resume racing the closure, which then answers

@@ -41,8 +41,11 @@ from kalillac_billing.config import (
 )
 from kalillac_billing.gateway import (
     BillingProviderError,
+    CheckoutSessionPage,
     CheckoutSessionState,
     InvalidWebhookSignature,
+    InvoicePage,
+    PaymentIntentPage,
     SubscriptionPage,
     SubscriptionState,
     WebhookEvent,
@@ -126,6 +129,9 @@ class FakeGateway:
     # replay can report a stale status; retrieval reports the current one.
     original_by_key: dict = field(default_factory=dict)
     conflicts: list = field(default_factory=list)
+    # A3: what the customer can still be charged for (InvoiceState / PaymentIntentState), read before a closure.
+    invoices: list = field(default_factory=list)
+    payment_intents: list = field(default_factory=list)
 
     def create_checkout_session(self, **kwargs):
         self.checkout_calls.append(kwargs)
@@ -219,6 +225,26 @@ class FakeGateway:
             raise BillingProviderError()
         found = tuple(s for s in self.subscriptions.values() if s.customer_id == customer_id and s.status != "canceled")
         return SubscriptionPage(subscriptions=found, has_more=False, last_id=found[-1].subscription_id if found else None)
+
+    def list_customer_open_checkout_sessions_page(self, *, customer_id, starting_after):
+        """The customer's open Checkout Sessions, one page (sessions created here carry no customer)."""
+        if self.fail_provider:
+            raise BillingProviderError()
+        found = tuple(s for s in self.sessions_by_id.values() if s.customer_id == customer_id and s.status == "open")
+        return CheckoutSessionPage(sessions=found, has_more=False, last_id=found[-1].session_id if found else None)
+
+    def list_customer_invoices_page(self, *, customer_id, starting_after):
+        if self.fail_provider:
+            raise BillingProviderError()
+        found = tuple(i for i in self.invoices if i.customer_id == customer_id)
+        return InvoicePage(invoices=found, has_more=False, last_id=found[-1].invoice_id if found else None)
+
+    def list_customer_payment_intents_page(self, *, customer_id, starting_after):
+        if self.fail_provider:
+            raise BillingProviderError()
+        found = tuple(i for i in self.payment_intents if i.customer_id == customer_id)
+        return PaymentIntentPage(payment_intents=found, has_more=False,
+                                 last_id=found[-1].payment_intent_id if found else None)
 
     def parse_webhook(self, payload, signature):
         # Stand-in for Stripe signature verification.
@@ -1244,6 +1270,9 @@ def test_billing_schema_has_no_payment_fields():
         "stripe_checkout_session_id",
         "checkout_session_expires_at",
         "checkout_reference",
+        # The A1 fence of a Checkout attempt and its escalation (docs/COMMERCIAL_LIFECYCLE_DESIGN.md).
+        "checkout_session_deadline",
+        "checkout_escalation",
         "closure_operation_id",
         "closure_backend_pid",
         "closure_proof_id",

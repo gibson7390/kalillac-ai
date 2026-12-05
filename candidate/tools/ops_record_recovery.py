@@ -4,11 +4,12 @@
     ... recovery.py inspect ... | python tools/ops_record_recovery.py inspect --collection C --allowed-signers S
                                       --attested-at T --attestation SIG --operator-signers O
     ... recovery.py restore ... | python tools/ops_record_recovery.py restore (same options as inspect)
+    ... restorecheck.py ...     | python tools/ops_record_recovery.py qualify (same options as inspect)
 
 A success counts only with evidence (kalillac_ops.recovery_attest, finding F-2): the point it names must be
 complete and signed by the backup producer in collection C (verified with the DR allowed-signers file S), and
-its signed creation time is what is recorded. Verification and restore successes also need the recovery
-operator's attestation SIG: `ssh-keygen -Y sign -n kalillac-recovery-outcome` with the operator's key over the
+its signed creation time is what is recorded. Verification, restore and qualification successes also need the
+recovery operator's attestation SIG: `ssh-keygen -Y sign -n kalillac-recovery-outcome` with the operator's key over the
 four lines "kalillac-recovery-outcome v1", the operation, T and the exact last JSON line (joined by newlines,
 no trailing newline), with T (UTC, %Y-%m-%dT%H:%M:%SZ) within 15 minutes of recording, verified against O
 (principal kalillac-recovery-operator). A success without that evidence is refused (exit 2) and recorded
@@ -18,6 +19,10 @@ Reads standard input (at most 64 KiB) and keeps, from the LAST JSON line, only i
 code, the time it was recorded and the point's creation time, in <KALILLAC_OPS_STATE_DIR>/recovery-ledger.jsonl.
 Every input line is passed through to standard output unchanged, so the operator still sees the tool's
 own result. The recovery tool itself is not imported, run or changed by this command.
+
+`restore` records isolated restore completion only. A recovery rehearsal counts as successful only through
+`qualify`: restorecheck.py's outcome line `{"status": "restore_qualified", "point": ...}` for a point whose
+attested restore was recorded before (kalillac_ops.recovery_status). `restore_refused` is a failed rehearsal.
 
 Exit codes: 0 recorded, 2 refused (configuration, or a line that is not a known outcome: nothing recorded),
 1 failed (the ledger could not be written). With no outcome line at all (the recovery tool died before
@@ -95,8 +100,8 @@ def main(argv=None, environ=os.environ, stdin=None, stdout=None, *, clock=None, 
     except (OSError, storefile.StateError):
         print("failed: ledger not writable", file=sys.stderr)
         return EXIT_FAILED
-    component = "recovery" if options.operation == "restore" else "backup"
-    severity = "warning" if entry["status"] in recovery_status.FAILURES else "info"
+    component = "recovery" if options.operation in ("restore", "qualify") else "backup"
+    severity = "warning" if entry["status"] in recovery_status.failures(options.operation) else "info"
     try:
         events.emit("recovery_outcome_recorded", severity, component, entry["status"],
                     facts={"operation": options.operation})

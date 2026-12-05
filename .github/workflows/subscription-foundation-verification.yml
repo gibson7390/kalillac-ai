@@ -29,6 +29,11 @@ on:
       - "deploy/staging/**"
       - "frontend/**"
       - ".github/workflows/subscription-foundation-verification.yml"
+  # verify/subscription-foundation/** runs this workflow at exactly the pushed commit (head_sha == the candidate; never a
+  # pull-request merge commit). Push triggers carry no path filter: a verify branch whose commit is already on
+  # the remote pushes no new commits, and a path filter would then skip the run silently.
+  push:
+    branches: ["verify/subscription-foundation/**"]
   workflow_dispatch:
 
 permissions:

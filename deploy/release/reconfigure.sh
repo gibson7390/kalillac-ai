@@ -12,12 +12,26 @@
 # the operator adds to the service's EnvironmentFile for it BEFORE this runs (provider and Stripe keys,
 # finance limits, SMTP settings). The next start may differ from the running process in those names and in
 # the flags the profile changes, nothing else (envcheck.py --allow-changes, which also refuses any ceiling,
-# the model and interpreter settings outright).
+# the model and interpreter settings outright). Further profile keys:
+#   PROFILE_V1_LATCH      `active` exactly when the profile turns V1 account security on: the database's V1
+#                         latch must then be active and bound to DEPLOYMENT_ID and this release; a latch still
+#                         `prepared` is moved by the V1 operator transition (E2) inside this run, behind the
+#                         traffic fence with the service and the writers stopped, and moved back on failure.
+#   PROFILE_IMPORTS       the runtime modules the profile needs, imported as the service user in the release's
+#                         own environment before anything changes (commercialcheck.py imports).
+#   PROFILE_AI_BEHAVIOUR  `owner-supervised`, only in a profile that changes a protected AI-behaviour flag
+#                         (the file assistant and its document-capability prompt, image input, reasoning
+#                         modes) and nothing else, with the owner's approval file for this release and
+#                         profile. Every other profile is refused if it would change one of those flags.
 #
 # Production changes, and nothing else:
 #   * one drop-in owned by this tool, $DROPIN_DIR/zz-kalillac-profile.conf: Environment= lines for exactly
 #     the flags whose value the profile sets differently from the release's own policy (never a secret);
 #     a profile equal to the release policy removes it;
+#   * the edge's traffic to the service fenced (traffic_fence_on) from before the restart until the restarted
+#     process is verified, so no request reaches an unqualified process;
+#   * with a V1 transition: the writer units and the service stopped (no application login connected), the
+#     E2 transition applied, then the service and the writers started again;
 #   * one restart of the service;
 #   * $ROLLBACK_PARENT/profile/active.env, written last, so check.sh, stage.sh, activate.sh and window.sh
 #     judge the running release by the profile.
@@ -25,10 +39,14 @@
 # Failure handling by phase:
 #   preflight/backup  -> nothing changed: RECONFIGURE_NOT_STARTED.
 #   dropin            -> drop-in restored exactly and systemd reloaded; the process was never restarted.
-#   restarted         -> drop-in restored, reloaded, the service restarted under the previous policy and
-#                        verified (release, flags, ceilings, health): RECONFIGURE_ROLLED_BACK.
-# Otherwise RECONFIGURE_ROLLBACK_INCOMPLETE. Names in PROFILE_CHANGES stay in the EnvironmentFile after a
-# rollback (their features are off again); the operator removes them if wanted.
+#   stopped/latched/restarted -> the E2 transition settled and, if it committed, rolled back (a V1-off process
+#                        refuses an active latch), the drop-in restored, the service started under the previous
+#                        policy BEHIND the traffic fence and verified (release, flags, ceilings, health,
+#                        process identity); only then the fence lifted and the writers restarted:
+#                        RECONFIGURE_ROLLED_BACK.
+# Otherwise RECONFIGURE_ROLLBACK_INCOMPLETE, with the service stopped or fenced from the edge. Names in
+# PROFILE_CHANGES stay in the EnvironmentFile after a rollback (their features are off again); the operator
+# removes them if wanted.
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 MODE=${1:-}
 PROFILE_FILE=${2:-}
@@ -37,12 +55,22 @@ load_all_conf
 banner reconfigure
 
 readonly PROFILE_DROPIN_NAME=zz-kalillac-profile.conf
+# Protected AI behaviour: these flags change what the assistant says or can do (the file assistant swaps the
+# system prompt's document-capability context). They are never part of a commercial activation.
+readonly PROTECTED_AI_FLAGS="KALILLAC_FILES_ENABLED KALILLAC_FILES_IMAGES_ENABLED KALILLAC_REASONING_MODES_ENABLED"
+readonly V1_FLAG=KALILLAC_V1_ACCOUNT_SECURITY_ENABLED
+readonly E2_TOOL=tools/v1_security_transition.py
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 PHASE=preflight
 DONE=0
 FAILED_LINE=""
 OLD_PID=""
 RESTARTED=0
+TRANSITION=0
+E2_UNIT=""
+STOPPED_WRITERS=""
+SVC_USER=""
+declare -a SERVICE_CONTEXT=()
 
 restore_profile_dropin() {
     local target=$DROPIN_DIR/$PROFILE_DROPIN_NAME saved=$ROLLBACK_DIR/dropin.before tmp
@@ -56,9 +84,143 @@ restore_profile_dropin() {
     systemctl daemon-reload
 }
 
+# ---------------------------------------------------------------- the V1 latch and its transition (E2)
+# v1_latch: "<state> <deployment id or -> <release sha or ->", read as the database OS user.
+v1_latch() {
+    local out
+    out=$(psql_ro "SELECT state || ' ' || coalesce(deployment_id::text, '-') || ' ' || coalesce(release_sha::text, '-')
+                   FROM kalillac.account_security_activation WHERE singleton_id = 1") || return 1
+    [[ $out =~ ^(prepared|active)\ [A-Za-z0-9._-]{1,64}\ ([0-9a-f]{40}|-)$ ]] || return 1
+    printf '%s' "$out"
+}
+latch_is_bound() { [[ "$(v1_latch)" == "active $DEPLOYMENT_ID $RELEASE_COMMIT" ]]; }
+
+# The service's own execution context (user, group, environment files, credentials), for programs that must
+# act exactly as the application does: the E2 transition logs in as S through the application path.
+service_context() {
+    local line group path flag
+    SVC_USER=$(systemctl show -p User --value "$SERVICE") || return 1
+    group=$(systemctl show -p Group --value "$SERVICE") || return 1
+    [[ $SVC_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ && $SVC_USER != root ]] || { log "$SERVICE has no unprivileged User="; return 1; }
+    SERVICE_CONTEXT=(-p User="$SVC_USER")
+    [[ -z $group ]] || SERVICE_CONTEXT+=(-p Group="$group")
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        [[ $line =~ ^(/[^[:space:]]+)\ \(ignore_errors=(yes|no)\)$ ]] || { log "unreadable EnvironmentFiles entry of $SERVICE"; return 1; }
+        path=${BASH_REMATCH[1]}; flag=""; [[ ${BASH_REMATCH[2]} == yes ]] && flag=-
+        SERVICE_CONTEXT+=(-p EnvironmentFile="$flag$path")
+    done < <(systemctl show -p EnvironmentFiles --value "$SERVICE")
+    for line in $(systemctl show -p LoadCredential --value "$SERVICE" | tr ' ' '\n'); do
+        [[ $line =~ ^[A-Za-z0-9_.-]+:/[^[:space:]]+$ ]] || { log "unreadable LoadCredential entry of $SERVICE"; return 1; }
+        SERVICE_CONTEXT+=(-p LoadCredential="$line")
+    done
+}
+
+# e2 <step> <arguments...>: the E2 tool in a transient unit with the service's context plus the operator's
+# transition settings (V1_TRANSITION_ENV_FILE), from this release. Its unit is recorded first, so an
+# interrupted run can be stopped and settled before the latch is read.
+e2() {
+    local step=$1; shift
+    E2_UNIT=kalillac-v1-transition-$RELEASE_SHORT-$TS-$step.service
+    [[ -z ${ROLLBACK_DIR:-} ]] || echo "$E2_UNIT" >>"$ROLLBACK_DIR/e2-units"
+    systemd-run --quiet --wait --pipe --collect --unit="$E2_UNIT" "${SERVICE_CONTEXT[@]}" \
+        -p EnvironmentFile="$V1_TRANSITION_ENV_FILE" -p WorkingDirectory="$NEW_CWD" \
+        -p TimeoutStopSec=60s -p KillMode=control-group \
+        -E PYTHONDONTWRITEBYTECODE=1 -E PYTHONNOUSERSITE=1 \
+        "$VENV_PYTHON" -B "$E2_TOOL" "$@" </dev/null
+}
+# e2_settle: the last E2 unit has ended (stopped if it still runs): only then is its outcome read.
+e2_settle() {
+    local tries state
+    [[ -n $E2_UNIT ]] || return 0
+    for ((tries = 0; tries < 30; tries++)); do
+        state=$(systemctl show -p ActiveState --value "$E2_UNIT" 2>/dev/null) || state=inactive
+        [[ $state == inactive || $state == failed || -z $state ]] && return 0
+        ((tries == 0)) && { log "E2: $E2_UNIT is '$state': stopping it"; systemctl stop "$E2_UNIT" || true; }
+        sleep 2
+    done
+    log "E2: $E2_UNIT is still '$state'"
+    return 1
+}
+# The operator's transition settings: a root-owned 600 file naming exactly the three operator files.
+e2_inputs_ok() {
+    [[ -n $V1_TRANSITION_ENV_FILE && -n $DEPLOYMENT_ID ]] \
+        || die "production.env: V1_TRANSITION_ENV_FILE and DEPLOYMENT_ID are required for the V1 transition"
+    [[ -f $V1_TRANSITION_ENV_FILE && ! -L $V1_TRANSITION_ENV_FILE && "$(stat -c '%U %a' -- "$V1_TRANSITION_ENV_FILE")" == "root 600" ]] \
+        || die "V1_TRANSITION_ENV_FILE must be a regular root-owned file with mode 600"
+    local names
+    names=$(sed -nE 's/^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' -- "$V1_TRANSITION_ENV_FILE" | sort | tr '\n' ' ')
+    [[ $names == "KALILLAC_V1_OPERATOR_CREDENTIALS_FILE KALILLAC_V1_OPERATOR_RECORD_FILE KALILLAC_V1_TRANSITION_ADMIN_URL_FILE " ]] \
+        || die "V1_TRANSITION_ENV_FILE must set exactly KALILLAC_V1_TRANSITION_ADMIN_URL_FILE, KALILLAC_V1_OPERATOR_CREDENTIALS_FILE and KALILLAC_V1_OPERATOR_RECORD_FILE"
+}
+
+# ---------------------------------------------------------------- the production commercial preflight
+cc() {   # cc <as user> <mode> <arguments...>: commercialcheck.py, its text on stdin (no file access needed)
+    local user=$1 out; shift
+    out=$(runuser -u "$user" -- "$SYSTEM_PYTHON" -I -B - "$@" <"$KD_DIR/commercialcheck.py" 2>&1) || { log "$(tail -n 1 <<<"$out")"; return 1; }
+    log "$(tail -n 1 <<<"$out")"
+    [[ $(tail -n 1 <<<"$out") == COMMERCIAL_CHECK_OK* ]]
+}
+# The commercial catalog, read through the migration login (as the migration program would reach it), and
+# its database compared with the one the database OS user reads: the check is of the production database.
+cc_catalog() {
+    local out line want
+    out=$(systemd-run --quiet --wait --pipe --collect -p User="$MIGRATION_OS_USER" -p EnvironmentFile="$MIGRATION_ENV_FILE" \
+        -p WorkingDirectory="$NEW_CWD" -E PYTHONDONTWRITEBYTECODE=1 -E PYTHONNOUSERSITE=1 \
+        "$SYSTEM_PYTHON" -I -B - catalog "$VENV_PYTHON" "$NEW_CWD" <"$KD_DIR/commercialcheck.py" 2>&1) \
+        || { log "$(tail -n 1 <<<"$out")"; return 1; }
+    line=$(tail -n 1 <<<"$out"); log "$line"
+    want="identity=$(identity_field "$DB_IDENTITY" 2):$(identity_field "$DB_IDENTITY" 1):$(identity_field "$DB_IDENTITY" 4):"
+    [[ $line == COMMERCIAL_CHECK_OK\ catalog\ "$want"* ]] || { log "the commercial catalog was read from another database"; return 1; }
+}
+
+# ---------------------------------------------------------------- writers (V1 transition only)
+stop_writers() {
+    local unit
+    : >"$ROLLBACK_DIR/writers.active"
+    for unit in $WRITER_UNITS; do
+        systemctl is-active --quiet "$unit" && echo "$unit" >>"$ROLLBACK_DIR/writers.active"
+    done
+    STOPPED_WRITERS=$(tr '\n' ' ' <"$ROLLBACK_DIR/writers.active")
+    for unit in $WRITER_UNITS; do systemctl stop "$unit"; done
+}
+start_writers() {
+    local unit ok=0
+    for unit in $STOPPED_WRITERS; do
+        systemctl start "$unit" && log "writer restarted: $unit" || { log "writer $unit did not start"; ok=1; }
+    done
+    return $ok
+}
+
+# The service (re)started behind the traffic fence and verified under the policy in force; the fence lifted
+# only after. verify_started <reference pid> <new|same>
+verify_started() {
+    wait_healthy "$NEW_CWD" "$2" "$1" || return 1
+    local pid=$HEALTHY_PID
+    (verify_effective_unit "$NEW_RELEASE") && (verify_running "$pid" "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB") \
+        && (verify_flags "$pid") && (verify_ceilings "$pid") && [[ "$(ceiling_hash "$pid")" == "$OLD_CEILING_HASH" ]] \
+        && (verify_process_isolation "$pid" required) && { STARTED_PID=$pid; return 0; }
+    return 1
+}
+
+rollback_v1() {   # the latch back to `prepared` when this run moved it; ingress is closed by the caller
+    local latch
+    e2_settle || return 1
+    latch=$(v1_latch) || { log "ROLLBACK: the V1 latch is unreadable"; return 1; }
+    case $latch in
+        prepared\ *) return 0 ;;
+        "active $DEPLOYMENT_ID $RELEASE_COMMIT")
+            log "ROLLBACK: the V1 latch is active for this run: running the E2 rollback"
+            e2 rollback-dry rollback && e2 rollback rollback --apply || return 1
+            e2_settle && [[ "$(v1_latch)" == prepared\ * ]] ;;
+        *) log "ROLLBACK: the V1 latch is '$latch', not this run's"; return 1 ;;
+    esac
+}
+
 on_exit() {
-    local status=$1
-    trap - EXIT ERR INT TERM HUP
+    local status=$1 pid
+    trap '' INT TERM HUP
+    trap - EXIT ERR
     ((status == 0 && DONE)) && return 0
     ((status == 0)) && status=1
     set +e
@@ -67,16 +229,45 @@ on_exit() {
         preflight|backup)
             echo "RECONFIGURE_NOT_STARTED: nothing in production changed${OLD_PID:+ (pid $OLD_PID still running)}."
             ;;
-        *)
-            policy_load BEFORE_
-            if restore_profile_dropin && (verify_effective_unit "$NEW_RELEASE") \
-                && { ((RESTARTED == 0)) && [[ "$(main_pid)" == "$OLD_PID" ]] && health_ok \
-                     || { ((RESTARTED)) && systemctl restart "$SERVICE" && wait_healthy "$NEW_CWD" new "${NEW_PID:-$OLD_PID}"; }; } \
-                && (verify_flags "$(main_pid)") && (verify_ceilings "$(main_pid)") \
-                && [[ "$(ceiling_hash "$(main_pid)")" == "$OLD_CEILING_HASH" ]]; then
-                echo "RECONFIGURE_ROLLED_BACK: previous configuration restored and verified (pid $(main_pid))."
+        dropin)
+            # The process was never stopped or restarted: the drop-in back, and the fence (if set) lifted.
+            policy_load BEFORE_; ENV_EXPECT=""; ENV_ALLOW_CHANGES=""
+            if restore_profile_dropin && (verify_effective_unit "$NEW_RELEASE") && [[ "$(main_pid)" == "$OLD_PID" ]] && health_ok \
+                && (verify_flags "$OLD_PID") && (verify_ceilings "$OLD_PID") && { ((TRAFFIC_FENCED == 0)) || traffic_fence_off; }; then
+                echo "RECONFIGURE_ROLLED_BACK: the drop-in is restored; pid $OLD_PID was never restarted."
             else
                 echo "RECONFIGURE_ROLLBACK_INCOMPLETE: MANUAL ACTION REQUIRED (saved drop-in and state in $ROLLBACK_DIR)"
+            fi
+            ;;
+        *)
+            policy_load BEFORE_; ENV_EXPECT=""; ENV_ALLOW_CHANGES=""
+            local ok=1 unit
+            traffic_fence_holds || traffic_fence_on || ok=0
+            if ((TRANSITION)); then
+                # Ingress closed again before the latch moves back: a V1-off process refuses an active latch.
+                systemctl stop "$SERVICE"
+                for unit in $WRITER_UNITS; do systemctl stop "$unit"; done
+                ((ok)) && { rollback_v1 || ok=0; }
+            fi
+            ((ok)) && { restore_profile_dropin || ok=0; }
+            if ((ok)) && { ((TRANSITION)) || ((RESTARTED)); }; then
+                pid=$(main_pid)
+                if ((TRANSITION)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi \
+                    && verify_started "${pid:-0}" new || ok=0
+            fi
+            if ((ok)) && env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"; then
+                traffic_fence_off || ok=0
+            else
+                ok=0
+            fi
+            if ((ok)); then
+                ((TRANSITION)) && { start_writers || log "WARNING: not every writer unit was restarted"; }
+                verify_public || log "WARNING: the public check failed after the rollback"
+                echo "RECONFIGURE_ROLLED_BACK: previous configuration restored and verified (pid $(main_pid))."
+            else
+                systemctl is-active --quiet "$SERVICE" && ! traffic_fence_holds && systemctl stop "$SERVICE"
+                echo "RECONFIGURE_ROLLBACK_INCOMPLETE: MANUAL ACTION REQUIRED. The service is stopped or fenced from the edge;"
+                echo "  the V1 latch reads '$(v1_latch || echo unreadable)'. Saved drop-in, units and state: $ROLLBACK_DIR"
             fi
             ;;
     esac
@@ -88,10 +279,12 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 
 # ================================================================ preflight (read-only)
 require_root_and_tools
+command -v systemd-run >/dev/null || die "missing tool: systemd-run"
 acquire_deploy_lock
 read_profile "$PROFILE_FILE"
 [[ $PROFILE_RELEASE == "$RELEASE_COMMIT" ]] || die "the profile is for $PROFILE_RELEASE, the release is $RELEASE_COMMIT"
 policy_save BEFORE_
+is_on()  { local ref=${1}FLAGS_ON; [[ " ${!ref-} " == *" $2 "* ]]; }
 
 # Every flag the policy in force pins must be pinned by the profile too (a profile states the whole policy).
 for name in $FLAGS_OFF $FLAGS_ON; do
@@ -112,14 +305,71 @@ DROPIN_LINES=$(flag_lines RELEASE_POLICY_)
 [[ -n ${CHANGED_NOW// /} || -n $PROFILE_CHANGES ]] || die "the profile changes nothing compared with the policy in force"
 log "profile $PROFILE_NAME ($PROFILE_TITLE): flags changing now: ${CHANGED_NOW:-none}; added settings: ${PROFILE_CHANGES:-none}"
 
+# Protected AI behaviour is never changed as a side effect of another activation.
+AI_CHANGES=""
+for name in $CHANGED_NOW; do [[ " $PROTECTED_AI_FLAGS " == *" $name "* ]] && AI_CHANGES+="$name "; done
+if [[ -n $AI_CHANGES ]]; then
+    [[ $PROFILE_AI_BEHAVIOUR == owner-supervised ]] \
+        || die "the profile changes protected AI behaviour ($AI_CHANGES); that needs its own owner-supervised profile"
+    [[ "$CHANGED_NOW" == "$AI_CHANGES" ]] || die "an AI-behaviour profile may change only $PROTECTED_AI_FLAGS"
+    approval=$ROLLBACK_PARENT/ai-behaviour.approved
+    [[ -f $approval && ! -L $approval && "$(stat -c '%U %a' -- "$approval")" == "root 600" \
+        && "$(cat -- "$approval")" == "kalillac-ai-behaviour v1 $RELEASE_COMMIT $PROFILE_NAME" ]] \
+        || die "$approval must hold the owner's approval: kalillac-ai-behaviour v1 $RELEASE_COMMIT $PROFILE_NAME"
+    log "protected AI-behaviour change under the owner's supervision: $AI_CHANGES"
+else
+    [[ -z $PROFILE_AI_BEHAVIOUR ]] || die "PROFILE_AI_BEHAVIOUR is set but the profile changes no protected AI-behaviour flag"
+fi
+# Billing is never turned off again by a profile: with billing unconfigured, account closure would rest on the
+# database guard alone, which sees only the linked subscription. The emergency stop is the spending hold.
+if is_on BEFORE_ KALILLAC_BILLING_ENABLED && ! is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
+    die "the profile turns billing off; use the spending hold (docs/OWNER_DASHBOARD.md), not a profile"
+fi
+
 # The running release, exactly as identify_live proves it, except that the operator's added settings
 # (PROFILE_CHANGES) may already be pending for the next start.
 ENV_ALLOW_CHANGES=$PROFILE_CHANGES
 identify_live "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
 OLD_PID=$LIVE_PID
 OLD_CEILING_HASH=$(ceiling_hash "$OLD_PID")
-verify_volume_encryption required
+verify_volume_encryption required "$OLD_PID"
+verify_process_isolation "$OLD_PID" required
+traffic_fence_ready
 db_check
+service_context || die "the service's execution context could not be read"
+
+# The V1 latch the profile needs, and whether this run moves it.
+if is_on PROFILE_POLICY_ "$V1_FLAG"; then
+    [[ -n $DEPLOYMENT_ID ]] || die "production.env: DEPLOYMENT_ID is required for a profile with V1 account security"
+    DB_IDENTITY=$(db_identity) || die "the database identity could not be read"
+    LATCH=$(v1_latch) || die "the V1 latch could not be read"
+    case $LATCH in
+        "active $DEPLOYMENT_ID $RELEASE_COMMIT") log "V1 latch: active, bound to $DEPLOYMENT_ID and this release" ;;
+        prepared\ *)
+            is_on BEFORE_ "$V1_FLAG" && die "V1 is on but the latch is prepared"
+            TRANSITION=1
+            e2_inputs_ok
+            [[ $(e2 check check) == *'"state": "prepared"'* ]] || die "the E2 tool does not read the latch as prepared"
+            log "V1 latch: prepared; this run applies the E2 transition with the service and writers stopped" ;;
+        *) die "the V1 latch is '$LATCH': not prepared and not bound to $DEPLOYMENT_ID and this release" ;;
+    esac
+    # What application startup will require of the next process.
+    ENV_EXPECT_NEXT="KALILLAC_RELEASE_SHA=$RELEASE_COMMIT KALILLAC_DEPLOYMENT_ID=$DEPLOYMENT_ID"
+else
+    [[ $(v1_latch || echo unreadable) == prepared\ * || $DB_CHECK == none ]] \
+        || die "the V1 latch is not prepared: a process without V1 account security refuses it"
+    ENV_EXPECT_NEXT=""
+fi
+# The commercial preflight that can vouch for production (deploy/commercial/preflight.py cannot).
+if [[ -n $PROFILE_IMPORTS ]]; then
+    cc "$SVC_USER" imports "$VENV_PYTHON" "$NEW_CWD" $PROFILE_IMPORTS || die "a runtime dependency of the profile does not import"
+fi
+if is_on PROFILE_POLICY_ KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED; then
+    [[ -n $DEPLOYMENT_ID ]] || die "production.env: DEPLOYMENT_ID is required for a commercial profile"
+    [[ -n $MIGRATION_OS_USER && -n $MIGRATION_ENV_FILE ]] || die "production.env: MIGRATION_OS_USER and MIGRATION_ENV_FILE are required to read the commercial catalog"
+    DB_IDENTITY=${DB_IDENTITY:-$(db_identity)} || die "the database identity could not be read"
+    cc_catalog || die "the production database is not exactly this release's commercial catalog"
+fi
 # The next start under the profile: its policy, and no difference beyond the profile's own names.
 policy_load PROFILE_POLICY_
 ENV_ALLOW_CHANGES="$CHANGED_NOW $PROFILE_CHANGES"
@@ -142,7 +392,11 @@ if [[ -e $DROPIN_DIR/$PROFILE_DROPIN_NAME ]]; then
 fi
 install -m 600 -- "$PROFILE_FILE" "$ROLLBACK_DIR/profile.env"
 dropin_snapshot >"$ROLLBACK_DIR/dropins.before"
-{ echo "profile=$PROFILE_NAME"; echo "release=$RELEASE_COMMIT"; echo "old_pid=$OLD_PID"; echo "started=$TS"; } >"$ROLLBACK_DIR/state.txt"
+# The previous configuration's approved environment, for the rollback's own check.
+ENV_ALLOW_CHANGES=$PROFILE_CHANGES
+env_check "$OLD_PID" "" "$ROLLBACK_DIR/env.before"
+{ echo "profile=$PROFILE_NAME"; echo "release=$RELEASE_COMMIT"; echo "old_pid=$OLD_PID"; echo "started=$TS"
+  echo "v1_transition=$TRANSITION"; } >"$ROLLBACK_DIR/state.txt"
 
 # ================================================================ drop-in (first production change)
 PHASE=dropin
@@ -164,31 +418,56 @@ systemctl daemon-reload
 verify_effective_unit "$NEW_RELEASE"
 [[ "$(effective_pointer)" != "$DROPIN_DIR/$PROFILE_DROPIN_NAME" ]] || die "the profile drop-in became the release pointer"
 policy_load PROFILE_POLICY_
+ENV_ALLOW_CHANGES="$CHANGED_NOW $PROFILE_CHANGES"
+ENV_EXPECT=$ENV_EXPECT_NEXT
 env_check "$OLD_PID" "" "$ROLLBACK_DIR/env.approved"
 verify_release_tree "$NEW_RELEASE" "$RELEASE_COMMIT"
-log "next-start configuration verified against profile $PROFILE_NAME"
+log "next-start configuration verified against profile $PROFILE_NAME${ENV_EXPECT:+ (release and deployment bound)}"
 
-# ================================================================ restart
+# ================================================================ fence, and the V1 transition
+traffic_fence_on || die "the traffic fence could not be set"
+if ((TRANSITION)); then
+    PHASE=stopped
+    log "Stopping the writers and $SERVICE: the V1 transition needs every application login disconnected"
+    stop_writers
+    systemctl stop "$SERVICE"
+    e2 activate-dry activate --release-sha "$RELEASE_COMMIT" || die "the E2 dry run did not pass"
+    PHASE=latched
+    e2 activate activate --release-sha "$RELEASE_COMMIT" --apply || die "the E2 transition did not apply"
+    e2_settle || die "the E2 unit did not end"
+    latch_is_bound || die "the V1 latch is not active and bound to $DEPLOYMENT_ID and this release after E2"
+    log "V1 latch: active, bound to $DEPLOYMENT_ID and $RELEASE_COMMIT"
+fi
+
+# ================================================================ restart, behind the traffic fence
 PHASE=restarted
 RESTARTED=1
-log "Restarting $SERVICE under profile $PROFILE_NAME"
-systemctl restart "$SERVICE"
+log "Starting $SERVICE under profile $PROFILE_NAME (the edge is fenced until it is verified)"
+if ((TRANSITION)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi
 wait_healthy "$NEW_CWD" new "$OLD_PID" || die "the service did not become healthy under the profile"
 NEW_PID=$HEALTHY_PID
 ENV_ALLOW_CHANGES=""
 env_check "$NEW_PID" "$ROLLBACK_DIR/env.approved"
 
-# ================================================================ verification
+# ================================================================ verification (still fenced)
 verify_effective_unit "$NEW_RELEASE"
 verify_running "$NEW_PID" "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
 listener_owned_by "$NEW_PID" || die "port $LISTEN_PORT is not held by $NEW_PID"
+verify_process_isolation "$NEW_PID" required
 verify_flags "$NEW_PID"
 verify_ceilings "$NEW_PID"
 [[ "$(ceiling_hash "$NEW_PID")" == "$OLD_CEILING_HASH" ]] || die "provider ceiling settings changed across the restart"
+if is_on PROFILE_POLICY_ KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED; then
+    cc "$SVC_USER" app "$NEW_PID" "$VENV_PYTHON" "$NEW_CWD" "$RELEASE_COMMIT" "$DEPLOYMENT_ID" \
+        || die "the running process is not configured for this release, deployment and profile"
+fi
+if is_on PROFILE_POLICY_ "$V1_FLAG"; then latch_is_bound || die "the V1 latch changed under the running process"; fi
 verify_inactive_routes
-verify_public
 db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
+traffic_fence_off || die "the traffic fence could not be lifted"
+verify_public
+if ((TRANSITION)); then start_writers || log "WARNING: not every writer unit was restarted (see above); the profile itself is verified"; fi
 
 # ================================================================ record the profile as active (last)
 install -d -m 700 -- "$ROLLBACK_PARENT/profile"

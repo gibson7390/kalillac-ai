@@ -23,8 +23,11 @@ on:
   pull_request:
   # Also on pushes to feature branches: a workflow that is not yet on the default branch cannot be
   # dispatched by hand.
+  # verify/encryption-s3/** runs this workflow at exactly the pushed commit (head_sha == the candidate; never a
+  # pull-request merge commit). Push triggers carry no path filter: a verify branch whose commit is already on
+  # the remote pushes no new commits, and a path filter would then skip the run silently.
   push:
-    branches: ["feat/**"]
+    branches: ["feat/**", "verify/encryption-s3/**"]
   workflow_dispatch:
 
 permissions:

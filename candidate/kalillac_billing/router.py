@@ -21,6 +21,10 @@ While email verification is enabled (AccountSettings), Checkout refuses an
 unverified account with 403 email_verification_required before any Stripe
 call or billing write.
 
+Billing work (Checkout, Portal, cancel and resume, webhooks) runs on billing's own admitted worker threads
+(kalillac_billing.deadlines.run_billing), never the shared threadpool sign-in uses: past
+BILLING_ADMISSION_SLOTS a request is refused at once with 503 billing_busy, nothing started or sent.
+
 Request bodies on the account routes are ignored entirely: the Price,
 customer, URLs, subscription and tier are all server-controlled. No route
 writes billing state or entitlement from the request: only Stripe's own
@@ -51,6 +55,7 @@ from kalillac_db.repositories.billing import get_billing
 
 from . import closure
 from .config import BillingConfig
+from .deadlines import BillingAdmissionRefused, run_billing
 from .gateway import BillingGateway, BillingProviderError, InvalidWebhookSignature
 from .service import (
     ReconciliationConflict,
@@ -230,7 +235,7 @@ def build_billing_router(
         # Attempt ids, session ids, keys, and expiry are all server-side;
         # the request body is never read.
         try:
-            result = await run_in_threadpool(
+            result = await run_billing(
                 lambda: start_checkout(
                     user_id,
                     gateway=gateway,
@@ -242,6 +247,8 @@ def build_billing_router(
                        else {"authorize": v1_recheck(token_hash, user_id)}),
                 )
             )
+        except BillingAdmissionRefused:
+            return _error(503, "billing_busy")
         except BillingProviderError:
             print("WARN: STRIPE_CHECKOUT_FAILED")
             return _error(502, "billing_unavailable")
@@ -287,12 +294,14 @@ def build_billing_router(
             return _error(409, "billing_profile_unavailable")
 
         try:
-            url = await run_in_threadpool(
+            url = await run_billing(
                 lambda: gateway.create_portal_session(
                     customer_id=customer_id,
                     return_url=config.portal_return_url,
                 )
             )
+        except BillingAdmissionRefused:
+            return _error(503, "billing_busy")
         except BillingProviderError:
             print("WARN: STRIPE_PORTAL_FAILED")
             return _error(502, "billing_unavailable")
@@ -309,7 +318,7 @@ def build_billing_router(
         user_id, token_hash = found[1], found[2]
 
         try:
-            result = await run_in_threadpool(
+            result = await run_billing(
                 lambda: operation(
                     user_id,
                     gateway=gateway,
@@ -319,6 +328,9 @@ def build_billing_router(
                        else {"authorize": v1_recheck(token_hash, user_id)}),
                 )
             )
+        except BillingAdmissionRefused:
+            # Not started: nothing was sent to Stripe.
+            return _error(503, "billing_busy")
         except LookupError:
             return _error(401, "not_authenticated")
         except RequestRejected as refused:
@@ -416,7 +428,7 @@ def build_billing_router(
             return _error(413, "payload_too_large")
 
         try:
-            outcome = await run_in_threadpool(
+            outcome = await run_billing(
                 lambda: process_webhook(
                     payload,
                     signature,
@@ -426,6 +438,9 @@ def build_billing_router(
                     livemode=config.livemode,
                 )
             )
+        except BillingAdmissionRefused:
+            # Not started, not recorded: Stripe redelivers it.
+            return _error(503, "billing_busy")
         except InvalidWebhookSignature:
             return _error(400, "invalid_signature")
         except WebhookModeMismatch:

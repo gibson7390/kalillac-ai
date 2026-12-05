@@ -1,10 +1,12 @@
 name: launch-schema-rehearsal
 
-# The launch database path on the real schema with synthetic data: production-like roles at 0015, role P,
-# the migration's lock timeout, 0015 -> 0034, the login fence, a matched DR backup and restore at 0034, and
-# qualification of the restored database before any service (deploy/release/tests/launch-schema-rehearsal.sh).
+# The launch database path on the real schema with synthetic data, in window.sh's order: every mandatory role, 0015
+# built by the previous release, the login fence BEFORE the migration, a fenced DR point at 0015, the migration's
+# lock timeout, 0015 -> 0034 with schema digests, the production commercial-catalog check, a fenced DR point at
+# 0034, and both points restored and qualified with signed reconciliation evidence before any service
+# (deploy/release/tests/launch-schema-rehearsal.sh).
 # Needs deploy/recovery in the tree (the DR tool, merged by separate authorization); it stops at once otherwise.
-# Manual or verify-branch push only: every run spends hosted minutes (about 8 expected, 20 at most).
+# Manual or verify-branch push only: every run spends hosted minutes (about 12 expected, 30 at most).
 on:
   workflow_dispatch:
   push:
@@ -20,12 +22,13 @@ concurrency:
 jobs:
   rehearsal:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Check out the exact commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0              # the previous release (54e38ecf) builds and restores the 0015 point
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -41,8 +44,8 @@ jobs:
           test -x /usr/lib/postgresql/16/bin/initdb
           test -x /usr/lib/postgresql/16/bin/pg_restore
           ! env | grep -q '^PG'
-      - name: Window helper unit tests
-        run: python -m pip install --quiet pytest && python -m pytest deploy/release/tests/test_window_helpers.py -q -p no:cacheprovider
+      - name: Window helper and migration-outcome unit tests
+        run: python -m pip install --quiet pytest && python -m pytest deploy/release/tests/test_window_helpers.py deploy/release/tests/test_migration_outcome.py -q -p no:cacheprovider
       - name: Rehearse the launch database path
         run: bash deploy/release/tests/launch-schema-rehearsal.sh
       - name: Upload sanitized evidence (counts, statuses and receipts only)

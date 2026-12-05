@@ -1,21 +1,30 @@
 #!/usr/bin/python3 -I
 """Read-only check that each named path is stored on a dm-crypt (LUKS or plain) encrypted block device.
 
-    /usr/bin/python3 -I -B deploy/release/volumecheck.py /var/lib/postgresql /var/lib/kalillac/files ...
+    /usr/bin/python3 -I -B deploy/release/volumecheck.py [--swap] [--memory-ok] /var/lib/postgresql ...
 
 This is the launch's at-rest protection for everything the application stores, conversations, messages,
 uploaded files, account records, sessions and ledgers alike, until per-record encryption exists
 (docs/LAUNCH_ENCRYPTION_BOUNDARY.md). It changes nothing: it reads /proc/self/mountinfo and /sys/dev/block.
 
 A path counts as encrypted when the block device backing its mount is a device-mapper device whose dm uuid
-starts with CRYPT- (cryptsetup), or is built on one (LVM, RAID or another dm layer over a CRYPT- device,
-followed through `slaves/`). Everything else is reported with a reason: no block device (tmpfs, overlay,
-network file systems), a plain partition, or a device-mapper stack without a crypt layer. Encryption that a
+starts with CRYPT- (cryptsetup), or when EVERY device it is built on is (LVM, RAID or another dm layer,
+followed through `slaves/`): a stack that mixes an encrypted member with a plain one (an LVM volume group or a
+RAID set spanning a LUKS device and a bare partition) stores part of its data in clear and is not encrypted. A
+btrfs file system counts only if every one of its member devices does. Anything that cannot be read is not
+encrypted (fail closed). Everything else is reported with a reason: no block device (overlay, network file
+systems), a plain partition, or a device-mapper stack without a crypt layer on every path. Encryption that a
 hosting provider applies below the virtual disk is invisible from inside the machine; it is reported as
 not_encrypted and is the owner's decision to accept (docs/LAUNCH_ENCRYPTION_BOUNDARY.md, E-2).
 
-Output: one line per path, `ENCRYPTED <path> <dm name>` or `NOT_ENCRYPTED <path> <reason>`, then exactly one
-of VOLUMES_ENCRYPTED (exit 0) or VOLUMES_NOT_ENCRYPTED (exit 3). Exit 2: refused (bad arguments).
+--memory-ok: a path on tmpfs or ramfs (process memory, gone at reboot) is accepted as `memory`; memory reaches a
+disk only through swap, so the caller passes --swap with it. --swap: every active swap area (/proc/swaps) must be
+encrypted the same way (a swap partition on a crypt device, or a swap file on an encrypted file system); no swap
+at all passes.
+
+Output: one line per path, `ENCRYPTED <path> <dm name>` or `NOT_ENCRYPTED <path> <reason>`, one `SWAP ...` line
+per swap area with --swap, then exactly one of VOLUMES_ENCRYPTED (exit 0) or VOLUMES_NOT_ENCRYPTED (exit 3).
+Exit 2: refused (bad arguments).
 """
 from __future__ import annotations
 
@@ -27,6 +36,7 @@ import sys
 
 EXIT_OK, EXIT_REFUSED, EXIT_NOT_ENCRYPTED = 0, 2, 3
 MAX_DEPTH = 8
+MEMORY_FILESYSTEMS = {"tmpfs", "ramfs"}
 
 
 def unescape(field: str) -> str:
@@ -69,7 +79,12 @@ def _node(root: Path, device: str) -> Path:
 
 
 def crypt_layer(root: Path, device: str, depth: int = 0):
-    """The dm name of the first CRYPT- layer at or below block device 'major:minor', or None."""
+    """The dm name of the CRYPT- layer under block device 'major:minor' when EVERY path down reaches one, or None.
+
+    A CRYPT- device is encrypted. Any other device is encrypted only if it has members (slaves) and every one of
+    them is; a device with no members that is not a crypt device (a partition, a disk, a loop device) is not. A
+    member that cannot be read, a cycle and a stack deeper than MAX_DEPTH are not encrypted.
+    """
     if depth > MAX_DEPTH:
         return None
     node = _node(root, device)
@@ -85,21 +100,47 @@ def crypt_layer(root: Path, device: str, depth: int = 0):
         except OSError:
             return device
     slaves = node / "slaves"
-    if slaves.is_dir():
-        for slave in sorted(slaves.iterdir()):
+    try:
+        members = sorted(slaves.iterdir()) if slaves.is_dir() else []
+    except OSError:
+        return None
+    if not members:
+        # A partition of an encrypted whole device does not exist for dm-crypt; nothing further to follow.
+        return None
+    names = []
+    for slave in members:
+        try:
+            below = (slave / "dev").read_text(encoding="utf-8").strip()
+        except OSError:
+            below = ""
+        if not below:
             try:
-                below = (slave / "dev").read_text(encoding="utf-8").strip()
+                below = (root / "sys/class/block" / slave.name / "dev").read_text(encoding="utf-8").strip()
             except OSError:
-                below = ""
-            if not below:
-                try:
-                    below = (root / "sys/class/block" / slave.name / "dev").read_text(encoding="utf-8").strip()
-                except OSError:
-                    continue
-            name = crypt_layer(root, below, depth + 1)
-            if name:
-                return name
-    # A partition of an encrypted whole device does not exist for dm-crypt; nothing further to follow.
+                return None
+        name = crypt_layer(root, below, depth + 1)
+        if not name:
+            return None
+        names.append(name)
+    return names[0] if len(set(names)) == 1 else "+".join(sorted(set(names)))
+
+
+def btrfs_members(root: Path, device: str):
+    """'major:minor' of every member of the btrfs file system that has `device` as a member, or None."""
+    base = root / "sys/fs/btrfs"
+    try:
+        filesystems = sorted(p for p in base.iterdir() if (p / "devices").is_dir())
+    except OSError:
+        return None
+    for fs in filesystems:
+        found = []
+        try:
+            for member in sorted((fs / "devices").iterdir()):
+                found.append((member / "dev").read_text(encoding="utf-8").strip())
+        except OSError:
+            continue
+        if device in found:
+            return found
     return None
 
 
@@ -114,29 +155,57 @@ def source_device(root: Path, source: str):
     return f"{os.major(rdev)}:{os.minor(rdev)}" if rdev else None
 
 
-def check(path: str, root: Path, table: list):
+def check(path: str, root: Path, table: list, memory_ok: bool = False):
     real = os.path.realpath(path) if root == Path("/") else posixpath.normpath(path)
     entry = mount_for(real, table)
     if entry is None:
         return False, "no_mount"
     _point, device, fstype, source = entry
+    if fstype in MEMORY_FILESYSTEMS:
+        return (True, f"memory:{fstype}") if memory_ok else (False, f"no_block_device:{fstype}")
     candidates = [device]
     if device.startswith("0:"):
         other = source_device(root, source)
         if other is None:
             return False, f"no_block_device:{fstype}"
         candidates = [other]
+    if fstype == "btrfs":
+        members = btrfs_members(root, candidates[0])
+        if members is None:
+            return False, "btrfs_members_unverifiable"
+        candidates = members
+    names = []
     for candidate in candidates:
         name = crypt_layer(root, candidate)
-        if name:
-            return True, name
-    return False, f"no_crypt_layer:{fstype}"
+        if not name:
+            return False, f"no_crypt_layer:{fstype}"
+        names.append(name)
+    return True, "+".join(sorted(set(names)))
+
+
+def swap_areas(root: Path):
+    """[(name, type)] of every active swap area, from /proc/swaps."""
+    lines = (root / "proc/swaps").read_text(encoding="utf-8").splitlines()
+    return [(unescape(f[0]), f[1]) for f in (line.split() for line in lines[1:]) if len(f) >= 2]
+
+
+def check_swap(name: str, kind: str, root: Path, table: list):
+    """A swap partition must be a crypt device (or every path below it); a swap file, on an encrypted file system."""
+    if kind == "file":
+        return check(name, root, table)
+    number = source_device(root, name)
+    if number is None:
+        return False, "swap_device_unreadable"
+    layer = crypt_layer(root, number)
+    return (True, layer) if layer else (False, "no_crypt_layer:swap")
 
 
 def main(argv=None, stdout=None) -> int:
     stdout = stdout or sys.stdout
     parser = argparse.ArgumentParser(prog="volumecheck")
     parser.add_argument("--root", default="/", help=argparse.SUPPRESS)       # Tests only: a fake /proc and /sys.
+    parser.add_argument("--swap", action="store_true")
+    parser.add_argument("--memory-ok", action="store_true")
     parser.add_argument("paths", nargs="+")
     try:
         options = parser.parse_args(argv)
@@ -151,11 +220,28 @@ def main(argv=None, stdout=None) -> int:
     except OSError:
         print("REFUSED: mountinfo unreadable", file=stdout)
         return EXIT_REFUSED
+    if options.memory_ok and not options.swap:
+        print("REFUSED: --memory-ok needs --swap (memory reaches a disk through swap)", file=stdout)
+        return EXIT_REFUSED
     every = True
     for path in options.paths:
-        ok, detail = check(path, root, table)
+        ok, detail = check(path, root, table, options.memory_ok)
         every = every and ok
         print(f"{'ENCRYPTED' if ok else 'NOT_ENCRYPTED'} {path} {detail}", file=stdout)
+    if options.swap:
+        try:
+            areas = swap_areas(root)
+        except OSError:
+            areas = None
+        if areas is None:
+            every = False
+            print("SWAP_NOT_VERIFIED /proc/swaps unreadable", file=stdout)
+        elif not areas:
+            print("SWAP none", file=stdout)
+        for name, kind in areas or ():
+            ok, detail = check_swap(name, kind, root, table)
+            every = every and ok
+            print(f"SWAP {'ENCRYPTED' if ok else 'NOT_ENCRYPTED'} {name} {detail}", file=stdout)
     print("VOLUMES_ENCRYPTED" if every else "VOLUMES_NOT_ENCRYPTED", file=stdout)
     return EXIT_OK if every else EXIT_NOT_ENCRYPTED
 

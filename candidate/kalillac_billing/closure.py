@@ -136,25 +136,48 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
     the gate. Neither a failed refresh nor an abandoned confirmation can close
     an account whose subscription can still charge.
 
+    An account with a Stripe customer (A3) is closed only after the refresh's complete customer-wide
+    reconciliation (service._customer_closure_blocker) found nothing the customer can still be charged for and
+    wrote this operation's confirmation; never on the linked subscription alone. An obligation refuses with
+    its own code (service.CLOSURE_RESOLUTION_CODES), incomplete evidence with its own code
+    (service.CLOSURE_EVIDENCE_CODES); the result is then None and nothing was closed.
+
     When Stripe cannot be reached (or the refresh's deadline runs out), the
     closure is still attempted, unconfirmed, while the gate is held, but only
-    for an account with no pending Checkout and no subscription, or one
-    Stripe already reported terminal (the guard admits exactly these without
-    a confirmation). The code is then provider_unavailable, with close()'s
-    result beside it; for every other account the result is None.
+    for an account with no Stripe customer, no pending Checkout and no
+    subscription (nothing Stripe could still charge). The code is then
+    provider_unavailable, with close()'s result beside it; for every other
+    account the result is None.
+
+    A4: the whole closure runs under one deadline (CLOSURE_DEADLINE_SECONDS): the gate transaction and the
+    refresh get statement and lock limits from its remaining time, every provider call starts only while it
+    fits, and close() itself is started only while CLOSURE_ADMISSION_SECONDS remain (else deadline_exceeded,
+    nothing closed).
     """
-    from sqlalchemy import text
+    from sqlalchemy import select, text
+    from kalillac_db.models import AccountBilling
     from kalillac_db.repositories.billing import BILLING_GATE, get_billing, lock_billing_operations
-    from .deadlines import CLOSURE_DEADLINE_SECONDS, bounded
+    from .deadlines import CLOSURE_ADMISSION_SECONDS, CLOSURE_DEADLINE_SECONDS, bounded, checkpoint, deadline_scope
     from .gateway import BillingProviderError
-    from .service import (ReconciliationBusy, ReconciliationConflict, ReconciliationRefused,
-                          SubscriptionStateInvalid, _apply_operator_limits, _reconcile_account)
+    from .service import (CLOSURE_RESOLUTION_CODES, ClosureEvidenceIncomplete, ReconciliationBusy,
+                          ReconciliationConflict, ReconciliationRefused, SubscriptionStateInvalid,
+                          _apply_operator_limits, _reconcile_account)
     gateway = bounded(gateway, CLOSURE_DEADLINE_SECONDS)
     sent = False
+
+    def admitted() -> bool:
+        deadline = getattr(gateway, "deadline", None)
+        if deadline is not None and deadline.remaining() < CLOSURE_ADMISSION_SECONDS:
+            print("WARN: BILLING_CLOSURE_NOT_ADMITTED")
+            return False
+        checkpoint()
+        return True
+
     try:
-        with session_factory() as gate, gate.begin():
+        with deadline_scope(gateway), session_factory() as gate, gate.begin():
             _apply_operator_limits(gate)
             pid = lock_billing_operations(gate, user_id)
+            checkpoint()
             proof_id = uuid.uuid4()
             if pid is not None:
                 # A pool can reuse a backend PID for another operation on
@@ -167,21 +190,38 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
                     user_id, gateway=gateway, session_factory=session_factory,
                     allowed_price_ids=allowed_price_ids, closure_confirmation=(operation_id, pid, proof_id),
                 )
+            except ClosureEvidenceIncomplete as incomplete:
+                # Nothing was confirmed (the refresh rolled back) and nothing is known to be settled.
+                print(f"WARN: BILLING_PRE_CLOSURE_REFRESH {incomplete.code}")
+                return incomplete.code, None
             except BillingProviderError:
                 # Nothing was confirmed (the refresh rolled back). Every writer of account_billing takes
                 # the gate this transaction holds, so the stored state read here stays current until
-                # close() commits. Only an account that needs no confirmation and has nothing pending is
-                # closed; any other is refused here as before (billing_unavailable), and the guard
-                # re-checks the same rule itself.
+                # close() commits. Only an account Stripe knows nothing about (no customer, no
+                # subscription, nothing pending) is closed; any other is refused (billing_unavailable),
+                # and the guard re-checks the subscription rule itself.
                 print("WARN: BILLING_PRE_CLOSURE_REFRESH provider_unavailable")
                 billing = get_billing(gate, user_id)
-                if confirmation_required(billing) or closure_blockers(billing):
+                if billing is not None and (billing.stripe_customer_id or confirmation_required(billing)
+                                            or closure_blockers(billing)):
                     return "provider_unavailable", None
+                if not admitted():
+                    return "deadline_exceeded", None
                 sent = True
                 return "provider_unavailable", close()
             if outcome.result in ("checkout_attempt_unresolved", "checkout_attempt_pending",
-                                  "checkout_attempt_escalated", "billing_resolution_required"):
+                                  "checkout_attempt_escalated", "billing_resolution_required") \
+                    or outcome.result in CLOSURE_RESOLUTION_CODES:
                 return outcome.result, None
+            # The refresh committed. An account with a Stripe customer closes only on this operation's own
+            # confirmation, which only a complete customer-wide reconciliation writes (A3).
+            billing = gate.execute(select(AccountBilling).where(AccountBilling.user_id == user_id)
+                                   .execution_options(populate_existing=True)).scalar_one_or_none()
+            if billing is not None and billing.stripe_customer_id and billing.closure_operation_id != operation_id:
+                print("WARN: BILLING_PRE_CLOSURE_REFRESH customer_closure_unconfirmed")
+                return "customer_closure_unconfirmed", None
+            if not admitted():
+                return "deadline_exceeded", None
             sent = True
             return outcome.result, close()
     except BillingProviderError:

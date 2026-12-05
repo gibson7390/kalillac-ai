@@ -364,8 +364,9 @@ def _webhook(factory, gateway, event_id, *, subscription="sub_1",
 def test_reconcile_accepts_only_a_user_id_never_a_stripe_id():
     parameters = inspect.signature(reconcile_account).parameters
 
+    # clock only dates the settlement of a Checkout attempt (A1); it is a callable, never a Stripe id.
     assert list(parameters) == [
-        "user_id", "gateway", "session_factory", "allowed_price_ids",
+        "user_id", "gateway", "session_factory", "allowed_price_ids", "clock",
     ]
 
 
@@ -672,6 +673,7 @@ def test_expired_checkout_clears_only_that_pending_attempt(db, gateway):
         "checkout_attempt_id", "checkout_reference", "checkout_attempt_created_at",
         "checkout_customer_id", "checkout_price_id",
         "checkout_success_url", "checkout_cancel_url",
+        "checkout_session_deadline", "checkout_escalation",
     }
     changed = {
         name for name, value in after["billing"].items()
@@ -767,18 +769,22 @@ def test_no_billing_row_is_nothing_to_reconcile_without_stripe(db, gateway):
     assert gateway.checkout_calls == gateway.portal_calls == []
 
 
-def test_billing_row_with_only_an_unknown_checkout_attempt_stays_unresolved(db, gateway):
+def test_billing_row_with_only_an_unknown_checkout_attempt_is_escalated_not_cleared(db, gateway):
     user_id = _add_user(db)
     with db() as session, session.begin():
         billing = get_or_create_billing(session, user_id)
         billing.stripe_customer_id = "cus_1"
-        # A pending attempt whose create never returned a session is not
-        # Stripe evidence; it is left for Checkout's own retry rules.
+        # A pending attempt whose create never returned a session, without the A1 fence deadline: a late
+        # create for it can never be ruled out (I5), so it is escalated and kept, never cleared.
         billing.checkout_attempt_id = uuid.uuid4()
     before = _snapshot(db, user_id)
 
-    assert _reconcile(db, gateway, user_id) == "checkout_attempt_unresolved"
-    assert _snapshot(db, user_id) == before
+    assert _reconcile(db, gateway, user_id) == "checkout_attempt_escalated"
+    after = _snapshot(db, user_id)
+    changed = {name for name, value in after["billing"].items() if value != before["billing"][name]}
+    assert changed <= {"checkout_escalation", "updated_at"}
+    assert after["billing"]["checkout_attempt_id"] == before["billing"]["checkout_attempt_id"]
+    assert after["entitlement"] == before["entitlement"]
     assert gateway.retrieve_calls == gateway.checkout_retrievals == []
 
 

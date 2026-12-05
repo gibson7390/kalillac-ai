@@ -128,6 +128,14 @@ class FakeService:
         self.calls.append(("reconcile", user_id))
         if isinstance(self.reconcile_result, BaseException):
             raise self.reconcile_result
+        confirmation = kwargs.get("closure_confirmation")
+        if confirmation is not None and self.reconcile_result.result == "subscription_reconciled":
+            # As the real refresh after a complete customer-wide reading (A3): this operation's confirmation is
+            # written, the only one a closure of an account with a Stripe customer accepts.
+            with kwargs["session_factory"]() as session, session.begin():
+                row = session.get(AccountBilling, user_id)
+                if row is not None:
+                    row.closure_operation_id, row.closure_backend_pid, row.closure_proof_id = confirmation
         return self.reconcile_result
 
     def cancel_subscription(self, user_id, *, gateway, session_factory, allowed_price_ids, at_period_end=True,
@@ -987,6 +995,47 @@ def test_the_spending_hold_pauses_and_resumes_with_an_audit(world):
     assert hold_change(world, "resume").json()["outcome"] == "resumed"
     assert world.client.get(P + "/finance", headers=AUTH).json()["spending_hold"]["paused"] is False
     assert [r.outcome for r in audit_rows(world) if r.phase == "outcome"] == ["paused", "unchanged", "resumed"]
+
+
+def test_the_hold_status_separates_request_admissions_and_outstanding_work_and_never_claims_a_stop(world, monkeypatch):
+    """Correction 9: a paused hold blocks new admissions only where Financial Safeguards are on; admitted
+    reservations may still spend; nothing reports that all provider spending stopped."""
+    import kalillac_admin.app as admin_app
+    from kalillac_db.models.finance_ledger import FinanceReservation
+    with world.factory() as session, session.begin():
+        session.add(FinanceReservation(id=uuid.uuid4(), provider="openai", scope="paid", day=NOW.date(),
+                                       month=NOW.date().replace(day=1), reserved_microusd=1500000, state="reserved",
+                                       charged_microusd=None, overrun_microusd=0, bound_exceeded=False, basis=None,
+                                       created_at=NOW, resolved_at=None, account_id=None))
+    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "on"))
+    control = world.client.get(P + "/spending-hold", headers=AUTH).json()["control"]
+    assert (control["state"], control["hold"], control["new_admissions"]) == ("open", "not_requested",
+                                                                               "admitted_within_limits")
+    assert hold_change(world, "pause").json()["outcome"] == "paused"
+    body = world.client.get(P + "/spending-hold", headers=AUTH).json()
+    control = body["control"]
+    assert body["paused"] is True and isinstance(body["revision"], int)
+    assert control["state"] == "admissions_blocked_operations_outstanding" and control["new_admissions"] == "blocked"
+    assert control["outstanding"]["count"] == 1 and control["outstanding"]["microusd"] == 1500000
+    assert control["provider_spending_stopped"] == "not_established"
+    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "off"))
+    control = world.client.get(P + "/spending-hold", headers=AUTH).json()["control"]
+    assert (control["state"], control["new_admissions"]) == ("hold_requested_not_enforced", "not_controlled")
+    monkeypatch.setattr(admin_app, "financial_limits", lambda: (None, "invalid"))
+    assert world.client.get(P + "/spending-hold", headers=AUTH).json()["control"]["state"] == "unknown"
+    finance = world.client.get(P + "/finance", headers=AUTH).json()
+    assert finance["spending_control"]["provider_spending_stopped"] == "not_established"
+
+
+def test_the_dashboard_never_claims_that_provider_spending_stopped():
+    script = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+    page = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+    assert "provider spending stopped)" not in script and "Pause ALL provider spending" not in script
+    assert "Pause all provider spending" not in page and 'id="hold-detail"' in page
+    for state in ("protection_disabled", "hold_requested_not_enforced", "open", "admissions_blocked",
+                  "admissions_blocked_operations_outstanding", "admissions_blocked_outstanding_unknown", "unknown"):
+        assert state + ":" in script, state
+    assert '"All provider spending stopped", "not established by this view"' in script
 
 
 def test_an_interrupted_hold_transition_rolls_back_with_its_audit(world, monkeypatch):

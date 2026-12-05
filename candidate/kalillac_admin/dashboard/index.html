@@ -48,9 +48,10 @@
     <h2>Financial safeguards</h2>
     <div class="controls">
       <strong>Emergency spending hold:</strong> <span id="hold-state">unknown</span>
-      <button type="button" id="hold-pause" class="danger">Pause all provider spending</button>
-      <button type="button" id="hold-resume">Resume spending</button>
+      <button type="button" id="hold-pause" class="danger">Request emergency hold (block new admissions)</button>
+      <button type="button" id="hold-resume">Lift emergency hold</button>
     </div>
+    <dl id="hold-detail" class="panel"></dl>
     <div id="finance" class="panel"></div>
     <div id="anomalies" class="panel"></div>
   </section>

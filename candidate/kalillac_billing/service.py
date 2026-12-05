@@ -134,6 +134,7 @@ from .deadlines import (
     DeadlineGateway,
     apply_deadline_limits,
     bounded,
+    checkpoint,
     is_timeout,
     with_deadline,
 )
@@ -332,6 +333,7 @@ def _locked(session_factory: sessionmaker[Session], user_id: uuid.UUID, work, au
         if not lock_account(session, user_id):
             raise LookupError("account no longer exists")
 
+        checkpoint()   # the gate and account-lock waits are over: limits from the time left
         return work(get_or_create_billing(session, user_id))
 
 
@@ -1049,6 +1051,7 @@ def _closure_cancellation(
     gateway: BillingGateway,
     allowed_price_ids: frozenset[str],
     event_id: str,
+    link: bool = True,
 ) -> str | None:
     """The closed-account safety net. Runs inside the caller's locked
     transaction after `state` was applied. On a deletion-requested account
@@ -1057,7 +1060,11 @@ def _closure_cancellation(
     open (or update) a 'closed_account' case for the owner. Returns the
     case's reason, or None when nothing was needed. A Stripe failure is
     recorded in the case, never raised: the case is the owner's prompt, and
-    reconciliation (billing_reconcile_all) retries."""
+    reconciliation (billing_reconcile_all) retries.
+
+    link=False (A3, _closed_account_unlinked): a subscription the account does
+    not link and must not link; Stripe's answer is not applied to the
+    account, only to the case."""
 
     if not deletion_requested(session, user_id) or not _needs_closure_cancellation(state):
         return None
@@ -1082,9 +1089,9 @@ def _closure_cancellation(
     else:
         after, confirmed = changed
         status = after.status
-        applied = _reconcile_subscription(
+        applied = (_reconcile_subscription(
             session, user_id, after, allowed_price_ids=allowed_price_ids
-        )
+        ) if link else "applied")
         reason = (
             "cancellation_scheduled"
             if confirmed and applied == "applied"
@@ -1105,6 +1112,46 @@ def _closure_cancellation(
     # Kind and reason only: never an id, an email or an amount.
     print(f"WARN: STRIPE_BILLING_CASE {CLOSED_ACCOUNT_CASE} {reason}")
     return reason
+
+
+def _closed_account_unlinked(
+    session: Session,
+    user_id: uuid.UUID,
+    state: SubscriptionState,
+    *,
+    gateway: BillingGateway,
+    allowed_price_ids: frozenset[str],
+    event_id: str,
+) -> bool:
+    """A3: a subscription reported for a deletion-requested account that the account cannot link (it conflicts
+    with the linked one, or it was bought as a new Stripe customer), typically a Checkout completed after the
+    closure. It is never linked and never grants anything, but it is not left unaccounted either: the
+    closed-account safety net schedules its cancellation and opens the owner's 'closed_account' case for it.
+    Only when the subscription is this account's: its metadata names this account, or it is the account's
+    own customer, and no other account links its customer or the subscription. True when handled."""
+
+    if not deletion_requested(session, user_id):
+        return False
+    owner = _parse_user_id(state.kalillac_user_id)
+    if owner is not None and owner != user_id:
+        return False
+    for stripe_id, lookup in (
+        (state.customer_id, get_billing_by_customer),
+        (state.subscription_id, get_billing_by_subscription),
+    ):
+        if stripe_id:
+            other = lookup(session, stripe_id)
+            if other is not None and other.user_id != user_id:
+                return False
+    existing = get_billing(session, user_id)
+    own_customer = bool(existing is not None and existing.stripe_customer_id
+                        and existing.stripe_customer_id == state.customer_id)
+    if owner is None and not own_customer:
+        return False
+    print("WARN: BILLING_CLOSED_ACCOUNT_UNLINKED_SUBSCRIPTION")
+    _closure_cancellation(session, user_id, state, gateway=gateway, allowed_price_ids=allowed_price_ids,
+                          event_id=event_id, link=False)
+    return True
 
 
 def _unmatched(session: Session, event: WebhookEvent) -> WebhookOutcome:
@@ -1158,6 +1205,7 @@ def process_webhook(
                     return WebhookOutcome("duplicate")
                 return _unmatched(session, event)
 
+            checkpoint()   # the gate and account-lock waits are over: limits from the time left
             # Under the account lock: a concurrent delivery of this same
             # event that committed first is seen here.
             if webhook_event_processed(session, event.event_id):
@@ -1203,14 +1251,27 @@ def process_webhook(
 
             # Raises ReconciliationConflict (roll back, event left
             # unrecorded) or SubscriptionStateInvalid before any write.
-            result = _reconcile_subscription(
-                session,
-                user_id,
-                state,
-                allowed_price_ids=allowed_price_ids,
-            )
+            try:
+                result = _reconcile_subscription(
+                    session,
+                    user_id,
+                    state,
+                    allowed_price_ids=allowed_price_ids,
+                )
+            except ReconciliationConflict:
+                # Raised before any write. On a closed account the second
+                # subscription is accounted for instead (A3).
+                if not _closed_account_unlinked(session, user_id, state, gateway=gateway,
+                                                allowed_price_ids=allowed_price_ids, event_id=event.event_id):
+                    raise
+                record_webhook_event(session, event.event_id, event.event_type)
+                return WebhookOutcome("processed")
 
             if result == "belongs_elsewhere":
+                if _closed_account_unlinked(session, user_id, state, gateway=gateway,
+                                            allowed_price_ids=allowed_price_ids, event_id=event.event_id):
+                    record_webhook_event(session, event.event_id, event.event_type)
+                    return WebhookOutcome("processed")
                 return _unmatched(session, event)
 
             if result == "ignored_historical":
@@ -1397,41 +1458,171 @@ def apply_billing_limits(session: Session) -> None:
     raise RuntimeError("Billing requires PostgreSQL.")
 
 
-# A closure lists every subscription of the account's customer (docs/COMMERCIAL_LIFECYCLE_DESIGN.md, A3).
-CUSTOMER_SUBSCRIPTION_PAGES = 5
+# --- the customer-wide reconciliation before a closure (docs/COMMERCIAL_LIFECYCLE_DESIGN.md, A3) ----------
+#
+# The guard judges only the linked subscription. An account with a Stripe customer is closed only after a
+# complete, authoritative reading of everything that customer can still be charged for, made by this closure
+# under the account's billing gate (every writer of account_billing, Checkout included, takes it):
+# 1. Checkout: every open Checkout Session of the customer (Stripe's listing filtered to open) is expired
+#    first, and must then read back expired. One that completed meanwhile refuses the closure (its
+#    subscription is reconciled by its webhook; the customer retries). No new session can start meanwhile:
+#    Kalillac creates sessions only under the gate this closure holds.
+# 2. Subscriptions: Stripe's listing of the customer's subscriptions; any other than the linked one that is
+#    not canceled or incomplete_expired refuses the closure (an unknown status included).
+# 3. Invoices: any draft, open or uncollectible invoice with an amount still owed, or one in a status this
+#    code does not know, refuses the closure.
+# 4. PaymentIntents: any not succeeded or canceled (processing, every requires_* status, an unknown one)
+#    refuses the closure.
+# Only complete evidence counts. A listing that fails, is malformed, names any other (or no) customer, or
+# does not end within CUSTOMER_LISTING_PAGES pages, a session whose expiry cannot be read back, or a gateway
+# without one of the listings, raises ClosureEvidenceIncomplete with its own code: nothing is confirmed, the
+# account stays open, and the customer keeps billing access, cancellation and support. An obligation found
+# returns its own code: the closure is refused and routed to billing resolution; no refund or dispute
+# policy is applied here.
+
+CUSTOMER_LISTING_PAGES = 5
+CUSTOMER_SUBSCRIPTION_PAGES = CUSTOMER_LISTING_PAGES
+INVOICE_SETTLED_STATUSES = frozenset({"paid", "void"})
+INVOICE_OWING_STATUSES = frozenset({"draft", "open", "uncollectible"})
+PAYMENT_INTENT_FINAL_STATUSES = frozenset({"succeeded", "canceled"})
+
+# The closure was refused because an obligation exists: the customer resolves it (409).
+CLOSURE_RESOLUTION_CODES = frozenset({
+    "customer_subscription_live",
+    "customer_invoice_outstanding",
+    "customer_payment_pending",
+    "customer_checkout_completed",
+})
+# The closure was refused because the evidence is incomplete: nothing is known to be owed, retry (503).
+CLOSURE_EVIDENCE_CODES = frozenset({
+    "customer_listing_unsupported",
+    "customer_listing_unavailable",
+    "customer_listing_incomplete",
+    "customer_identity_mismatch",
+    "customer_checkout_unrecognized",
+    "customer_checkout_expiry_unconfirmed",
+})
 
 
-def _unlinked_live_subscriptions(gateway, billing) -> tuple[str, ...]:
-    """The customer's subscriptions, other than the linked one, that Stripe does not report terminal.
+class ClosureEvidenceIncomplete(Exception):
+    """The customer-wide reconciliation before a closure could not be completed. Carries only its stable
+    code (CLOSURE_EVIDENCE_CODES); never a provider message or an id."""
 
-    Only a complete listing is evidence: a failed page, a missing listing method, a page naming another
-    customer or more than CUSTOMER_SUBSCRIPTION_PAGES pages raise BillingProviderError, which the closure
-    refresh treats as Stripe being unreachable (it then closes only an account that needs no confirmation
-    and has nothing pending, exactly as before). The linked subscription is the guard's to judge."""
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _customer_listing(listing, customer: str, items_of, **window):
+    """Every item of one complete customer listing, each checked to be the customer's own."""
+    if listing is None:
+        raise ClosureEvidenceIncomplete("customer_listing_unsupported")
+    after = None
+    for _ in range(CUSTOMER_LISTING_PAGES):
+        try:
+            page = listing(customer_id=customer, starting_after=after, **window)
+        except BillingProviderError:
+            raise ClosureEvidenceIncomplete("customer_listing_unavailable") from None
+        items = items_of(page)
+        if not isinstance(items, tuple) or not isinstance(page.has_more, bool):
+            raise ClosureEvidenceIncomplete("customer_listing_unavailable")
+        for item in items:
+            if item.customer_id != customer:
+                raise ClosureEvidenceIncomplete("customer_identity_mismatch")
+        yield from items
+        if not page.has_more:
+            return
+        after = page.last_id
+        if not after:
+            raise ClosureEvidenceIncomplete("customer_listing_incomplete")
+    print("WARN: BILLING_CLOSURE_LISTING_INCOMPLETE")
+    raise ClosureEvidenceIncomplete("customer_listing_incomplete")
+
+
+def _expire_for_closure(gateway, session_id: str) -> CheckoutSessionState:
+    """Expire one Checkout Session for a closure and return its state as Stripe reports it afterwards. A
+    refused or unanswered expiry is read back (the session may have completed or expired meanwhile); a
+    session that cannot be read back is not evidence of anything."""
+    expire = getattr(gateway, "expire_checkout_session", None)
+    if expire is None:
+        raise ClosureEvidenceIncomplete("customer_listing_unsupported")
+    try:
+        state = expire(session_id)
+    except BillingProviderError:
+        state = None
+    if state is None or state.session_id != session_id or state.status != "expired":
+        try:
+            state = gateway.retrieve_checkout_session(session_id)
+        except BillingProviderError:
+            raise ClosureEvidenceIncomplete("customer_checkout_expiry_unconfirmed") from None
+    if state.session_id != session_id:
+        raise ClosureEvidenceIncomplete("customer_identity_mismatch")
+    return state
+
+
+def _customer_closure_blocker(gateway, billing: AccountBilling) -> str | None:
+    """The first obligation (a CLOSURE_RESOLUTION_CODES code) of the account's Stripe customer that refuses the
+    closure, or None when the complete reading found none. Raises ClosureEvidenceIncomplete when the reading
+    is not complete. An account without a Stripe customer has nothing to read."""
     customer = billing.stripe_customer_id
     if not customer:
-        return ()
-    listing = getattr(gateway, "list_customer_subscriptions_page", None)
-    if listing is None:
-        raise BillingProviderError()
-    found: list[str] = []
-    after = None
-    for _ in range(CUSTOMER_SUBSCRIPTION_PAGES):
-        page = listing(customer_id=customer, starting_after=after)
-        for state in page.subscriptions:
-            if state.customer_id is not None and state.customer_id != customer:
-                raise BillingProviderError()
-            if state.subscription_id == billing.stripe_subscription_id:
+        return None
+
+    # 1. Nothing can be completed after the closure: every open session is expired first.
+    still_open = []
+    for state in _customer_listing(getattr(gateway, "list_customer_open_checkout_sessions_page", None),
+                                   customer, lambda page: page.sessions):
+        if state.status != "open":
+            raise ClosureEvidenceIncomplete("customer_checkout_unrecognized")
+        still_open.append(state.session_id)
+    completed = False
+    for session_id in still_open:
+        after = _expire_for_closure(gateway, session_id)
+        if after.status == "complete":
+            completed = True
+        elif after.status != "expired":
+            raise ClosureEvidenceIncomplete("customer_checkout_expiry_unconfirmed")
+
+    # 2-4. Read after the expiries, so a session that completed meanwhile shows its subscription here.
+    found = []
+    for state in _customer_listing(getattr(gateway, "list_customer_subscriptions_page", None), customer,
+                                   lambda page: page.subscriptions):
+        if state.subscription_id != billing.stripe_subscription_id and not _is_terminal(state.status):
+            found.append("customer_subscription_live")
+    if completed:
+        found.append("customer_checkout_completed")
+    for invoice in _customer_listing(getattr(gateway, "list_customer_invoices_page", None), customer,
+                                     lambda page: page.invoices):
+        if invoice.status in INVOICE_SETTLED_STATUSES:
+            continue
+        if invoice.status in INVOICE_OWING_STATUSES:
+            remaining = invoice.amount_remaining
+            if isinstance(remaining, bool) or not isinstance(remaining, int) or remaining < 0:
+                raise ClosureEvidenceIncomplete("customer_listing_unavailable")
+            if remaining == 0:
                 continue
-            if state.status not in REPLACEABLE_SUBSCRIPTION_STATUSES:
-                found.append(state.subscription_id)
-        if not page.has_more:
-            return tuple(found)
-        after = page.last_id
-        if after is None:
-            raise BillingProviderError()
-    print("WARN: BILLING_CLOSURE_SUBSCRIPTION_LISTING_INCOMPLETE")
-    raise BillingProviderError()
+        found.append("customer_invoice_outstanding")
+    for intent in _customer_listing(getattr(gateway, "list_customer_payment_intents_page", None), customer,
+                                    lambda page: page.payment_intents):
+        if intent.status not in PAYMENT_INTENT_FINAL_STATUSES:
+            found.append("customer_payment_pending")
+    if found:
+        print(f"WARN: BILLING_CLOSURE_OBLIGATION {found[0]}")
+        return found[0]
+    return None
+
+
+def _expire_stored_session_for_closure(billing: AccountBilling, gateway) -> None:
+    """The account's own stored Checkout Session, still open at a closure: expire it, so the closure need not
+    wait for it to lapse and it can never be completed afterwards. Expired -> cleared like any expired
+    session; complete (it was paid meanwhile) -> kept, so the guard refuses the closure until its
+    subscription is reconciled."""
+    session_id = billing.stripe_checkout_session_id
+    if not session_id or getattr(gateway, "expire_checkout_session", None) is None:
+        return
+    state = _expire_for_closure(gateway, session_id)
+    if state.status == "expired":
+        _discard_session(session_id)(billing)
 
 
 def _apply_operator_limits(session: Session) -> None:
@@ -1643,6 +1834,7 @@ def _reconcile_account(
             if not lock_account(session, user_id):
                 return ReconcileOutcome("account_not_found")
 
+            checkpoint()   # the gate and account-lock waits are over: limits from the time left
             # A fresh session, read after the lock: nothing cached predates it.
             billing = get_billing(session, user_id)
 
@@ -1674,13 +1866,15 @@ def _reconcile_account(
                 result = ReconcileOutcome(settled.result, settled.closure or result.closure)
             if closure_confirmation is not None:
                 from .closure import closure_blockers
+                _expire_stored_session_for_closure(billing, gateway)
                 if closure_blockers(billing):
                     return ReconcileOutcome("billing_resolution_required")
-                if _unlinked_live_subscriptions(gateway, billing):
-                    # A subscription of this customer that Kalillac does not track (A3): the closed-account
-                    # safety net covers only the linked one, so this one is an operator's to resolve.
-                    print("WARN: BILLING_CLOSURE_UNLINKED_SUBSCRIPTION")
-                    return ReconcileOutcome("billing_resolution_required")
+                # A3: the whole customer, not only the linked subscription. Raises ClosureEvidenceIncomplete
+                # (rolled back, nothing confirmed) when the reading is not complete.
+                blocker = _customer_closure_blocker(gateway, billing)
+                if blocker is not None:
+                    # Returned, so the expiries above stay recorded; no confirmation is written.
+                    return ReconcileOutcome(blocker)
                 operation, backend, proof = closure_confirmation
                 billing.closure_operation_id = operation
                 billing.closure_backend_pid = backend
@@ -1781,6 +1975,7 @@ def resolve_checkout_attempt(
             lock_billing_operations(session, user_id)
             if not lock_account(session, user_id):
                 return ReconcileOutcome("account_not_found")
+            checkpoint()   # the gate and account-lock waits are over: limits from the time left
             billing = get_billing(session, user_id)
             attempt = _snapshot_attempt(billing)
             if attempt is None:
@@ -1926,6 +2121,7 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
                 authorize(session)
             if not lock_account(session, user_id):
                 raise LookupError("account no longer exists")
+            checkpoint()   # the gate and account-lock waits are over: limits from the time left
             closed = deletion_requested(session, user_id)
             if action == "resume" and closed:
                 return CancellationOutcome("account_closed")

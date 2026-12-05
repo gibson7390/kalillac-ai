@@ -191,6 +191,11 @@ def policy(env, args):
         name, _, want = pair.partition("=")
         if env.get(name) != want:
             problems.append(name + " would not be " + want)
+    for pair in getattr(args, "expect", "").split():
+        # Non-secret bindings (KALILLAC_RELEASE_SHA, KALILLAC_DEPLOYMENT_ID): compared, never printed.
+        name, _, want = pair.partition("=")
+        if env.get(name) != want:
+            problems.append(name + " would not be the value this release requires")
     if "OPENAI_MODEL" in env and env["OPENAI_MODEL"] != args.model:
         problems.append("OPENAI_MODEL would not be " + args.model)
     if env.get("KALILLAC_PROVIDER_CEILINGS_ENABLED", "").strip().lower() not in TRUE:
@@ -237,6 +242,7 @@ def main(argv):
     parser.add_argument("--model", default="")
     parser.add_argument("--launcher-vars", default="")
     parser.add_argument("--allow-changes", default="")
+    parser.add_argument("--expect", default="")
     args = parser.parse_args(argv)
     try:
         launcher = set(args.launcher_vars.split())

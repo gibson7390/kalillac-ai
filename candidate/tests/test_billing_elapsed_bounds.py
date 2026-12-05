@@ -58,7 +58,7 @@ def test_a_request_that_outlives_its_cap_is_abandoned_within_the_cap(release):
 def test_past_the_slots_nothing_is_sent_and_that_is_a_refusal(monkeypatch, release):
     monkeypatch.setattr(deadlines, "_SLOTS", threading.BoundedSemaphore(2))
     for _ in range(2):                                         # Two abandoned requests still hold slots.
-        with pytest.raises(deadlines.ProviderCallsSaturated):
+        with pytest.raises(deadlines.ProviderCallAbandoned):
             deadlines.call_within(lambda: release.wait(30), 0.01)
     sent = []
     with pytest.raises(deadlines.ProviderCallsSaturated) as refused:

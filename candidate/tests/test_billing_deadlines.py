@@ -218,9 +218,11 @@ def test_a_checkout_lock_timeout_is_a_clean_retry_later(db, gateway, monkeypatch
 
 def test_a_checkout_without_time_for_its_create_sends_nothing(db, gateway, monkeypatch):
     user_id = _user(db)
-    monkeypatch.setattr(service, "CHECKOUT_DEADLINE_SECONDS", 0)
+    # The operation's deadline is fixed when start_checkout is decorated (with_deadline), so the exhausted
+    # deadline is given as the caller's own, earlier one, which a nested operation always keeps.
+    spent = deadlines.DeadlineGateway(gateway, deadlines.BillingDeadline(0))
     with pytest.raises(deadlines.BillingDeadlineExceeded):
-        service.start_checkout(user_id, gateway=gateway, session_factory=db, price_id=PAID_PRICE, **URLS)
+        service.start_checkout(user_id, gateway=spent, session_factory=db, price_id=PAID_PRICE, **URLS)
     assert gateway.checkout_calls == []
     with db() as session:                      # The attempt is kept: the next request retries its key.
         assert session.get(AccountBilling, user_id).checkout_attempt_id is not None
@@ -287,7 +289,7 @@ def test_a_change_with_time_for_its_read_back_is_sent_and_read_back(gateway):
 # --- closure no longer depends on Stripe for an ended subscription ---------------------------------------
 
 
-@pytest.mark.parametrize("values,closes", [
+@pytest.mark.parametrize("values,guard_admits", [
     (dict(), True),                                                                         # Never subscribed.
     (dict(subscription_status="canceled"), True),
     (dict(subscription_status="incomplete_expired"), True),
@@ -297,7 +299,9 @@ def test_a_change_with_time_for_its_read_back_is_sent_and_read_back(gateway):
     (dict(subscription_status="canceled", checkout_attempt_id=uuid.uuid4()), False),       # Checkout pending.
     (dict(subscription_status="canceled", stripe_checkout_session_id="cs_test_1"), False),
 ])
-def test_an_unreachable_stripe_closes_only_what_needs_no_confirmation(file_db, values, closes, monkeypatch):
+def test_an_unreachable_stripe_never_closes_a_known_customer(file_db, values, guard_admits, monkeypatch):
+    # A3: the database guard judges only the linked subscription (guard_admits), but an account Stripe knows
+    # (a customer) is never closed on that alone: without Stripe's complete customer-wide answer it stays open.
     gateway = FakeGateway(fail_provider=True)
     user_id = _user(file_db)
     if values:
@@ -309,22 +313,52 @@ def test_an_unreachable_stripe_closes_only_what_needs_no_confirmation(file_db, v
     with file_db() as session:
         billing = session.get(AccountBilling, user_id)
         mirror = not closure.confirmation_required(billing) and not closure.closure_blockers(billing)
+        confirmed = billing is not None and billing.closure_operation_id is not None
     if values == dict():
-        # Nothing to refresh: no provider call is needed at all.
+        # Nothing at Stripe: no provider call is needed at all.
         assert (code, result) == ("nothing_to_reconcile", "closed")
     else:
-        assert code == "provider_unavailable"
-        assert (result == "closed") is closes and bool(calls) is closes
-    assert mirror is closes
+        assert code in ("provider_unavailable", "customer_listing_unavailable")
+        assert (result, calls, confirmed) == (None, [], False)
+    assert mirror is guard_admits
 
 
-def test_a_closure_refresh_out_of_time_falls_back_to_the_same_rule(file_db, monkeypatch):
+def test_an_unreachable_stripe_still_closes_an_account_stripe_never_knew(file_db):
+    # The fallback is kept for what Stripe cannot charge: a billing row with no customer and nothing pending.
+    gateway = FakeGateway(fail_provider=True)
+    user_id = _user(file_db)
+    _link(file_db, user_id, stripe_customer_id=None, stripe_subscription_id=None)
+    code, result = closure.refresh_before_closure(
+        user_id, uuid.uuid4(), lambda: "closed", gateway=gateway, session_factory=file_db,
+        allowed_price_ids=ALLOWED_PRICES)
+    assert result == "closed"
+
+
+def test_a_closure_refresh_out_of_time_never_closes_a_known_customer(file_db, monkeypatch):
     monkeypatch.setattr(deadlines, "CLOSURE_DEADLINE_SECONDS", 0)
     gateway = FakeGateway()
     user_id = _user(file_db)
     _link(file_db, user_id, subscription_status="canceled")
     gateway.subscriptions["sub_1"] = _subscription(user_id, status="canceled")
+    calls = []
     code, result = closure.refresh_before_closure(
-        user_id, uuid.uuid4(), lambda: "closed", gateway=gateway, session_factory=file_db,
+        user_id, uuid.uuid4(), lambda: calls.append(1) or "closed", gateway=gateway, session_factory=file_db,
         allowed_price_ids=ALLOWED_PRICES)
-    assert (code, result) == ("provider_unavailable", "closed") and gateway.retrieve_calls == []
+    assert (code, result, calls) == ("provider_unavailable", None, []) and gateway.retrieve_calls == []
+
+
+def test_the_close_step_is_admitted_only_while_it_fits_the_closure_deadline(file_db, monkeypatch):
+    # A4, outer admission: even an account with nothing at Stripe is not closed once the closure's deadline can
+    # no longer cover the close step itself (the V1 authority's transaction, CLOSURE_ADMISSION_SECONDS).
+    user_id = _user(file_db)
+    calls = []
+    monkeypatch.setattr(deadlines, "CLOSURE_DEADLINE_SECONDS", deadlines.CLOSURE_ADMISSION_SECONDS - 1)
+    code, result = closure.refresh_before_closure(
+        user_id, uuid.uuid4(), lambda: calls.append(1) or "closed", gateway=FakeGateway(), session_factory=file_db,
+        allowed_price_ids=ALLOWED_PRICES)
+    assert (code, result, calls) == ("deadline_exceeded", None, [])
+    monkeypatch.setattr(deadlines, "CLOSURE_DEADLINE_SECONDS", deadlines.CLOSURE_ADMISSION_SECONDS + 30)
+    code, result = closure.refresh_before_closure(
+        user_id, uuid.uuid4(), lambda: calls.append(1) or "closed", gateway=FakeGateway(), session_factory=file_db,
+        allowed_price_ids=ALLOWED_PRICES)
+    assert (code, result, calls) == ("nothing_to_reconcile", "closed", [1])

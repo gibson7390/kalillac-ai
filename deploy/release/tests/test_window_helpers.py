@@ -29,18 +29,24 @@ provision_roles = load("provision_roles")
 POINT = "0123456789abcdef0123456789abcdef"
 SHA = "54e38ecf36a4a25db20946019dd298311a632c1d"
 FENCED = "2026-12-20T03:00:00Z"
+OBSERVED = "2026-12-20T03:06:00Z"
+SYSTEM_ID = "7312345678901234567"
+MAINTENANCE = "89abcdef0123456789abcdef01234567"
 
 
 def inspection(**overrides):
     result = {"status": "contents_verified", "point": POINT, "created_at": "2026-12-20T03:05:00Z",
               "source_sha": SHA, "revision": "0015_finance_ledger", "configuration": ["KALILLAC_DB_NAME"],
-              "key_versions": [], "postgres_major": 16, "file_entries": 12}
+              "key_versions": [], "postgres_major": 16, "file_entries": 12, "source_system_id": SYSTEM_ID,
+              "source_database": "kalillac", "deployment": "production", "maintenance_id": MAINTENANCE,
+              "activation": None}
     result.update(overrides)
     return "progress line\n" + json.dumps(result) + "\n"
 
 
 def verify(text, **kwargs):
-    arguments = {"point": POINT, "source_sha": SHA, "revision": "0015_finance_ledger", "not_before": FENCED}
+    arguments = {"point": POINT, "source_sha": SHA, "revision": "0015_finance_ledger", "system_id": SYSTEM_ID,
+                 "database": "kalillac", "maintenance_id": MAINTENANCE, "not_before": FENCED, "not_after": OBSERVED}
     arguments.update(kwargs)
     return recoverycheck.check(text, **arguments)
 
@@ -64,6 +70,14 @@ def test_a_point_created_in_the_same_second_as_the_fence_is_accepted():
     ({"created_at": "2026-12-20T02:59:59Z"}, "before the database was fenced"),
     ({"created_at": "2026-12-20 03:05:00"}, "not a timestamp"),
     ({"file_entries": None}, "incomplete"),
+    # Substituted evidence: a point of another cluster or database, an older point or one taken by hand outside
+    # this window's fence, all with the right revision and a plausible time, are refused.
+    ({"source_system_id": "7312345678901234568"}, "another PostgreSQL cluster"),
+    ({"source_system_id": None}, "another PostgreSQL cluster"),
+    ({"source_database": "kalillac_staging"}, "another database"),
+    ({"maintenance_id": "f" * 32}, "not taken under this window's fence"),
+    ({"maintenance_id": None}, "not taken under this window's fence"),
+    ({"created_at": "2026-12-20T03:06:01Z"}, "after the window observed its creation"),
 ])
 def test_an_inspection_that_does_not_prove_this_window_is_refused(overrides, reason):
     with pytest.raises(recoverycheck.Refused, match=reason):
@@ -84,14 +98,25 @@ def test_only_the_last_line_counts():
 
 
 @pytest.mark.parametrize("kwargs", [{"point": "ABC"}, {"source_sha": "54e38ecf"}, {"revision": "bad revision"},
-                                    {"not_before": "yesterday"}])
+                                    {"not_before": "yesterday"}, {"system_id": "0"}, {"database": "Bad-Name"},
+                                    {"maintenance_id": "XYZ"}, {"not_after": None}])
 def test_malformed_arguments_are_refused(kwargs):
     with pytest.raises(recoverycheck.Refused):
         verify(inspection(), **kwargs)
 
 
+def test_a_point_checked_for_identity_only_needs_no_fence_binding():
+    # The rehearsal's point (window.sh preflight): this cluster and database, any earlier window.
+    assert verify(inspection(maintenance_id="f" * 32), maintenance_id=None, not_before=None,
+                  not_after=None)["point"] == POINT
+    with pytest.raises(recoverycheck.Refused, match="another PostgreSQL cluster"):
+        verify(inspection(source_system_id="1"), maintenance_id=None, not_before=None, not_after=None)
+
+
 def test_main_prints_one_verdict_and_its_exit_status(capsys):
-    argv = ["--point", POINT, "--source-sha", SHA, "--revision", "0015_finance_ledger", "--not-before", FENCED]
+    argv = ["--point", POINT, "--source-sha", SHA, "--revision", "0015_finance_ledger", "--not-before", FENCED,
+            "--not-after", OBSERVED, "--system-id", SYSTEM_ID, "--database", "kalillac", "--maintenance-id",
+            MAINTENANCE]
     assert recoverycheck.main(argv, stdin=io.StringIO(inspection())) == 0
     assert capsys.readouterr().out == f"RECOVERY_POINT_VERIFIED {POINT}\n"
     assert recoverycheck.main(argv, stdin=io.StringIO(inspection(status="ciphertext_verified"))) == 2
@@ -208,35 +233,116 @@ def test_the_state_query_names_only_validated_roles():
 
 
 # ---------------------------------------------------------------- restorecheck
+import re as _re
+import shutil as _shutil
+import subprocess as _subprocess
+from datetime import datetime as _datetime, timezone as _timezone
+
 restorecheck = load("restorecheck")
-QUALIFY = ["--socket", "/run/dr/socket", "--port", "55482", "--database", "kalillac_dr_0123456789abcdef",
-           "--revision", "0034_commercial_checkout_fence", "--fenced-role", "kalillac_app",
-           "--empty-table", "finance_reservations"]
+R0034, R0015 = "0034_commercial_checkout_fence", "0015_finance_ledger"
+DATABASE = "kalillac_dr_0123456789abcdef"
+NOW = _datetime(2026, 12, 20, 12, 0, tzinfo=_timezone.utc)
+ACCOUNT = "11111111-2222-4333-8444-555555555555"
+
+
+def qualify_args(revision=R0034, evidence=True):
+    argv = ["--socket", "/run/dr/socket", "--port", "55482", "--database", DATABASE, "--revision", revision,
+            "--fenced-role", "kalillac_app", "--empty-table", "finance_reservations"]
+    if evidence:
+        argv += ["--point", POINT, "--reconciliation", str(evidence), "--operator-signers", str(evidence)]
+    return argv
+
+
+def evidence_document(**changes):
+    document = {"format": "kalillac-restore-reconciliation v1", "point": POINT, "database": DATABASE,
+                "prepared_at": "2026-12-20T10:00:00Z", "post_backup_security": "unavailable",
+                "security_changed_accounts": [], "closed_accounts": [],
+                "billing": {"reconciled": False, "linked_subscriptions": 0, "pending_checkouts": 0,
+                            "unsettled_reservations": 0, "open_billing_cases": 0, "closures_in_progress": 0}}
+    for key, value in changes.items():
+        if key in document["billing"]:
+            document["billing"][key] = value
+        else:
+            document[key] = value
+    return document
+
+
+def write_evidence(tmp_path, **changes):
+    path = tmp_path / "reconciliation.json"
+    path.write_text(json.dumps(evidence_document(**changes)))
+    (tmp_path / "reconciliation.json.sig").write_text("signature")
+    return path
+
+
+def trusted(data, signature, signers):
+    return True
 
 
 class FakeCatalog:
-    """Answers each qualification query with a value chosen by the check it belongs to."""
+    """Answers each qualification query by the check it belongs to; refuses SQL naming a table the schema lacks."""
 
-    def __init__(self, **values):
-        self.values = {"revision": "0034_commercial_checkout_fence", "fenced_roles_present": "1"}
-        self.values.update(values)
-        self.sql = []
+    def __init__(self, tables=None, **values):
+        self.values, self.tables, self.sql = values, tables, []
 
     def __call__(self, args):
-        self.checks = {sql: check for check, sql, _ in restorecheck.queries(args)}
+        self.args, self.level = args, restorecheck.REVISIONS[args.revision]
+        self.present = self.tables if self.tables is not None else {
+            t for t, since in restorecheck.TABLES_SINCE.items() if since <= self.level}
+        self.checks = {sql: check for check, sql, _ in restorecheck.catalog_checks(args)}
+        for check, _, sql, _ in restorecheck.relation_checks(args, self.level, None):
+            self.checks[sql] = check
+        for key, sql in restorecheck.billing_queries(self.level):
+            self.checks[sql] = key
         return self
 
     def value(self, sql):
         self.sql.append(sql)
-        return self.values.get(self.checks[sql], "0")
+        for table in _re.findall(r"kalillac\.([a-z_]+)", sql):
+            assert table in self.present, f"relation kalillac.{table} does not exist"   # PostgreSQL's parse error
+        if sql == restorecheck.REVISION_SQL:
+            return self.values.get("revision", self.args.revision)
+        if sql == restorecheck.TABLES_SQL:
+            return ",".join(sorted(self.present))
+        check = self.checks.get(sql) or ("accounts_unrestricted" if "users WHERE is_active AND id = ANY" in sql else None)
+        assert check, sql
+        if check == "fenced_roles_present":
+            return self.values.get(check, str(len(self.args.fenced_role)))
+        return self.values.get(check, "0")
 
 
-def test_a_clean_restore_with_the_fence_in_place_is_qualified(capsys):
+def qualify_with(argv, catalog, now=NOW, verify=trusted):
+    return restorecheck.main(argv, psql_factory=catalog, verify=verify, now=now)
+
+
+@pytest.mark.parametrize("revision", [R0034, R0015])
+def test_a_clean_restore_with_the_fence_and_verified_evidence_is_qualified(revision, tmp_path, capsys):
     catalog = FakeCatalog()
-    assert restorecheck.main(QUALIFY, psql_factory=catalog) == 0
+    assert qualify_with(qualify_args(revision, write_evidence(tmp_path)), catalog) == 0
     out = capsys.readouterr().out
-    assert "RESTORE_QUALIFIED" in out and "ALTER ROLE kalillac_app LOGIN;" in out
-    assert len(catalog.sql) == 11
+    assert out.splitlines()[-2] == "RESTORE_QUALIFIED" and "ALTER ROLE kalillac_app LOGIN;" in out
+
+
+def test_at_0015_no_query_names_a_relation_that_only_later_revisions_create(tmp_path, capsys):
+    argv = qualify_args(R0015, write_evidence(tmp_path)) + ["--empty-table", "billing_cases",
+                                                            "--empty-table", "finance_spending_holds"]
+    catalog = FakeCatalog()           # raises, like PostgreSQL, on any SQL naming a table absent at 0015
+    assert qualify_with(argv, catalog) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    by_check = {line["check"]: line for line in lines if "check" in line}      # not the outcome line
+    assert by_check["empty:billing_cases"]["value"] == "n/a" and by_check["empty:finance_spending_holds"]["value"] == "n/a"
+    assert set(by_check["billing_obligations"]["counts"]) == {"linked_subscriptions", "pending_checkouts",
+                                                             "unsettled_reservations"}
+    assert not any("billing_cases" in sql or "closure_operation_id" in sql for sql in catalog.sql)
+
+
+def test_a_schema_missing_a_table_of_its_revision_is_refused_without_naming_it(tmp_path, capsys):
+    tables = {t for t, since in restorecheck.TABLES_SINCE.items() if since <= 34} - {"billing_cases"}
+    catalog = FakeCatalog(tables=tables)
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)) + ["--empty-table", "billing_cases"], catalog) == 2
+    out = capsys.readouterr().out
+    assert '"value": "missing:billing_cases"' in out and "RESTORE_QUALIFIED" not in out
+    assert out.splitlines()[-1].startswith("RESTORE_REFUSED schema_tables")
+    assert "not_checked" in out and not any("billing_cases" in sql for sql in catalog.sql[2:])
 
 
 @pytest.mark.parametrize("check, value", [
@@ -246,25 +352,143 @@ def test_a_clean_restore_with_the_fence_in_place_is_qualified(capsys):
     ("fenced_roles_that_can_log_in", "1"),
     ("application_sessions_open", "2"),
     ("v1_latch_not_active", "1"),
-    ("live_sessions", "3"),
+    ("usable_sessions", "3"),
     ("live_password_reset_tokens", "1"),
     ("live_email_verification_tokens", "1"),
     ("open_registration_intents", "1"),
+    ("accounts_unrestricted", "5"),
+    ("closing_accounts_active", "1"),
     ("empty:finance_reservations", "4"),
-    ("empty:finance_reservations", "absent"),
 ])
-def test_any_unqualified_fact_refuses_and_prints_no_fence_lift(check, value, capsys):
-    assert restorecheck.main(QUALIFY, psql_factory=FakeCatalog(**{check: value})) == 2
+def test_any_unqualified_fact_refuses_and_prints_no_fence_lift(check, value, tmp_path, capsys):
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog(**{check: value})) == 2
     out = capsys.readouterr().out
-    assert out.splitlines()[-1] == "RESTORE_REFUSED " + check and "ALTER ROLE" not in out
+    refused = out.splitlines()[-1].split()
+    assert refused[0] == "RESTORE_REFUSED" and check in refused[1:] and "ALTER ROLE" not in out
+    if check == "revision":           # a different schema: nothing that names its tables is guessed
+        assert "not_checked" in out
 
 
-def test_every_query_is_read_only_and_names_only_validated_identifiers():
-    catalog = FakeCatalog()
-    restorecheck.main(QUALIFY, psql_factory=catalog)
-    for sql in catalog.sql:
-        assert sql.lstrip().upper().startswith("SELECT")
-        assert not any(word in sql.upper() for word in ("INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP "))
+def test_revived_sessions_are_refused_with_the_invalidation_statements_printed_not_run(tmp_path, capsys):
+    catalog = FakeCatalog(usable_sessions="7", live_password_reset_tokens="1")
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), catalog) == 2
+    out = capsys.readouterr().out
+    assert "UPDATE kalillac.account_sessions SET revoked_at = pg_catalog.now() WHERE revoked_at IS NULL;" in out
+    assert "UPDATE kalillac.account_recovery_tokens SET consumed_at" in out
+    assert all(sql.lstrip().upper().startswith("SELECT") for sql in catalog.sql)
+
+
+def test_a_session_older_than_its_accounts_epoch_is_not_counted_as_usable():
+    sql = dict((c, s) for c, _, s in restorecheck.AUTH_MATERIAL)["usable_sessions"]
+    assert "s.revoked_at IS NULL AND s.expires_at > pg_catalog.now()" in sql
+    assert "u.sessions_valid_after IS NULL OR s.created_at > u.sessions_valid_after" in sql
+
+
+def test_without_reliable_post_backup_security_every_account_stays_restricted(tmp_path, capsys):
+    plan = {c: s for c, _, s, _ in restorecheck.relation_checks(
+        type("A", (), {"empty_table": []})(), 34, evidence_document(post_backup_security="unavailable"))}
+    assert plan["accounts_unrestricted"] == "SELECT count(*) FROM kalillac.users WHERE is_active"
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog(accounts_unrestricted="12")) == 2
+    out = capsys.readouterr().out
+    assert "UPDATE kalillac.users SET is_active = false WHERE is_active;" in out
+
+
+def test_with_complete_post_backup_security_only_the_affected_accounts_must_be_restricted(tmp_path, capsys):
+    document = evidence_document(post_backup_security="complete", security_changed_accounts=[ACCOUNT],
+                                 closed_accounts=[ACCOUNT.replace("1", "9")])
+    plan = {c: s for c, _, s, _ in restorecheck.relation_checks(type("A", (), {"empty_table": []})(), 34, document)}
+    assert ACCOUNT in plan["accounts_unrestricted"] and ACCOUNT.replace("1", "9") in plan["accounts_unrestricted"]
+    assert plan["accounts_unrestricted"].startswith("SELECT count(*) FROM kalillac.users WHERE is_active AND id = ANY")
+    path = write_evidence(tmp_path, post_backup_security="complete", security_changed_accounts=[ACCOUNT])
+    assert qualify_with(qualify_args(R0034, path), FakeCatalog()) == 0
+    assert qualify_with(qualify_args(R0034, path), FakeCatalog(accounts_unrestricted="1")) == 2
+    assert "AND id = ANY (<the evidence's accounts>);" in capsys.readouterr().out
+
+
+ACTIVATED = {"linked_subscriptions": "3", "pending_checkouts": "1", "unsettled_reservations": "2",
+             "open_billing_cases": "1", "closures_in_progress": "1"}
+
+
+def test_an_activated_commercial_state_qualifies_only_against_matching_reconciled_evidence(tmp_path, capsys):
+    counts = {key: int(value) for key, value in ACTIVATED.items()}
+    matching = write_evidence(tmp_path, reconciled=True, **counts)
+    assert qualify_with(qualify_args(R0034, matching), FakeCatalog(**ACTIVATED)) == 0
+    assert '"value": "reconciled"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("changes, verdict", [
+    ({"reconciled": False}, "unreconciled"),
+    ({"reconciled": True, "linked_subscriptions": 2}, "evidence_mismatch"),
+    ({"reconciled": True, "open_billing_cases": None}, "evidence_mismatch"),
+])
+def test_unreconciled_or_mismatched_billing_obligations_refuse(changes, verdict, tmp_path, capsys):
+    counts = {key: int(value) for key, value in ACTIVATED.items()}
+    counts.update(changes)
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path, **counts)), FakeCatalog(**ACTIVATED)) == 2
+    out = capsys.readouterr().out
+    assert f'"value": "{verdict}"' in out and "billing_obligations" in out.splitlines()[-1]
+
+
+def test_without_evidence_the_restore_stays_fenced_even_when_every_count_is_clean(capsys):
+    assert qualify_with(qualify_args(R0034, evidence=False), FakeCatalog()) == 2
+    out = capsys.readouterr().out
+    assert out.splitlines()[-1] == "RESTORE_REFUSED recovery_evidence" and "ALTER ROLE" not in out
+    assert qualify_with(qualify_args(R0034, evidence=False), FakeCatalog(**ACTIVATED)) == 2
+    assert '"value": "unreconciled"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("changes, now, verify", [
+    ({"point": "f" * 32}, NOW, trusted),
+    ({"database": "kalillac_dr_ffffffffffffffff"}, NOW, trusted),
+    ({}, _datetime(2026, 12, 24, 12, 0, tzinfo=_timezone.utc), trusted),          # older than 72 hours
+    ({"prepared_at": "2026-12-20T13:00:00Z"}, NOW, trusted),                     # future-dated
+    ({}, NOW, lambda *a: False),                                                 # signature not valid
+    ({"format": "kalillac-restore-reconciliation v2"}, NOW, trusted),
+    ({"post_backup_security": "probably"}, NOW, trusted),
+    ({"security_changed_accounts": ["Robert'); DROP"]}, NOW, trusted),
+    ({"linked_subscriptions": -1}, NOW, trusted),
+    ({"reconciled": "yes"}, NOW, trusted),
+])
+def test_mismatched_stale_or_substituted_evidence_keeps_the_fence(changes, now, verify, tmp_path, capsys):
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path, **changes)), FakeCatalog(), now=now, verify=verify) == 2
+    out = capsys.readouterr().out
+    assert '"check": "recovery_evidence"' in out and out.splitlines()[-1] == "RESTORE_REFUSED recovery_evidence"
+
+
+def test_evidence_with_extra_or_missing_fields_is_refused(tmp_path, capsys):
+    document = evidence_document()
+    document["extra"] = 1
+    path = tmp_path / "r.json"
+    path.write_text(json.dumps(document))
+    (tmp_path / "r.json.sig").write_text("s")
+    assert qualify_with(qualify_args(R0034, path), FakeCatalog()) == 2
+    assert "not a kalillac-restore-reconciliation v1 document" in capsys.readouterr().out
+
+
+SSH_KEYGEN = _shutil.which("ssh-keygen")
+
+
+@pytest.mark.skipif(SSH_KEYGEN is None, reason="ssh-keygen")
+def test_real_operator_signature_is_verified_and_another_namespace_is_not(tmp_path, capsys, monkeypatch):
+    import os
+    monkeypatch.setattr(restorecheck, "TOOL_PATH", os.environ.get("PATH", os.defpath))
+    key = tmp_path / "operator"
+    _subprocess.run([SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-C", "op", "-f", str(key)], check=True)
+    public = (tmp_path / "operator.pub").read_text().split()
+    signers = tmp_path / "signers"
+    signers.write_text(f'kalillac-recovery-operator namespaces="kalillac-restore-reconciliation" {public[0]} {public[1]}\n')
+    evidence = tmp_path / "reconciliation.json"
+    evidence.write_text(json.dumps(evidence_document()))
+    argv = qualify_args(R0034, evidence)
+    argv[argv.index("--operator-signers") + 1] = str(signers)
+    for namespace, expected in (("kalillac-restore-rehearsal", 2), ("kalillac-restore-reconciliation", 0)):
+        sig = tmp_path / "reconciliation.json.sig"
+        if sig.exists():
+            sig.unlink()
+        _subprocess.run([SSH_KEYGEN, "-q", "-Y", "sign", "-n", namespace, "-f", str(key), str(evidence)],
+                        check=True, capture_output=True)
+        assert restorecheck.main(argv, psql_factory=FakeCatalog(), now=NOW) == expected, namespace
+        capsys.readouterr()
 
 
 @pytest.mark.parametrize("change", [
@@ -272,11 +496,32 @@ def test_every_query_is_read_only_and_names_only_validated_identifiers():
     lambda a: [x if x != "kalillac_app" else "Kalillac" for x in a],
     lambda a: [x if x != "kalillac_app" else "pg_monitor" for x in a],
     lambda a: [x if x != "finance_reservations" else "x; drop" for x in a],
+    lambda a: [x if x != "finance_reservations" else "users_backup" for x in a],
     lambda a: [x if x != "/run/dr/socket" else "relative/socket" for x in a],
-    lambda a: [x if x != "0034_commercial_checkout_fence" else "bad revision" for x in a],
+    lambda a: [x if x != R0034 else "bad revision" for x in a],
+    lambda a: [x if x != R0034 else "0033_commercial_closure_terminal" for x in a],
+    lambda a: [x if x != POINT else "not-a-point" for x in a],
 ])
-def test_unsafe_arguments_are_refused_before_any_query(change, capsys):
+def test_unsafe_arguments_are_refused_before_any_query(change, tmp_path, capsys):
     def no_psql(_):
         raise AssertionError("connected")
-    assert restorecheck.main(change(list(QUALIFY)), psql_factory=no_psql) == 2
+    assert restorecheck.main(change(qualify_args(R0034, write_evidence(tmp_path))), psql_factory=no_psql,
+                             verify=trusted, now=NOW) == 2
     assert capsys.readouterr().out.splitlines()[-1] == "RESTORE_REFUSED"
+
+
+def test_every_query_is_read_only_and_names_only_validated_identifiers(tmp_path, capsys):
+    catalog = FakeCatalog(**ACTIVATED)
+    qualify_with(qualify_args(R0034, write_evidence(tmp_path)), catalog)
+    for sql in catalog.sql:
+        assert sql.lstrip().upper().startswith("SELECT")
+        assert not any(word in sql.upper() for word in ("INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP "))
+
+
+def test_the_last_json_line_is_the_point_bound_outcome_monitoring_records(tmp_path, capsys):
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog()) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert json.loads(lines[-1]) == {"status": "restore_qualified", "point": POINT, "revision": R0034}
+    assert qualify_with(qualify_args(R0034, write_evidence(tmp_path)), FakeCatalog(usable_sessions="1")) == 2
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert json.loads(lines[-1])["status"] == "restore_refused"

@@ -1,5 +1,7 @@
 # Kalillac scheduled backup timer. TEMPLATE: see kalillac-backup.service.template.
 # Schedule: a proposal (owner decision OPS-B1): daily at 04:30 UTC, the lowest-traffic hour to be confirmed.
+# Do NOT enable it before the staging verification (kalillac-backup.service.template); the service refuses to run
+# until <ROLLBACK_PARENT>/backup-schedule.approved names this release, so an early enable does nothing but alert.
 # Monitoring expects a created point within KALILLAC_OPS_BACKUP_MAX_AGE_HOURS (26) and a verified one within
 # KALILLAC_OPS_BACKUP_VERIFY_MAX_AGE_HOURS (192); a missed or failed run raises backup_age_excessive,
 # backup_failed or backup_verified_missing.

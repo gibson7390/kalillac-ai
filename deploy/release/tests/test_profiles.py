@@ -66,9 +66,44 @@ def test_a_template_states_every_flag_n1_pins_and_keeps_the_ceilings(template):
     assert not any(name.endswith("_ENABLED") for name in profile.get("PROFILE_CHANGES", "").split())
 
 
-def test_billing_is_on_only_in_c2():
+def test_billing_is_on_only_from_c2():
     on = {p.name: keys(p)["FLAGS_ON"].split() for p in TEMPLATES}
-    assert [name for name, flags in on.items() if "KALILLAC_BILLING_ENABLED" in flags] == ["C2-billing.env.template"]
+    assert [name for name, flags in on.items() if "KALILLAC_BILLING_ENABLED" in flags] == [
+        "C2-billing.env.template", "F1-files.env.template"]
+
+
+PROTECTED_AI = {"KALILLAC_FILES_ENABLED", "KALILLAC_FILES_IMAGES_ENABLED", "KALILLAC_REASONING_MODES_ENABLED"}
+
+
+@pytest.mark.parametrize("name", ["C1-commercial.env.template", "C2-billing.env.template"])
+def test_the_commercial_activation_never_turns_on_protected_ai_behaviour(name):
+    profile = keys(HERE / "profiles" / name)
+    assert PROTECTED_AI <= set(profile["FLAGS_OFF"].split())
+    assert not PROTECTED_AI & set(profile["FLAGS_ON"].split())
+    assert not any(n.startswith("KALILLAC_FILES_") for n in profile["PROFILE_CHANGES"].split())
+    assert profile.get("PROFILE_AI_BEHAVIOUR", "") == ""
+    # Bound to the release and deployment application startup requires (added by C1; reconfigure.sh expects
+    # both values for every V1 profile), with the V1 latch active.
+    if name.startswith("C1"):
+        assert {"KALILLAC_RELEASE_SHA", "KALILLAC_DEPLOYMENT_ID"} <= set(profile["PROFILE_CHANGES"].split())
+    assert profile["PROFILE_V1_LATCH"] == "active"
+    assert {"argon2", "psycopg", "sqlalchemy"} <= set(profile["PROFILE_IMPORTS"].split())
+
+
+def test_the_file_assistant_is_its_own_owner_supervised_profile_on_top_of_c2():
+    f1, c2 = keys(HERE / "profiles" / "F1-files.env.template"), keys(HERE / "profiles" / "C2-billing.env.template")
+    assert f1["PROFILE_AI_BEHAVIOUR"] == "owner-supervised"
+    assert set(f1["FLAGS_ON"].split()) - set(c2["FLAGS_ON"].split()) == {"KALILLAC_FILES_ENABLED"}
+    assert set(c2["FLAGS_OFF"].split()) - set(f1["FLAGS_OFF"].split()) == {"KALILLAC_FILES_ENABLED"}
+    assert "stripe" in c2["PROFILE_IMPORTS"].split()
+
+
+def test_the_reconfiguration_refuses_unsupervised_ai_behaviour_and_turning_billing_off():
+    script = (HERE / "reconfigure.sh").read_text(encoding="utf-8")
+    assert 'readonly PROTECTED_AI_FLAGS="KALILLAC_FILES_ENABLED KALILLAC_FILES_IMAGES_ENABLED KALILLAC_REASONING_MODES_ENABLED"' in script
+    assert "kalillac-ai-behaviour v1 $RELEASE_COMMIT $PROFILE_NAME" in script
+    assert '[[ "$CHANGED_NOW" == "$AI_CHANGES" ]] || die' in script
+    assert 'die "the profile turns billing off' in script
 
 
 @pytest.mark.parametrize("changes,reason", [
@@ -79,10 +114,26 @@ def test_billing_is_on_only_in_c2():
     ({"FLAG_VALUES": "KALILLAC_ANONYMOUS_DAILY_LIMIT=10;x"}, "KALILLAC_ANONYMOUS_DAILY_LIMIT"),
     ({"PROFILE_CHANGES": "KALILLAC_BILLING_ENABLED"}, "PROFILE_CHANGES"),
     ({"FLAGS_OFF": "KALILLAC_DB_ENABLED"}, "both on and off"),
+    ({"PROFILE_V1_LATCH": ""}, "PROFILE_V1_LATCH=active"),
+    ({"PROFILE_V1_LATCH": "prepared"}, "PROFILE_V1_LATCH=active"),
+    ({"PROFILE_IMPORTS": "argon2 os;rm"}, "PROFILE_IMPORTS"),
+    ({"PROFILE_IMPORTS": "../x"}, "PROFILE_IMPORTS"),
 ])
 def test_an_unsafe_profile_is_refused(tmp_path, changes, reason):
     code, out = read(filled(tmp_path, TEMPLATES[0], **changes))
     assert code != 0 and reason in out, out
+
+
+def test_a_latch_or_ai_behaviour_declaration_outside_its_profile_is_refused(tmp_path):
+    no_v1 = filled(tmp_path, TEMPLATES[0], FLAGS_ON=keys(TEMPLATES[0])["FLAGS_ON"].replace(
+        " KALILLAC_V1_ACCOUNT_SECURITY_ENABLED", ""), FLAGS_OFF=keys(TEMPLATES[0])["FLAGS_OFF"]
+        + " KALILLAC_V1_ACCOUNT_SECURITY_ENABLED")
+    code, out = read(no_v1)
+    assert code != 0 and "PROFILE_V1_LATCH is only for a profile with V1" in out
+    path = filled(tmp_path, TEMPLATES[0])
+    path.write_bytes(path.read_bytes() + b"PROFILE_AI_BEHAVIOUR=yes\n")
+    code, out = read(path)
+    assert code != 0 and "PROFILE_AI_BEHAVIOUR must be empty or owner-supervised" in out
 
 
 def test_a_profile_with_an_unknown_key_is_refused(tmp_path):

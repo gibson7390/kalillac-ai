@@ -19,12 +19,14 @@ web root, and never deletes a release or rollback directory.
 | `activate.sh` | Points the service at the staged release, restarts once, verifies, and rolls back automatically on failure. |
 | `rollback.sh` | Manual rollback after a successful activation; refused when the database is not at the previous release's revision. |
 | `window.sh` | Activates a release that migrates the database: fence, recovery point, migration, activation. |
-| `recoverycheck.py` | Checks the DR tool's inspection of the window's recovery point. |
+| `recoverycheck.py` | Checks the DR tool's inspection of a recovery point, bound to this cluster, database, maintenance id and fence window. |
+| `migrationcheck.py` | Run through the migration login in `window.sh`: proves which database and role the migration program reaches. |
+| `commercialcheck.py` | The production commercial preflight for `reconfigure.sh` (runtime imports, commercial catalog, live process binding). |
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
 | `rehearsalcheck.py` | Requires a signed, successful restoration-and-migration rehearsal before `window.sh` fences anything. |
 | `backup-window.sh` | The scheduled backup: fence, recovery point, service restored, verification recorded for monitoring. |
-| `volumecheck.py` | Checks, read-only, that the paths in `ENCRYPTED_PATHS` are on dm-crypt volumes. |
+| `volumecheck.py` | Checks, read-only, that paths (derived from the running processes in production, plus `ENCRYPTED_PATHS`) and every swap area are on dm-crypt volumes, every member of the stack. |
 | `lib.sh` | Shared checks (sourced). |
 | `preflight.py` | Imports the staged application with the live environment, in a separate process, and checks the resulting objects. |
 | `envcheck.py` | Composes the environment systemd will give the **next** start and checks it against the running process, an approved snapshot and the flag/ceiling policy. |
@@ -184,41 +186,79 @@ the new schema, and nothing may be rolled: the whole application stops for the w
 | `window.sh` | The only way to activate it (below). |
 | `rollback.sh` | Refuses whenever the database is not at the previous release's revision (T-1): after a window, going back means restoring the recovery point (owner decision D-27), which no script here does. |
 
-`window.sh`, as root, interactively (it reads the recovery point from the terminal), holds the deploy lock
-throughout:
+`window.sh`, as root, interactively (the operator types the cutover authorization), holds the deploy lock
+throughout. Its header lists every step; in short:
 
-1. **Preflight**, read-only: everything `activate.sh` checks, plus the migration head equal to
-   `DB_REVISION`, the venv importing alembic, SQLAlchemy and psycopg, the migration environment file
-   (root, mode 600; checked for names only: a database setting and `KALILLAC_V1_SECURITY_OPERATOR_ROLE`,
-   and no `PGOPTIONS`), the DR tool and its custody files, and the roles to fence: `DB_FENCE_ROLES`
-   expanded to every non-superuser login role that is a member of one (MD7). The migration login
-   (`MIGRATION_DB_ROLE`) must not be among them.
-2. **Fence**: the running `WRITER_UNITS` and the service are stopped; no process may remain inside either
-   release directory; the fenced roles are set `NOLOGIN` and their sessions terminated; no session of any
-   non-superuser role may remain in the database. The migration program then reads the revision while the
-   fence holds. `WINDOW_FENCED`.
-3. **Recovery point and cutover authorization**: the operator takes a backup with the DR tool and types
-   `MIGRATE <point>`. The point is inspected with the operator's identity and custody and must be
-   `contents_verified`, from `PREVIOUS_COMMIT` at `PREVIOUS_DB_REVISION`, PostgreSQL 16, created after the
-   fence (`recoverycheck.py`). `ABORT` restores the previous release.
-4. **Migration**: `alembic upgrade DB_REVISION` from the staged release in a transient systemd unit, as
-   `MIGRATION_OS_USER` with `MIGRATION_ENV_FILE`, with `lock_timeout` and `statement_timeout`
-   (`MIGRATION_LOCK_TIMEOUT`, default 30s; `MIGRATION_STATEMENT_TIMEOUT`, default none) set through
-   `PGOPTIONS` (MD5). Alembic runs all revisions in one transaction: a failure leaves the database at
-   `PREVIOUS_DB_REVISION`, and the previous release is restored.
-5. **Activation**: the pointer swap of `activate.sh` (the service is stopped, so the previous release is
-   never restarted), the fence lifted, the new release started and verified as `activate.sh` verifies it,
-   the database at `DB_REVISION` with `EMPTY_TABLES` empty, and the writer units restarted (one that
-   references the previous release directory stays stopped). `KALILLAC_RELEASE_<SHORT>_ACTIVATED_MIGRATED`.
+1. **Preflight**, read-only. Everything `activate.sh` checks, plus:
+   * the migration head equals `DB_REVISION`, and the venv imports alembic, SQLAlchemy and psycopg;
+   * the migration environment file: root, mode 600; checked for names only (a database setting,
+     `KALILLAC_V1_SECURITY_OPERATOR_ROLE`, no `PGOPTIONS`);
+   * the DR tool and its custody files (`dr_inputs_ok`);
+   * the edge traffic fence is available (`EDGE_USER`, nft);
+   * verified at-rest encryption of every path the database and the application actually use
+     (`verify_volume_encryption required <pid>`, below);
+   * process isolation of the running application (`verify_process_isolation`, below);
+   * the database identity (system identifier, oid, name, data directory, port) and the source schema digest;
+   * the DR source profile names this cluster, and the FileStore root it backs up is the one the application uses;
+   * the rehearsal receipt: `rehearsalcheck.py`, bound to this cluster's system identifier and this schema digest.
+     The rehearsed point is decrypted and bound to this cluster and database (`recoverycheck.py`).
+
+   The roles to fence are `DB_FENCE_ROLES` expanded to every non-superuser login role that is a member of one.
+   The migration login (`MIGRATION_DB_ROLE`) and the DR user must not be among them.
+   `POST_MIGRATION_LOGIN_ROLES` must be a subset.
+2. **Fence**:
+   * the running `WRITER_UNITS` and the service are stopped, and no process may remain inside either release
+     directory;
+   * the fenced roles are set `NOLOGIN` and their sessions terminated;
+   * no session of any non-superuser role may remain;
+   * the identity is read again;
+   * the migration program reads the revision;
+   * `migrationcheck.py` proves the migration login reaches exactly the fenced database as exactly
+     `MIGRATION_DB_ROLE` (a per-window nonce set on the database is read back through that login).
+3. **Recovery point**, taken by the window itself under its fence (`dr_create_point`):
+   * the FileStore bind-mounted read-only;
+   * a fresh maintenance id;
+   * a dry run, then `--apply` with its binding token, with the fence shown to hold before and after;
+   * the point inspected with the operator's identity and custody (`contents_verified`);
+   * bound by `recoverycheck.py` to this cluster and database, this maintenance id, and the interval between the
+     fence and the end of the creation.
+4. **Cutover authorization**: the operator types exactly `MIGRATE <that point>`. `ABORT` restores the previous
+   release. Identity and schema are checked again.
+5. **Migration**: `alembic upgrade DB_REVISION` from the staged release, in a transient systemd unit whose name is
+   recorded before it starts:
+   * it runs as `MIGRATION_OS_USER` with `MIGRATION_ENV_FILE`;
+   * `lock_timeout` and `statement_timeout` are set through `PGOPTIONS`;
+   * it has `TimeoutStopSec=60s` and `KillMode=control-group`.
+
+   **The exit status decides nothing.** `migration_outcome` first settles the unit: it stops it if it still runs,
+   waits until it has ended and no process of the migration user remains, terminates the migration login's
+   sessions, and requires no prepared transaction. Only then does it read the database:
+   * `not_migrated`: the source revision and exactly the source schema digest;
+   * `migrated`: `DB_REVISION` and exactly the rehearsed release schema digest;
+   * `unknown`: anything else, including a database that could not be settled, read or identified.
+6. **Activation** (`migrated` only):
+   * no process of the previous release may remain, and the pointer is swapped;
+   * the edge traffic fence is set;
+   * only `POST_MIGRATION_LOGIN_ROLES` log in again (`unfence_only`). Every other fenced role, including an old
+     worker's login, stays `NOLOGIN`;
+   * the new release is started and verified behind the traffic fence (content, configuration, isolation);
+   * the traffic fence is lifted, the public check runs, and no previous-release process may have appeared;
+   * writer units are restarted, except any whose unit or triggered unit references the previous release
+     directory, or whose unit cannot be read (`writer_may_run_new`).
+
+   Prints `KALILLAC_RELEASE_<SHORT>_ACTIVATED_MIGRATED`.
+
+INT, TERM and HUP are ignored while the failure handling runs, so it always completes.
 
 | Failure | What happens |
 |---|---|
 | Preflight or state | `FAILED_BEFORE_PRODUCTION_CHANGE`. |
-| Fence, recovery point, `ABORT`, or a migration that did not commit | Fence lifted, previous release started and verified by content and configuration, writers restarted: `WINDOW_ABORTED_RECOVERED`, else `WINDOW_ABORT_INCOMPLETE`. |
-| After the migration committed | Service stopped, fence put back, writers left stopped: `WINDOW_HALTED_AFTER_MIGRATION`, naming the recovery point. The previous release is never started on the new schema. |
+| Fence, recovery point or `ABORT`, or a migration whose settled outcome is `not_migrated` | The database is re-read (identity, source revision, source schema). The previous release is started behind the traffic fence and verified, and only then the fence is lifted and the writers restarted: `WINDOW_ABORTED_RECOVERED`. Otherwise `WINDOW_ABORT_INCOMPLETE`, with the service stopped and fenced. |
+| Outcome `unknown` (including an interruption the settlement could not resolve) | Nothing is started and nothing is unfenced: `WINDOW_HALTED_OUTCOME_UNKNOWN`. |
+| After the migration committed (`migrated`) | The service is stopped, the fence put back, and the writers left stopped: `WINDOW_HALTED_AFTER_MIGRATION`, naming the recovery point. The previous release is never started on the new schema. |
 
-The window keys in `production.env` are empty until the read-only production inventory and the custody
-decisions record them; `window.sh` refuses while any is empty.
+The window keys in `production.env` stay empty until the read-only production inventory and the custody decisions
+record them. `window.sh` refuses while any is empty.
 
 ### Roles an existing database needs before 0022 (`provision_roles.py`)
 
@@ -232,90 +272,213 @@ altering it. Run `plan` in the inventory and `apply` before the window; `KALILLA
 
 ### Qualifying a restored database (`restorecheck.py`)
 
-The DR tool restores into a fresh cluster and stops (`restored_isolated_review_required`). Before anything may
-serve from a restored database, `restorecheck.py` proves, read-only: the expected revision; no prepared
-transaction; the application's login roles (and every member login) still `NOLOGIN` and no non-superuser session
-open, so no service has started; the V1 latch still `prepared`; no live authentication material (unrevoked,
-unexpired session; unconsumed, unexpired password-reset or email-verification token; open registration intent),
-because a historical point must not bring back credentials revoked or used after it; and the Financial
-Safeguards tables empty. It prints `RESTORE_QUALIFIED` and the statements that would lift the fence, which it
-never runs, or `RESTORE_REFUSED <checks>`. Invalidating live authentication material in place needs the V1
-authority (N2 and later): until then a restore that holds any is refused.
+The DR tool restores into a fresh cluster and stops (`restored_isolated_review_required`). A restore is data
+recovery only. Nothing may serve from a restored database until `restorecheck.py` prints `RESTORE_QUALIFIED`. It
+is read-only and supports schemas 0015 and 0034, including activated commercial states. It never names a relation
+before it knows the revision has it. It proves:
 
-`tests/launch-schema-rehearsal.sh` (hosted, `.github/workflows/launch-schema-rehearsal.yml`) runs the launch
-database path on the real schema: production-like roles at 0015, `provision_roles.py`, a migration stopped by
-its lock timeout and left at 0015, 0015 → 0034, the login fence, a DR backup and restore at 0034, and
-`restorecheck.py` qualified with the fence and refused without it. It needs the DR tool in the tree.
+* the expected revision, exactly that revision's tables, and no prepared transaction;
+* the application's login roles (and every member login) still `NOLOGIN`, and no non-superuser session open;
+* no live authentication material:
+  * no session the application would accept;
+  * no unconsumed, unexpired password-reset or email-verification token;
+  * no open registration intent;
+  * the V1 latch still `prepared`;
+* credential and security changes made after the point are reconciled, or the accounts are restricted. Without
+  complete evidence, every account must be restricted;
+* no closing account active;
+* subscription and financial obligations: none, or reconciled against the provider with exactly the restored
+  counts;
+* the recovery operator's signed reconciliation evidence for this point and this restored database:
+  * signed with namespace `kalillac-restore-reconciliation`, principal `kalillac-recovery-operator`
+    (`--point`, `--reconciliation`, `--operator-signers`; the format is in the file's docstring);
+  * at most 72 hours old.
+
+It prints one JSON line per check, the outcome line that `tools/ops_record_recovery.py qualify` records, then
+either `RESTORE_QUALIFIED` with the statements that would lift the fence (it never runs them) or
+`RESTORE_REFUSED <checks>`. `RECOVERY_OPERATOR_SIGNERS` must allow that namespace for the recovery operator.
+
+`tests/launch-schema-rehearsal.sh` runs the launch database path on the real schema in `window.sh`'s order. It is
+hosted, in `.github/workflows/launch-schema-rehearsal.yml`, and needs the DR tool and the full history in the tree.
+The steps:
+
+1. every mandatory role, with 0015 built by the previous release's own migrations;
+2. the login fence before anything changes, with an open application session ended;
+3. a fenced DR point at 0015, bound by `recoverycheck.py`;
+4. a migration stopped by its lock timeout and left exactly in the source state; then 0015 → 0034 under the fence,
+   with both schema digests;
+5. `commercialcheck.py catalog` through the migration login;
+6. a fenced DR point at 0034;
+7. both points restored in isolation and `RESTORE_QUALIFIED` with signed evidence, and refused for:
+   * evidence for the other point;
+   * tampered evidence;
+   * a fenced role able to log in.
 
 ### Restoration rehearsal before the migration window (`rehearsalcheck.py`)
 
 A production migration may not run until the exact transition has been rehearsed on real data and succeeded.
 `window.sh` refuses in its read-only preflight, before anything is fenced, unless `REHEARSAL_RECEIPT` holds a
-receipt, signed by the recovery operator, that `rehearsalcheck.py` accepts. The rehearsal, by the operator, on an
+receipt, signed by the recovery operator, that `rehearsalcheck.py` accepts. The operator runs the rehearsal on an
 isolated host or cluster with no production credentials, providers or traffic:
 
-1. Take a recovery point of production at `PREVIOUS_DB_REVISION` (the scheduled backup, `backup-window.sh`, or
-   one taken in a maintenance window). Both inspections must pass (`contents_verified`).
-2. Restore it into a fresh isolated target with the DR tool (`register-target`, `restore`):
+1. Take a recovery point of production at `PREVIOUS_DB_REVISION`, from the scheduled backup or a maintenance
+   window. Both inspections must pass (`contents_verified`).
+2. Restore it into a fresh isolated target with the DR tool (`register-target`, `restore`). Expect
    `restored_isolated_review_required`.
-3. `restorecheck.py --revision $PREVIOUS_DB_REVISION ...` against the restored database: `RESTORE_QUALIFIED`.
+3. Run `restorecheck.py --revision $PREVIOUS_DB_REVISION --point <point> --reconciliation ... --operator-signers ...`
+   against the restored database. Expect `RESTORE_QUALIFIED`. Then record its schema digest as `source_schema`:
+   ```
+   bash -c 'source lib.sh; DB_SCHEMA=kalillac; schema_digest_sql' | psql -X -At -d <restored database>
+   ```
 4. From a clean checkout of `RELEASE_COMMIT`, with the fence still holding (application roles NOLOGIN), run
    `alembic upgrade $DB_REVISION` against the restored database as the migration login, with the window's
    `PGOPTIONS` timeouts. It must reach `DB_REVISION`.
-5. `restorecheck.py --revision $DB_REVISION ...` again: `RESTORE_QUALIFIED`. The restored environment never
-   serves traffic; it is discarded after the review.
-6. Write the receipt (the exact format is in `rehearsalcheck.py`; LF line endings, nothing else in it) and sign
-   it: `ssh-keygen -Y sign -n kalillac-restore-rehearsal -f <operator key> receipt`, which writes `receipt.sig`
-   beside it. Copy both to the production host and set `REHEARSAL_RECEIPT` (and `RECOVERY_OPERATOR_SIGNERS`,
-   principal `kalillac-recovery-operator`).
+5. Run `restorecheck.py --revision $DB_REVISION ...` again. Expect `RESTORE_QUALIFIED`. Record the digest again as
+   `release_schema`. The restored environment never serves traffic; discard it after the review.
+6. Write the receipt `kalillac-restore-rehearsal v2`. Its exact format is in `rehearsalcheck.py`; it includes
+   `source_system_id` (production's `pg_control_system()` system identifier), `source_schema` and `release_schema`,
+   with LF line endings and nothing else. Sign it with
+   `ssh-keygen -Y sign -n kalillac-restore-rehearsal -f <operator key> receipt`, which writes `receipt.sig`. Copy
+   both to the production host and set `REHEARSAL_RECEIPT` (and `RECOVERY_OPERATOR_SIGNERS`).
 
-The checker refuses a receipt that is unsigned or signed by anyone else, edited after signing, for another
-source commit, source revision, release commit or target revision, a failed restore or qualification, a point
-that is not a complete producer-signed point of `RECOVERY_COLLECTION`, a point created after the rehearsal, or a
-rehearsal older than `REHEARSAL_MAX_AGE_DAYS` (default 14). The window still takes and verifies its own point
-after the fence (`recoverycheck.py`) and still waits for the typed `MIGRATE <point>` authorization.
+The checker refuses a receipt that:
+* is unsigned, signed by anyone else, or edited after signing;
+* is for another source commit, source revision, cluster, source schema, release commit, target revision or
+  release schema;
+* has equal schema digests on both sides of a migration;
+* records a failed restore or qualification;
+* names a point that is not a complete producer-signed point of `RECOVERY_COLLECTION`, or a point created after the
+  rehearsal;
+* is older than `REHEARSAL_MAX_AGE_DAYS` (default 14).
+
+The window then decrypts the rehearsed point and binds it to this cluster and database. After a `migrated`
+outcome, production's schema must equal `release_schema` exactly.
 
 ### Scheduled encrypted backups (`backup-window.sh`)
 
-A recovery point needs every writer stopped (deploy/recovery/README.md), so a scheduled backup is a short
-scheduled maintenance window. `backup-window.sh --live release|previous` (root; `deploy/ops/kalillac-backup.service`
-and `.timer` templates, daily 04:30 UTC proposed) holds the deploy lock and:
+A recovery point needs every writer stopped (deploy/recovery/README.md), so a scheduled backup is a short scheduled
+maintenance window. `backup-window.sh --live release|previous [--check] [--scheduled]` runs as root
+(`deploy/ops/kalillac-backup.service` and `.timer` templates) and holds the deploy lock.
 
-1. preflight, read-only: the running release by content, the database revision, verified encryption at rest
-   (production), the recovery user and its private collection, the source profile, the FileStore root and an
-   empty mount point, the monitoring user; `--check` stops here and prints `READY_FOR_BACKUP`;
-2. stops `BACKUP_QUIET_UNITS` (the monitoring timer and service, the admin server), `WRITER_UNITS` and the
-   service, sets the fenced roles `NOLOGIN` and proves no non-superuser session remains (the same fence as
-   `window.sh`; the helpers are shared in `lib.sh`);
-3. bind-mounts the FileStore read-only, writes a per-run DR source profile (fresh maintenance id, the mount's
-   device and inode, the running commit and revision), and runs `recovery.py create` as `RECOVERY_OS_USER`: a dry
-   run, then `--apply` with its binding token, within `BACKUP_MAX_FENCE_SECONDS` (900);
-4. releases the mount, lifts the fence, starts the service and verifies it by content exactly as before (same
-   release, configuration, flags, ceilings), and restarts the stopped units;
-5. runs `recovery.py inspect --identity --custody` as `RECOVERY_OS_USER` (`contents_verified`: decrypted and
-   checked), signs the exact outcome line with `BACKUP_ATTESTATION_KEY`, and has `tools/ops_record_recovery.py`,
-   as `OPS_USER`, record `backup_created` and `contents_verified`. The recorder checks the point's producer
-   signature and completion marker and the attestation itself, from copies of public material only.
+1. **Preflight**, read-only:
+   * the running release by content, and the database revision and identity;
+   * verified encryption of every path in use, and process isolation (production);
+   * the DR inputs, and a source profile naming this cluster;
+   * the FileStore the application uses;
+   * the edge traffic fence;
+   * the recorder from the release being backed up (`$NEW_RELEASE/candidate/tools/ops_record_recovery.py`,
+     verified by content; the previous production release has no recorder).
 
-`BACKUP_VERIFIED <point>` is printed only when monitoring accepted both records. Any failure restores the service
-first, then records a failure (`backup_failed`, or `backup_verified_missing` once the verified point ages);
-`BACKUP_FAILED_SERVICE_RESTORED`, `BACKUP_FAILED_SERVICE_NOT_RESTORED` (manual action) or `BACKUP_NOT_STARTED`.
-The service is down for the fence and the dump only; with the launch's data size, expect one to three minutes
-(measure it in the rehearsal before approving the schedule). Off-host replication of complete points stays an
-owner decision (deploy/recovery/README.md); this script never deletes, expires or restores anything.
+   The approved next-start configuration is recorded. `--check` stops here and prints `READY_FOR_BACKUP`.
+2. **Fence**: the `BACKUP_QUIET_UNITS`, the `WRITER_UNITS` and the service stop, and the fenced roles go `NOLOGIN`
+   with no non-superuser session left. This is `window.sh`'s fence; the helpers are shared in `lib.sh`.
+3. **Create** under the fence (`dr_create_point`, as in the window).
+4. **Restore the service**: the mount is released. If the process never stopped, the fence is lifted and it is
+   verified. Otherwise:
+   * the edge traffic fence is set;
+   * the logins are unfenced;
+   * the service is started and verified by content, configuration, flags, ceilings, isolation and approved
+     environment;
+   * only then is the traffic fence lifted and the writers restarted.
 
-Owner decisions before enabling the timer: the schedule and its downtime; `BACKUP_ATTESTATION_KEY` enrolled in
-`RECOVERY_OPERATOR_SIGNERS` as `kalillac-recovery-operator` (the automated verifier); the age identity readable
-by `RECOVERY_OS_USER` on the host (needed for `contents_verified`; otherwise verification stays manual and
-`backup_verified_missing` will fire); the collection on an encrypted volume (`ENCRYPTED_PATHS`).
+   A process that fails verification is stopped and the database re-fenced, and the traffic fence stays.
+5. **Verify**: inspect (`contents_verified`), bind the point to this cluster and this run's fence, sign the exact
+   outcome line with `BACKUP_ATTESTATION_KEY`, and record `backup_created` and `contents_verified` as `OPS_USER`.
 
-### At-rest protection (`volumecheck.py`)
+`BACKUP_VERIFIED <point>` is printed only when monitoring accepted both records. On failure:
+* every failure, including a preflight failure, is recorded as the failure it was. A success line from a step that
+  did not finish is never replayed;
+* the record's delivery is stated: `MONITORING_FAILURE_RECORDED` or `MONITORING_NOT_TOLD`;
+* the outcome is `BACKUP_FAILED_SERVICE_RESTORED`, `BACKUP_FAILED_SERVICE_NOT_RESTORED` (manual action) or
+  `BACKUP_NOT_STARTED`;
+* INT, TERM and HUP are ignored while the recovery runs.
 
-With `ENCRYPTED_PATHS` set in the environment file, `stage.sh` and `window.sh` refuse, and `check.sh` reports,
-any listed path whose mount is not backed by a `CRYPT-` device-mapper layer. LVM or RAID over LUKS counts;
-tmpfs, network file systems, plain partitions and provider-side encryption do not. Empty means not required,
-and every run says so, except in production: there `window.sh` and `reconfigure.sh` refuse an empty
-`ENCRYPTED_PATHS`, and `check.sh` reports it. Why this is the launch's at-rest layer: `docs/LAUNCH_ENCRYPTION_BOUNDARY.md`.
+**The timer stays disabled.** `--scheduled` (the unit's mode) refuses unless the owner wrote
+`$ROLLBACK_PARENT/backup-schedule.approved` (root, 600, exactly `kalillac-backup-schedule v1 <RELEASE_COMMIT>`).
+The owner writes it only after a staging run that shows:
+* `BACKUP_VERIFIED`;
+* a forced failure that shows `BACKUP_FAILED_SERVICE_RESTORED` and `MONITORING_FAILURE_RECORDED`.
+
+Other owner decisions:
+* the schedule and its downtime;
+* `BACKUP_ATTESTATION_KEY` enrolled as `kalillac-recovery-operator`;
+* the age identity readable by `RECOVERY_OS_USER`;
+* the collection on an encrypted volume.
+
+### At-rest protection and process isolation (`volumecheck.py`, `lib.sh`)
+
+In production, `window.sh`, `backup-window.sh`, `reconfigure.sh` and `check.sh` verify the storage the system
+actually uses, derived from the running processes. A configured list never substitutes for that coverage. The
+derived storage is:
+* PostgreSQL's data directory, its WAL directory (the realpath of `pg_wal`) and every tablespace;
+* every `KALILLAC_*_ROOT|DIR|DIRECTORY` path in the application's live environment (the FileStore, the
+  application state);
+* `OPS_STATE_DIR`, `ROLLBACK_PARENT`, `BACKUP_FILES_ROOT` and `RECOVERY_COLLECTION`;
+* every path in `ENCRYPTED_PATHS`, for staging and other paths the derivation cannot see.
+
+A path counts as encrypted only if every block device under its mount reaches a `CRYPT-` device-mapper layer. A
+RAID or LVM stack mixing an encrypted and a plain member does not count, and neither does a btrfs file system
+whose members cannot all be read. tmpfs counts only together with the swap check. Every swap area must be
+encrypted too (`volumecheck.py --swap`).
+
+`verify_process_isolation` requires the application process to have:
+* all four UIDs equal and non-root, and no effective or ambient capabilities;
+* its unit's `User=` matching that user;
+* a user that is none of the operations, recovery, database or migration users;
+* each quiet unit running as its own non-root user.
+
+A root application is never "isolated". Outside production, an empty list is reported, not required.
+
+### Commercial activation N1 → C1 → C2 (`reconfigure.sh`)
+
+After N1 is active, `reconfigure.sh check|apply profiles/<C1|C2>.env` activates the commercial service. It moves
+no code, no schema and no release pointer.
+
+1. **Preflight**, read-only.
+   * The profile states the whole flag policy.
+   * Protected AI behaviour (the file assistant and its document-capability prompt, image input, reasoning modes)
+     is refused unless the profile changes only those flags. It must also say `PROFILE_AI_BEHAVIOUR=owner-supervised`,
+     and the owner must have written `$ROLLBACK_PARENT/ai-behaviour.approved`. F1 is that profile, and it is not
+     part of the launch.
+   * A profile that turns billing off again is refused; use the spending hold.
+   * Encryption, isolation, the traffic fence, the database and the service's execution context are checked.
+   * **The V1 latch:**
+     * a profile with V1 account security requires `PROFILE_V1_LATCH=active` and `DEPLOYMENT_ID`;
+     * a `prepared` latch is moved during this run: it needs `V1_TRANSITION_ENV_FILE` (root 600, naming exactly
+       the administrative URL file, the operator credential file and the operator record) and the E2 tool's own
+       `check`;
+     * a latch active for another deployment or release is refused.
+   * **The production commercial preflight**, `commercialcheck.py`:
+     * `imports`: the profile's runtime modules import as the service user;
+     * `catalog`: through the migration login, the database is at this release's head with exactly its commercial
+       catalog and closure and spending-hold routines, and it is the same database the database OS user reads.
+
+     `deploy/commercial/preflight.py` is the isolated development profile's check and refuses production.
+2. **Drop-in and next start**: the profile drop-in is written. The next start must differ only in the profile's
+   names, and must carry exactly `KALILLAC_RELEASE_SHA=<release>` and `KALILLAC_DEPLOYMENT_ID=<DEPLOYMENT_ID>`
+   (`envcheck.py --expect`), which application startup binds the latch to.
+3. **Fence and E2** (C1 only): the edge traffic fence is set, the writers and the service stopped (no application
+   login connected), then the E2 dry run, `activate --release-sha <release> --apply`, and the latch is read back:
+   active, bound to this deployment and release. E2 runs in a transient unit with the service's user, group,
+   environment files and credentials plus the transition file.
+4. **Start behind the fence and verify**:
+   * health and the approved environment;
+   * release content, isolation, flags and ceilings;
+   * `commercialcheck.py app`: the live process is bound to this release and deployment, with safeguards and
+     required account limits (and billing for C2) configured;
+   * the latch, the inactive routes and the database.
+
+   Only then is the fence lifted, the public check run and the writers restarted.
+
+On failure after the drop-in, the rollback runs behind the fence:
+1. the service and writers are stopped;
+2. the E2 unit is settled and, if the latch is this run's, `rollback --apply` runs (a V1-off process refuses an
+   active latch);
+3. the drop-in is restored;
+4. the previous policy is started and verified, including the approved previous environment;
+5. only then is the fence lifted: `RECONFIGURE_ROLLED_BACK`.
+
+Otherwise the outcome is `RECONFIGURE_ROLLBACK_INCOMPLETE`, with the service stopped or fenced.
 
 ### Launch release N1
 
@@ -367,7 +530,7 @@ sudo bash deploy/release/tests/disposable-systemd.sh /tmp/pkg /tmp/evidence
 # Packaging under Git replacement objects (no root):
 bash deploy/release/tests/git-provenance.sh "$PWD" "$(git rev-parse HEAD)"
 # Verifier unit tests, and the preflight against the real application (pinned dependencies installed):
-python -m pytest deploy/release/tests/test_verifiers.py deploy/release/tests/test_preflight.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py -v
+python -m pytest deploy/release/tests/test_verifiers.py deploy/release/tests/test_preflight.py deploy/release/tests/test_window_helpers.py \n    deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py \n    deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py -v
 ```
 
 The disposable test uses a uniquely named transient unit (`/run/systemd/system/kalillac-deploytest-<id>.service`),

@@ -177,6 +177,21 @@ def test_recovery(changes, code):
     assert checks.recovery(lambda: status(**changes), rehearsal_max_age_days=35, clock=lambda: NOW)().code == code
 
 
+def test_an_isolated_restore_alone_leaves_the_rehearsal_overdue_and_is_reported_apart():
+    found = checks.recovery(lambda: status(last_rehearsal_at=None, last_restore_at=stamp(timedelta(hours=1)),
+                                           restore_awaiting_qualification=True),
+                            rehearsal_max_age_days=35, clock=lambda: NOW)()
+    assert found.code == "recovery_rehearsal_overdue"
+    assert found.facts["restore_awaiting_qualification"] is True and found.facts["last_rehearsal_at"] is None
+
+
+def test_a_failed_rehearsal_stays_failed_whatever_restores_followed():
+    found = checks.recovery(lambda: status(rehearsal_failed_since_success=True, last_restore_at=stamp(timedelta(0)),
+                                           restore_awaiting_qualification=True),
+                            rehearsal_max_age_days=35, clock=lambda: NOW)()
+    assert found.code == "recovery_rehearsal_failed"
+
+
 # --- pool and database (fakes) ----------------------------------------------------------------------------
 
 class FakePool:

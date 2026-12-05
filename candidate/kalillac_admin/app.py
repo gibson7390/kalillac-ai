@@ -43,6 +43,7 @@ from .adapters import (CANCEL_COMPLETED, CLOSURE_COMPLETED, RECONCILE_COMPLETED,
                        financial_limits, set_spending_hold, sqlstate)
 from .auth import TokenVerifier
 from .config import AdminSettings
+from .spending import spending_control
 
 PREFIX = "/admin/v1"
 MAX_BODY_BYTES = 16 * 1024
@@ -395,6 +396,16 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
                 raise ApiError(503, "not_permitted_for_database_role") from None
             raise ApiError(503, "database_unavailable") from None
 
+    def outstanding_reservations(session):
+        """Reservations admitted and not yet settled or released: provider work that may still spend."""
+        from sqlalchemy import func, select
+        from kalillac_db.models import FinanceReservation as R
+        count, amount, oldest = session.execute(select(
+            func.count(), func.coalesce(func.sum(R.reserved_microusd), 0), func.min(R.created_at)
+        ).where(R.state == "reserved")).one()
+        return {"count": int(count), "microusd": int(amount),
+                "oldest": oldest.isoformat() if oldest is not None else None}
+
     def section(session, work):
         """One part of a page in a savepoint: its value, or {"unavailable": fixed reason}."""
         try:
@@ -639,10 +650,13 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
             if function is None:
                 raise NotConfigured("not_available")
             return function(session, now, *args, **kwargs)
+        summary = section(session, lambda: finance_admin.summary(session, now, limits))
+        hold = section(session, lambda: finance_spending_hold.status(session))
         return {"configuration": state,
-                "summary": section(session, lambda: finance_admin.summary(session, now, limits)),
+                "summary": summary,
                 "account_exposure": section(session, lambda: optional("account_exposure", limit=20)),
-                "spending_hold": section(session, lambda: finance_spending_hold.status(session))}
+                "spending_hold": hold,
+                "spending_control": spending_control(hold, state, summary.get("outstanding"))}
 
     def snapshot_read(work):
         """work(session) in the finance ledger's own REPEATABLE READ, READ ONLY snapshot."""
@@ -738,7 +752,9 @@ def build_admin_app(*, settings: AdminSettings, session_factory, billing=None, o
 
         def work(session):
             from kalillac_db.repositories import finance_spending_hold
-            return section(session, lambda: finance_spending_hold.status(session, include_revision=True))
+            hold = section(session, lambda: finance_spending_hold.status(session, include_revision=True))
+            pending = section(session, lambda: outstanding_reservations(session))
+            return {**hold, "control": spending_control(hold, financial_limits()[1], pending)}
         return json_response(read(work))
 
     def hold_route(paused):

@@ -100,25 +100,64 @@
     });
   }
 
+  // The hold's state as the server established it (kalillac_admin/spending.py). Each fact is shown separately and
+  // nothing here ever says that provider spending has stopped: the server reports that as not established.
+  var HOLD_STATES = {
+    protection_disabled: ["Spending protection disabled", "warn"],
+    hold_requested_not_enforced: ["Hold requested but NOT enforced (Financial Safeguards off)", "bad"],
+    open: ["No emergency hold", "good"],
+    admissions_blocked: ["Hold requested: new financial admissions blocked", "warn"],
+    admissions_blocked_operations_outstanding: ["Hold requested: new admissions blocked; admitted operations still outstanding", "bad"],
+    admissions_blocked_outstanding_unknown: ["Hold requested: new admissions blocked; outstanding operations unknown", "bad"],
+    unknown: ["Unknown or unconfirmed", "warn"]
+  };
+
+  function holdDetail(control) {
+    var dl = $("hold-detail");
+    clear(dl);
+    if (!control || typeof control !== "object") { return; }
+    var outstanding = control.outstanding;
+    var rows = [
+      ["Spending protection", control.protection],
+      ["Emergency hold", control.hold],
+      ["New financial admissions", control.new_admissions],
+      ["Previously admitted operations outstanding", outstanding && typeof outstanding === "object"
+        ? outstanding.count + " (reserved " + (outstanding.microusd / 1e6).toFixed(2) + " USD, oldest " + (outstanding.oldest || "none") + ")"
+        : "unknown"],
+      ["All provider spending stopped", "not established by this view"],
+      ["Summary", control.summary],
+      ["Basis", control.basis]
+    ];
+    rows.forEach(function (row) {
+      dl.appendChild(element("dt", row[0]));
+      dl.appendChild(element("dd", row[1] === undefined || row[1] === null ? "unknown" : row[1],
+                             statusClass(row[1])));
+    });
+  }
+
   function loadHold() {
     return request("/spending-hold").then(function (r) {
       var body = r.body || {};
-      if (r.status === 200 && typeof body.revision === "number") {
-        holdRevision = body.revision;
-        $("hold-state").textContent = body.paused ? "PAUSED (provider spending stopped)" : "not paused";
-        $("hold-state").className = body.paused ? "bad" : "good";
+      var control = body.control;
+      var known = control && HOLD_STATES[control.state] ? HOLD_STATES[control.state] : HOLD_STATES.unknown;
+      holdRevision = (r.status === 200 && typeof body.revision === "number") ? body.revision : null;
+      if (r.status === 200 && control) {
+        $("hold-state").textContent = known[0];
+        $("hold-state").className = known[1];
       } else {
-        holdRevision = null;
-        $("hold-state").textContent = "unknown (" + (body.unavailable || body.error || r.status) + ")";
+        $("hold-state").textContent = "Unknown or unconfirmed (" + (body.unavailable || body.error || r.status) + ")";
         $("hold-state").className = "warn";
       }
+      holdDetail(r.status === 200 ? control : null);
     });
   }
 
   function changeHold(pause) {
     if (holdRevision === null) { setStatus("The hold state is unknown; refresh first."); return; }
-    var question = pause ? "Pause ALL provider spending now? Chat answers that need a provider will be refused."
-                         : "Resume provider spending?";
+    var question = pause
+      ? "Request the emergency spending hold? Where Financial Safeguards are on, NEW financial admissions are refused " +
+        "(chat answers that need a provider will be refused). Operations admitted before the hold may still spend."
+      : "Lift the emergency spending hold? New financial admissions resume within the configured limits.";
     if (!window.confirm(question)) { return; }
     var path = pause ? "/spending-hold/pause" : "/spending-hold/resume";
     request(path, { body: { operation_id: crypto.randomUUID(), expected_revision: holdRevision } }).then(function (r) {

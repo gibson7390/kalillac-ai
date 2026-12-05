@@ -171,19 +171,16 @@ The previous resolution path is replaced. That path cleared an attempt on an ope
 
 ## A3. Account-wide closure
 
-**Implemented:** the account-wide subscription check at closure, step 1, first bullet below. See
-`service._unlinked_live_subscriptions` and `tests/test_billing_closure_account_wide.py`. It runs inside the
-closure refresh's reconciliation, before the confirmation is written. So an account with an untracked
-non-terminal subscription can never obtain a confirmation, and the closure is refused
-(`billing_resolution_required`). An incomplete or failed listing is never evidence. The refresh then
-falls back to the existing provider-unavailable rule, which closes only an account that needs no
-confirmation and has nothing pending. That rule is kept as accepted in 0033.
+**Implemented** (`service._customer_closure_blocker`, `tests/test_billing_closure_account_wide.py`): at closure,
+under the billing gate, a complete customer-wide reading. Open Checkout Sessions (the stored one included) are
+expired and read back; every subscription, every invoice still owed and every PaymentIntent not final is
+read. Any obligation refuses (`billing_resolution_required`). Any incomplete evidence refuses
+(`billing_unavailable`), whatever the linked subscription's state: the earlier provider-unavailable rule
+that closed a known customer without a fresh reading is removed. The safety net now covers unlinked and
+new-customer subscriptions naming a closed account: cancellation scheduled and a `closed_account` case
+opened, never linked.
 
-**Not implemented (design only):**
-
-- expiring a stored open Checkout Session at closure (it still blocks the closure until it settles);
-- extending the safety net to unlinked subscriptions;
-- the post-closure invoice, refund and dispute handling, which is owner policy.
+**Not implemented:** post-closure invoice, refund and dispute handling, which is owner policy.
 
 These four are separate obligations, each with its own state:
 
@@ -268,8 +265,15 @@ bounds the caller; (c) a larger shared pool: does not isolate, only delays exhau
 Residual limits: an abandoned request's thread keeps running until the HTTP client's own socket timeouts
 end it (it holds a slot meanwhile, which is what `PROVIDER_CALL_SLOTS` bounds). Each capped request runs on
 a fresh thread, so the client's per-thread HTTP session is not reused (a new TLS connection per call). The
-closure refresh's own `close` step (the V1 authority) runs outside the statement scope, under the fixed
-limits only, because it follows the refresh by design. Operator tools that build their own engines
+closure refresh's own `close` step (the V1 authority) runs under its own fixed limits (3 s lock, 5 s per
+statement) and is ADMITTED only while `CLOSURE_ADMISSION_SECONDS` (25 s) of the closure's 120 s deadline
+remain, so the closure as a whole, refresh and close, ends within the deadline; the gate transaction itself
+runs inside the deadline, and the statement and lock limits are reset to the remaining time after every
+account or gate lock wait (`deadlines.checkpoint`). Billing HTTP work runs on billing's own worker threads
+(`deadlines.run_billing`, at most `BILLING_ADMISSION_SLOTS` = 6 at once, refused at once past that with 503
+`billing_busy`), never on the shared threadpool sign-in uses (`tests/test_billing_admission.py` exhausts
+billing through the real routes and shows sign-in still answers). Connection acquisition is bounded by
+billing's own 2 s pool timeout per transaction, not by the remaining deadline. Operator tools that build their own engines
 (`tools/v1_account_support.py`, the reconciliation tool) keep the fixed limits and the per-call deadline
 checks but not the per-statement listener.
 

@@ -33,6 +33,9 @@ RELEASE = "a" * 40
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
 CREATED = "2026-12-18T03:05:00Z"
 COMPLETED = "2026-12-19T09:30:00Z"
+SYSTEM_ID = "7312345678901234567"
+SOURCE_SCHEMA = "1" * 64
+RELEASE_SCHEMA = "2" * 64
 
 
 def keygen(path, comment):
@@ -54,9 +57,10 @@ def signers(path, principal, key):
 
 def receipt_text(**changes):
     values = {"point": POINT, "target": TARGET, "source_sha": SOURCE, "source_revision": "0015_finance_ledger",
+              "source_system_id": SYSTEM_ID, "source_schema": SOURCE_SCHEMA,
               "restore": "restored_isolated_review_required", "source_qualified": "RESTORE_QUALIFIED",
               "release_commit": RELEASE, "release_revision": "0034_commercial_checkout_fence",
-              "release_qualified": "RESTORE_QUALIFIED", "completed_at": COMPLETED}
+              "release_schema": RELEASE_SCHEMA, "release_qualified": "RESTORE_QUALIFIED", "completed_at": COMPLETED}
     values.update(changes)
     return rehearsalcheck.HEADER + "\n" + "".join(f"{k}={v}\n" for k, v in values.items())
 
@@ -93,7 +97,8 @@ def write_receipt(lab, text=None, key=None, name="receipt.txt"):
 def run(lab, receipt, signature, **changes):
     arguments = dict(operator_signers=lab.operator_signers, collection=lab.collection,
                      allowed_signers=lab.allowed_signers, source_sha=SOURCE, source_revision="0015_finance_ledger",
-                     release_commit=RELEASE, release_revision="0034_commercial_checkout_fence", now=NOW)
+                     release_commit=RELEASE, release_revision="0034_commercial_checkout_fence",
+                     source_system_id=SYSTEM_ID, source_schema=SOURCE_SCHEMA, now=NOW)
     arguments.update(changes)
     return rehearsalcheck.check(receipt, signature, **arguments)
 
@@ -104,7 +109,8 @@ def refused(lab, receipt, signature, reason, **changes):
 
 
 def test_a_signed_rehearsal_of_exactly_this_transition_is_verified(lab):
-    assert run(lab, *write_receipt(lab)) == POINT
+    values = run(lab, *write_receipt(lab))
+    assert (values["point"], values["release_schema"]) == (POINT, RELEASE_SCHEMA)
 
 
 def test_the_command_line_prints_one_verdict(lab, monkeypatch):
@@ -115,14 +121,16 @@ def test_the_command_line_prints_one_verdict(lab, monkeypatch):
                                 str(lab.operator_signers), "--collection", str(lab.collection), "--allowed-signers",
                                 str(lab.allowed_signers), "--source-sha", SOURCE, "--source-revision",
                                 "0015_finance_ledger", "--release-commit", RELEASE, "--release-revision",
-                                "0034_commercial_checkout_fence"], stdout=out)
-    assert (code, out.getvalue()) == (0, f"REHEARSAL_VERIFIED {POINT}\n")
+                                "0034_commercial_checkout_fence", "--source-system-id", SYSTEM_ID,
+                                "--source-schema", SOURCE_SCHEMA], stdout=out)
+    assert (code, out.getvalue()) == (0, f"REHEARSAL_VERIFIED {POINT} {RELEASE_SCHEMA}\n")
     out = io.StringIO()
     assert rehearsalcheck.main(["--receipt", str(receipt), "--signature", str(signature), "--operator-signers",
                                 str(lab.operator_signers), "--collection", str(lab.collection), "--allowed-signers",
                                 str(lab.allowed_signers), "--source-sha", SOURCE, "--source-revision",
                                 "0015_finance_ledger", "--release-commit", "b" * 40, "--release-revision",
-                                "0034_commercial_checkout_fence"], stdout=out) == 2
+                                "0034_commercial_checkout_fence", "--source-system-id", SYSTEM_ID,
+                                "--source-schema", SOURCE_SCHEMA], stdout=out) == 2
     assert out.getvalue().startswith("REFUSED: ")
 
 
@@ -141,6 +149,9 @@ def test_a_receipt_edited_after_signing_is_refused(lab):
     ({"source_revision": "0014_other"}, "another transition .source_revision"),
     ({"release_commit": "b" * 40}, "another transition .release_commit"),
     ({"release_revision": "0033_other"}, "another transition .release_revision"),
+    # Matching revisions are not proof: another cluster, or a schema that is not production's, is refused.
+    ({"source_system_id": "7312345678901234568"}, "another transition .source_system_id"),
+    ({"source_schema": "3" * 64}, "another transition .source_schema"),
 ])
 def test_a_rehearsal_of_another_transition_is_refused(lab, changes, reason):
     refused(lab, *write_receipt(lab, receipt_text(**changes)), reason)
@@ -152,13 +163,16 @@ def test_a_rehearsal_of_another_transition_is_refused(lab, changes, reason):
     ({"release_qualified": "RESTORE_REFUSED"}, "not qualified .release_qualified"),
     ({"point": "XYZ"}, "point is not"),
     ({"completed_at": "yesterday"}, "not a UTC time"),
+    ({"source_system_id": "0123"}, "not a PostgreSQL system identifier"),
+    ({"release_schema": "XYZ"}, "release_schema is not a schema digest"),
+    ({"release_schema": SOURCE_SCHEMA}, "nothing was migrated"),
 ])
 def test_a_failed_or_malformed_rehearsal_is_refused(lab, changes, reason):
     refused(lab, *write_receipt(lab, receipt_text(**changes)), reason)
 
 
 @pytest.mark.parametrize("mutate,reason", [
-    (lambda t: t.replace("kalillac-restore-rehearsal v1", "kalillac-restore-rehearsal v2"), "header"),
+    (lambda t: t.replace("kalillac-restore-rehearsal v2", "kalillac-restore-rehearsal v1"), "header"),
     (lambda t: t + "extra=1\n", "exactly the documented lines"),
     (lambda t: t.replace("target=", "tarGet="), "missing or out of order"),
     (lambda t: t.rstrip("\n"), "LF-terminated"),
@@ -170,7 +184,7 @@ def test_the_receipt_format_is_exact(lab, mutate, reason):
 def test_an_old_rehearsal_or_one_from_the_future_is_refused(lab):
     receipt, signature = write_receipt(lab)
     refused(lab, receipt, signature, "older than 14 days", now=NOW + timedelta(days=14))
-    assert run(lab, receipt, signature, now=NOW + timedelta(days=20), max_age_days=30) == POINT
+    assert run(lab, receipt, signature, now=NOW + timedelta(days=20), max_age_days=30)["point"] == POINT
     refused(lab, receipt, signature, "in the future", now=datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc))
 
 

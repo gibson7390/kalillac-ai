@@ -89,6 +89,45 @@ class SubscriptionPage:
 
 
 @dataclass(frozen=True)
+class InvoiceState:
+    """What a closure needs of one invoice: whose it is, its status (draft, open, paid, uncollectible,
+    void) and what is still owed on it, in the currency's minor unit."""
+
+    invoice_id: str
+    customer_id: str | None
+    status: str | None
+    amount_remaining: int | None
+
+
+@dataclass(frozen=True)
+class InvoicePage:
+    """One page of a customer's invoices, every status included."""
+
+    invoices: tuple[InvoiceState, ...]
+    has_more: bool
+    last_id: str | None
+
+
+@dataclass(frozen=True)
+class PaymentIntentState:
+    """What a closure needs of one PaymentIntent: whose it is and its status (succeeded and canceled are
+    final; processing and every requires_* status can still move money)."""
+
+    payment_intent_id: str
+    customer_id: str | None
+    status: str | None
+
+
+@dataclass(frozen=True)
+class PaymentIntentPage:
+    """One page of a customer's PaymentIntents, every status included."""
+
+    payment_intents: tuple[PaymentIntentState, ...]
+    has_more: bool
+    last_id: str | None
+
+
+@dataclass(frozen=True)
 class ChargeState:
     """A charge's refund facts as the provider reports them now. Amounts are in
     the currency's minor unit (cents)."""
@@ -171,8 +210,23 @@ class BillingGateway(Protocol):
     def list_customer_subscriptions_page(self, *, customer_id: str,
                                          starting_after: str | None) -> SubscriptionPage:
         """One page of every subscription of customer_id that Stripe has not canceled (Stripe's default
-        listing), used before an account closure. A gateway without it cannot confirm a closure that needs
-        the account-wide check (the closure falls back to the provider-unavailable rule)."""
+        listing), used before an account closure. A gateway without it cannot confirm the closure of any
+        account with a Stripe customer (customer_listing_unsupported)."""
+
+    def list_customer_open_checkout_sessions_page(self, *, customer_id: str,
+                                                  starting_after: str | None) -> CheckoutSessionPage:
+        """One page of the Checkout Sessions of customer_id that are still open (can still be completed). Used
+        before an account closure; a gateway without it cannot confirm the closure of an account with a
+        Stripe customer."""
+
+    def list_customer_invoices_page(self, *, customer_id: str, starting_after: str | None) -> InvoicePage:
+        """One page of every invoice of customer_id, every status. Used before an account closure; a gateway
+        without it cannot confirm the closure of an account with a Stripe customer."""
+
+    def list_customer_payment_intents_page(self, *, customer_id: str,
+                                           starting_after: str | None) -> PaymentIntentPage:
+        """One page of every PaymentIntent of customer_id, every status. Used before an account closure; a
+        gateway without it cannot confirm the closure of an account with a Stripe customer."""
 
     def create_portal_session(self, *, customer_id: str, return_url: str) -> str:
         """Create a Customer Portal session; return its URL."""

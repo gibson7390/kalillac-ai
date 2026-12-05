@@ -26,6 +26,11 @@ on:
       - "site/**"
       - "requirements-*.txt"
       - ".github/workflows/code-structure-frontend-verification.yml"
+  # verify/code-structure/** runs this workflow at exactly the pushed commit (head_sha == the candidate; never a
+  # pull-request merge commit). Push triggers carry no path filter: a verify branch whose commit is already on
+  # the remote pushes no new commits, and a path filter would then skip the run silently.
+  push:
+    branches: ["verify/code-structure/**"]
   workflow_dispatch:
 
 permissions:

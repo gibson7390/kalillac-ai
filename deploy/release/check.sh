@@ -75,8 +75,9 @@ else
     note "launcher missing"
 fi
 
-echo "== volume encryption (read-only)"
-try verify_volume_encryption required || note "volume encryption not verified: the migration window and commercial activation will refuse"
+echo "== volume encryption and process identities (read-only)"
+try verify_volume_encryption required "$pid" || note "volume encryption not verified for every storage location: the windows and commercial activation will refuse"
+try verify_process_isolation "$pid" required || note "process isolation not established: the windows and commercial activation will refuse"
 
 echo "== database (read-only)"
 # The previous release runs on PREVIOUS_DB_REVISION, this one on DB_REVISION (equal unless it migrates).

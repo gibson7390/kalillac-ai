@@ -21,7 +21,10 @@ preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
 
 SENTINEL = "KDT-SENTINEL-SECRET-preflight"
-MODEL, HEAD, PREFIXES = "gpt-6-luna", "0015_finance_ledger", "/api/account /api/spaces /api/billing"
+# The head this checkout's release facts name (N1: the launch candidate), never a fixed older one.
+HEAD = next(line.split("=", 1)[1] for line in (ROOT / "deploy/release/releases/N1-0034.env.template").read_text(
+    encoding="utf-8").splitlines() if line.startswith("MIGRATION_HEAD="))
+MODEL, PREFIXES = "gpt-6-luna", "/api/account /api/spaces /api/billing"
 
 PRODUCTION_SHAPE = {
     "KALILLAC_DB_ENABLED": "true",
@@ -72,7 +75,7 @@ def test_production_shape_passes():
     status, line = run(environment())
     assert status == 0, line
     assert line.startswith("APP_PREFLIGHT_OK financial_safeguards=off provider_ceilings=on(openai,brave,tavily)")
-    assert "migration_head=0015_finance_ledger" in line
+    assert HEAD == "0034_commercial_checkout_fence" and f"migration_head={HEAD}" in line
 
 
 @pytest.mark.parametrize("changes, expected", [

@@ -83,7 +83,8 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     ?MIGRATION_STATEMENT_TIMEOUT ?RECOVERY_TOOL ?RECOVERY_COLLECTION ?RECOVERY_ALLOWED_SIGNERS ?RECOVERY_IDENTITY
     ?RECOVERY_CUSTODY ?ENCRYPTED_PATHS ?RECOVERY_OPERATOR_SIGNERS ?REHEARSAL_RECEIPT ?REHEARSAL_MAX_AGE_DAYS
     ?RECOVERY_OS_USER ?BACKUP_SOURCE_PROFILE ?BACKUP_RECIPIENTS ?BACKUP_SIGNING_KEY ?BACKUP_FILES_ROOT ?BACKUP_RO_MOUNT
-    ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR)
+    ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR
+    ?POST_MIGRATION_LOGIN_ROLES ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -137,6 +138,14 @@ load_all_conf() {
     for path in $ENCRYPTED_PATHS; do
         [[ $path =~ ^/[A-Za-z0-9._/-]*$ && $path != *..* ]] || die "ENCRYPTED_PATHS: invalid path $path"
     done
+    [[ $DB_SCHEMA =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "DB_SCHEMA must be a plain schema name"
+    for role in $POST_MIGRATION_LOGIN_ROLES; do
+        [[ $role =~ ^[a-z_][a-z0-9_]{0,62}$ ]] || die "POST_MIGRATION_LOGIN_ROLES: invalid role $role"
+    done
+    [[ -z $EDGE_USER || $EDGE_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "EDGE_USER must be a user name"
+    [[ -z $DEPLOYMENT_ID || $DEPLOYMENT_ID =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "DEPLOYMENT_ID must be a plain identifier"
+    [[ -z $V1_TRANSITION_ENV_FILE || ( $V1_TRANSITION_ENV_FILE == /* && $V1_TRANSITION_ENV_FILE != *[[:space:]]* ) ]] \
+        || die "V1_TRANSITION_ENV_FILE must be an absolute path without spaces"
     VENV_PYTHON=$VENV/bin/python3
     # The approved server process: the launcher replaces itself (exec) with exactly this argv. It
     # must start with the venv interpreter and bind exactly LISTEN_HOST and LISTEN_PORT.
@@ -170,7 +179,7 @@ load_all_conf() {
 # the profile instead. A profile recorded for another commit is ignored (the next release's release.env
 # must then state the policy it runs under).
 readonly PROFILE_KEYS=(PROFILE_NAME PROFILE_RELEASE PROFILE_TITLE FLAGS_OFF FLAGS_ON FLAG_VALUES EMPTY_TABLES
-    INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES ?PROFILE_CHANGES)
+    INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES ?PROFILE_CHANGES ?PROFILE_V1_LATCH ?PROFILE_IMPORTS ?PROFILE_AI_BEHAVIOUR)
 readonly POLICY_KEYS=(FLAGS_OFF FLAGS_ON FLAG_VALUES EMPTY_TABLES INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES)
 policy_save() {   # policy_save <prefix>: copy the policy variables to <prefix><name>
     local key; for key in "${POLICY_KEYS[@]}"; do printf -v "$1$key" '%s' "${!key-}"; done
@@ -201,6 +210,16 @@ read_profile() {
     for name in $PROFILE_CHANGES; do
         [[ $name =~ ^[A-Z][A-Z0-9_]*$ && ! $name =~ _ENABLED$ ]] || die "PROFILE_CHANGES: $name (flags change only through the profile's flag lists)"
     done
+    # V1 account security runs only against an active latch bound to this deployment and release.
+    if [[ " $PROFILE_POLICY_FLAGS_ON " == *" KALILLAC_V1_ACCOUNT_SECURITY_ENABLED "* ]]; then
+        [[ $PROFILE_V1_LATCH == active ]] || die "a profile with KALILLAC_V1_ACCOUNT_SECURITY_ENABLED on must state PROFILE_V1_LATCH=active"
+    else
+        [[ -z $PROFILE_V1_LATCH ]] || die "PROFILE_V1_LATCH is only for a profile with V1 account security on"
+    fi
+    for name in $PROFILE_IMPORTS; do
+        [[ $name =~ ^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$ ]] || die "PROFILE_IMPORTS: $name is not a module name"
+    done
+    [[ -z $PROFILE_AI_BEHAVIOUR || $PROFILE_AI_BEHAVIOUR == owner-supervised ]] || die "PROFILE_AI_BEHAVIOUR must be empty or owner-supervised"
 }
 load_active_profile() {
     policy_save RELEASE_POLICY_
@@ -227,7 +246,7 @@ banner() {   # banner <script name>
 require_root_and_tools() {
     [[ $(id -u) -eq 0 ]] || die "must run as root"
     local tool
-    for tool in git systemctl busctl flock curl sha256sum cmp comm sed awk grep sort tr readlink stat ss runuser find install mktemp; do
+    for tool in git systemctl busctl flock curl sha256sum cmp comm sed awk grep sort tr readlink stat ss runuser find install mktemp pgrep; do
         command -v "$tool" >/dev/null || die "missing tool: $tool"
     done
 }
@@ -537,21 +556,6 @@ verify_webroot_policy() {   # verify_webroot_policy <release dir>
     if [[ $WEBROOT_POLICY == unchanged ]]; then log "web root: kept as it is (WEBROOT_POLICY=unchanged); fingerprint $(webroot_hash)"
     else verify_webroot_app "$1"; log "live /app/ equals frontend/ at $RELEASE_SHORT"; fi
 }
-# At-rest protection (docs/LAUNCH_ENCRYPTION_BOUNDARY.md): with ENCRYPTED_PATHS set, every path in it (the
-# database cluster, the file store, the application state, the backup collection) must sit on a dm-crypt
-# volume (volumecheck.py, read-only). Empty: not required by this environment, and said so; except that
-# `verify_volume_encryption required` (the migration window and commercial activation) refuses an empty
-# ENCRYPTED_PATHS in production: the launch requires verified encryption at rest.
-verify_volume_encryption() {
-    if [[ -z $ENCRYPTED_PATHS ]]; then
-        [[ ${1:-} != required || $ENVIRONMENT_KIND != production ]] \
-            || die "volume encryption: ENCRYPTED_PATHS is empty in $ENV_FILE; production launch requires verified encryption at rest"
-        log "volume encryption: not required (ENCRYPTED_PATHS is empty in $ENV_FILE)"; return 0
-    fi
-    local out
-    out=$(/usr/bin/python3 -I -B "$KD_DIR/volumecheck.py" $ENCRYPTED_PATHS) || die "volume encryption required but not in place: $(tr '\n' ' ' <<<"$out")"
-    log "volume encryption: $(tail -n1 <<<"$out") for $ENCRYPTED_PATHS"
-}
 verify_webroot_app() {   # /app/ is the release's frontend/, byte for byte
     local entry
     expect_dir "$WEBROOT/app"
@@ -638,13 +642,14 @@ verify_public() {   # public health and /app/ through the edge (GET only, cache-
 # ---------------------------------------------------------------- the next-start environment
 # env_check <pid | -> [approved snapshot] [snapshot out]: the environment systemd will give the
 # NEXT start (envcheck.py: manager environment, Environment=, EnvironmentFile contents as they are
-# now) must satisfy the flag and ceiling policy, equal process <pid>'s environment (except per-start
-# and approved launcher-supplied names), and equal the approved snapshot when one is given. With
+# now) must satisfy the flag and ceiling policy, hold exactly the non-secret NAME=value pairs in ENV_EXPECT
+# (the release and deployment binding of commercial activation), equal process <pid>'s environment (except
+# per-start and approved launcher-supplied names), and equal the approved snapshot when one is given. With
 # [snapshot out], writes the next-start snapshot there (names and per-variable hashes; no value).
 # Only variable names are ever printed.
 env_check() {
     local out
-    out=$("$VENV_PYTHON" -I -B "$KD_DIR/envcheck.py" --service "$SERVICE" --pid "${1#-}" --approved "${2:-}"         --snapshot-out "${3:-}" --flags-off "$FLAGS_OFF" --flags-on "$FLAGS_ON" --flag-values "$FLAG_VALUES"         --model "$OPENAI_MODEL_ALLOWED" --launcher-vars "$LAUNCHER_ENV_VARS" --allow-changes "${ENV_ALLOW_CHANGES:-}" 2>&1)         || { log "$(tail -n 1 <<<"$out")"; die "the next start would not use the approved configuration"; }
+    out=$("$VENV_PYTHON" -I -B "$KD_DIR/envcheck.py" --service "$SERVICE" --pid "${1#-}" --approved "${2:-}"         --snapshot-out "${3:-}" --flags-off "$FLAGS_OFF" --flags-on "$FLAGS_ON" --flag-values "$FLAG_VALUES"         --model "$OPENAI_MODEL_ALLOWED" --launcher-vars "$LAUNCHER_ENV_VARS" --allow-changes "${ENV_ALLOW_CHANGES:-}" --expect "${ENV_EXPECT:-}" 2>&1)         || { log "$(tail -n 1 <<<"$out")"; die "the next start would not use the approved configuration"; }
     log "$(tail -n 1 <<<"$out")"
 }
 
@@ -765,6 +770,476 @@ release_processes() {   # processes whose working directory is inside a release 
         cwd=$(readlink "$proc/cwd" 2>/dev/null) || continue
         case $cwd in "$OLD_RELEASE"|"$OLD_RELEASE"/*|"$NEW_RELEASE"|"$NEW_RELEASE"/*) echo "${proc#/proc/}" ;; esac
     done
+}
+
+# A subset of the fence: LOGIN again for exactly these roles, which this run must have fenced; every other
+# fenced role stays NOLOGIN (after a migration, a role an old worker uses must not get back in).
+unfence_only() {   # unfence_only <role>...
+    local roles r sql=""
+    roles=$(cat "$ROLLBACK_DIR/state/fenced-roles" 2>/dev/null) || return 1
+    for r in "$@"; do
+        [[ " $(echo $roles) " == *" $r "* ]] || { log "UNFENCE: $r was not fenced by this run"; return 1; }
+        sql+="ALTER ROLE $r LOGIN; "
+    done
+    [[ -n $sql ]] || return 0
+    psql_admin "$sql" >/dev/null
+}
+
+# ---------------------------------------------------------------- deployment identity (window.sh, backup-window.sh)
+# The cluster and database the tooling fences, as one line:
+#   <system identifier> <database oid> <database name> <data directory> <port>
+# read as the database OS user through local peer authentication. The migration login, the recovery point, the
+# rehearsal and the DR source profile are all bound to it: a revision string or a timestamp alone proves nothing.
+readonly DB_IDENTITY_RE='^[1-9][0-9]{0,19} [1-9][0-9]* [a-z_][a-z0-9_]* /[^[:space:]]+ [0-9]{2,5}$'
+db_identity() {
+    local id
+    id=$(psql_ro "SELECT s.system_identifier::text || ' ' || d.oid::text || ' ' || d.datname::text || ' '
+                         || pg_catalog.current_setting('data_directory') || ' ' || pg_catalog.current_setting('port')
+                  FROM pg_catalog.pg_control_system() s
+                  JOIN pg_catalog.pg_database d ON d.datname = pg_catalog.current_database()") || return 1
+    [[ $id =~ $DB_IDENTITY_RE ]] || return 1
+    printf '%s' "$id"
+}
+identity_field() { local -a f; read -r -a f <<<"$1"; printf '%s' "${f[$2]}"; }   # 0 system id, 1 oid, 2 name, 3 data, 4 port
+
+# The schema the tooling migrates, as one SHA-256: every relation, column (type, nullability, default),
+# constraint, index, trigger, routine (body digest, SECURITY DEFINER, settings), view and enum or domain type of
+# DB_SCHEMA. Owners, grants and data are not part of it (they differ between production and an isolated
+# rehearsal cluster); the revision is read separately. The rehearsal records it before and after the migration,
+# and the migration window accepts no other schema on either side.
+schema_digest_sql() {
+    cat <<SQL
+WITH n AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = '$DB_SCHEMA'),
+items AS (
+  SELECT 'relation ' || c.relkind::text || ' ' || c.relname::text AS item
+    FROM pg_catalog.pg_class c WHERE c.relnamespace = (SELECT oid FROM n) AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+  UNION ALL
+  SELECT 'column ' || c.relname::text || ' ' || a.attname::text || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod)
+         || ' ' || a.attnotnull::text || ' ' || coalesce(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), '-')
+    FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+   WHERE c.relnamespace = (SELECT oid FROM n) AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND a.attnum > 0
+     AND NOT a.attisdropped
+  UNION ALL
+  SELECT 'constraint ' || c.relname::text || ' ' || k.conname::text || ' ' || pg_catalog.pg_get_constraintdef(k.oid)
+    FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+   WHERE k.connamespace = (SELECT oid FROM n)
+  UNION ALL
+  SELECT 'index ' || pg_catalog.pg_get_indexdef(i.indexrelid)
+    FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+   WHERE c.relnamespace = (SELECT oid FROM n)
+  UNION ALL
+  SELECT 'trigger ' || pg_catalog.pg_get_triggerdef(t.oid)
+    FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+   WHERE c.relnamespace = (SELECT oid FROM n) AND NOT t.tgisinternal
+  UNION ALL
+  SELECT 'routine ' || p.proname::text || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ') '
+         || pg_catalog.md5(p.prosrc) || ' ' || p.prosecdef::text || ' ' || coalesce(pg_catalog.array_to_string(p.proconfig, ','), '-')
+    FROM pg_catalog.pg_proc p WHERE p.pronamespace = (SELECT oid FROM n)
+  UNION ALL
+  SELECT 'view ' || c.relname::text || ' ' || pg_catalog.md5(pg_catalog.pg_get_viewdef(c.oid))
+    FROM pg_catalog.pg_class c WHERE c.relnamespace = (SELECT oid FROM n) AND c.relkind IN ('v', 'm')
+  UNION ALL
+  SELECT 'type ' || t.typname::text || ' ' || t.typtype::text || ' ' || coalesce((SELECT string_agg(e.enumlabel::text, ','
+         ORDER BY e.enumsortorder) FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid), pg_catalog.format_type(t.typbasetype, t.typtypmod))
+    FROM pg_catalog.pg_type t WHERE t.typnamespace = (SELECT oid FROM n) AND t.typtype IN ('e', 'd')
+)
+SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(coalesce(string_agg(item, E'\n' ORDER BY item COLLATE "C"), ''), 'UTF8')), 'hex')
+  FROM items
+SQL
+}
+schema_digest() {
+    local digest
+    digest=$(psql_ro "$(schema_digest_sql)") || return 1
+    [[ $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$digest"
+}
+
+# ---------------------------------------------------------------- the migration unit and its outcome (window.sh)
+# The migration runs in one transient unit, MIGRATION_UNIT, as MIGRATION_OS_USER. Whatever its caller saw (an exit
+# status, an interruption, a lost terminal), its outcome is known only once it has SETTLED:
+#   * the unit has ended (inactive or failed; a unit still running is stopped first),
+#   * no process of MIGRATION_OS_USER remains,
+#   * no session of MIGRATION_DB_ROLE remains in the database (any left are terminated: once its backend is gone,
+#     a transaction has committed or rolled back for good; PostgreSQL never commits half of one), and
+#   * no prepared transaction of this database exists.
+# Then, and only then, the database is read: the same cluster and database (DB_IDENTITY), and the revision AND the
+# schema digest exactly one of the two states the rehearsal recorded. MIGRATION_OUTCOME becomes:
+#   not_migrated  the source state (PREVIOUS_DB_REVISION, SOURCE_SCHEMA): the previous release may run again;
+#   migrated      the release state (DB_REVISION, RELEASE_SCHEMA): only the new release may run;
+#   unknown       anything else, including an unsettled unit or an unreadable database: NOTHING may run, the fence
+#                 stays, and the operator decides (window.sh prints WINDOW_HALTED_OUTCOME_UNKNOWN).
+SETTLE_TRIES=${SETTLE_TRIES:-30}     # two seconds apart
+unit_state()  { local s; s=$(systemctl show -p ActiveState --value "$1" 2>/dev/null) || s=""; printf '%s' "${s:-unknown}"; }
+migration_user_processes() { { pgrep -u "$MIGRATION_OS_USER" 2>/dev/null || true; } | tr '\n' ' ' | sed 's/ $//'; }
+migration_sessions() {
+    psql_ro "SELECT count(*) FROM pg_catalog.pg_stat_activity
+             WHERE datname = pg_catalog.current_database() AND usename = '$MIGRATION_DB_ROLE'"
+}
+terminate_migration_sessions() {
+    psql_admin "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
+                WHERE datname = pg_catalog.current_database() AND usename = '$MIGRATION_DB_ROLE'" >/dev/null
+}
+prepared_transactions() {
+    psql_ro "SELECT count(*) FROM pg_catalog.pg_prepared_xacts WHERE database = pg_catalog.current_database()"
+}
+read_revision() { psql_ro "SELECT coalesce(string_agg(version_num, ','), '') FROM $DB_SCHEMA.alembic_version"; }
+
+migration_settle() {   # migration_settle <unit>: 0 settled; 1 not (the outcome stays unknown)
+    local unit=$1 state left="" n="" i
+    state=$(unit_state "$unit")
+    case $state in
+        inactive|failed) ;;
+        *) log "SETTLE: the migration unit $unit is '$state': stopping it"
+           systemctl stop "$unit" 2>/dev/null || log "SETTLE: stopping $unit failed" ;;
+    esac
+    for ((i = 0; i < SETTLE_TRIES; i++)); do
+        state=$(unit_state "$unit"); left=$(migration_user_processes)
+        [[ ($state == inactive || $state == failed) && -z $left ]] && break
+        sleep 2
+    done
+    [[ $state == inactive || $state == failed ]] || { log "SETTLE: the migration unit $unit is still '$state'"; return 1; }
+    [[ -z $left ]] || { log "SETTLE: processes of $MIGRATION_OS_USER remain: $left"; return 1; }
+    for ((i = 0; i < SETTLE_TRIES; i++)); do
+        n=$(migration_sessions) || n=unreadable
+        [[ $n == 0 ]] && break
+        if [[ $n =~ ^[0-9]+$ ]]; then
+            log "SETTLE: $n session(s) of $MIGRATION_DB_ROLE remain: terminating them"
+            terminate_migration_sessions || log "SETTLE: terminating them failed"
+        fi
+        sleep 2
+    done
+    [[ $n == 0 ]] || { log "SETTLE: sessions of $MIGRATION_DB_ROLE in $DB_NAME: $n"; return 1; }
+    n=$(prepared_transactions) || n=unreadable
+    [[ $n == 0 ]] || { log "SETTLE: prepared transactions in $DB_NAME: $n"; return 1; }
+    log "SETTLE: $unit has ended; no process, session or prepared transaction of the migration remains"
+}
+
+migration_outcome() {   # sets MIGRATION_OUTCOME (not_migrated | migrated | unknown); never fails
+    local id rev digest
+    MIGRATION_OUTCOME=unknown
+    migration_settle "$MIGRATION_UNIT" || { log "OUTCOME: unknown (the migration has not settled)"; return 0; }
+    id=$(db_identity) || id=""
+    if [[ -z $id || $id != "$DB_IDENTITY" ]]; then
+        log "OUTCOME: unknown (the database identity reads '${id:-unreadable}', not the fenced database)"; return 0
+    fi
+    rev=$(read_revision) || rev=""
+    digest=$(schema_digest) || digest=""
+    if [[ -n $rev && $rev == "$PREVIOUS_DB_REVISION" && -n $digest && $digest == "$SOURCE_SCHEMA" ]]; then
+        MIGRATION_OUTCOME=not_migrated
+    elif [[ -n $rev && $rev == "$DB_REVISION" && -n $digest && $digest == "$RELEASE_SCHEMA" ]]; then
+        MIGRATION_OUTCOME=migrated
+    else
+        log "OUTCOME: unknown (revision '${rev:-unreadable}' with schema ${digest:-unreadable} is neither the source nor the release state)"
+        return 0
+    fi
+    log "OUTCOME: $MIGRATION_OUTCOME (revision $rev, schema $digest, database $(identity_field "$id" 2) in cluster $(identity_field "$id" 0))"
+}
+
+# A writer unit may start on the migrated database only if neither it nor any unit it triggers (a timer's
+# service) runs the previous release; a unit that cannot be read is not started either.
+writer_may_run_new() {   # writer_may_run_new <unit>
+    local unit=$1 text t
+    text=$(systemctl cat "$unit" 2>/dev/null) || { log "WRITER $unit cannot be read: left STOPPED"; return 1; }
+    [[ $text != *"$OLD_RELEASE"* ]] || { log "WRITER $unit references $OLD_RELEASE: left STOPPED (it must not run on $DB_REVISION)"; return 1; }
+    for t in $(systemctl show -p Triggers --value "$unit" 2>/dev/null); do
+        text=$(systemctl cat "$t" 2>/dev/null) || { log "WRITER $unit triggers $t, which cannot be read: left STOPPED"; return 1; }
+        [[ $text != *"$OLD_RELEASE"* ]] || { log "WRITER $unit triggers $t, which references $OLD_RELEASE: left STOPPED"; return 1; }
+    done
+}
+old_release_processes() {   # processes whose working directory, executable or command line is in the previous release
+    local proc cwd exe
+    for proc in /proc/[0-9]*; do
+        cwd=$(readlink "$proc/cwd" 2>/dev/null) || continue
+        exe=$(readlink "$proc/exe" 2>/dev/null) || exe=""
+        case "$cwd $exe" in *"$OLD_RELEASE/"*|*"$OLD_RELEASE "*) echo "${proc#/proc/}"; continue ;; esac
+        [[ "$(tr '\0' ' ' <"$proc/cmdline" 2>/dev/null)" != *"$OLD_RELEASE/"* ]] || echo "${proc#/proc/}"
+    done
+}
+
+# ---------------------------------------------------------------- the traffic fence (window.sh, backup-window.sh, reconfigure.sh)
+# The edge (the local web server's workers, EDGE_USER) reaches the service only through LISTEN_PORT. While a
+# release is started and verified, one transient nftables table rejects the edge user's connections to that port,
+# so no customer request reaches a process that has not been verified; the tooling's own local checks run as root
+# and pass. It is lifted only after the release, its configuration and its health are verified. On a failure it
+# stays: an unqualified application never serves, and the public site answers with the edge's error page.
+readonly TRAFFIC_TABLE=kalillac_traffic_fence
+TRAFFIC_FENCED=0
+traffic_fence_ready() {   # preflight: the edge user and nft exist, and no fence is left from an earlier run
+    if [[ -z $EDGE_USER ]]; then
+        [[ $ENVIRONMENT_KIND != production ]] || die "production.env: EDGE_USER (the web server's worker user) is not set: the traffic fence needs it"
+        log "traffic fence: SKIPPED (EDGE_USER is empty in this $ENVIRONMENT_KIND environment)"; return 0
+    fi
+    command -v nft >/dev/null || die "missing tool: nft (the traffic fence)"
+    [[ "$(id -u "$EDGE_USER" 2>/dev/null)" =~ ^[1-9][0-9]*$ ]] || die "EDGE_USER $EDGE_USER is not an unprivileged OS user"
+    ! nft list table inet "$TRAFFIC_TABLE" >/dev/null 2>&1 \
+        || die "a traffic fence from an earlier run is in place ($TRAFFIC_TABLE): $SERVICE gets no edge traffic. Investigate that run; remove it with: nft delete table inet $TRAFFIC_TABLE"
+}
+traffic_fence_holds() {
+    [[ -n $EDGE_USER ]] || return 0
+    local rules; rules=$(nft list table inet "$TRAFFIC_TABLE" 2>/dev/null) || return 1
+    [[ $rules == *"dport $LISTEN_PORT"* && $rules == *reject* ]]
+}
+traffic_fence_on() {
+    [[ -n $EDGE_USER ]] || { log "traffic fence: SKIPPED (no EDGE_USER in this $ENVIRONMENT_KIND environment)"; return 0; }
+    local uid; uid=$(id -u "$EDGE_USER") || return 1
+    traffic_fence_holds && { TRAFFIC_FENCED=1; return 0; }
+    nft -f - <<NFT || return 1
+table inet $TRAFFIC_TABLE {
+    chain output {
+        type filter hook output priority 0; policy accept;
+        meta skuid $uid tcp dport $LISTEN_PORT counter reject with tcp reset
+    }
+}
+NFT
+    traffic_fence_holds || return 1
+    TRAFFIC_FENCED=1
+    log "traffic fence on: connections from $EDGE_USER to port $LISTEN_PORT are refused until verification"
+}
+traffic_fence_off() {
+    [[ -n $EDGE_USER ]] || return 0
+    nft delete table inet "$TRAFFIC_TABLE" || return 1
+    TRAFFIC_FENCED=0
+    log "traffic fence lifted: $SERVICE gets edge traffic again"
+}
+
+# ---------------------------------------------------------------- process identities (F-1 evidence)
+# Separate state directories isolate nothing from a root process. Required (window, backup, commercial
+# activation in production): the application runs, and will run at its next start, as one unprivileged uid with
+# no capabilities, distinct from the monitoring user, the recovery user, the database OS user and the migration
+# user; the monitoring state is private to the monitoring user; and every running monitoring or admin unit in
+# BACKUP_QUIET_UNITS runs as an unprivileged user other than the application's.
+proc_status_field() { awk -v k="$2:" '$1 == k { $1 = ""; sub(/^ +/, ""); print; exit }' "/proc/$1/status" 2>/dev/null; }
+verify_process_isolation() {   # verify_process_isolation <application pid> [required]
+    local pid=$1 mode=${2:-} uid user caps who unit unit_user unit_pid p
+    local -a problems=() u
+    read -r -a u <<<"$(proc_status_field "$pid" Uid)"
+    uid=${u[0]:-}
+    [[ ${#u[@]} -eq 4 && $uid =~ ^[0-9]+$ && ${u[1]} == "$uid" && ${u[2]} == "$uid" && ${u[3]} == "$uid" ]] \
+        || problems+=("the application's real, effective, saved and file-system uids are not one uid (${u[*]:-unreadable})")
+    [[ $uid != 0 ]] || problems+=("the application runs as root: no directory permission isolates monitoring or backups from it")
+    caps=$(proc_status_field "$pid" CapEff)
+    [[ $caps =~ ^0+$ ]] || problems+=("the application holds capabilities (CapEff ${caps:-unreadable})")
+    user=$(systemctl show -p User --value "$SERVICE" 2>/dev/null) || user=""
+    [[ -n $user && $user != root ]] || problems+=("$SERVICE sets no unprivileged User= (its next start would run as root)")
+    [[ -z $user || "$(id -u "$user" 2>/dev/null)" == "$uid" ]] || problems+=("process $pid does not run as $SERVICE's User=$user")
+    [[ -z "$(systemctl show -p AmbientCapabilities --value "$SERVICE" 2>/dev/null | tr -d '[:space:]')" ]] \
+        || problems+=("$SERVICE grants ambient capabilities")
+    for who in OPS_USER RECOVERY_OS_USER DB_OS_USER MIGRATION_OS_USER; do
+        [[ -n ${!who} ]] || continue
+        [[ "$(id -u "${!who}" 2>/dev/null)" != "$uid" ]] || problems+=("the application shares its uid with $who (${!who})")
+    done
+    if [[ -n $OPS_STATE_DIR ]]; then
+        [[ -d $OPS_STATE_DIR && ! -L $OPS_STATE_DIR && "$(stat -c '%U %a' -- "$OPS_STATE_DIR")" == "$OPS_USER 700" ]] \
+            || problems+=("$OPS_STATE_DIR is not a directory owned by $OPS_USER with mode 700")
+    fi
+    for unit in $BACKUP_QUIET_UNITS; do
+        [[ $unit == *.service ]] || continue
+        unit_user=$(systemctl show -p User --value "$unit" 2>/dev/null) || unit_user=""
+        [[ -n $unit_user && $unit_user != root && $unit_user != "$user" ]] \
+            || { problems+=("$unit runs as '${unit_user:-root}', not an unprivileged user of its own"); continue; }
+        unit_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null) || unit_pid=0
+        if [[ $unit_pid =~ ^[1-9][0-9]*$ ]]; then
+            read -r -a u <<<"$(proc_status_field "$unit_pid" Uid)"
+            [[ ${u[1]:-} == "$(id -u "$unit_user" 2>/dev/null)" ]] || problems+=("$unit's process $unit_pid does not run as $unit_user")
+        fi
+    done
+    if ((${#problems[@]})); then
+        for p in "${problems[@]}"; do log "isolation: $p"; done
+        [[ $mode != required || $ENVIRONMENT_KIND != production ]] \
+            || die "process isolation is not established (above): the application, monitoring and backups must run as separate unprivileged identities"
+        log "process isolation: NOT established (not required in this $ENVIRONMENT_KIND environment)"
+        return 0
+    fi
+    log "process isolation: application uid $uid ($user, no capabilities), monitoring as $OPS_USER, backups as $RECOVERY_OS_USER: distinct"
+}
+
+# ---------------------------------------------------------------- storage coverage (encryption at rest)
+# What must be encrypted is derived from the deployment, never only from a configured list: the PostgreSQL data
+# directory, the real location of its WAL and every tablespace (from the server itself); every KALILLAC_*_ROOT,
+# *_DIR and *_DIRECTORY directory the application process is configured with (its FileStore, its state); the
+# monitoring state; the tooling's own state; the FileStore the backups read; the backup collection; and the
+# ENCRYPTED_PATHS the owner adds. Memory file systems pass only with every swap area encrypted (volumecheck --swap).
+storage_paths() {   # storage_paths <application pid>: "<what> <path>" lines; fails if anything cannot be read
+    local pid=$1 data wal spaces ts name value
+    data=$(psql_ro "SELECT pg_catalog.current_setting('data_directory')") || return 1
+    [[ $data == /* ]] || return 1
+    echo "postgres-data $data"
+    wal=$(readlink -f -- "$data/pg_wal") || return 1
+    echo "postgres-wal $wal"
+    spaces=$(psql_ro "SELECT coalesce(string_agg(pg_catalog.pg_tablespace_location(oid), ' '), '') FROM pg_catalog.pg_tablespace
+                      WHERE pg_catalog.pg_tablespace_location(oid) <> ''") || return 1
+    for ts in $spaces; do echo "postgres-tablespace $ts"; done
+    [[ -r /proc/$pid/environ ]] || return 1
+    for name in $(tr '\0' '\n' <"/proc/$pid/environ" | sed -nE 's/^(KALILLAC_[A-Z0-9_]*(_ROOT|_DIR|_DIRECTORY))=\/.*/\1/p' | LC_ALL=C sort -u); do
+        value=$(proc_env "$pid" "$name"); echo "application:$name $value"
+    done
+    [[ -z $OPS_STATE_DIR ]] || echo "monitoring-state $OPS_STATE_DIR"
+    echo "tooling-state $ROLLBACK_PARENT"
+    [[ -z $BACKUP_FILES_ROOT ]] || echo "filestore $BACKUP_FILES_ROOT"
+    [[ -z $RECOVERY_COLLECTION ]] || echo "backups $RECOVERY_COLLECTION"
+    for value in $ENCRYPTED_PATHS; do echo "configured $value"; done
+}
+# verify_volume_encryption [required] [application pid]
+#   production: the derived coverage above, all of it, plus every swap area; `required` (the windows and commercial
+#   activation) dies on any gap or on anything that cannot be read. Without a process (check.sh before staging) the
+#   configured list only, and said so. Elsewhere: ENCRYPTED_PATHS only (empty: not required, and said so).
+verify_volume_encryption() {
+    local mode=${1:-} pid=${2:-} lines paths out what path
+    if [[ $ENVIRONMENT_KIND == production && -n $pid ]]; then
+        lines=$(storage_paths "$pid") || {
+            [[ $mode != required ]] || die "volume encryption: the storage this deployment uses could not be determined"
+            log "volume encryption: storage could not be determined (not required here)"; return 0; }
+    elif [[ -n $ENCRYPTED_PATHS ]]; then
+        lines=$(for path in $ENCRYPTED_PATHS; do echo "configured $path"; done)
+        [[ $ENVIRONMENT_KIND != production ]] || log "volume encryption: no application process given: the configured paths only"
+    else
+        [[ $mode != required || $ENVIRONMENT_KIND != production ]] \
+            || die "volume encryption: no application process to derive the storage from; production launch requires verified encryption at rest"
+        log "volume encryption: not required (ENCRYPTED_PATHS is empty in $ENV_FILE)"; return 0
+    fi
+    paths=$(cut -d' ' -f2- <<<"$lines" | LC_ALL=C sort -u | tr '\n' ' ')
+    while read -r what path; do log "storage to verify: $what $path"; done <<<"$lines"
+    if out=$(/usr/bin/python3 -I -B "$KD_DIR/volumecheck.py" --swap --memory-ok $paths); then
+        log "volume encryption: $(tail -n1 <<<"$out") ($(grep -c '' <<<"$lines") locations and every swap area)"
+        return 0
+    fi
+    printf '%s\n' "$out" | sed 's/^/  volumecheck: /'
+    [[ $mode != required ]] || die "volume encryption required but not in place (see volumecheck above)"
+    log "volume encryption: NOT in place (not required here)"
+}
+
+# ---------------------------------------------------------------- recovery points under the fence (window.sh, backup-window.sh)
+readonly SYSTEM_PYTHON=/usr/bin/python3
+hex32() { od -An -tx1 -N16 /dev/urandom | tr -d ' \n'; }
+as_recovery() { runuser -u "$RECOVERY_OS_USER" -- "$SYSTEM_PYTHON" -B -E -s "$RECOVERY_TOOL" "$@" </dev/null; }
+last_status() { "$SYSTEM_PYTHON" -I -B -c 'import json,sys
+lines=[l for l in sys.stdin.read().splitlines() if l.strip()]
+try: v=json.loads(lines[-1]); print(v.get("status","")+" "+str(v.get(sys.argv[1],"")))
+except Exception: print("unreadable ")' "$1"; }
+
+# Read-only checks of everything a recovery point under the fence needs (window.sh, backup-window.sh preflight).
+dr_inputs_ok() {
+    local key
+    for key in RECOVERY_OS_USER RECOVERY_TOOL RECOVERY_COLLECTION RECOVERY_ALLOWED_SIGNERS RECOVERY_IDENTITY \
+               RECOVERY_CUSTODY RECOVERY_OPERATOR_SIGNERS BACKUP_SOURCE_PROFILE BACKUP_RECIPIENTS BACKUP_SIGNING_KEY \
+               BACKUP_FILES_ROOT BACKUP_RO_MOUNT; do
+        [[ -n ${!key} ]] || die "production.env: $key is not set; no recovery point can be taken"
+    done
+    for key in RECOVERY_TOOL RECOVERY_COLLECTION RECOVERY_ALLOWED_SIGNERS RECOVERY_IDENTITY RECOVERY_CUSTODY \
+               RECOVERY_OPERATOR_SIGNERS BACKUP_SOURCE_PROFILE BACKUP_RECIPIENTS BACKUP_SIGNING_KEY BACKUP_FILES_ROOT \
+               BACKUP_RO_MOUNT; do
+        [[ ${!key} == /* && ${!key} != *[[:space:]]* ]] || die "$key must be an absolute path without spaces"
+    done
+    for key in mount umount findmnt mountpoint od timeout; do command -v "$key" >/dev/null || die "missing tool: $key"; done
+    recovery_user_ok
+    expect_file "$RECOVERY_TOOL"; expect_file "$RECOVERY_ALLOWED_SIGNERS"; expect_file "$RECOVERY_OPERATOR_SIGNERS"
+    expect_file "$SYSTEM_PYTHON"; expect_file "$BACKUP_SOURCE_PROFILE"
+    [[ "$(stat -c '%U' -- "$BACKUP_SOURCE_PROFILE")" == root && -z "$(find "$BACKUP_SOURCE_PROFILE" -maxdepth 0 -perm /077)" ]] \
+        || die "BACKUP_SOURCE_PROFILE must be owned by root with mode 600 or stricter"
+    for key in RECOVERY_IDENTITY RECOVERY_CUSTODY BACKUP_RECIPIENTS BACKUP_SIGNING_KEY; do
+        runuser -u "$RECOVERY_OS_USER" -- test -r "${!key}" || die "$key is not readable by $RECOVERY_OS_USER"
+    done
+    expect_dir "$BACKUP_FILES_ROOT"; expect_dir "$BACKUP_RO_MOUNT"
+    ! mountpoint -q -- "$BACKUP_RO_MOUNT" || die "$BACKUP_RO_MOUNT is already a mount point"
+    [[ -z "$(ls -A -- "$BACKUP_RO_MOUNT")" ]] || die "$BACKUP_RO_MOUNT is not empty"
+    runuser -u "$RECOVERY_OS_USER" -- test -r "$BACKUP_FILES_ROOT" -a -x "$BACKUP_FILES_ROOT" \
+        || die "$BACKUP_FILES_ROOT is not readable by $RECOVERY_OS_USER"
+    "$SYSTEM_PYTHON" -I -B -c 'import json,sys
+p=json.load(open(sys.argv[1]))
+need={"deployment","pg","socket","port","database","user","system_id","activation","configuration","required_keys","features"}
+filled={"source_sha","revision","application","files","files_device","files_inode","maintenance_id"}
+sys.exit(0 if isinstance(p,dict) and need<=set(p) and not set(p)&filled and set(p)<=need else 1)' "$BACKUP_SOURCE_PROFILE" \
+        || die "BACKUP_SOURCE_PROFILE must hold exactly the fixed DR source fields (the per-run fields are filled here)"
+}
+# The DR source profile names exactly the database the tooling fences (system identifier, database, data
+# directory, port), and its login is not fenced; prints that login.
+dr_profile_user() {   # dr_profile_user <db identity>
+    "$SYSTEM_PYTHON" -I -B -c 'import json,sys
+p=json.load(open(sys.argv[1])); f=sys.argv[2].split(" ")
+ok=(str(p.get("system_id"))==f[0] and p.get("database")==f[2] and p.get("pg")==f[3] and str(p.get("port"))==f[4])
+print(p.get("user","") if ok else "")
+sys.exit(0 if ok else 1)' "$BACKUP_SOURCE_PROFILE" "$1"
+}
+# The FileStore the backups read is the one the application uses: when the process is configured with
+# KALILLAC_FILES_ROOT, BACKUP_FILES_ROOT must be that very directory (device and inode). A release without a
+# FileStore setting (54e38ecf has none) stores no files; BACKUP_FILES_ROOT is then recorded as it is.
+filestore_bound() {   # filestore_bound <application pid>
+    local root
+    if ! proc_has_env "$1" KALILLAC_FILES_ROOT; then
+        log "FileStore: the running release sets no KALILLAC_FILES_ROOT; BACKUP_FILES_ROOT $(stat -c '%d:%i' -- "$BACKUP_FILES_ROOT") is backed up as it is"
+        return 0
+    fi
+    root=$(proc_env "$1" KALILLAC_FILES_ROOT)
+    [[ $root == /* && -d $root ]] || die "the application's KALILLAC_FILES_ROOT is not an existing absolute directory"
+    [[ "$(stat -L -c '%d:%i' -- "$root")" == "$(stat -c '%d:%i' -- "$BACKUP_FILES_ROOT")" ]] \
+        || die "BACKUP_FILES_ROOT is not the FileStore the application uses (KALILLAC_FILES_ROOT): the point would not match the database"
+    log "FileStore: BACKUP_FILES_ROOT is the application's KALILLAC_FILES_ROOT (device and inode)"
+}
+
+# dr_create_point <commit> <revision> <release dir>: with the fence holding, one recovery point of the database
+# and the read-only FileStore, as RECOVERY_OS_USER. Sets POINT, MAINTENANCE_ID, CREATE_OUT, CREATED_BY (the UTC
+# time the creation was seen to finish). Needs RUN_DIR, MOUNTED and the fence state of the caller.
+dr_create_point() {
+    local commit=$1 revision=$2 release=$3 dry status token named
+    fence_holds || die "the fence does not hold: no recovery point is taken"
+    mount --bind -- "$BACKUP_FILES_ROOT" "$BACKUP_RO_MOUNT"
+    MOUNTED=1
+    mount -o remount,bind,ro -- "$BACKUP_RO_MOUNT"
+    findmnt -n -o OPTIONS --mountpoint "$BACKUP_RO_MOUNT" | tr ',' '\n' | grep -qx ro || die "$BACKUP_RO_MOUNT is not read-only"
+    install -d -m 700 -o "$RECOVERY_OS_USER" -- "$RUN_DIR"
+    POINT=$(hex32)
+    MAINTENANCE_ID=$(hex32)
+    [[ $POINT =~ ^[0-9a-f]{32}$ && $MAINTENANCE_ID =~ ^[0-9a-f]{32}$ ]] || die "could not allocate ids"
+    printf 'point=%s\nmaintenance_id=%s\n' "$POINT" "$MAINTENANCE_ID" >>"$ROLLBACK_DIR/state/state.txt"
+    "$SYSTEM_PYTHON" -I -B -c 'import json,os,sys
+base=json.load(open(sys.argv[1])); st=os.stat(sys.argv[5])
+base.update(source_sha=sys.argv[2], revision=sys.argv[3], application=sys.argv[4], files=sys.argv[5],
+            files_device=st.st_dev, files_inode=st.st_ino, maintenance_id=sys.argv[6])
+fd=os.open(sys.argv[7], os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
+os.write(fd, json.dumps(base, sort_keys=True).encode()); os.close(fd)' \
+        "$BACKUP_SOURCE_PROFILE" "$commit" "$revision" "$release" "$BACKUP_RO_MOUNT" "$MAINTENANCE_ID" "$RUN_DIR/source.json"
+    chown -- "$RECOVERY_OS_USER" "$RUN_DIR/source.json"
+    local -a create_args=(create --source "$RUN_DIR/source.json" --destination "$RECOVERY_COLLECTION" --point "$POINT"
+                          --recipients "$BACKUP_RECIPIENTS" --signing-key "$BACKUP_SIGNING_KEY"
+                          --allowed-signers "$RECOVERY_ALLOWED_SIGNERS" --custody "$RECOVERY_CUSTODY")
+    dry=$(as_recovery "${create_args[@]}" 2>&1) || { CREATE_OUT=$dry; die "the backup dry run failed: $(last_status reason <<<"$dry")"; }
+    read -r status token <<<"$(last_status authorization <<<"$dry")"
+    [[ $status == dry_run && $token =~ ^create:[0-9a-f]{64}$ ]] || { CREATE_OUT=$dry; die "the backup dry run gave no binding token"; }
+    fence_holds || die "the fence no longer holds"
+    CREATE_OUT=$(timeout --kill-after=30 "$BACKUP_MAX_FENCE_SECONDS" runuser -u "$RECOVERY_OS_USER" -- \
+        "$SYSTEM_PYTHON" -B -E -s "$RECOVERY_TOOL" "${create_args[@]}" --apply --authorize "$token" </dev/null 2>&1) \
+        || die "the backup failed: $(last_status reason <<<"$CREATE_OUT")"
+    CREATED_BY=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    read -r status named <<<"$(last_status point <<<"$CREATE_OUT")"
+    [[ $status == backup_created && $named == "$POINT" ]] || die "the backup did not report backup_created for $POINT"
+    # The fence held from before the dry run to after the creation: the point holds every write and no later one.
+    fence_holds || die "the fence did not hold through the backup: the point is not used"
+    umount -- "$BACKUP_RO_MOUNT" && MOUNTED=0 || die "the read-only FileStore mount could not be released"
+    log "recovery point $POINT created under the fence (maintenance id $MAINTENANCE_ID)"
+}
+
+# dr_inspect_point <point>: decrypt and verify it with the operator identity and custody (contents_verified);
+# sets INSPECT_OUT.
+dr_inspect_point() {
+    local status named
+    INSPECT_OUT=$(as_recovery inspect --collection "$RECOVERY_COLLECTION" --point "$1" \
+        --allowed-signers "$RECOVERY_ALLOWED_SIGNERS" --identity "$RECOVERY_IDENTITY" --custody "$RECOVERY_CUSTODY" 2>&1) \
+        || { log "inspection of $1 failed: $(last_status reason <<<"$INSPECT_OUT")"; return 1; }
+    read -r status named <<<"$(last_status point <<<"$INSPECT_OUT")"
+    [[ $status == contents_verified && $named == "$1" ]] || { log "inspection did not report contents_verified for $1"; return 1; }
+}
+
+# dr_bound <point> <commit> <revision> [fence]: recoverycheck.py on INSPECT_OUT. The point comes from this cluster
+# and database (DB_IDENTITY) at <commit> and <revision>; with `fence`, it was taken under this run's own fence
+# (its maintenance id, between FENCED_AT and CREATED_BY).
+dr_bound() {
+    local -a bind=(--point "$1" --source-sha "$2" --revision "$3" --system-id "$(identity_field "$DB_IDENTITY" 0)"
+                   --database "$(identity_field "$DB_IDENTITY" 2)")
+    [[ ${4:-} != fence ]] || bind+=(--maintenance-id "$MAINTENANCE_ID" --not-before "$FENCED_AT" --not-after "$CREATED_BY")
+    local verdict
+    verdict=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/recoverycheck.py" "${bind[@]}" <<<"$INSPECT_OUT") || { log "$verdict"; return 1; }
+    log "$verdict"
 }
 
 # ---------------------------------------------------------------- the release pointer and rollback

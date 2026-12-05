@@ -506,7 +506,7 @@ def test_conflicting_identity_evidence_escalates(db, conflict):
         _set(db, user_id, checkout_customer_id="cus_pinned")
     session_id = gateway.add_session(user_id=str(uuid.uuid4()) if conflict == "account" else str(user_id),
                                      reference=reference, created_at=T0 + timedelta(minutes=1), expires_at=D,
-                                     customer_id="cus_pinned" if conflict != "customer" else None)
+                                     customer_id="cus_pinned")
     if conflict == "customer":
         # Listed under the pinned customer, but its own record names another one.
         real = gateway.retrieve_checkout_session

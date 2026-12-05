@@ -281,7 +281,12 @@ def inspect(args):
         private, _ = _verify_contents(point, args.identity, args.custody)
         details.update(source_sha=private["source_sha"], revision=private["database"]["revision"],
                        configuration=private["configuration"], key_versions=sorted(private["keys"]),
-                       postgres_major=private["postgres_major"], file_entries=private["files"]["files"])
+                       postgres_major=private["postgres_major"], file_entries=private["files"]["files"],
+                       # The deployment the point was taken from, as create verified it against the live
+                       # connection: callers bind the point to the cluster, database and fence they hold.
+                       source_system_id=private["source_system_id"], source_database=private["source_database"],
+                       deployment=private["deployment"], maintenance_id=private["maintenance_id"],
+                       activation=private["database"]["activation"])
     emit("contents_verified" if args.identity else "ciphertext_verified", **details)
 
 

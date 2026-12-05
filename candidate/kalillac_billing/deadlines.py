@@ -91,6 +91,20 @@ BILLING_POOL_SIZE = 3
 BILLING_POOL_OVERFLOW = 0
 BILLING_POOL_TIMEOUT_SECONDS = 2
 
+# The account closure itself (the V1 authority's transaction, after the refresh) runs under its own fixed
+# limits (kalillac_accounts.v1_authority: 3 s lock, 5 s per statement, three statements that can wait). It is
+# started only while this much of the closure's deadline remains (closure.refresh_before_closure), so the
+# closure as a whole, refresh and close together, ends within CLOSURE_DEADLINE_SECONDS.
+CLOSURE_ADMISSION_SECONDS = 25.0
+
+# Billing's own worker threads (run_billing). HTTP billing work (Checkout, Portal, cancel and resume, webhooks,
+# the pre-closure refresh) never runs on the shared request threadpool that sign-in and every other account
+# route use: each admitted operation gets a thread of its own, outside that threadpool's limiter, and at most
+# BILLING_ADMISSION_SLOTS run at once. Past that a billing request is refused at once (BillingAdmissionRefused:
+# nothing was started, nothing sent), without taking any thread. Billing exhaustion therefore costs sign-in
+# nothing: not a thread, not a connection (billing's pool is its own), not a lock.
+BILLING_ADMISSION_SLOTS = 6
+
 
 class BillingDeadlineExceeded(BillingRequestRefused):
     """The operation's deadline does not leave room for another provider call, so it was not sent and
@@ -157,6 +171,31 @@ def bounded(gateway, seconds: float):
     return DeadlineGateway(gateway, BillingDeadline(seconds))
 
 
+class BillingAdmissionRefused(BillingRequestRefused):
+    """BILLING_ADMISSION_SLOTS billing operations are already running: this one was not started, so it changed
+    nothing (a refusal: retry later)."""
+
+
+_ADMISSION = threading.BoundedSemaphore(BILLING_ADMISSION_SLOTS)
+
+
+async def run_billing(fn: Callable, *args):
+    """fn(*args) on a billing worker thread, for an async route. Admitted only while fewer than
+    BILLING_ADMISSION_SLOTS billing operations run; otherwise BillingAdmissionRefused at once. The thread is
+    drawn under a limiter of its own, never the default one starlette's run_in_threadpool (sign-in) uses, and
+    the slot is released only when the thread has finished (a cancelled request still waits for its thread),
+    so the slots bound the billing threads that exist."""
+    if not _ADMISSION.acquire(blocking=False):
+        print("WARN: BILLING_ADMISSION_REFUSED")
+        raise BillingAdmissionRefused()
+    try:
+        import anyio
+        import anyio.to_thread
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args), limiter=anyio.CapacityLimiter(1))
+    finally:
+        _ADMISSION.release()
+
+
 class ProviderCallAbandoned(Exception):
     """A provider request outlived its wall-clock cap; the caller stopped waiting. Its outcome is unknown."""
 
@@ -172,7 +211,8 @@ _SLOTS = threading.BoundedSemaphore(PROVIDER_CALL_SLOTS)
 def call_within(fn: Callable, seconds: float = PROVIDER_CALL_BUDGET_SECONDS):
     """fn() on its own daemon thread, waited for at most `seconds` (wall clock). Raises ProviderCallsSaturated
     (nothing started) or ProviderCallAbandoned (started, outcome unknown); otherwise fn's result or error."""
-    if not _SLOTS.acquire(blocking=False):
+    slots = _SLOTS                         # The slot is returned to the semaphore it was taken from.
+    if not slots.acquire(blocking=False):
         print("WARN: BILLING_PROVIDER_CALLS_SATURATED")
         raise ProviderCallsSaturated()
     box: dict = {}
@@ -184,7 +224,7 @@ def call_within(fn: Callable, seconds: float = PROVIDER_CALL_BUDGET_SECONDS):
         except BaseException as error:        # Carried to the caller unchanged.
             box["error"] = error
         finally:
-            _SLOTS.release()
+            slots.release()
             done.set()
 
     threading.Thread(target=run, name="kalillac-provider-call", daemon=True).start()
@@ -311,6 +351,14 @@ def refresh_after_provider_call() -> None:
                 _set_limits(target, deadline)
         except Exception:
             print("WARN: BILLING_DEADLINE_REFRESH_FAILED")
+
+
+def checkpoint() -> None:
+    """After a wait inside an operation that is not a provider call (an account lock or the gate, which can
+    wait up to the lock limit): the operation's open transactions get the time that is now left, exactly as
+    after a provider call. So the statements that follow a long wait cannot each start from an older, larger
+    remainder. Never raises (refresh_after_provider_call)."""
+    refresh_after_provider_call()
 
 
 def is_timeout(error) -> bool:

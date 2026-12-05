@@ -22,20 +22,11 @@ on:
       - ".github/workflows/spaces-verification.yml"
   # Also on pushes to feature branches: a workflow that is not yet on the default branch cannot be
   # dispatched by hand.
+  # verify/spaces/** runs this workflow at exactly the pushed commit (head_sha == the candidate; never a
+  # pull-request merge commit). Push triggers carry no path filter: a verify branch whose commit is already on
+  # the remote pushes no new commits, and a path filter would then skip the run silently.
   push:
-    branches: ["feat/**"]
-    paths:
-      - "candidate/kalillac_spaces/**"
-      - "candidate/kalillac_routing/reasoning_modes.py"
-      - "candidate/kalillac_accounts/quota.py"
-      - "candidate/kalillac_accounts/paid_access.py"
-      - "candidate/app_fastapi_candidate.py"
-      - "candidate/tests/test_spaces_*.py"
-      - "candidate/tests/spaces_test_support.py"
-      - "candidate/tests/test_reasoning_modes.py"
-      - "candidate/tests/test_chat_reasoning_modes_endpoint.py"
-      - "candidate/tests/test_unsafe_request_guard.py"
-      - ".github/workflows/spaces-verification.yml"
+    branches: ["feat/**", "verify/spaces/**"]
   workflow_dispatch:
 
 permissions:

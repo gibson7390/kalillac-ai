@@ -160,12 +160,101 @@ def test_an_attestation_that_does_not_cover_this_outcome_now_is_refused(world, c
     assert status(world).last_verified_at is None
 
 
-def test_a_restore_rehearsal_counts_at_its_attestation_time(world):
+def restored(point):
+    return json.dumps({"status": "restored_isolated_review_required", "point": point, "target": "b" * 32})
+
+
+def qualified(point, status="restore_qualified"):
+    return json.dumps({"point": point, "revision": "0034_commercial_checkout_fence", "status": status})
+
+
+def attested_record(w, operation, line, at, now=NOW):
+    return record(w, operation, line, attestation=attest(w, operation, line, at), attested_at=at, now=now)
+
+
+def test_an_isolated_restore_is_recorded_but_never_counts_as_a_rehearsal(world):
+    """Correction 10: restored_isolated_review_required is data recovery only."""
     make_point(world, POINT, "2026-12-20T03:00:00Z")
-    line = json.dumps({"status": "restored_isolated_review_required", "point": POINT, "target": "b" * 32})
     at = "2026-12-20T03:20:00Z"
-    assert record(world, "restore", line, attestation=attest(world, "restore", line, at), attested_at=at) == 0
-    assert status(world).last_rehearsal_at == at
+    assert attested_record(world, "restore", restored(POINT), at) == 0
+    found = status(world)
+    assert found.last_rehearsal_at is None and found.last_restore_at == at
+    assert found.restore_awaiting_qualification is True and found.rehearsal_failed_since_success is False
+
+
+def test_a_qualified_rehearsal_counts_only_after_an_attested_restore_of_the_same_point(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:25:00Z") == 0
+    found = status(world)
+    assert found.last_rehearsal_at == "2026-12-20T03:25:00Z" and found.restore_awaiting_qualification is False
+
+
+def test_a_qualification_of_a_point_never_restored_counts_for_nothing(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    make_point(world, OLD_POINT, "2026-12-01T03:00:00Z")
+    assert attested_record(world, "restore", restored(OLD_POINT), "2026-12-20T03:20:00Z") == 0
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:25:00Z") == 0
+    assert status(world).last_rehearsal_at is None
+
+
+@pytest.mark.parametrize("case", ["no_attestation", "no_point", "attested_as_restore", "isolated_status"])
+def test_a_qualification_without_independent_evidence_is_refused(world, case):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    at = "2026-12-20T03:25:00Z"
+    line = qualified(None) if case == "no_point" else qualified(POINT)
+    if case == "isolated_status":           # a restore line presented as a qualification
+        line = restored(POINT)
+    if case == "no_attestation":
+        assert record(world, "qualify", line) == 2
+    elif case == "attested_as_restore":
+        signature = attest(world, "restore", line, at)
+        assert record(world, "qualify", line, attestation=signature, attested_at=at) == 2
+    else:
+        assert attested_record(world, "qualify", line, at) == 2
+    assert status(world).last_rehearsal_at is None
+
+
+def test_a_failed_rehearsal_is_cleared_only_by_a_later_qualified_one(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    assert record(world, "qualify", qualified(POINT, "restore_refused"), evidence=False) == 0
+    assert status(world).rehearsal_failed_since_success is True
+    # Another isolated restore does not clear it ...
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:24:00Z") == 0
+    assert status(world).rehearsal_failed_since_success is True
+    # ... an interrupted qualification (no outcome line at all) keeps it failed ...
+    assert ops_record_recovery.main(["qualify"], {"KALILLAC_OPS_STATE_DIR": str(world["state"])}, io.StringIO(""),
+                                    io.StringIO(), clock=lambda: NOW, verify=world["sig"]) == 0
+    assert status(world).rehearsal_failed_since_success is True
+    # ... and only a qualified, attested rehearsal of the restored point does.
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:26:00Z") == 0
+    found = status(world)
+    assert found.rehearsal_failed_since_success is False and found.last_rehearsal_at == "2026-12-20T03:26:00Z"
+
+
+def test_a_failed_restore_is_a_failed_rehearsal_that_a_successful_restore_alone_does_not_clear(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert record(world, "restore", json.dumps({"status": "failed"}), evidence=False) == 0
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    assert status(world).rehearsal_failed_since_success is True
+
+
+def test_the_recorder_takes_restorechecks_outcome_line_from_its_whole_output(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    line = qualified(POINT)
+    output = ('{"check": "revision", "ok": true, "value": "0034_commercial_checkout_fence"}\n' + line
+              + "\nRESTORE_QUALIFIED\nTo lift the fence (not run here): ALTER ROLE kalillac_app LOGIN;\n")
+    at = "2026-12-20T03:25:00Z"
+    argv = ["qualify", "--collection", str(world["collection"]), "--allowed-signers", str(world["signers"]),
+            "--attestation", str(attest(world, "qualify", line, at)), "--attested-at", at,
+            "--operator-signers", str(world["operators"])]
+    out = io.StringIO()
+    assert ops_record_recovery.main(argv, {"KALILLAC_OPS_STATE_DIR": str(world["state"])}, io.StringIO(output), out,
+                                    clock=lambda: NOW, verify=world["sig"]) == 0
+    assert out.getvalue() == output and status(world).last_rehearsal_at == at
 
 
 def test_failures_need_no_evidence_and_always_count(world):

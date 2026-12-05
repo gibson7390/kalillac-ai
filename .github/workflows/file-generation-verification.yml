@@ -55,51 +55,11 @@ on:
       - "candidate/tools/render_benchmark.py"
       - "requirements-*.txt"
       - ".github/workflows/file-generation-verification.yml"
+  # verify/file-generation/** runs this workflow at exactly the pushed commit (head_sha == the candidate; never a
+  # pull-request merge commit). Push triggers carry no path filter: a verify branch whose commit is already on
+  # the remote pushes no new commits, and a path filter would then skip the run silently.
   push:
-    branches: ["feat/file-generation-**", "feat/document-quality-**", "feat/file-assistant-**"]
-    paths:
-      - "candidate/kalillac_files/**"
-      - "candidate/tests/test_file_generation.py"
-      - "candidate/tests/test_file_intake.py"
-      - "candidate/tests/test_file_worker.py"
-      - "candidate/tests/test_document_design.py"
-      - "candidate/tests/test_workbook_design.py"
-      - "candidate/tests/test_workbook_records.py"
-      - "candidate/tests/test_deck_design.py"
-      - "candidate/tests/test_file_editing.py"
-      - "candidate/tests/test_file_store.py"
-      - "candidate/tests/test_file_assistant.py"
-      - "candidate/tests/test_files_router.py"
-      - "candidate/tests/test_file_intent.py"
-      - "candidate/tests/test_files_chat_handoff.py"
-      - "candidate/tests/test_file_images.py"
-      - "candidate/tests/test_file_allowance.py"
-      - "candidate/tests/test_file_retention.py"
-      - "candidate/tests/test_files_session_and_modes.py"
-      - "candidate/tests/test_files_retention_access.py"
-      - "candidate/tests/test_files_physical_quota.py"
-      - "candidate/tests/test_files_detached_worker.py"
-      - "candidate/tests/test_files_menu_and_notices.py"
-      - "candidate/tests/test_space_files.py"
-      - "candidate/tests/test_space_file_recovery.py"
-      - "candidate/tests/test_space_file_fence.py"
-      - "candidate/tests/test_space_file_operation_lock.py"
-      - "candidate/tests/test_space_file_lock_lifecycle.py"
-      - "candidate/tests/space_files_pg_support.py"
-      - "candidate/kalillac_spaces/**"
-      - "candidate/tests/spaces_test_support.py"
-      - "candidate/kalillac_routing/reasoning_modes.py"
-      - "candidate/tools/data_lifecycle.py"
-      - "candidate/kalillac_finance/**"
-      - "candidate/app_fastapi_candidate.py"
-      - "candidate/kalillac_accounts/request_guard.py"
-      - "frontend/**"
-      - "candidate/tests/formula_zoo.py"
-      - "candidate/tests/quality_benchmark.py"
-      - "candidate/tools/fetch_document_fonts.py"
-      - "candidate/tools/render_benchmark.py"
-      - "requirements-*.txt"
-      - ".github/workflows/file-generation-verification.yml"
+    branches: ["feat/file-generation-**", "feat/document-quality-**", "feat/file-assistant-**", "verify/file-generation/**"]
   workflow_dispatch:
 
 permissions:

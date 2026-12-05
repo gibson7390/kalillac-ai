@@ -6,7 +6,8 @@ command, `{"status": <fixed code>, ...}`. This module does not import, run or de
 operator (or the backup timer) pipes that line into tools/ops_record_recovery.py, which keeps an allowlisted
 subset here:
 
-    {"operation": create|inspect|restore, "status": <code>, "recorded_at": <UTC>, "point_created_at": <UTC|null>,
+    {"operation": create|inspect|restore|qualify, "status": <code>, "recorded_at": <UTC>,
+     "point_created_at": <UTC|null>,
      "attested_at": <UTC|null>, "evidence": true|false}
 
 A SUCCESS is recorded only with evidence (kalillac_ops.recovery_attest, finding F-2): the point's signed manifest
@@ -19,7 +20,16 @@ No point id, path, key, revision, configuration name, signature or reason text i
   * last_verified_at      the signed creation time of the newest point whose CONTENTS were verified (decryption,
                           keys, files: `contents_verified`; `ciphertext_verified` alone does not count);
   * failed_since_success  a backup failed after the last successful one;
-  * last_rehearsal_at / rehearsal_failed_since_success  for isolated restore rehearsals (attestation time).
+  * last_restore_at       the attestation time of the newest isolated restore (`restored_isolated_review_required`).
+                          A restore is data recovery only: it never satisfies the rehearsal requirement and never
+                          clears a failed rehearsal (correction 10);
+  * last_rehearsal_at / rehearsal_failed_since_success  for QUALIFIED recovery rehearsals only: a `qualify` success
+                          (`restore_qualified`, the outcome line deploy/release/restorecheck.py prints, naming its
+                          point) with the point's signed evidence and the recovery operator's attestation, recorded
+                          after an attested restore of the SAME point (matched by the point's signed creation time).
+                          A restore or qualification failure since the last qualified rehearsal is a failed
+                          rehearsal; only a later qualified rehearsal clears it;
+  * restore_awaiting_qualification  an isolated restore newer than the last qualified rehearsal.
 Ledger entries written before evidence was required (no "evidence": true) count as failures of nothing and
 successes of nothing: they are ignored for freshness.
 """
@@ -32,13 +42,15 @@ from pathlib import Path
 
 from . import model, storefile
 
-OPERATIONS = ("create", "inspect", "restore")
-# The disaster-recovery tool's fixed statuses (deploy/recovery/recovery.py emit()).
+OPERATIONS = ("create", "inspect", "restore", "qualify")
+# The disaster-recovery tool's fixed statuses (deploy/recovery/recovery.py emit()), and restorecheck.py's outcome.
 SUCCESS = {"create": "backup_created", "inspect": "contents_verified",
-           "restore": "restored_isolated_review_required"}
+           "restore": "restored_isolated_review_required", "qualify": "restore_qualified"}
 # Successes that need the operator's attestation in addition to the signed point.
-ATTESTED = ("inspect", "restore")
+ATTESTED = ("inspect", "restore", "qualify")
 FAILURES = ("incomplete_backup", "refused", "interrupted", "failed")
+# Failures only a qualification can report (restorecheck.py refused the restored environment).
+OPERATION_FAILURES = {"qualify": ("restore_refused",)}
 NEUTRAL = ("dry_run", "ciphertext_verified", "target_registered", "retention_plan")
 LEDGER_MAX_BYTES = 256 * 1024
 LEDGER_KEEP = 3
@@ -66,9 +78,13 @@ def parse_line(operation: str, line: str) -> dict:
         raise RecordRefused("not_json") from None
     if not isinstance(value, dict):
         raise RecordRefused("not_object")
-    if value.get("status") not in (SUCCESS[operation], *FAILURES, *NEUTRAL):
+    if value.get("status") not in (SUCCESS[operation], *failures(operation), *NEUTRAL):
         raise RecordRefused("status_unknown")
     return value
+
+
+def failures(operation: str) -> tuple:
+    return FAILURES + OPERATION_FAILURES.get(operation, ())
 
 
 def record(ledger, operation: str, line: str, *, evidence: Evidence | None = None,
@@ -100,6 +116,8 @@ class RecoveryStatus:
     rehearsal_failed_since_success: bool
     unreadable: bool = False
     verification_failed_since_success: bool = False
+    last_restore_at: str | None = None
+    restore_awaiting_qualification: bool = False
 
 
 def _stamp(value):
@@ -118,34 +136,48 @@ def read_status(ledger) -> RecoveryStatus | None:
         records += storefile.read_lines(path)
     except (OSError, storefile.StateError):
         return RecoveryStatus(None, None, False, None, False, unreadable=True)
-    last_created = last_verified = last_rehearsal = None
+    last_created = last_verified = last_rehearsal = last_restore = None
     create_failed = rehearsal_failed = verify_failed = False
+    restored_points = set()          # signed creation times of points restored in isolation (attested)
     for item in records:
         operation, status, at = item.get("operation"), item.get("status"), _stamp(item.get("recorded_at"))
         if operation not in OPERATIONS or at is None:
             continue
         point, attested = _stamp(item.get("point_created_at")), _stamp(item.get("attested_at"))
         success = status == SUCCESS[operation] and item.get("evidence") is True and point is not None
+        failed = status in failures(operation)
         if operation == "create":
             if success:
                 create_failed = False
                 if last_created is None or point > last_created:
                     last_created = point
-            elif status in FAILURES:
+            elif failed:
                 create_failed = True
         elif operation == "inspect":
             if success and attested is not None:
                 verify_failed = False
                 if last_verified is None or point > last_verified:
                     last_verified = point
-            elif status in FAILURES:
+            elif failed:
                 verify_failed = True
         elif operation == "restore":
+            # Isolated restore completion: recorded, never a rehearsal, never clears a failed one.
             if success and attested is not None:
+                restored_points.add(point)
+                if last_restore is None or attested > last_restore:
+                    last_restore = attested
+            elif failed:
+                rehearsal_failed = True
+        elif operation == "qualify":
+            # Only an attested qualification of a point restored (and attested) earlier counts.
+            if success and attested is not None and point in restored_points:
                 rehearsal_failed = False
                 if last_rehearsal is None or attested > last_rehearsal:
                     last_rehearsal = attested
-            elif status in FAILURES:
-                rehearsal_failed = True
+            elif failed:
+                rehearsal_failed = True      # restorecheck refused, or the qualification was interrupted
+            # A qualification of a point with no attested restore recorded counts for nothing either way.
+    awaiting = last_restore is not None and (last_rehearsal is None or last_restore > last_rehearsal)
     return RecoveryStatus(last_created, last_verified, create_failed, last_rehearsal, rehearsal_failed,
-                          verification_failed_since_success=verify_failed)
+                          verification_failed_since_success=verify_failed, last_restore_at=last_restore,
+                          restore_awaiting_qualification=awaiting)

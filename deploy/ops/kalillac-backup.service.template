@@ -1,7 +1,9 @@
 # Kalillac scheduled backup window. TEMPLATE: replace <KD_DIR> (the unpacked release-tooling package, root-owned, holding
 # production.env) and <LIVE> (release after the launch window; previous before it). Install as
 # /etc/systemd/system/kalillac-backup.service with kalillac-backup.timer only after the owner has approved the
-# schedule and the downtime each run costs (deploy/release/README.md, "Scheduled encrypted backups").
+# schedule and the downtime each run costs (deploy/release/README.md, "Scheduled encrypted backups"), and keep the
+# timer DISABLED until a staging run of exactly this release's backup window has passed (BACKUP_VERIFIED, then one
+# forced failure showing BACKUP_FAILED_SERVICE_RESTORED and MONITORING_FAILURE_RECORDED).
 #
 # It runs as root because it stops and starts the service, fences database logins and mounts the FileStore
 # read-only; the DR tool itself runs as RECOVERY_OS_USER and the monitoring record as OPS_USER. A failure exits
@@ -17,7 +19,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=<KD_DIR>
-ExecStart=/bin/bash <KD_DIR>/backup-window.sh --live <LIVE>
+# --scheduled: the window refuses to run until the owner has recorded that this release's backup window passed
+# its staging verification (<ROLLBACK_PARENT>/backup-schedule.approved; deploy/release/README.md).
+ExecStart=/bin/bash <KD_DIR>/backup-window.sh --live <LIVE> --scheduled
 # The whole window, including restoring the service; the fence itself is bounded by BACKUP_MAX_FENCE_SECONDS.
 TimeoutStartSec=2h
 KillMode=mixed
