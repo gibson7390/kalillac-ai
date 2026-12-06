@@ -111,6 +111,22 @@ def test_a_pending_daemon_reload_refuses(monkeypatch):
     assert "daemon-reload pending" in refused("unit", UNIT, PATH)
 
 
+def test_a_reload_that_becomes_pending_while_the_sources_are_read_refuses(monkeypatch):
+    systemd(monkeypatch)
+    real, asked = probe.busctl, []
+
+    def busctl(*args):
+        reply = real(*args)
+        if args[0] == "get-property" and args[4] == "NeedDaemonReload":
+            asked.append(reply["data"])
+            return {"type": "b", "data": len(asked) > 1}   # the file changes after the first question
+        return reply
+
+    monkeypatch.setattr(probe, "busctl", busctl)
+    assert "daemon-reload pending" in refused("unit", UNIT, PATH)
+    assert len(asked) == 2
+
+
 def test_an_unloaded_unit_refuses(monkeypatch):
     systemd(monkeypatch, state="not-found")
     assert "not loaded" in refused("unit", UNIT, PATH)

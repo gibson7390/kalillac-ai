@@ -105,12 +105,22 @@ class Unit:
             raise Refused(f"{self.name} {prop} has type {reply.get('type')}, expected {kind}")
         return reply["data"]
 
-    def sources(self) -> dict:
+    def settled(self) -> None:
+        """Loaded, and its files unchanged since systemd loaded them. Asked before and again after the properties
+        are read, so a file changed while they were read is refused too."""
         if self.get(UNIT_INTERFACE, "LoadState", "s") != "loaded":
             raise Refused(f"{self.name} is not loaded")
         if self.get(UNIT_INTERFACE, "NeedDaemonReload", "b"):
             raise Refused(f"{self.name}: its unit files changed since systemd loaded them (daemon-reload pending); "
                           "its effective configuration is not the one on disk")
+
+    def sources(self) -> dict:
+        self.settled()
+        found = self._sources()
+        self.settled()
+        return found
+
+    def _sources(self) -> dict:
         return {
             "load": [tuple(e) for e in self.get(SERVICE_INTERFACE, "LoadCredential", "a(ss)")],
             "load_encrypted": [tuple(e) for e in self.get(SERVICE_INTERFACE, "LoadCredentialEncrypted", "a(ss)",

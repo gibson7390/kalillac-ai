@@ -706,7 +706,11 @@ CDIR=$T/cred
 mkdir -m 700 "$CDIR"
 (umask 077; printf 'first-%s' "$ID" >"$CDIR/db"; printf 'never-%s' "$ID" >"$CDIR/never")
 probe() { python3 -I -B "$PKG/credential_probe.py" "$@" 2>&1; }
-refused_with() { local want=$1 out; shift; out=$(probe "$@") && return 1; [[ $out == *"$want"* ]]; }
+refused_with() {   # the probe's sanitized line (names, paths, reasons; never a value) is kept as evidence
+    local want=$1 out rc=0; shift; out=$(probe "$@") || rc=$?
+    printf '%s\n' "== want=${want:-<any refusal>} rc=$rc: $*" "$out" >>"$LOGS/credential-probe-refusals.txt"
+    ((rc != 0)) && [[ $out == *"$want"* ]]
+}
 cred_unit() {   # cred_unit [extra [Service] lines...]: the unit file, reloaded
     {
         printf '[Unit]\nDescription=Kalillac credential probe test %s\n[Service]\nType=simple\nExecStart=/bin/sleep 600\n' "$ID"
@@ -722,8 +726,14 @@ check "the effective LoadCredential= is read typed: name kalillac_db_password fo
 check "  the typed entries are handed on as name:path (reconfigure.sh)" \
     test "$(probe load-credentials "$CRED_UNIT")" == "kalillac_db_password:$CDIR/db"
 systemctl show -p LoadCredential "$CRED_UNIT" >"$LOGS/systemctl-show-loadcredential.txt" 2>&1   # evidence only, never parsed
+# A source the unit really loads, under another name than the application reads. (A file the unit does not load
+# is refused earlier, for having no entry, and proves nothing about the name.)
+cred_unit "LoadCredential=kalillac_db_password_other:$CDIR/never"
+check "  the unit loads the second file under another name (typed)" \
+    test "$(probe load-credentials "$CRED_UNIT")" == "kalillac_db_password:$CDIR/db"$'\n'"kalillac_db_password_other:$CDIR/never"
 check "  another credential name than the application reads: refused" \
-    refused_with "the application reads" unit "$CRED_UNIT" "$CDIR/never" --name kalillac_db_password
+    refused_with "as 'kalillac_db_password_other', but the application reads 'kalillac_db_password'" \
+    unit "$CRED_UNIT" "$CDIR/never" --name kalillac_db_password
 cred_unit "SetCredential=kalillac_db_password:other"
 check "SetCredential= for the same name: refused (another source)" refused_with "other source" unit "$CRED_UNIT" "$CDIR/db"
 cred_unit "ImportCredential=kalillac_*"
@@ -743,10 +753,22 @@ check "PassEnvironment=KALILLAC_DB_PASSWORD: refused as a bypass" \
     refused_with KALILLAC_DB_PASSWORD unit "$CRED_UNIT" "$CDIR/db" --role "$CRED_ROLE"
 cred_unit "Environment=KALILLAC_DB_USER=kalillac_other"
 check "another database user than the rotated role: refused" refused_with "logs in as kalillac_other" unit "$CRED_UNIT" "$CDIR/db" --role "$CRED_ROLE"
+# A genuine pending reload. An idle, unreferenced unit is garbage-collected after daemon-reload, and LoadUnit reads
+# it afresh from disk: no reload is then pending, and the configuration read IS the file. A running unit stays
+# loaded, as the application's does, and its file changing on disk leaves the reload pending.
 cred_unit
+systemctl start "$CRED_UNIT"
 printf 'Environment=KDT_CHANGED=1\n' >>"$CRED_UNIT_FILE"     # on disk, not reloaded
-check "a pending daemon-reload: refused (the effective configuration is not the file)" \
+UNIT_OBJECT=$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+    GetUnit s "$CRED_UNIT" 2>&1 | sed -n 's/^o "\(.*\)"$/\1/p')
+NEED_RELOAD=$(busctl --system get-property org.freedesktop.systemd1 "$UNIT_OBJECT" org.freedesktop.systemd1.Unit \
+    NeedDaemonReload 2>&1)
+printf 'unit=%s object=%s NeedDaemonReload=%s\n' "$CRED_UNIT" "$UNIT_OBJECT" "$NEED_RELOAD" >"$LOGS/need-daemon-reload.txt"
+check "a pending daemon-reload, established on the loaded unit: NeedDaemonReload is (b) true, typed" \
+    test "$NEED_RELOAD" == "b true"
+check "  a pending daemon-reload: refused (the effective configuration is not the file)" \
     refused_with "daemon-reload pending" unit "$CRED_UNIT" "$CDIR/db"
+systemctl stop "$CRED_UNIT"
 cred_unit
 systemctl start "$CRED_UNIT"
 CPID=$(systemctl show -p MainPID --value "$CRED_UNIT")
