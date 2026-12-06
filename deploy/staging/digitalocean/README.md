@@ -96,8 +96,8 @@ documentation as of 2026-12-06.
     (keep its token for step C4; do not run it yet);
   * the two Access applications and the Service Auth token from `CLOUDFLARE-ACCESS.md` section 1.
 * **A4, owner, Resend:** reuse the verified domain `mail.kalillac.ai` and the sender `accounts@mail.kalillac.ai`.
-  **Done 2026-12-06:** the domain is verified; the existing staging key was left untouched (its value could not be
-  shown again), and a new sending-only key was made for this rehearsal, to be deleted in phase F.
+  **Done 2026-12-06:** the domain is verified; the existing staging key was left untouched (whether production uses it is
+  unknown), and a new dedicated key was made for this rehearsal, to be deleted in phase F.
   * Confirm the domain still shows **Verified**.
   * Confirm the existing staging key has **Sending access**, is restricted to `mail.kalillac.ai`, is not used by
     production, and is stored where you can retrieve it.
