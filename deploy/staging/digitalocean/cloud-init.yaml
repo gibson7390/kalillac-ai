@@ -59,8 +59,7 @@ runcmd:
   - [systemctl, mask, nftables.service]
   - [sysctl, --system]
   - [systemctl, try-reload-or-restart, ssh.service]
-  # The rental deadline, once, at first boot: 92 hours, inside the 96-hour window counted from creation.
-  # staging_deadline.py refuses every start of the tunnel and the application after it, and its timer
-  # (installed in step B4) stops and verifies them. Containment only: nothing on the server destroys.
-  - [sh, -c, "[ -e /etc/staging-deadline ] || { date -u -d '+92 hours' +%s > /etc/staging-deadline && chmod 0644 /etc/staging-deadline; }"]
+  # No deadline is written here: it is anchored to the droplet's recorded creation time, not to this boot, by
+  # `staging_deadline.py record <created>` in step B4. Until then staging_deadline.py refuses every start of the
+  # tunnel and the application. This receipt is only the consistency check for that recorded time.
   - [sh, -c, "echo KALILLAC_STAGING_CLOUD_INIT_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ) > /root/cloud-init-receipt.txt"]

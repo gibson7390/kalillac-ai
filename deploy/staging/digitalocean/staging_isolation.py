@@ -18,8 +18,9 @@ What `check` accepts, exactly:
   (comment "production origin <n>"), then `meta nfproto ipv6 oifname != "lo" counter reject ...`. A rule with an
   extra match (a port, an interface), a rule placed before them (which could accept or return first), a missing
   counter or a different reject, or a comment on a rule that does not do what it says, is refused;
-* no other output-hook chain, in any table, can act on a packet in a way that bypasses that chain: no address
-  rewrite (dnat, redirect, a daddr mangle) at or after its priority, no queue to userspace before or at it;
+* fail closed for every other chain on a hook a locally sent packet meets (output, postrouting, egress; any table
+  or family): no jump, goto or verdict map, no queue, dup, NAT, mangle or fwd, and no NAT chain at all (see
+  _ordering). Only plain filter chains such as the release tooling's traffic fence are accepted;
 * IPv6 independently of nft: every interface's disable_ipv6 is 1 and no IPv6 address exists at all.
 
 The table has no "kalillac" in its name: the release tooling reads such a table as its own traffic fence. `load`
@@ -182,25 +183,31 @@ def _walk(value):
             yield from _walk(item)
 
 
+LATER_HOOKS = ("output", "postrouting", "egress")      # every hook a locally sent packet meets, from ours on
+FORBIDDEN = ("jump", "goto", "vmap", "queue", "dup", "dnat", "snat", "redirect", "masquerade", "mangle", "fwd")
+
+
 def _ordering(document):
-    """No other output-hook chain may rewrite a destination after the isolation chain looks at it, or take a packet
-    to userspace before it does."""
+    """Fail closed: no chain other than the isolation chain, in any table or family, on any hook a locally sent
+    packet meets (output, postrouting, egress), may hold a construct that could move a packet past the isolation
+    or change where it goes: a jump, goto or verdict map (an unreviewed path into a regular chain), a queue to
+    userspace (which may rewrite and reinject), a duplicate (sent without netfilter), NAT of any kind, any field
+    rewrite (mangle) or a forward. Nor may a NAT-type chain exist on those hooks. The staging firewall needs none of
+    them: the release tooling's traffic fence is a plain filter chain (match, counter, reject)."""
     for chain in _items(document, "chain"):
-        if chain.get("hook") != "output" or chain.get("table") == TABLE:
+        if chain.get("table") == TABLE and chain.get("family") == "inet":
             continue
-        prio = chain.get("prio")
-        if not isinstance(prio, int):
-            raise NotIsolated("an output-hook chain has a priority this check cannot order")
-        exprs = [r.get("expr", []) for r in _items(document, "rule")
-                 if r.get("table") == chain.get("table") and r.get("family") == chain.get("family")
-                 and r.get("chain") == chain.get("name")]
-        nodes = list(_walk(exprs))
-        rewrites = any("dnat" in n or "redirect" in n or ("mangle" in n and any(
-            k.get("field") == "daddr" for k in _walk(n["mangle"].get("key", {})))) for n in nodes)
-        if (rewrites or chain.get("type") == "nat") and prio >= PRIORITY:
-            raise NotIsolated("an output chain at or after the isolation's priority can rewrite a destination")
-        if any("queue" in n for n in nodes) and prio <= PRIORITY:
-            raise NotIsolated("an output chain at or before the isolation's priority queues packets to userspace")
+        if chain.get("hook") not in LATER_HOOKS:
+            continue
+        if chain.get("type") == "nat":
+            raise NotIsolated("a NAT chain sits on a hook every locally sent packet meets")
+        nodes = list(_walk([r.get("expr", []) for r in _items(document, "rule")
+                            if r.get("table") == chain.get("table") and r.get("family") == chain.get("family")
+                            and r.get("chain") == chain.get("name")]))
+        found = sorted({key for node in nodes for key in node if key in FORBIDDEN})
+        if found:
+            raise NotIsolated("a chain on a hook every locally sent packet meets holds " + ", ".join(found)
+                              + ": an unreviewed path, a rewrite or a queue could bypass the isolation")
 
 
 def ipv6_disabled(proc="/proc"):

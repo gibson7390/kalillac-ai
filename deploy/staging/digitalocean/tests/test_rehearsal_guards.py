@@ -151,7 +151,228 @@ def test_no_procedure_types_a_credential_into_an_echoing_terminal(doc):
 def test_the_admin_database_password_is_never_displayed():
     text = (ROOT / "deploy/admin/README.md").read_text(encoding="utf-8")
     assert "print(secrets.token_hex" not in text and "<password>" not in text
-    assert "install_credential.py postgres-login" in text and ".scram.sql" in text
+    assert "install_credential.py postgres-login" in text and "db_login.py apply" in text
+
+
+def test_no_admin_step_feeds_a_privileged_file_through_the_operator_s_shell():
+    text = (ROOT / "deploy/admin/README.md").read_text(encoding="utf-8")
+    assert not re.search(r"<\s*<ADMIN_DIR>", text) and "sudo rm <ADMIN_DIR>" not in text
+    assert "remove `<ADMIN_DIR>/kalillac_admin_database_url` deliberately" not in text
+    rotation = text[text.index("* **Database password.**"):text.index("* **Emergency revocation:**")]
+    order = [rotation.index(step) for step in ("postgres-login", "db_login.py rotate", "systemctl restart",
+                                               "discard-previous")]
+    assert order == sorted(order) and "restore-previous" in rotation
+
+
+
+# ===================================================================== production admin login (deploy/admin/db_login.py)
+db = _load(ROOT / "deploy/admin/db_login.py", "db_login")
+LOGIN, OLD, NEW = "kalillac_admin", "a" * 64, "b" * 64
+OWNER = os.getuid() if hasattr(os, "getuid") else 0
+
+
+def _url(password, login=LOGIN, port="5432"):
+    return f"postgresql+psycopg://{login}:{password}@127.0.0.1:{port}/kalillac\n"
+
+
+class FakePostgres:
+    """A cluster that stores SCRAM verifiers and authenticates against them, as PostgreSQL does."""
+    SQL = re.compile(r"ALTER ROLE \"(\w+)\" PASSWORD '(SCRAM-SHA-256\$4096:([A-Za-z0-9+/=]+)\$[A-Za-z0-9+/=]+:"
+                     r"[A-Za-z0-9+/=]+)';\n")
+
+    def __init__(self, current=None, refuse=(), trust=False, hba=True, deny=()):
+        self.verifier = ic.scram_verifier(current) if current else None
+        self.refuse, self.trust, self.hba, self.calls, self.passfiles = set(refuse), trust, hba, [], []
+        self.deny = set(deny)                   # passwords whose connection fails even with a matching verifier
+
+    def _matches(self, verifier, password):
+        salt = base64.b64decode(verifier.split("$")[1].split(":")[1])
+        return ic.scram_verifier(password, salt) == verifier
+
+    def accepts(self, password):
+        return self.verifier is not None and self._matches(self.verifier, password)
+
+    def run(self, argv, input=None, env=None, **kwargs):
+        self.calls.append((list(argv), dict(env or {}), input))
+        pg = self
+
+        class Out:
+            returncode, stdout = 1, ""
+        if argv[:4] == ["runuser", "-u", "postgres", "--"]:
+            found = pg.SQL.fullmatch(input or "")
+            if found and found.group(1) == LOGIN and not any(pg._matches(found.group(2), r) for r in pg.refuse):
+                pg.verifier, Out.returncode = found.group(2), 0
+        elif argv[0] == "psql" and "-w" in argv and argv[argv.index("-h") + 1] == "127.0.0.1":
+            pg.passfiles.append(env["PGPASSFILE"])
+            password = Path(env["PGPASSFILE"]).read_text().strip().split(":")[-1]
+            if pg.hba and password not in pg.deny and (pg.trust or pg.accepts(password)):
+                Out.returncode, Out.stdout = 0, argv[argv.index("-U") + 1] + "\n"
+        return Out()
+
+
+@pytest.fixture
+def admin(tmp_path, monkeypatch):
+    if not hasattr(os, "getuid"):
+        monkeypatch.setattr(db, "_private_ok", lambda st, owner: True)    # no POSIX ownership on this platform
+
+    def put(name, text):
+        path = tmp_path / name
+        path.write_bytes(text.encode())
+        os.chmod(path, 0o600)
+    put("url", _url(OLD))
+    return str(tmp_path / "url"), put
+
+
+def _never_exposed(pg):
+    for argv, env, stdin in pg.calls:
+        for secret in (OLD, NEW):
+            assert secret not in " ".join(argv) and secret not in " ".join(env.values()) and secret not in (stdin or "")
+    assert pg.passfiles and not any(os.path.exists(f) for f in pg.passfiles)       # the pgpass files are gone
+
+
+def test_apply_installs_the_verifier_proves_authentication_then_removes_the_sql(admin):
+    url, put = admin
+    put("url.scram.sql", "ALTER ROLE ...;\n")
+    pg = FakePostgres()
+    assert db.apply(url, pg.run, OWNER).startswith("ADMIN_LOGIN_APPLIED")
+    assert pg.accepts(OLD) and not os.path.exists(url + ".scram.sql")
+    assert pg.calls[0][0][:5] == ["runuser", "-u", "postgres", "--", "psql"] and "ON_ERROR_STOP=1" in pg.calls[0][0]
+    _never_exposed(pg)
+
+
+@pytest.mark.parametrize("pg,match", [
+    (FakePostgres(refuse=[OLD]), "did not accept the verifier"),
+    (FakePostgres(hba=False), "does not authenticate"),
+    (FakePostgres(trust=True), "authenticates without it"),
+], ids=["verifier-refused", "no-authentication", "authenticates-without-password"])
+def test_apply_removes_nothing_unless_the_login_authenticates_with_exactly_its_password(admin, pg, match):
+    url, put = admin
+    put("url.scram.sql", "ALTER ROLE ...;\n")
+    with pytest.raises(db.Refused, match=match):
+        db.apply(url, pg.run, OWNER)
+    assert os.path.exists(url + ".scram.sql") and Path(url).read_bytes() == _url(OLD).encode()
+
+
+@pytest.mark.parametrize("text", [_url(OLD).replace("127.0.0.1", "10.0.0.5"), _url("c" * 63),
+                                  _url(OLD).replace("postgresql+psycopg", "postgresql"), ""])
+def test_apply_refuses_a_url_the_installer_did_not_write(admin, text):
+    url, put = admin
+    put("url", text)
+    with pytest.raises(db.Refused, match="not a URL written by"):
+        db.apply(url, FakePostgres().run, OWNER)
+
+
+@linux_only
+def test_a_credential_file_others_can_read_is_refused(admin):
+    url, _ = admin
+    os.chmod(url, 0o640)
+    with pytest.raises(db.Refused, match="root-only"):
+        db.read_login(url, OWNER)
+
+
+def _rotation(admin, pg):
+    url, put = admin
+    put("url.next", _url(NEW))
+    put("url.next.scram.sql", "ALTER ROLE ...;\n")
+    return url, db.rotate(url, pg.run, OWNER)
+
+
+def test_rotation_replaces_the_credential_only_after_proving_it_and_keeps_the_previous(admin):
+    pg = FakePostgres(OLD)
+    url, out = _rotation(admin, pg)
+    assert out.startswith("ADMIN_LOGIN_ROTATED") and pg.accepts(NEW) and not pg.accepts(OLD)
+    assert Path(url).read_bytes() == _url(NEW).encode() and Path(url + ".previous").read_bytes() == _url(OLD).encode()
+    assert not os.path.exists(url + ".next") and not os.path.exists(url + ".next.scram.sql")
+    _never_exposed(pg)
+
+
+@pytest.mark.parametrize("pg", [FakePostgres(OLD, refuse=[NEW]), FakePostgres(OLD, deny=[NEW])],
+                         ids=["new-verifier-refused", "new-password-not-proven"])
+def test_a_failed_rotation_restores_the_previous_credential_and_changes_no_file(admin, pg):
+    url, put = admin
+    put("url.next", _url(NEW))
+    with pytest.raises(db.Refused, match="ROTATION_FAILED_PREVIOUS_RESTORED"):
+        db.rotate(url, pg.run, OWNER)
+    assert pg.accepts(OLD) and not pg.accepts(NEW)
+    assert Path(url).read_bytes() == _url(OLD).encode() and os.path.exists(url + ".next")
+    assert not os.path.exists(url + ".previous")
+
+
+def test_a_rotation_whose_restore_also_fails_says_so_and_keeps_both_files(admin):
+    pg = FakePostgres(OLD, refuse=[NEW, OLD])
+    url, put = admin
+    put("url.next", _url(NEW))
+    with pytest.raises(db.RestoreFailed):
+        db.rotate(url, pg.run, OWNER)
+    assert Path(url).read_bytes() == _url(OLD).encode() and Path(url + ".next").read_bytes() == _url(NEW).encode()
+
+
+@pytest.mark.parametrize("next_text,match", [(_url(NEW, login="other_login"), "different login"),
+                                             (_url(NEW, port="5433"), "different login, port"),
+                                             (_url(OLD), "holds the current password")])
+def test_rotation_refuses_a_replacement_for_another_login_or_the_same_password(admin, next_text, match):
+    url, put = admin
+    put("url.next", next_text)
+    pg = FakePostgres(OLD)
+    with pytest.raises(db.Refused, match=match):
+        db.rotate(url, pg.run, OWNER)
+    assert pg.calls == [] and pg.accepts(OLD)
+
+
+def test_rotation_never_overwrites_a_previous_credential(admin):
+    url, put = admin
+    put("url.previous", _url("c" * 64))
+    with pytest.raises(db.Refused, match="a .previous file exists"):
+        _rotation(admin, FakePostgres(OLD))
+    assert Path(url + ".previous").read_bytes() == _url("c" * 64).encode()
+
+
+def test_rotation_changes_nothing_when_no_credential_authenticates(admin):
+    pg = FakePostgres("c" * 64)
+    with pytest.raises(db.Refused, match="nothing was changed"):
+        _rotation(admin, pg)
+    assert pg.accepts("c" * 64) and not any(c[0][0] == "runuser" for c in pg.calls)
+
+
+def test_an_interrupted_rotation_is_finished_by_running_it_again(admin):
+    pg = FakePostgres(NEW)                                  # the new verifier was set; the files were not switched
+    url, out = _rotation(admin, pg)
+    assert out.startswith("ADMIN_LOGIN_ROTATED") and Path(url).read_bytes() == _url(NEW).encode()
+    assert not any(c[0][0] == "runuser" for c in pg.calls)
+
+
+def test_restore_previous_puts_the_proven_previous_credential_back(admin):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation(admin, pg)
+    assert db.restore_previous(url, pg.run, OWNER).startswith("ADMIN_LOGIN_PREVIOUS_RESTORED")
+    assert pg.accepts(OLD) and Path(url).read_bytes() == _url(OLD).encode()
+    assert not os.path.exists(url + ".previous")
+
+
+def test_restore_previous_that_fails_keeps_both_files(admin):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation(admin, pg)
+    pg.refuse = {OLD}
+    with pytest.raises(db.RestoreFailed):
+        db.restore_previous(url, pg.run, OWNER)
+    assert Path(url).read_bytes() == _url(NEW).encode() and Path(url + ".previous").read_bytes() == _url(OLD).encode()
+
+
+def test_the_previous_credential_is_discarded_only_while_the_current_one_authenticates(admin):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation(admin, pg)
+    pg.verifier = ic.scram_verifier(OLD)                    # as if the cluster lost the new verifier
+    with pytest.raises(db.Refused, match="keep .previous"):
+        db.discard_previous(url, pg.run, OWNER)
+    assert os.path.exists(url + ".previous")
+    pg.verifier = ic.scram_verifier(NEW)
+    assert db.discard_previous(url, pg.run, OWNER) == "ADMIN_LOGIN_PREVIOUS_DISCARDED"
+    assert not os.path.exists(url + ".previous")
+
+
+def test_db_login_takes_only_an_absolute_file_and_no_secret_in_argv(capsys):
+    assert db.main(["db_login.py", "apply", "relative/url"]) == 2
+    assert db.main(["db_login.py", "apply"]) == 2 and db.main(["db_login.py", "remove", "/x"]) == 2
 
 
 @pytest.fixture
@@ -403,10 +624,42 @@ def test_anything_but_the_exact_effective_isolation_is_refused(document):
         iso.counters(document, [ORIGIN])
 
 
-def test_an_address_rewrite_before_the_check_is_accepted():
-    early_nat = ({"family": "ip", "table": "nat", "name": "out", "type": "nat", "hook": "output", "prio": -100},
-                 [[{"dnat": {"addr": "198.51.100.1"}}]])
-    assert iso.counters(ruleset(GOOD, others=[early_nat]), [ORIGIN])
+def _chain(name, hook="output", prio=-5, family="inet", kind="filter", table="other"):
+    chain = {"family": family, "table": table, "name": name, "type": kind, "prio": prio}
+    return {**chain, "hook": hook} if hook else chain
+
+
+SUB_DNAT = (_chain("sub", hook=None), [[{"dnat": {"addr": ORIGIN}}]])           # regular chain: no hook of its own
+SUB_QUEUE = (_chain("subq", hook=None), [[{"queue": {"num": 0}}]])
+DADDR = {"payload": {"protocol": "ip", "field": "daddr"}}
+
+
+@pytest.mark.parametrize("others", [
+    [(_chain("out"), [[{"jump": {"target": "sub"}}]]), SUB_DNAT],                  # indirect rewrite by jump
+    [(_chain("out", prio=10), [[{"goto": {"target": "subq"}}]]), SUB_QUEUE],      # indirect queue by goto
+    [(_chain("out"), [[{"vmap": {"key": DADDR, "data": {"set": [[ORIGIN, {"jump": {"target": "sub"}}]]}}}]]),
+     SUB_DNAT],                                                                   # verdict map into a rewrite
+    [(_chain("out"), [[{"jump": {"target": "sub"}}]]), (_chain("sub", hook=None), [[{"accept": None}]])],
+                                                                                  # any unreviewed jump
+    [(_chain("out", prio=10), [[{"queue": {"num": 0, "flags": ["bypass"]}}]])],   # a queue after the check
+    [(_chain("out"), [[{"dup": {"addr": "198.51.100.1"}}]])],                     # a copy sent past netfilter
+    [(_chain("nat", prio=-100, kind="nat", family="ip"), [[{"dnat": {"addr": "198.51.100.1"}}]])],  # early dnat
+    [(_chain("nat", prio=-100, kind="nat", family="ip"), [])],                    # a NAT chain at all
+    [(_chain("post", hook="postrouting", prio=0), [[{"mangle": {"key": DADDR, "value": ORIGIN}}]])],
+    [(_chain("eg", hook="egress", family="netdev", prio=0), [[{"fwd": {"dev": "eth0"}}]])],
+    [(_chain("eg", hook="egress", family="netdev", prio=0), [[{"mangle": {"key": DADDR, "value": ORIGIN}}]])],
+], ids=["jump-to-dnat", "goto-to-queue", "vmap-to-dnat", "any-jump", "late-queue", "dup", "early-dnat",
+        "nat-chain", "postrouting-mangle", "egress-fwd", "egress-mangle"])
+def test_indirect_rewrites_queues_and_unreviewed_paths_cannot_bypass_isolation(others):
+    with pytest.raises(iso.NotIsolated):
+        iso.counters(ruleset(GOOD, others=others), [ORIGIN])
+
+
+def test_plain_filter_chains_and_other_hooks_are_accepted():
+    plain = (_chain("out", prio=5), [[{"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": 1000}},
+                                      COUNTER, {"drop": None}]])
+    inbound = (_chain("in", hook="input"), [[{"jump": {"target": "sub"}}]])       # never meets an outgoing packet
+    assert iso.counters(ruleset(GOOD, others=[plain, inbound, SUB_DNAT]), [ORIGIN]) == {ORIGIN: 0, "ipv6": 0}
 
 
 def _proc(tmp_path, interfaces=None, if_inet6=""):
@@ -543,8 +796,13 @@ def test_a_start_with_a_provider_key_and_no_approved_safeguards_is_refused(envir
 
 
 class FakeSystem:
-    def __init__(self, tmp_path, environ, cgroup_unit=gate.UNIT, pids=("4242", "4242"), env_files=""):
+    def __init__(self, tmp_path, environ, cgroup_unit=gate.UNIT, pids=("4242", "4242"), env_files="",
+                 environment="", dropins=""):
         self.proc, self.pids, self.calls, self.env_files = tmp_path / "proc", list(pids), [], env_files
+        self.environment, self.dropins = environment, dropins
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        self.keys = tmp_path / "provider-keys.env"
+        self.keys.write_bytes("".join(f"{k}={v}\n" for k, v in KEYS.items()).encode())
         for pid in set(pids):
             (self.proc / pid).mkdir(parents=True, exist_ok=True)
             (self.proc / pid / "cgroup").write_bytes(f"0::/system.slice/{cgroup_unit}\n".encode())
@@ -559,7 +817,8 @@ class FakeSystem:
         class Out:
             stdout = ""
         if argv[1] == "show" and "EnvironmentFiles" in argv:
-            Out.stdout = f"EnvironmentFiles={system.env_files}\n"
+            Out.stdout = (f"EnvironmentFiles={system.env_files}\nEnvironment={system.environment}\n"
+                          f"DropInPaths={system.dropins}\n")
         elif argv[1] == "show":
             Out.stdout = f"LoadState=loaded\nActiveState=active\nMainPID={system.pids.pop(0)}\n"
         return Out()
@@ -569,7 +828,15 @@ class FakeSystem:
                            check_keys=lambda path: None)
 
     def verify(self):
-        return gate.verify(run=self.run, proc=str(self.proc), state=self.state)
+        return gate.verify(keys=str(self.keys), run=self.run, proc=str(self.proc), state=self.state,
+                           check_keys=lambda path: None)
+
+    def detach(self):
+        return gate.detach(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc), base=str(self.base),
+                           state=self.state)
+
+    def verify_detached(self):
+        return gate.verify_detached(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc), state=self.state)
 
 
 def test_attach_refuses_while_the_running_process_is_n1_and_attaches_nothing(tmp_path):
@@ -589,9 +856,13 @@ def test_attach_then_verify_proves_the_restart_and_the_ceilings(tmp_path):
     assert restarted.verify().startswith("PROVIDERS_ENABLED_UNDER_SAFEGUARDS")
 
 
-@pytest.mark.parametrize("environ,pid,match", [({**C1, **KEYS}, "4242", "no restart happened"),
-                                               (C1, "5151", "holds no provider key"),
-                                               ({**N1, **KEYS}, "5151", "not on")])
+@pytest.mark.parametrize("environ,pid,match", [
+    ({**C1, **KEYS}, "4242", "no restart happened"),
+    (C1, "5151", "OPENAI_API_KEY is missing"),
+    ({**C1, **KEYS, "TAVILY_API_KEY": ""}, "5151", "TAVILY_API_KEY is missing"),
+    ({**C1, **KEYS, "BRAVE_API_KEY": "b-other"}, "5151", "BRAVE_API_KEY in the restarted process is not the installed"),
+    ({**C1, **KEYS, "OPENAI_API_KEY": "sk-tes"}, "5151", "OPENAI_API_KEY in the restarted process is not"),
+    ({**N1, **KEYS}, "5151", "not on")])
 def test_verify_refuses_without_a_restart_keys_or_ceilings(tmp_path, environ, pid, match):
     Path(tmp_path / "gate.pid").write_text("4242\n")
     system = FakeSystem(tmp_path / "s", environ, pids=(pid, pid))
@@ -607,20 +878,100 @@ def test_attach_reads_only_the_units_own_unchanged_process(tmp_path, cgroup_unit
         FakeSystem(tmp_path, C1, cgroup_unit, pids).attach()
 
 
+def test_the_key_values_are_compared_but_never_shown(tmp_path, capsys):
+    Path(tmp_path / "gate.pid").write_text("4242\n")
+    system = FakeSystem(tmp_path / "s", {**C1, **KEYS, "TAVILY_API_KEY": "tvly-wrong"}, pids=("5151", "5151"))
+    system.state = str(tmp_path / "gate.pid")
+    with pytest.raises(gate.Refused) as refused:
+        system.verify()
+    assert not any(value in str(refused.value) for value in (*KEYS.values(), "tvly-wrong"))
+
+
 def test_detach_proves_the_next_start_names_no_key_file(tmp_path):
-    system = FakeSystem(tmp_path, C1)
+    system = FakeSystem(tmp_path, C1, pids=("4242",) * 4)
     system.attach()
-    assert gate.detach(run=system.run, base=str(system.base)).startswith("PROVIDER_KEYS_DETACHED")
+    assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
     assert not Path(gate.dropin_path(base=str(system.base))).exists()
-    stale = FakeSystem(tmp_path / "stale", C1, env_files=f"{gate.KEYS_FILE} (ignore_errors=no)")
-    with pytest.raises(gate.Refused, match="still names"):
-        gate.detach(run=stale.run, base=str(stale.base))
+    assert Path(system.state).read_text().split() == ["detached", "4242"]
 
 
-def test_after_detach_a_rollback_to_n1_starts_without_keys_and_without_detach_it_is_refused():
-    assert gate.startcheck(N1).startswith("PROVIDERS_NOT_ATTACHED")                 # detached
+def _other_env(tmp_path, text):
+    path = tmp_path / "other.env"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+    return f"{path.as_posix()} (ignore_errors=no)"
+
+
+@pytest.mark.parametrize("make,match", [
+    (lambda t: {"env_files": f"{gate.KEYS_FILE} (ignore_errors=no)"}, "still names the provider key file"),
+    (lambda t: {"env_files": f"{gate.KEYS_FILE} (ignore_errors=yes)"}, "still names the provider key file"),
+    (lambda t: {"environment": "LANG=C BRAVE_API_KEY=x"}, "Environment="),
+    (lambda t: {"env_files": _other_env(t, "# OPENAI_API_KEY=\nexport OPENAI_API_KEY=x\n")}, "EnvironmentFile"),
+    (lambda t: {"dropins": _other_env(t, f"[Service]\nEnvironmentFile={gate.KEYS_FILE}\n").split()[0]}, "drop-in"),
+], ids=["key-file", "key-file-optional", "environment", "other-env-file", "other-drop-in"])
+def test_detach_refuses_while_any_part_of_the_next_start_still_carries_a_key(tmp_path, make, match):
+    system = FakeSystem(tmp_path, C1, **make(tmp_path / "x"))
+    with pytest.raises(gate.Refused, match=match):
+        system.detach()
+    assert not Path(system.state).exists()             # nothing recorded as detached
+
+
+def test_a_commented_key_name_in_another_env_file_is_not_a_key(tmp_path):
+    system = FakeSystem(tmp_path, C1, env_files=_other_env(tmp_path / "x", "# OPENAI_API_KEY=\nLANG=C\n"))
+    assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
+
+
+@pytest.mark.parametrize("environ,pid,match", [
+    (C1, "4242", "still the one that held the keys"),
+    ({**C1, "OPENAI_API_KEY": ""}, "5151", "still has OPENAI_API_KEY"),
+    ({**C1, **KEYS}, "5151", "still has"),
+])
+def test_verify_detached_requires_a_new_process_without_any_key_name(tmp_path, environ, pid, match):
+    Path(tmp_path / "gate.pid").write_text("detached 4242\n")
+    system = FakeSystem(tmp_path / "s", environ, pids=(pid, pid))
+    system.state = str(tmp_path / "gate.pid")
+    with pytest.raises(gate.Refused, match=match):
+        system.verify_detached()
+
+
+def test_verify_detached_needs_a_detach_record(tmp_path):
+    Path(tmp_path / "gate.pid").write_text("4242\n")                                 # an attach record
+    system = FakeSystem(tmp_path / "s", C1, pids=("5151", "5151"))
+    system.state = str(tmp_path / "gate.pid")
+    with pytest.raises(gate.Refused, match="no detach record"):
+        system.verify_detached()
+
+
+def test_the_whole_provider_sequence_from_n1_to_detached(tmp_path):
+    """N1 (no keys) -> C1b -> attach -> the tooling's restart under C1-staging-providers -> verify -> later starts
+    (C2/C3, the fenced restore handoff) admitted with the safeguards -> detach -> restart -> verify-detached; a start
+    without the safeguards that still has the keys is refused at every point."""
+    assert gate.startcheck(N1).startswith("PROVIDERS_NOT_ATTACHED")                 # N1 runs without keys
+    with pytest.raises(gate.Refused, match="not on"):
+        FakeSystem(tmp_path / "n1", N1).attach()                                     # not before C1b
+    c1 = FakeSystem(tmp_path / "c1", C1)
+    assert c1.attach().startswith("PROVIDER_KEYS_ATTACHED_PENDING_RESTART")
+    envcheck = _load(RELEASE / "envcheck.py", "envcheck")
+    assert envcheck.compare({**C1, **KEYS}, C1, set(), set(_profile(STAGING_PROFILE)["PROFILE_CHANGES"].split())) == []
+    assert gate.startcheck({**C1, **KEYS}).startswith("PROVIDERS_UNDER_SAFEGUARDS")           # the restart is admitted
+    restarted = FakeSystem(tmp_path / "c1b", {**C1, **KEYS}, pids=("5151",) * 6)
+    restarted.state, restarted.base = c1.state, c1.base
+    assert restarted.verify().startswith("PROVIDERS_ENABLED_UNDER_SAFEGUARDS")
+    assert gate.startcheck({**C1, **KEYS, "KALILLAC_C3": "1"}).startswith("PROVIDERS_UNDER_SAFEGUARDS")   # C2/C3, RH-1
     with pytest.raises(gate.Refused):
-        gate.startcheck({**N1, **KEYS})                                              # forgotten: refused, not billed
+        gate.startcheck({**N1, **KEYS})                                              # no safeguards: refused
+    assert restarted.detach().startswith("PROVIDER_KEYS_DETACHED")
+    clean = FakeSystem(tmp_path / "clean", C1, pids=("6161", "6161"))
+    clean.state = restarted.state
+    assert clean.verify_detached().startswith("PROVIDER_KEYS_ABSENT")
+
+
+def test_no_procedure_rolls_back_below_c1_with_the_keys():
+    for doc in (RELEASE / "STAGING_REHEARSAL.md", KIT / "README.md"):
+        text = doc.read_text(encoding="utf-8")
+        assert "Before any rollback below C1" not in text and "before any rollback" not in text.lower()
+        assert "verify-detached" in text and "restore-handoff" in text
+    assert "before any rollback" not in (KIT / "provider_gate.py").read_text().lower()
 
 
 @linux_only
@@ -693,46 +1044,147 @@ def test_no_service_starts_after_the_authorized_expiry():
         sd.admit(NOW, NOW)
 
 
+DOWN = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+
+
 class FakeUnits:
-    def __init__(self, after_stop):
-        self.after_stop, self.calls = after_stop, []
+    def __init__(self, after_stop, returncode=0):
+        self.after_stop, self.calls, self.returncode = after_stop, [], returncode
 
     def run(self, argv, **kwargs):
         self.calls.append(argv)
         units = self
 
         class Out:
-            stdout = ""
+            stdout, returncode = "", 0
         if argv[1] == "show":
-            active, pid = units.after_stop[argv[2]]
-            Out.stdout = f"ActiveState={active}\nMainPID={pid}\n"
+            Out.stdout, Out.returncode = units.after_stop[argv[2]], units.returncode
         return Out()
 
 
 def test_containment_is_reported_only_after_each_service_is_verified_down():
-    stopped = FakeUnits({u: ("inactive", "0") for u in sd.UNITS})
+    stopped = FakeUnits({u: DOWN for u in sd.UNITS})
     assert sd.enforce(NOW, NOW, stopped.run).startswith("DEADLINE_CONTAINED")
     assert stopped.calls[0] == ["systemctl", "stop", *sd.UNITS]
-    stuck = FakeUnits({sd.UNITS[0]: ("inactive", "0"), sd.UNITS[1]: ("deactivating", "777")})
-    with pytest.raises(sd.Refused, match="still running after the stop: kalillac-rehearsal-app.service"):
-        sd.enforce(NOW, NOW, stuck.run)
+    failed = FakeUnits({u: DOWN.replace("inactive", "failed").replace("dead", "failed") for u in sd.UNITS})
+    assert sd.enforce(None, NOW, failed.run).startswith("DEADLINE_CONTAINED")       # no valid record: contain
     early = FakeUnits({})
     assert sd.enforce(NOW + 60, NOW, early.run) == "DEADLINE_NOT_REACHED" and early.calls == []
 
 
-@linux_only
-@pytest.mark.parametrize("content,match", [("", "whole number"), ("12abc", "whole number"),
-                                           ("1000", "impossible"), (str(int(NOW) + 97 * 3600), "impossible")])
-def test_an_implausible_deadline_is_refused(tmp_path, content, match):
+@pytest.mark.parametrize("app,returncode", [
+    ("LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\nMainPID=777\n", 0),   # still running
+    ("LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=777\n", 0),    # inactive, but a main process
+    ("LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=\n", 0),       # no explicit "no process"
+    ("LoadState=loaded\nActiveState=inactive\nMainPID=0\n", 0),                      # incomplete status
+    ("", 0),                                                                          # nothing shown
+    (DOWN, 1),                                                                        # the inspection failed
+    ("LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=0\n", 0),
+], ids=["deactivating", "main-process", "empty-pid", "incomplete", "empty", "show-failed", "active"])
+def test_containment_needs_explicit_evidence_from_a_successful_inspection(app, returncode):
+    units = FakeUnits({sd.UNITS[0]: DOWN, sd.UNITS[1]: app}, returncode)
+    with pytest.raises(sd.Refused, match="not shown to be down after the stop"):
+        sd.enforce(NOW, NOW, units.run)
+
+
+CREATED_TEXT = "2026-12-07T09:00:00Z"
+CREATED_AT = 1796634000            # CREATED_TEXT as epoch seconds; NOW is 33 minutes 20 seconds later
+
+
+def _receipt(tmp_path, when="2026-12-07T09:04:10Z"):
+    path = tmp_path / "receipt"
+    path.write_bytes(f"KALILLAC_STAGING_CLOUD_INIT_DONE {when}\n".encode())
+    return str(path)
+
+
+def test_the_deadline_is_anchored_to_the_recorded_creation_time_not_the_boot(tmp_path):
+    assert sd.instant(CREATED_TEXT, "t") == CREATED_AT
+    path = str(tmp_path / "deadline")
+    out = sd.record(CREATED_TEXT, NOW, path, _receipt(tmp_path))
+    assert out == "DEADLINE_RECORDED: containment 2026-12-11T05:00Z, expiry 2026-12-11T09:00Z"
+    assert Path(path).read_bytes() == (f"created={CREATED_TEXT}\ncontainment={CREATED_AT + 92 * 3600}\n"
+                                       f"expiry={CREATED_AT + 96 * 3600}\n").encode()
+    with pytest.raises(sd.Refused, match="never re-anchored"):
+        sd.record("2026-12-07T09:01:00Z", NOW, path, _receipt(tmp_path))           # never extended
+
+
+@pytest.mark.parametrize("created,receipt,match", [
+    ("2026-12-07T09:10:00Z", "2026-12-07T09:04:10Z", "first boot"),                 # after the boot it caused
+    ("2026-12-07T06:00:00Z", "2026-12-07T09:04:10Z", "first boot"),                 # hours earlier: an invented time
+    ("2026-12-07T09:40:00Z", "2026-12-07T09:41:00Z", "in the future"),
+    ("2026-12-07T09:00:00", "2026-12-07T09:04:10Z", "ending in Z"),
+    ("2026-02-30T09:00:00Z", "2026-12-07T09:04:10Z", "not a valid"),
+    ("2025-12-07T09:00:00Z", "2026-12-07T09:04:10Z", "before December 2026"),
+    (CREATED_TEXT, None, "receipt is missing"),
+    (CREATED_TEXT, "2026-12-07T25:00:00Z", "not a valid"),
+])
+def test_a_missing_or_inconsistent_creation_time_is_never_recorded(tmp_path, created, receipt, match):
     path = tmp_path / "deadline"
-    path.write_text(content)
+    receipt_path = _receipt(tmp_path, receipt) if receipt else str(tmp_path / "none")
     with pytest.raises(sd.Refused, match=match):
-        sd.read_deadline(str(path), NOW, owner=os.getuid())
+        sd.record(created, NOW, str(path), receipt_path)
+    assert not path.exists()
 
 
-def test_the_deadline_timer_and_cloud_init_never_destroy_and_write_the_deadline_once():
+def _stored(tmp_path, text):
+    path = tmp_path / "deadline"
+    path.write_bytes(text.encode())
+    os.chmod(path, 0o644)
+    return str(path)
+
+
+GOOD_RECORD = f"created={CREATED_TEXT}\ncontainment={CREATED_AT + 92 * 3600}\nexpiry={CREATED_AT + 96 * 3600}\n"
+
+
+@linux_only
+def test_a_consistent_record_gives_containment_at_creation_plus_92_hours(tmp_path):
+    path = _stored(tmp_path, GOOD_RECORD)
+    assert sd.read_deadline(path, NOW, _receipt(tmp_path), owner=os.getuid()) == CREATED_AT + 92 * 3600
+
+
+@linux_only
+@pytest.mark.parametrize("text,match", [
+    ("", "incomplete"),
+    (str(int(NOW) + 3600), "incomplete"),                                            # the old boot-time format
+    (GOOD_RECORD.replace(f"expiry={CREATED_AT + 96 * 3600}\n", ""), "incomplete"),
+    (GOOD_RECORD + "extended=1\n", "incomplete"),
+    (GOOD_RECORD.replace(str(CREATED_AT + 92 * 3600), str(CREATED_AT + 95 * 3600)), "inconsistent"),
+    (GOOD_RECORD.replace(str(CREATED_AT + 96 * 3600), str(CREATED_AT + 120 * 3600)), "inconsistent"),
+    (GOOD_RECORD.replace(CREATED_TEXT, "2026-12-07T11:00:00Z"), "inconsistent"),     # moved creation, old sums
+])
+def test_a_missing_incomplete_or_inconsistent_record_is_refused(tmp_path, text, match):
+    with pytest.raises(sd.Refused, match=match):
+        sd.read_deadline(_stored(tmp_path, text), NOW, _receipt(tmp_path), owner=os.getuid())
+
+
+@linux_only
+def test_a_record_others_could_change_or_no_record_is_refused(tmp_path):
+    path = _stored(tmp_path, GOOD_RECORD)
+    os.chmod(path, 0o666)
+    with pytest.raises(sd.Refused, match="root-owned"):
+        sd.read_deadline(path, NOW, _receipt(tmp_path), owner=os.getuid())
+    with pytest.raises(sd.Refused, match="no deadline is recorded"):
+        sd.read_deadline(str(tmp_path / "none"), NOW, _receipt(tmp_path), owner=os.getuid())
+
+
+def test_without_a_valid_record_admit_refuses_and_enforce_contains(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sd, "DEADLINE_FILE", str(tmp_path / "none"))
+    monkeypatch.setattr(sd, "read_deadline", lambda **kw: (_ for _ in ()).throw(sd.Refused("no deadline")))
+    assert sd.main(["x", "admit"]) == 2 and "DEADLINE_REFUSED" in capsys.readouterr().out
+    units = FakeUnits({u: DOWN for u in sd.UNITS})
+    assert sd.main(["x", "enforce"], units.run) == 0 and units.calls[0][1] == "stop"
+    stuck = FakeUnits({u: DOWN for u in sd.UNITS}, returncode=1)
+    assert sd.main(["x", "enforce"], stuck.run) == 1
+
+
+def test_the_deadline_timer_and_cloud_init_never_destroy_and_cloud_init_writes_no_deadline():
     text = (KIT / "cloud-init.yaml").read_text()
-    assert "[ -e /etc/staging-deadline ] ||" in text and "staging-deadline.timer" not in text.split("runcmd:")[1]
+    runcmd = text.split("runcmd:")[1]
+    assert "/etc/staging-deadline" not in "".join(l for l in runcmd.splitlines() if not l.lstrip().startswith("#"))
+    assert "date -u -d" not in text and "staging-deadline.timer" not in runcmd
+    assert "KALILLAC_STAGING_CLOUD_INIT_DONE" in runcmd
+    readme = (KIT / "README.md").read_text(encoding="utf-8")
+    assert readme.index("staging_deadline.py record <created>") < readme.index("enable --now staging-isolation")
     assert "staging_deadline.py enforce" in (KIT / "units/staging-deadline.service").read_text()
     for path in [KIT / "cloud-init.yaml", *KIT.glob("units/*"), KIT / "staging_deadline.py"]:
         assert not re.search(r"doctl|api\.digitalocean\.com|DIGITALOCEAN_TOKEN", path.read_text()), path

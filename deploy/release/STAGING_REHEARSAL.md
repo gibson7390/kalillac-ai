@@ -134,15 +134,19 @@ the success it protects, so the success is shown on a server that already surviv
 | C1a | `reconfigure.sh check profiles/C1-commercial.env`, then `apply`; kill the service while it is verified behind the fence (below) | the restarted process dies under the new configuration, after E2 committed | `RECONFIGURE_ROLLED_BACK`, latch `prepared`, the previous policy verified |
 | C1b | `reconfigure.sh apply profiles/C1-commercial.env` | none | `KALILLAC_PROFILE_<name>_ACTIVE` (the profile's `PROFILE_NAME`), latch `active rehearsal-… <V>` |
 
-**Billable providers after C1b.** The previous release, N1 and any rollback to them run without the Financial
-Safeguards, so they run without provider keys (no billable request is possible). Once C1b is active:
+**Billable providers after C1b.** The previous release and N1 run without the Financial Safeguards, so they run
+without provider keys (no billable request is possible). Once C1b is active:
 `python3 -I provider_gate.py attach` (it reads the running process and requires the approved global, provider and
 account ceilings there), then `reconfigure.sh check` and `apply` with the staging-only
 `profiles/C1-staging-providers.env` (`deploy/staging/digitalocean/profiles/`: C1 itself, whose only allowed changes
 are the three provider key names), then `python3 -I provider_gate.py verify`, which must print
-`PROVIDERS_ENABLED_UNDER_SAFEGUARDS` (a new main process with the keys and the ceilings). Before any rollback below
-C1, `python3 -I provider_gate.py detach`. From then on a
-restart without those ceilings refuses to start (`BILLABLE_PROVIDERS_REFUSED`), and the evidence records it.
+`PROVIDERS_ENABLED_UNDER_SAFEGUARDS` (a new main process whose three keys equal the installed values, and the
+ceilings). There is no rollback below C1: with the schema migrated and the V1 latch active, `rollback.sh` to an
+earlier release is unsupported and not used; recovery to an earlier release or database state is the fenced
+recovery of section 6, whose restored service runs with the safeguards. From then on a restart without those
+ceilings refuses to start (`BILLABLE_PROVIDERS_REFUSED`), and the evidence records it. To remove the keys:
+`python3 -I provider_gate.py detach` (`PROVIDER_KEYS_DETACHED`: systemd's whole next-start configuration names no
+key), restart, then `python3 -I provider_gate.py verify-detached` (`PROVIDER_KEYS_ABSENT`).
 
 **The unfenced session (W3, B2).** Create a login outside `DB_FENCE_ROLES` that is not a member of any fenced
 role, with peer authentication only:

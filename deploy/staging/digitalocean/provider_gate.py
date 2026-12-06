@@ -17,15 +17,22 @@ billable provider key in such a process could spend without the approved $0.50 c
                                   profiles/C1-staging-providers.env (PROFILE_CHANGES = the three key names only).
     provider_gate.py verify       the restart succeeded: the unit is active under a NEW main process (not the PID
                                   recorded by attach), which holds the keys AND the approved ceilings
-    provider_gate.py detach       before any rollback to a release or profile without the safeguards (rollback.sh,
-                                  a re-application of N1's policy): removes the drop-in and proves systemd's next
-                                  start names no key file. The running process keeps its keys until that start.
+    provider_gate.py detach       removes the drop-in and proves systemd's whole next-start configuration (key
+                                  file, Environment=, every EnvironmentFile and drop-in) names no provider key
+    provider_gate.py verify-detached  after the next start: a new main process with none of the three names
+
+There is no rollback below C1: once N1 has migrated the schema and the V1 latch is active, rollback.sh to an earlier
+release is unsupported and is never used. Recovery to an earlier release or database state is the fenced recovery
+procedure (restore-handoff.sh, STAGING_REHEARSAL.md section 6); its restored service runs under a profile with the
+safeguards, so the attached keys are admitted. Should a start ever lack the safeguards, startcheck refuses it.
 
 The approved values are fixed here (owner approval 2026-12-06, staging settings sheet), not read from a file the
 process could change. Lower ceilings and higher prices are accepted: both make the application refuse sooner.
 Output names settings, never a key. Application behaviour is unchanged: this only decides whether keys are present.
 """
+import hmac
 import os
+import re
 import subprocess
 import sys
 from decimal import Decimal, InvalidOperation
@@ -169,7 +176,7 @@ def attach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
         raise Refused("the provider keys are already attached (provider_gate.py detach first)") from None
     with os.fdopen(fd, "w") as handle:
         handle.write("# provider_gate.py attach: only after the running process showed the approved Financial\n"
-                     "# Safeguards. Removed by provider_gate.py detach (before any rollback below C1).\n"
+                     "# Safeguards. Removed by provider_gate.py detach.\n"
                      f"[Service]\nEnvironmentFile={keys}\n")
     with open(state, "w") as handle:
         handle.write(pid + "\n")
@@ -178,37 +185,106 @@ def attach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
             "profiles/C1-staging-providers.env; then provider_gate.py verify")
 
 
-def verify(unit=UNIT, run=subprocess.run, proc="/proc", state=STATE_FILE):
+def read_keys(path):
+    """{name: value} of the installed key file (read as root; never printed)."""
+    values = {}
+    with open(path) as handle:
+        for line in handle:
+            if line.strip() and not line.startswith("#") and "=" in line:
+                name, _, value = line.rstrip("\n").partition("=")
+                values[name.strip()] = value
+    return values
+
+
+def verify(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=STATE_FILE, check_keys=keys_file_ok):
+    """After attach and the verified restart: a new main process holding each of the three keys with exactly the
+    installed value (compared in constant time, never shown) and the approved ceilings."""
     with open(state) as handle:
         before = handle.read().strip()
+    if not before.isdigit():
+        raise Refused("the attach record is missing or is not a process id")
+    check_keys(keys)
+    installed = read_keys(keys)
     pid, environ = running_environ(unit, run, proc)
     if pid == before:
         raise Refused("the main process is still the one from before the keys were attached: no restart happened")
-    if not has_provider_key(environ):
-        raise Refused("the restarted process holds no provider key")
+    for name in PROVIDER_KEYS:
+        value = environ.get(name)
+        if not value or not installed.get(name):
+            raise Refused(f"{name} is missing from the restarted process or the key file")
+        if not hmac.compare_digest(value.encode(), installed[name].encode()):
+            raise Refused(f"{name} in the restarted process is not the installed value")
     safeguarded(environ)
-    return (f"PROVIDERS_ENABLED_UNDER_SAFEGUARDS: restart verified (main process changed), the keys and the approved "
-            f"ceilings are in the running process")
+    return ("PROVIDERS_ENABLED_UNDER_SAFEGUARDS: restart verified (main process changed); OPENAI_API_KEY, "
+            "BRAVE_API_KEY and TAVILY_API_KEY equal the installed values; the approved ceilings are in force")
 
 
-def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, base=DROPIN_DIR):
+ENV_FILE = re.compile(r"(\S+) \(ignore_errors=(?:yes|no)\)")
+
+
+def _names_in(path):
+    with open(path) as handle:
+        return {line.split("=", 1)[0].strip().removeprefix("export ").strip()
+                for line in handle if "=" in line and not line.lstrip().startswith("#")}
+
+
+def effective_absent(unit=UNIT, keys=KEYS_FILE, run=subprocess.run):
+    """systemd's next start of the unit names no provider key anywhere: not the key file, not a key in Environment=,
+    in any EnvironmentFile it reads, or in any drop-in."""
+    props = _show(unit, run, "EnvironmentFiles", "Environment", "DropInPaths")
+    files = ENV_FILE.findall(props.get("EnvironmentFiles", ""))
+    if keys in files or keys in props.get("EnvironmentFiles", ""):
+        raise Refused("systemd's next start still names the provider key file")
+    if any(re.search(rf"(^|\s){name}=", props.get("Environment", "")) for name in PROVIDER_KEYS):
+        raise Refused("systemd's next start still sets a provider key in Environment=")
+    for path in files:
+        if os.path.exists(path) and _names_in(path) & set(PROVIDER_KEYS):
+            raise Refused("an EnvironmentFile of the next start holds a provider key")
+    for path in props.get("DropInPaths", "").split():
+        with open(path) as handle:
+            text = handle.read()
+        if keys in text or any(name in text for name in PROVIDER_KEYS):
+            raise Refused("a drop-in of the unit still names the provider keys")
+
+
+def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DROPIN_DIR, state=STATE_FILE):
+    """Removes the drop-in, proves the next start's whole effective environment holds no key, and records the
+    running process so verify-detached can prove the next start happened without them."""
+    pid = _service(unit, run)
     try:
         os.unlink(dropin_path(unit, base))
     except FileNotFoundError:
         pass
     run(["systemctl", "daemon-reload"], check=True, timeout=60)
-    files = _show(unit, run, "EnvironmentFiles").get("EnvironmentFiles", "")
-    if keys in files:
-        raise Refused("systemd's next start still names the provider key file")
-    return ("PROVIDER_KEYS_DETACHED: the next start carries no provider key (the running process keeps its keys "
-            "until then); a rollback below C1 may proceed")
+    effective_absent(unit, keys, run)
+    with open(state, "w") as handle:
+        handle.write(f"detached {pid}\n")
+    return ("PROVIDER_KEYS_DETACHED: systemd's next start names no provider key (the running process keeps its "
+            "keys until it restarts); then provider_gate.py verify-detached")
+
+
+def verify_detached(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=STATE_FILE):
+    """After detach and a restart: a new main process with none of the three names in its environment at all."""
+    with open(state) as handle:
+        recorded = handle.read().split()
+    if len(recorded) != 2 or recorded[0] != "detached" or not recorded[1].isdigit():
+        raise Refused("no detach record: run provider_gate.py detach first")
+    effective_absent(unit, keys, run)
+    pid, environ = running_environ(unit, run, proc)
+    if pid == recorded[1]:
+        raise Refused("the main process is still the one that held the keys: restart it, then verify again")
+    present = [name for name in PROVIDER_KEYS if name in environ]
+    if present:
+        raise Refused("the running process still has " + ", ".join(present))
+    return "PROVIDER_KEYS_ABSENT: the restarted process and systemd's configuration hold no provider key"
 
 
 def main(argv):
     command = argv[1] if len(argv) == 2 else ""
-    commands = {"startcheck": lambda: startcheck(os.environ), "attach": attach, "verify": verify, "detach": detach}
+    commands = {"startcheck": lambda: startcheck(os.environ), "attach": attach, "verify": verify,
+                "detach": detach, "verify-detached": verify_detached}
     if command not in commands:
-        print("usage: provider_gate.py startcheck|attach|verify|detach")
+        print("usage: provider_gate.py startcheck|attach|verify|detach|verify-detached")
         return 2
     try:
         print(commands[command]())

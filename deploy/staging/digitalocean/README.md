@@ -149,6 +149,7 @@ documentation as of 2026-12-06.
    install -o root -g root -m 644 units/staging-isolation.service units/cloudflared-staging.service units/staging-deadline.service units/staging-deadline.timer /etc/systemd/system/
    install -d -o root -g root -m 700 /etc/staging-isolation
    python3 -I /usr/local/lib/kalillac-staging/install_credential.py production-origins /etc/staging-isolation/production-origins
+   python3 -I /usr/local/lib/kalillac-staging/staging_deadline.py record <created>   # DEADLINE_RECORDED: ...
    systemctl daemon-reload && systemctl enable --now staging-isolation.service staging-deadline.timer
    python3 -I /usr/local/lib/kalillac-staging/staging_deadline.py admit       # DEADLINE_ADMITTED: <minutes> remain
    python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check     # ISOLATION_ENFORCED
@@ -156,6 +157,14 @@ documentation as of 2026-12-06.
 
    The addresses are typed at hidden prompts from the protected operator record (every public address
    production's origin has, IPv4 and IPv6), so they reach neither the terminal log nor the evidence.
+
+   `<created>` is the creation time recorded in step 2 (the same value given to `teardown_check.py`), never the
+   server's clock: the deadline is creation + 92 hours, inside the 96-hour window. `record` refuses a time in the
+   future, one more than 2 hours before cloud-init's first-boot receipt or after it, and any second recording (the
+   window is never re-anchored). Until a valid record exists, and whenever it is missing, incomplete or
+   inconsistent, every start of the tunnel and the application is refused and the timer contains them. The
+   containment reported by the timer requires `systemctl show` to succeed for each with `ActiveState` inactive or
+   failed and `MainPID=0`. The owner's calendar alarms and manual destruction by ID (phase G) are unchanged.
 
 ### Phase C: build (`STAGING_REHEARSAL.md` sections 1 to 3)
 
@@ -210,8 +219,8 @@ documentation as of 2026-12-06.
 
 ### Phase D: the rehearsal (`STAGING_REHEARSAL.md` sections 4 to 6)
 
-**No billable provider before C1b.** The previous release, N1 and any rollback to them run with no provider key
-(the guard drop-in refuses a start that has one without the safeguards; on staging the launcher may add none).
+**No billable provider before C1b.** The previous release and N1 run with no provider key (the guard drop-in
+refuses a start that has one without the safeguards; on staging the launcher may add none).
 After C1b, with the tooling's own verified restart:
 
 1. `provider_gate.py attach`: the running C1 process must show the approved $0.50 global, provider and account
@@ -219,12 +228,20 @@ After C1b, with the tooling's own verified restart:
 2. `reconfigure.sh check`, then `apply`, with `profiles/C1-staging-providers.env` (from
    `profiles/C1-staging-providers.env.template` here: C1 unchanged, its only allowed changes the three key names).
    Expect `KALILLAC_PROFILE_C1_ACTIVE`. A failed apply rolls back to C1 with the safeguards on;
-3. `provider_gate.py verify` must print `PROVIDERS_ENABLED_UNDER_SAFEGUARDS`: a new main process, holding the keys
-   and the approved ceilings. The image-token measurement and every other provider call come after it.
+3. `provider_gate.py verify` must print `PROVIDERS_ENABLED_UNDER_SAFEGUARDS`: a new main process whose three keys
+   each equal the installed value (compared in constant time, never shown), and the approved ceilings. The
+   image-token measurement and every other provider call come after it.
 
-**Before any rollback below C1** (`rollback.sh`, or re-applying a policy without the safeguards):
-`provider_gate.py detach` must print `PROVIDER_KEYS_DETACHED`. Its start then carries no key; if this is
-forgotten, the guard refuses that start rather than letting it spend.
+**No rollback below C1.** Once N1 has migrated the schema and the V1 latch is active, `rollback.sh` to an earlier
+release is unsupported and is not used. Recovery that needs an earlier release or database state is the fenced
+recovery procedure (`restore-handoff.sh`, `STAGING_REHEARSAL.md` section 6); its restored service starts under a
+profile with the safeguards, so the guard admits it with the keys attached. A start without the safeguards is
+refused rather than allowed to spend.
+
+**Removing the keys** (end of phase D, or before any start that must run without them): `provider_gate.py detach`
+must print `PROVIDER_KEYS_DETACHED` (systemd's whole next-start configuration, key file, `Environment=`, every
+`EnvironmentFile` and drop-in, names no provider key); restart the application; then `provider_gate.py
+verify-detached` must print `PROVIDER_KEYS_ABSENT` (a new main process with none of the three names).
 
 The migration, backup and configuration-change windows with their forced failures; then real password recovery
 by email and Stripe billing in test mode (including the test-mode confirmation and the webhook rotation); then
