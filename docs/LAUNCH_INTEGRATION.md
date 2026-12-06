@@ -400,8 +400,26 @@ All 8 failures were POSIX-only tests (skipped on Windows), and in each the produ
 confirmation and Resend EnvironmentFile checks require owner uid 0, and the runner is not root. The §0k probe test
 wrote the key 0644, which the tool refuses. The correction (`fcbd05e`) changes tests only, plus
 `credential_probe.ROOT_UID` (still 0) so that the tests can name the owner. It adds refusal controls for another
-owner and for a group- or world-readable confirmation. It has not run on Linux. deploy-tooling needs one
-owner-authorized run at the corrected commit (DT-1, §7).
+owner and for a group- or world-readable confirmation.
+
+**Deploy-tooling acceptance at the corrected candidate `3e5231abfba3c4a5e717b236374fb868af83d216`.** The owner
+authorized one run (cap 40). Run 47625491327 was a push of the exact commit to `verify/deploy-tooling/launch-3e5231a8`
+on its first attempt, with no rerun, and it was the only run for that commit. It succeeded, with G1 met, in 8.10
+actual and 9 billed runner-minutes:
+* disposable-systemd: 219/219 and 17/17 on real systemd, in 6.52 minutes. This includes the Stripe and Resend unit
+  checks and no secret value in any output.
+* preflight: 742 passed, 0 skipped, in 0.97 minutes. These are the 730, the 7 corrected and 5 new ownership and mode
+  controls.
+* stripe-verification-tools: 102 passed, 0 skipped, in 0.62 minutes.
+
+Preflight before the push:
+* `ROOT_UID` is a literal 0 that production cannot override: every call is `python -I -B credential_probe.py`.
+* No file-generation implementation or verification change since `cd388a4b`.
+* The trigger and caps are unchanged, the manifest digest is unchanged, and the secret and private-data scan was
+  clean.
+
+file-generation (green at `cd388a4b`) and the other workflows were not repeated. The evidence is kept outside the
+repository with a sha256 record.
 
 ## 1. What was integrated
 
@@ -664,7 +682,6 @@ otherwise.
 
 | Id | Blocker | Needs |
 | --- | --- | --- |
-| DT-1 | deploy-tooling failed at `cd388a4b` in 8 POSIX-only tests (§0l). The test correction `fcbd05e` has not run hosted. file-generation is green at `cd388a4b` | Owner authorization of one deploy-tooling run (cap 40) at the corrected commit |
 | RH-1 | `restore-handoff.sh` (§0d B3, §0h RH-2) and C2/C3 have never run on a host: the live qualification and fence, the verified halt, the Stripe `--apply`, the qualified startup under systemd and the email provider. Since §0l it also binds a `kalillac_dr_*` target and its FileStore to one point, which has likewise only run against fixtures | Staging recovery rehearsal (owner authorization; test-mode Stripe) (procedure: `deploy/release/STAGING_REHEARSAL.md`) |
 | STG-1 | The staging edge (§0l item 1) has never met a real Access application: the Service Auth policy, its service token and the root-only `EDGE_ACCESS_CREDENTIAL` file do not exist, and the fence proof's edge 5xx has only run against fixtures | Owner: the Access policy and token (`deploy/staging/CLOUDFLARE-ACCESS.md`); operator: the file, then the rehearsal |
 | STG-2 | Staging billing refuses without the test-mode confirmation evidence (§0l item 3), which needs one owner-authorized `stripe_probes.py` run with the staging `sk_test_` key; the webhook rotation (`ROTATION: VERIFIED`) needs the staging endpoint and a rotated secret | Owner: key and authorization; operator: the run, the evidence file, the rotation |
@@ -683,6 +700,9 @@ otherwise.
 | AI-1 | The file assistant (F1) is not part of the launch; its activation is a protected AI-behaviour decision | Owner, separately supervised |
 
 Closed with evidence:
+* DT-1 (the 8 POSIX-only test failures of deploy-tooling at `cd388a4b`): run 47625491327 at `3e5231ab` succeeded,
+  742 + 102 tests and 219 + 17 real-systemd checks, 0 skipped (§0l). The staging corrections are hosted-verified by
+  file-generation at `cd388a4b` and deploy-tooling at `3e5231ab`; nothing in file-generation's scope differs.
 * B-15 and CB-1: V1 and V2 were accepted at `38d9b844`, and V3 is green at `d0ff3dad` (§0j). That evidence covers
   `d0ff3dad` only; the §0k and §0l checkpoint is covered only by its own hosted runs (§0l).
 * LS-1 (the launch-schema timeout), LS-2 and LS-3 (the restored IN-list rendering and the restored commercial
