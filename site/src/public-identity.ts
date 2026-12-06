@@ -14,10 +14,8 @@ export const PUBLIC_PAGES: Record<string, { title: string; description: string }
     title: 'Terms of Use — Kalillac AI',
     description: 'Terms for using Kalillac AI, a free AI assistant for adults 18 and older, with a daily response allowance.',
   },
-  '/faq': {
-    title: 'FAQ — Kalillac AI',
-    description: 'Answers to common questions about using Kalillac AI: getting started, temporary conversations, limits, privacy, security and support.',
-  },
+  // '/faq' is withheld from the commercial release until the FAQ is accepted (site/src/App.tsx): no faq.html and
+  // no sitemap entry.
 };
 
 export function publicPage(path: string) {

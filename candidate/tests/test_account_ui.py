@@ -743,7 +743,7 @@ CREATE_READY = "document.querySelector('main form #email')"
 def test_without_the_accounts_mark_no_page_offers_an_account_entry(page):
     for size, mobile in ((DESKTOP, False), (PHONE, True)):
         page.resize(size, mobile)
-        for path in ("/", "/privacy", "/terms", "/faq"):
+        for path in ("/", "/privacy", "/terms"):
             page.open(path, ready="document.querySelector('header')")
             if mobile:
                 page.click_selector("[data-testid='button-mobile-menu']")

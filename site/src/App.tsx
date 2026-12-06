@@ -18,8 +18,8 @@ import { ClosingAction, HowItWorks, type Offer, PremiumSection, TrustSection, ty
 // Account pages load only on /account routes: the homepage, Privacy and Terms
 // never request their code or styles.
 const AccountPages = lazy(() => import('@/account/account-pages'));
-// The FAQ loads only on /faq, in the same way: no other page requests its code, content or styles.
-const FaqPage = lazy(() => import('@/faq/faq-page'));
+// The FAQ (site/src/faq) is withheld from the commercial release until it is accepted (owner, 2026-12-06): no route,
+// link, built entry or sitemap entry reaches it. Its sources are kept; reverting the withholding commit restores it.
 
 const brandLogoUrl = '/assets/kalillac-ai-logo.png';
 // The same logo for dark backgrounds (the homepage's navy header): its navy turned white, its blue unchanged.
@@ -153,8 +153,7 @@ function SiteFooter({ appearance = true }: { appearance?: boolean }) {
           <a href={CHAT_PATH} data-testid="link-footer-chat">Open chat</a>
           <a href="/#product" data-testid="link-footer-product">Features</a>
           <a href="/#how-it-works" data-testid="link-footer-how">How it works</a>
-          <Link href="/faq" data-testid="link-footer-faq">FAQ</Link>
-          {/* The Premium page exists only where accounts are offered. */}
+          {/* The Premium page exists only where accounts are offered. (No Help Center link: the FAQ is withheld.) */}
           {ACCOUNTS_OFFERED && <Link href={ACCOUNT_PATHS.premium} data-testid="link-footer-premium">Premium</Link>}
           <Link href="/privacy" data-testid="link-footer-privacy">Privacy</Link>
           <Link href="/terms" data-testid="link-footer-terms">Terms</Link>
@@ -1026,23 +1025,6 @@ function SkipToContent() {
   );
 }
 
-/* The FAQ (site/src/faq): this page's shell around it, as for Privacy and Terms. What the deployment offers is passed
-   in from the marks this file reads, so the FAQ says only what this deployment does. */
-function FaqShell() {
-  useCustomerCheck();
-  const [arrivedByLink] = useState(() => !firstRoute);
-  return (
-    <div className="site-shell">
-      <SkipToContent />
-      <SiteHeader />
-      <Suspense fallback={<main className="doc" id="main" aria-busy="true" style={{ minHeight: '60vh' }} />}>
-        <FaqPage offer={{ accounts: ACCOUNTS_OFFERED, files: FILES_OFFERED }} focusHeading={arrivedByLink} />
-      </Suspense>
-      <SiteFooter />
-    </div>
-  );
-}
-
 function AccountShell() {
   return (
     <div className="site-shell account-shell">
@@ -1073,7 +1055,6 @@ function Router() {
         <Switch>
           <Route path="/privacy" component={PrivacyPage} />
           <Route path="/terms" component={TermsPage} />
-          <Route path="/faq" component={FaqShell} />
           <Route component={NotFound} />
         </Switch>
       )}

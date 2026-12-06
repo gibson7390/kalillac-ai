@@ -7,6 +7,11 @@ test_homepage_handoff.py harness) at the exact 1440 x 900 desktop and 390 x 844 
 presses and typing: deployments without accounts, with accounts, and with accounts and files; Light and Dark;
 disclosure keyboard use, search, the empty result, stable links, layout and the navigation entries. Nothing leaves
 the machine and no chat or account request is made.
+
+The FAQ is withheld from the commercial release until it is accepted (owner, 2026-12-06): no route, link, built entry
+or sitemap entry reaches it. The content checks still hold its sources to the rules; the checks that need the page
+served are skipped with WITHHELD's reason, and the navigation checks prove it stays unreachable. Reverting the
+withholding commit restores the page and these checks together.
 """
 from __future__ import annotations
 
@@ -18,6 +23,8 @@ import pytest
 
 from test_homepage_handoff import REPO, SITE, SITE_DIST, VIEWPORTS, Site, browser_page, require_browser_and_build
 from test_route_navigation import Page
+
+WITHHELD = pytest.mark.skip(reason="FAQ withheld from the commercial release pending acceptance: /faq is not served")
 
 CONTENT = SITE / "src/faq/faq-content.ts"
 PAGE_SOURCE = SITE / "src/faq/faq-page.tsx"
@@ -242,21 +249,20 @@ def test_page_reads_no_deployment_mark_itself():
         assert "getAttribute('data-kalillac" not in path.read_text(encoding="utf-8")
 
 
-def test_chat_footer_links_to_the_faq():
+def test_the_chat_footer_does_not_link_to_the_withheld_faq():
     page = (REPO / "frontend/index.html").read_text(encoding="utf-8")
     footer = page[page.index('<footer class="app-footer">'):page.index("</footer>", page.index('<footer class="app-footer">'))]
-    assert re.findall(r'<a href="([^"]+)"', footer) == ["/privacy", "/terms", "/faq"]
-    assert '<a href="/faq" target="_blank" rel="noopener">FAQ</a>' in footer
+    assert re.findall(r'<a href="([^"]+)"', footer) == ["/privacy", "/terms"]
+    assert "/faq" not in page
 
 
-def test_built_faq_entry_and_sitemap():
-    html = (SITE_DIST / "faq.html").read_text(encoding="utf-8")
-    assert "<title>FAQ — Kalillac AI</title>" in html and 'href="https://kalillac.ai/faq"' in html
-    assert "<loc>https://kalillac.ai/faq</loc>" in (SITE_DIST / "sitemap.xml").read_text(encoding="utf-8")
-    # Its own chunk: the homepage entry does not carry the FAQ's content.
-    main = [p for p in (SITE_DIST / "assets").glob("index-*.js")]
-    assert main and not any("Frequently asked questions" in p.read_text(encoding="utf-8") for p in main)
-    assert any("Frequently asked questions" in p.read_text(encoding="utf-8") for p in (SITE_DIST / "assets").glob("faq-page-*.js"))
+def test_the_withheld_faq_is_not_built_listed_or_bundled():
+    # No flat entry, no sitemap entry, and none of its code or content in any built asset.
+    assert not (SITE_DIST / "faq.html").exists()
+    assert "/faq" not in (SITE_DIST / "sitemap.xml").read_text(encoding="utf-8")
+    assets = list((SITE_DIST / "assets").glob("*.js"))
+    assert assets and not list((SITE_DIST / "assets").glob("faq-page-*"))
+    assert not any("Frequently asked questions" in p.read_text(encoding="utf-8") for p in assets)
 
 
 # --- browser ---------------------------------------------------------------------------------------------
@@ -321,6 +327,7 @@ def run(browser, tmp_path_factory, check, viewport="desktop", marks=(), scheme="
     return result
 
 
+@WITHHELD
 @pytest.mark.parametrize("deployment", DEPLOYMENTS)
 def test_each_deployment_shows_exactly_what_it_offers(browser, tmp_path_factory, deployment):
     marks = DEPLOYMENTS[deployment]
@@ -339,6 +346,7 @@ def test_each_deployment_shows_exactly_what_it_offers(browser, tmp_path_factory,
     assert seen["overflow"] <= 0
 
 
+@WITHHELD
 def test_page_structure_and_names(browser, tmp_path_factory):
     def check(page, origin):
         page.open(origin + "/faq")
@@ -365,6 +373,7 @@ def test_page_structure_and_names(browser, tmp_path_factory):
     assert seen["skip"] and seen["main"] and seen["canonical"] == "https://kalillac.ai/faq" and seen["footerFaq"] == "/faq"
 
 
+@WITHHELD
 def test_answers_open_and_close_with_the_keyboard(browser, tmp_path_factory):
     def check(page, origin):
         page.open(origin + "/faq")
@@ -391,6 +400,7 @@ def test_answers_open_and_close_with_the_keyboard(browser, tmp_path_factory):
     assert seen[4] == "how-to-start-answer"
 
 
+@WITHHELD
 def test_search_matches_questions_and_answers_and_announces(browser, tmp_path_factory):
     def check(page, origin):
         page.open(origin + "/faq")
@@ -420,6 +430,7 @@ def test_search_matches_questions_and_answers_and_announces(browser, tmp_path_fa
     assert cleared["status"] == "" and len(cleared["items"]) == len(entries()) and cleared["marks"] == 0
 
 
+@WITHHELD
 def test_an_empty_search_says_so_and_offers_ways_on(browser, tmp_path_factory):
     def check(page, origin):
         page.open(origin + "/faq")
@@ -446,6 +457,7 @@ def test_an_empty_search_says_so_and_offers_ways_on(browser, tmp_path_factory):
     assert not cleared["empty"] and cleared["active"] == "faq-search-input" and len(cleared["items"]) > 30
 
 
+@WITHHELD
 def test_links_to_questions_and_categories_are_stable(browser, tmp_path_factory):
     def check(page, origin):
         out = {}
@@ -486,6 +498,7 @@ PAGE_STATE = """return { faq: !!document.querySelector('[data-testid="faq-page"]
   query: document.getElementById('faq-search-input')?.value, y: Math.round(scrollY) };"""
 
 
+@WITHHELD
 def test_malformed_and_unknown_fragments_never_break_the_page(browser, tmp_path_factory):
     """A fragment is the visitor's own address: a malformed percent-escape (F1), an unknown id or an answer this
     deployment does not show is ignored, on arrival and while the FAQ is open, with nothing thrown, the page and its
@@ -536,6 +549,7 @@ def test_malformed_and_unknown_fragments_never_break_the_page(browser, tmp_path_
     assert seen["thrown"] == []
 
 
+@WITHHELD
 @pytest.mark.parametrize("viewport", ["desktop", "mobile"])
 def test_layout_is_responsive_and_touch_sized(browser, tmp_path_factory, viewport):
     def check(page, origin):
@@ -570,6 +584,7 @@ const pair = (el) => ratio(getComputedStyle(el).color, el.closest('.doc-head') &
 """
 
 
+@WITHHELD
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 def test_light_and_dark_appearances_are_readable(browser, tmp_path_factory, scheme):
     def check(page, origin):
@@ -593,24 +608,18 @@ def test_light_and_dark_appearances_are_readable(browser, tmp_path_factory, sche
     assert low == {}, low
 
 
-def test_footer_entry_reaches_the_faq_from_every_site_page(browser, tmp_path_factory):
+def test_no_site_page_links_to_the_withheld_faq(browser, tmp_path_factory):
     def check(page, origin):
         out = []
         for path, ready in (("/", "document.querySelector('[data-testid=\"section-hero\"]')"),
                             ("/privacy", "document.querySelector('.doc-updated')"),
                             ("/terms", "document.querySelector('.doc-updated')")):
             page.open(origin + path, ready=ready)
-            page.eval("window.scrollTo(0, document.body.scrollHeight); return true;")
-            time.sleep(0.3)
-            page.eval("document.querySelector('[data-testid=\"link-footer-faq\"]').click(); return true;")
-            page.wait_for(READY)
-            time.sleep(0.4)
-            out.append([page.eval("return location.pathname;"), page.eval("return Math.round(scrollY);"),
-                        page.eval("return document.activeElement.classList.contains('doc-title');")])
+            out.append(page.eval("return document.querySelectorAll("
+                                 "'a[href^=\"/faq\"], [data-testid=\"link-footer-faq\"]').length;"))
         return out
-    seen = run(browser, tmp_path_factory, check)
-    # In-app navigation: the FAQ opens at its top, its heading focused (as Privacy and Terms do).
-    assert seen == [["/faq", 0, True]] * 3
+    # With every deployment mark, so the account and file entries are present too.
+    assert run(browser, tmp_path_factory, check, marks=DEPLOYMENTS["files"]) == [0, 0, 0]
 
 
 def test_faq_loads_nothing_on_other_pages(browser, tmp_path_factory):

@@ -177,6 +177,7 @@ jobs:
           # 765 (Phase 4C.3 acceptance correction): eleven error-contract tests of a new conversation's default
           # reasoning (temporary chat, End & erase, Spaces, late and other-account answers, lapsed and Premium modes).
           # 766 (FAQ): the homepage harness's same-origin request check also covers /faq (test_homepage_handoff.py +1).
-          if totals != {"tests": 766, "skipped": 0, "failures": 0, "errors": 0}:
+          # 765 (FAQ withheld from the commercial release pending acceptance): /faq is not served, so that case goes.
+          if totals != {"tests": 765, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the focused anonymous allowance verification did not run completely")
           PY

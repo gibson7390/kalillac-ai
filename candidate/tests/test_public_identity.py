@@ -19,7 +19,8 @@ from test_homepage_handoff import (
 from test_route_navigation import Page
 
 ORIGIN = "https://kalillac.ai"
-ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use", "/faq": "FAQ"}
+# /faq is withheld from the commercial release until the FAQ is accepted (test_faq.py checks that it stays withheld).
+ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use"}
 LEGACY = "kalillac" + ".com"
 # A reference to the former hostname: its name not continued by further name characters. A hostname label
 # continues with a letter, digit or hyphen, and an identifier with an underscore, so the PostgreSQL routines of
@@ -212,9 +213,9 @@ def test_built_legal_pages_describe_current_service(path, tmp_path_factory):
 CONTACT = "contact@arogetech.com"
 ACCURACY_NOTICE = "Kalillac can make mistakes. Verify important information."
 # Owner direction 2026-12-03: Open chat, Features, How it works, (Premium where accounts are offered,) Privacy, Terms.
-# The release's FAQ, which that branch predated, keeps its place after How it works.
+# No FAQ link while the FAQ is withheld (owner, 2026-12-06).
 FOOTER_LINKS = [["Open chat", "/app/"], ["Features", "/#product"], ["How it works", "/#how-it-works"],
-                ["FAQ", "/faq"], ["Privacy", "/privacy"], ["Terms", "/terms"]]
+                ["Privacy", "/privacy"], ["Terms", "/terms"]]
 CONTACT_SENTENCE = {
     "/privacy": f"Questions and corrections can be sent to Kalillac AI at {CONTACT}.",
     "/terms": f"Questions about these Terms can be sent to Kalillac AI at {CONTACT}.",

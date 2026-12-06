@@ -188,6 +188,7 @@ jobs:
               "phones reach the workspace through the CTA",
               "the composed first screen applies at 1440 x 900 and wider",
               "reduced-motion viewport only",
+              "FAQ withheld from the commercial release pending acceptance",
           )
           counted = {"tests": 0, "passed": 0, "skipped": 0, "failures": 0, "errors": 0}
           unexpected = []
@@ -295,7 +296,11 @@ jobs:
           # V3 corrections (test_public_identity.py +28: the former-domain detector's 17 genuine references and
           # 11 identifiers it must ignore, such as PostgreSQL routines of schema kalillac): 2610 -> 2638, skips
           # unchanged, no test removed or renamed.
-          expected = {"tests": 2638, "passed": 2609, "skipped": 29, "failures": 0, "errors": 0}
+          # FAQ withheld from the commercial release pending acceptance (owner, 2026-12-06): /faq leaves the route
+          # lists (test_public_identity.py -3, test_homepage_handoff.py -1): 2638 -> 2634. test_faq.py keeps its 26:
+          # its 13 page checks skip with the withheld reason above (29 -> 42 skipped) and three navigation checks now
+          # prove the FAQ unreachable (no chat footer link, no built entry, sitemap entry or chunk, no site link).
+          expected = {"tests": 2634, "passed": 2592, "skipped": 42, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

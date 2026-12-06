@@ -217,7 +217,7 @@ class Site:
     def route(self, raw_path: str):
         path = raw_path.split("?", 1)[0]
 
-        if path in ("/", "/privacy", "/terms", "/faq"):    # /faq: the FAQ's flat entry, served as the web server does
+        if path in ("/", "/privacy", "/terms"):    # /faq is withheld from the commercial release (no faq.html)
             page = self.site_page() if path == "/" else self.marked((SITE_DIST / (path.lstrip("/") + ".html")).read_bytes())
             return 200, "text/html; charset=utf-8", page
         if path == "/app/":
@@ -1355,7 +1355,7 @@ def test_built_site_loads_nothing_from_another_origin():
         assert f'rel="{rel}"' not in page, rel
 
 
-@pytest.mark.parametrize("path", ["/", "/privacy", "/terms", "/faq"])
+@pytest.mark.parametrize("path", ["/", "/privacy", "/terms"])
 def test_pages_request_nothing_from_another_origin(path, tmp_path_factory):
     """Runtime proof: every network request made while loading the page (and
     the framed chat on the homepage) goes to the page's own origin."""
