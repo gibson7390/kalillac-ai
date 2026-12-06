@@ -386,6 +386,23 @@ unchanged since `d0ff3dad` and runs hosted); the Stripe tool tests 101 passed, 1
 passed, 1 skipped; `bash -n` clean on every release script; the commercial manifest digest unchanged
 (`42c59bb5…6686463`).
 
+**Hosted at the successor checkpoint `cd388a4b`** (local tag `staging-corrections-cd388a4b`). Each workflow ran once,
+from a push of the exact commit to its own `verify/<workflow>/launch-cd388a4b` branch, on its first attempt, with
+no rerun. Together they used 15.17 actual and 18 billed runner-minutes (cap 55). The evidence and its sha256 record
+are kept outside the repository.
+
+| Run | Workflow | Result | Runner minutes (cap) |
+| --- | --- | --- | --- |
+| 47624471938 | file-generation | success, G1 met: 1383/1383, 0 skipped; all 10 steps ran | 6.47 (15) |
+| 47624468965 | deploy-tooling | failure. disposable-systemd passed on real systemd (219/219 and 17/17, including the new Stripe and Resend unit checks). preflight: 730 passed, 7 failed. stripe-verification-tools: 101 passed, 1 failed | 8.70 (40) |
+
+All 8 failures were POSIX-only tests (skipped on Windows), and in each the product refused correctly. The
+confirmation and Resend EnvironmentFile checks require owner uid 0, and the runner is not root. The §0k probe test
+wrote the key 0644, which the tool refuses. The correction (`fcbd05e`) changes tests only, plus
+`credential_probe.ROOT_UID` (still 0) so that the tests can name the owner. It adds refusal controls for another
+owner and for a group- or world-readable confirmation. It has not run on Linux. deploy-tooling needs one
+owner-authorized run at the corrected commit (DT-1, §7).
+
 ## 1. What was integrated
 
 | Commit | What | Notes |
@@ -647,6 +664,7 @@ otherwise.
 
 | Id | Blocker | Needs |
 | --- | --- | --- |
+| DT-1 | deploy-tooling failed at `cd388a4b` in 8 POSIX-only tests (§0l). The test correction `fcbd05e` has not run hosted. file-generation is green at `cd388a4b` | Owner authorization of one deploy-tooling run (cap 40) at the corrected commit |
 | RH-1 | `restore-handoff.sh` (§0d B3, §0h RH-2) and C2/C3 have never run on a host: the live qualification and fence, the verified halt, the Stripe `--apply`, the qualified startup under systemd and the email provider. Since §0l it also binds a `kalillac_dr_*` target and its FileStore to one point, which has likewise only run against fixtures | Staging recovery rehearsal (owner authorization; test-mode Stripe) (procedure: `deploy/release/STAGING_REHEARSAL.md`) |
 | STG-1 | The staging edge (§0l item 1) has never met a real Access application: the Service Auth policy, its service token and the root-only `EDGE_ACCESS_CREDENTIAL` file do not exist, and the fence proof's edge 5xx has only run against fixtures | Owner: the Access policy and token (`deploy/staging/CLOUDFLARE-ACCESS.md`); operator: the file, then the rehearsal |
 | STG-2 | Staging billing refuses without the test-mode confirmation evidence (§0l item 3), which needs one owner-authorized `stripe_probes.py` run with the staging `sk_test_` key; the webhook rotation (`ROTATION: VERIFIED`) needs the staging endpoint and a rotated secret | Owner: key and authorization; operator: the run, the evidence file, the rotation |
