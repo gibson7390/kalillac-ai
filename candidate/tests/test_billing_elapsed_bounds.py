@@ -404,3 +404,76 @@ def test_the_application_builds_billing_on_its_own_pool():
     source = (Path(__file__).resolve().parents[1] / "app_fastapi_candidate.py").read_text(encoding="utf-8")
     start = source.index("build_billing_router(\n")
     assert "session_factory=get_billing_session_factory" in source[start:start + 400]
+
+
+# --- operations that hold one billing connection while they take another (J) -----------------------------------
+
+def _bounded_factory(pool_size, max_overflow):
+    pytest.importorskip("psycopg")
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    engine = create_engine("postgresql+psycopg://user:pw@unreachable.invalid/kalillac",
+                           pool_size=pool_size, max_overflow=max_overflow)
+    return engine, sessionmaker(bind=engine)
+
+
+def test_one_fewer_two_connection_operations_than_connections_are_admitted(monkeypatch):
+    from contextlib import ExitStack
+    from kalillac_billing import service
+    monkeypatch.setattr(service, "BILLING_POOL_TIMEOUT_SECONDS", 0.05)
+    engine, factory = _bounded_factory(deadlines.BILLING_POOL_SIZE, deadlines.BILLING_POOL_OVERFLOW)
+    capacity = deadlines.BILLING_POOL_SIZE + deadlines.BILLING_POOL_OVERFLOW - 1
+    try:
+        with ExitStack() as held:
+            for _ in range(capacity):
+                held.enter_context(service.two_connection_slot(factory))
+            started = time.monotonic()
+            with pytest.raises(service.ReconciliationBusy):      # Refused before it takes anything.
+                with service.two_connection_slot(factory):
+                    pass
+            assert time.monotonic() - started < 1
+        with service.two_connection_slot(factory):                 # Released on every exit.
+            pass
+        with pytest.raises(RuntimeError), service.two_connection_slot(factory):
+            raise RuntimeError
+        with ExitStack() as held:
+            for _ in range(capacity):
+                held.enter_context(service.two_connection_slot(factory))
+        other, other_factory = _bounded_factory(deadlines.BILLING_POOL_SIZE, deadlines.BILLING_POOL_OVERFLOW)
+        try:
+            with ExitStack() as held:                              # Counted per engine (per pool).
+                for _ in range(capacity):
+                    held.enter_context(service.two_connection_slot(factory))
+                    held.enter_context(service.two_connection_slot(other_factory))
+        finally:
+            other.dispose()
+    finally:
+        engine.dispose()
+
+
+def test_an_unbounded_pool_or_sqlite_admits_every_two_connection_operation():
+    from contextlib import ExitStack
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from kalillac_billing import service
+    unbounded, factory = _bounded_factory(1, -1)
+    sqlite = create_engine("sqlite://")
+    try:
+        for each in (factory, sessionmaker(bind=sqlite)):
+            with ExitStack() as held:
+                for _ in range(10):
+                    held.enter_context(service.two_connection_slot(each))
+    finally:
+        unbounded.dispose()
+        sqlite.dispose()
+
+
+def test_both_two_connection_operations_are_admitted_before_their_gate_connection():
+    import inspect
+    from kalillac_billing import closure, service
+    change = inspect.getsource(service._mutate_subscription)
+    assert "with two_connection_slot(session_factory), session_factory() as session, session.begin()" in change
+    assert change.index("two_connection_slot(") < change.index("_authorize_dispatch(")
+    refresh = inspect.getsource(closure.refresh_before_closure)
+    assert "two_connection_slot(session_factory), session_factory() as gate" in refresh
+    assert refresh.index("two_connection_slot(") < refresh.index("(reconcile or _reconcile_account)(")

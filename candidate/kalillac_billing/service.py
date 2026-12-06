@@ -100,13 +100,17 @@ left as it was.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 import re
+import threading
 import uuid
+import weakref
 
 from sqlalchemy import select, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session, object_session, sessionmaker
@@ -133,6 +137,7 @@ from kalillac_db.repositories.entitlements import (
 )
 
 from .deadlines import (
+    BILLING_POOL_TIMEOUT_SECONDS,
     BILLING_TIMEOUT_STATEMENTS,
     CHECKOUT_DEADLINE_SECONDS,
     RECONCILE_DEADLINE_SECONDS,
@@ -2328,6 +2333,48 @@ def _authorize_change(session_factory: sessionmaker[Session], user_id: uuid.UUID
     checkpoint()
 
 
+# Operations that hold one billing connection while they take another: a subscription change (its gate
+# transaction, then the dispatch boundary on a connection of its own) and a closure refresh (its gate, then the
+# reconciliation's own transactions). Billing's pool is small and bounded (deadlines.BILLING_POOL_SIZE, no
+# overflow): as many of them as there are connections, each holding one across a Stripe wait, would all wait for
+# a second that none can free, until the pool timeout refused them ("busy", nothing sent). At most one fewer
+# hold a first connection at once, per engine: one is always held by an operation that needs no other, or free,
+# so a second connection is always released within a bounded time. Past that limit an operation is refused
+# within the pool timeout, before it takes anything (ReconciliationBusy: "busy, retry later", nothing sent).
+_TWO_CONNECTION_SLOTS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_TWO_CONNECTION_SLOTS_LOCK = threading.Lock()
+
+
+def _two_connection_slots(session_factory: sessionmaker[Session]) -> threading.BoundedSemaphore | None:
+    bind = (getattr(session_factory, "kw", None) or {}).get("bind")
+    if not isinstance(bind, Engine) or bind.dialect.name == "sqlite":
+        return None   # SQLite runs the second check inside the caller's transaction (_authorize_dispatch)
+    size, overflow = getattr(bind.pool, "size", None), getattr(bind.pool, "_max_overflow", None)
+    if not callable(size) or not isinstance(overflow, int) or overflow < 0:
+        return None   # not a bounded pool: a second connection never waits on the first
+    with _TWO_CONNECTION_SLOTS_LOCK:
+        slots = _TWO_CONNECTION_SLOTS.get(bind)
+        if slots is None:
+            slots = _TWO_CONNECTION_SLOTS[bind] = threading.BoundedSemaphore(max(1, size() + overflow - 1))
+        return slots
+
+
+@contextmanager
+def two_connection_slot(session_factory: sessionmaker[Session]):
+    """Admission for an operation that holds a billing connection while it takes a second (see above)."""
+    slots = _two_connection_slots(session_factory)
+    if slots is None:
+        yield
+        return
+    if not slots.acquire(timeout=BILLING_POOL_TIMEOUT_SECONDS):
+        print("WARN: BILLING_TWO_CONNECTION_OPERATIONS_BUSY")
+        raise ReconciliationBusy()
+    try:
+        yield
+    finally:
+        slots.release()
+
+
 # _authorize_dispatch: the deletion state is not compared (a Checkout passes refuse_closing instead).
 _ANY_DELETION_STATE = object()
 
@@ -2417,7 +2464,9 @@ def _mutate_subscription(user_id, *, gateway, session_factory, allowed_price_ids
     try:
         _authorize_change(session_factory, user_id, authorize)
         _seat_entitlement(session_factory, user_id)
-        with session_factory() as session, session.begin(), _AccountSeal(session) as seal:
+        # two_connection_slot: this transaction's connection is held while the dispatch boundary takes another.
+        with two_connection_slot(session_factory), session_factory() as session, session.begin(), \
+                _AccountSeal(session) as seal:
             apply_billing_limits(session)
             lock_billing_operations(session, user_id)
             if not seal.defer(user_id):

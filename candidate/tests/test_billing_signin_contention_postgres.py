@@ -384,22 +384,36 @@ def test_the_billing_gate_alone_never_delays_sign_in(world):
 
 def test_a_billing_commit_waits_for_a_sign_in_holding_the_row_and_then_succeeds(world):
     """The other direction: the billing transaction's commit-time row lock waits (bounded) for a sign-in or
-    an authorization holding the row, then commits; it is never a deadlock with it."""
+    an authorization holding the row, then commits; it is never a deadlock with it.
+
+    The account's entitlement is seated first, as every registered account's is: unseated, the webhook's own seat
+    (an INSERT, whose KEY SHARE waits for the held row) waits before Stripe is read, which is the other negative
+    control's case, not this one (J: the lock wait seen was the seat's, hosted run 47587973905)."""
     w = world
     user, stored, k, sub = subscriber(w, stripe_subscription_id="sub", subscription_status="active")
+    service._seat_entitlement(w.runtime_factory, user)
+    assert _entitlements(w, user) == 1
     stripe = Stripe()
     stripe.subscriptions[sub] = subscription(user, subscription_id=sub, customer_id=f"cus_{user.hex[:12]}")
-    with w.runtime_factory() as holder, holder.begin():
-        holder.execute(account_lock_statement(user))                 # As sign-in's issuance holds it.
-        thread, box = in_background(lambda: _webhook(w, stripe, "evt_contention_commit", user, sub))
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            with w.admin_engine.connect() as c:
-                if c.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
-                                 " AND datname = current_database()")):
-                    break
-            time.sleep(0.05)
-        assert "value" not in box and stripe.retrievals == [sub]     # Stripe was read; the commit waits.
-    thread.join(HOLD)
+    thread = None
+    try:
+        with w.runtime_factory() as holder, holder.begin():
+            holder.execute(account_lock_statement(user))             # As sign-in's issuance holds it.
+            thread, box = in_background(lambda: _webhook(w, stripe, "evt_contention_commit", user, sub))
+            deadline = time.monotonic() + 10
+            waiting = 0
+            while time.monotonic() < deadline:
+                if stripe.retrievals == [sub]:                         # Stripe was read, and then the commit
+                    with w.admin_engine.connect() as c:                # waits for the row.
+                        waiting = c.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type"
+                                                " = 'Lock' AND datname = current_database()"))
+                    if waiting:
+                        break
+                time.sleep(0.05)
+            assert "value" not in box and stripe.retrievals == [sub] and waiting >= 1, (box, stripe.retrievals)
+    finally:
+        if thread is not None:   # On every path, the operation ends and returns its connection before teardown.
+            thread.join(HOLD)
+    assert not thread.is_alive()
     assert box == {"value": "processed"}
     assert authorized(w, user, k) is True

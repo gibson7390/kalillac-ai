@@ -230,7 +230,7 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
     from .gateway import BillingProviderError
     from .service import (CLOSURE_RESOLUTION_CODES, ClosureEvidenceIncomplete, ReconciliationBusy,
                           ReconciliationConflict, ReconciliationRefused, SubscriptionStateInvalid,
-                          _apply_operator_limits, _reconcile_account)
+                          _apply_operator_limits, _reconcile_account, two_connection_slot)
     gateway = bounded(gateway, CLOSURE_DEADLINE_SECONDS)
     sent = False
 
@@ -243,7 +243,9 @@ def refresh_before_closure(user_id: uuid.UUID, operation_id: uuid.UUID, close: C
         return True
 
     try:
-        with deadline_scope(gateway), session_factory() as gate, gate.begin():
+        # two_connection_slot: the gate's connection is held while the reconciliation takes its own.
+        with deadline_scope(gateway), two_connection_slot(session_factory), session_factory() as gate, \
+                gate.begin():
             _apply_operator_limits(gate)
             pid = lock_billing_operations(gate, user_id)
             checkpoint()

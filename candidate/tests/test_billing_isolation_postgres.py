@@ -61,10 +61,16 @@ def _subscriber(w, stripe):
 
 
 def test_a_stalled_provider_exhausts_only_billing_connections(world):
+    """A subscription change holds its gate transaction's billing connection while its dispatch boundary takes a
+    second. As many stalled changes as billing has connections would, once Stripe answered, all wait for a second
+    connection none could free (the pool timeout then refused one of them: J, hosted run 47587973905). At most
+    one fewer are admitted (service.two_connection_slot), so one connection stays free and every admitted
+    change completes; a further one is refused "busy" within the pool timeout, before anything is read or sent."""
     w = world
     engine, billing = _billing_factory(w)
     stripe = SlowStripe()
-    stalled = [_subscriber(w, stripe) for _ in range(deadlines.BILLING_POOL_SIZE)]
+    capacity = deadlines.BILLING_POOL_SIZE + deadlines.BILLING_POOL_OVERFLOW - 1
+    stalled = [_subscriber(w, stripe) for _ in range(capacity)]
     late, late_sub = _subscriber(w, stripe)
     other, _ = account(w)
     set_billing(w, other)
@@ -74,7 +80,7 @@ def test_a_stalled_provider_exhausts_only_billing_connections(world):
                                    allowed_price_ids=ALLOWED) for user, _ in stalled]
             for _ in stalled:                               # Each holds a billing connection and its lock.
                 assert stripe.stalled.acquire(timeout=WAIT)
-            assert engine.pool.checkedout() == deadlines.BILLING_POOL_SIZE
+            assert engine.pool.checkedout() == capacity    # One stays free for the dispatch boundaries.
 
             # Sign-in's pool is untouched: another account is read, and its row locked, at once.
             started = time.monotonic()
@@ -85,8 +91,8 @@ def test_a_stalled_provider_exhausts_only_billing_connections(world):
                                            " FOR UPDATE"), {"u": other}) == other
             assert time.monotonic() - started < 2
 
-            # A further billing request: no free billing connection, so "busy" within the pool timeout and
-            # nothing sent to Stripe.
+            # A further change: not admitted while the others hold their first connection, so "busy" within the
+            # pool timeout and nothing read from or sent to Stripe.
             started = time.monotonic()
             outcome = service.cancel_subscription(late, gateway=stripe, session_factory=billing,
                                                   allowed_price_ids=ALLOWED)
@@ -94,8 +100,9 @@ def test_a_stalled_provider_exhausts_only_billing_connections(world):
             assert time.monotonic() - started < deadlines.BILLING_POOL_TIMEOUT_SECONDS + 3
             assert late_sub not in stripe.reads and stripe.changes == []
 
-            stripe.release.set()
+            stripe.release.set()                            # Every admitted change gets its second connection.
             assert [r.result(timeout=WAIT * 3).outcome for r in running] == ["scheduled"] * len(stalled)
+            assert set(stripe.reads) == {sub for _, sub in stalled}
         assert engine.pool.checkedout() == 0
     finally:
         stripe.release.set()
