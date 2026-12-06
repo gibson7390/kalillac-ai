@@ -208,5 +208,9 @@ def test_stripe_unreachable_never_closes_an_account_stripe_may_know(world, footp
     code, result = closure.refresh_before_closure(
         user, operation, lambda: calls.append(1) or operate(w, operation, user), gateway=Unreachable(),
         session_factory=w.runtime_factory, allowed_price_ids=ALLOWED)
-    assert (code, result, calls) == ("provider_unavailable", None, [])
+    # Refused, and never closed or even attempted: close() not called, no result, no request recorded. Since A3
+    # (eb1cb09) a customer with no subscription first reaches the customer-wide listing, which refuses with its
+    # own evidence code; a subscription's refresh fails first, as provider_unavailable.
+    refusal = "customer_listing_unavailable" if footprint == "customer_only" else "provider_unavailable"
+    assert (code, result, calls) == (refusal, None, [])
     assert requested_at(w, user) is None

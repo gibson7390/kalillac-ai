@@ -405,7 +405,9 @@ def test_the_customers_authority_reports_billing_resolution_and_keeps_the_sessio
     assert authority.request_own_deletion(operation_id=ending, session_id=k[0], token_hash=k[1],
                                           verified_password_hash=stored).outcome == "billing_unavailable"
     assert authorized(w, user, k) is True
-    # Ended in Stripe (0033): closes with no confirmation, so Stripe being unreachable does not lock it out.
+    # Ended in Stripe, Stripe unreachable: still refused (A3, eb1cb09). The account keeps its Stripe customer, who
+    # may still owe an invoice or a payment; only a complete customer-wide reading may close it. Nothing is closed
+    # or recorded, and the session is kept. (Before A3 this closed unconfirmed: the rule A3 removed as unsafe.)
     admin_sql(w, "UPDATE kalillac.account_billing SET subscription_status='canceled', cancel_at_period_end=false"
                  " WHERE user_id=:u", u=user)
     operation = uuid.uuid4()
@@ -418,8 +420,9 @@ def test_the_customers_authority_reports_billing_resolution_and_keeps_the_sessio
         user, operation, request, gateway=Unreachable(), session_factory=w.runtime_factory,
         allowed_price_ids=ALLOWED,
     )
-    assert code == "provider_unavailable"
-    assert result.outcome == "requested" and authorized(w, user, k) == 401
+    assert (code, result) == ("provider_unavailable", None)
+    assert closure.closure_refusal(code) == "billing_unavailable"
+    assert requested_at(w, user) is None and authorized(w, user, k) is True
 
 
 def test_the_operators_authority_and_tool_report_billing_resolution(world, tmp_path, capsys):
