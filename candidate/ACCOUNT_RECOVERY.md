@@ -129,6 +129,12 @@ throttling therefore matches it. The evidence:
   `activate.sh`, `window.sh`, `reconfigure.sh`, `backup-window.sh`, `restore-handoff.sh` and
   `check.sh`. The disposable systemd test proves that a launcher passing `--workers 2` is refused
   (`deploy/release/tests/disposable-systemd.sh`, the `badargs` case).
+* The approved configuration itself is one worker. Every tool's `load_all_conf` refuses a
+  `PROCESS_ARGV` that does not name `--workers 1` exactly once, or that names `--workers=…`, `-w`,
+  `--reload…` or a missing count. It also refuses `UVICORN_*` and `WEB_CONCURRENCY` among the variables
+  the launcher may set (`single_worker_argv_ok`; `deploy/release/tests/test_edge_fence.py`). The effective
+  unit's single `ExecStart` must be the approved launcher (`verify_effective_unit`), so a hand-edited
+  `ExecStart` is refused by every tool and by `check.sh`.
 * Staging uses the controlled launcher `kalillac_server.py`:
   * it starts uvicorn with `workers=1`;
   * it refuses `WEB_CONCURRENCY`, `UVICORN_WORKERS`, a gunicorn `-w`/`--workers` and reload
@@ -150,12 +156,15 @@ processes. Restarts already reset the windows, which only shortens an active blo
 (`too_many_operations`, migration 0019) is enforced in the database and is unaffected.
 
 **Guards that exist:**
-* The production argv check. It runs at deployment and check time, not continuously.
+* The production configuration check (one worker in the approved argv, no worker variable for the
+  launcher) and the argv and `ExecStart` comparisons. They run whenever a tool or `check.sh` runs, not
+  continuously.
 * On staging, the controlled launcher's refusal and its singleton.
 
 **Guard that does not exist:** the application (`app_fastapi_candidate.py`) has no start-up refusal
-when more than one worker or process serves. In production, a hand-edited `ExecStart` with
-`--workers 2` would start and serve. `check.sh` would report it, but nothing would stop it. Before
+when more than one worker or process serves. In production, a unit edited by hand outside the tooling
+(an `ExecStart` with `--workers 2`) would start and serve until the next tool run or `check.sh` refuses
+it. Nothing stops it in between. Before
 any scaling beyond one process, either production adopts the controlled launcher (OPS-8), or such a
 start-up guard is added. In both cases the in-memory stores are then replaced with a shared atomic
 store.

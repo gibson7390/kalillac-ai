@@ -50,6 +50,7 @@ import hmac
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -536,8 +537,52 @@ def cmd_stripe_process(args: list[str]) -> str:
             "only, the copies handed to the process equal their sources, no environment fallback")
 
 
+# --- a secret the application reads from its environment (the Resend key): root-only EnvironmentFiles only -----
+
+ENV_SECRETS = ("KALILLAC_RESEND_API_KEY",)
+
+
+def cmd_env_secret(args: list[str]) -> str:
+    """The secret reaches the unit only through root-only EnvironmentFile= lines: never Environment= (any local user
+    reads it with `systemctl show`), never PassEnvironment= (the manager's environment), and every file that names
+    it is a regular file owned by root with no group or other permission."""
+    unit_name, name = args
+    if name not in ENV_SECRETS:
+        raise Refused(f"{name} is not an environment secret this probe knows")
+    unit = Unit(unit_name)
+    unit.sources()                                    # loaded, no daemon-reload pending
+    mention = re.compile(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])")
+    if any(mention.search(entry) for entry in unit.get(SERVICE_INTERFACE, "Environment", "as")):
+        raise Refused(f"{unit_name} sets {name} in Environment=, which any local user reads (systemctl show)")
+    if name in unit.get(SERVICE_INTERFACE, "PassEnvironment", "as"):
+        raise Refused(f"{unit_name} takes {name} from the manager (PassEnvironment=)")
+    files = 0
+    for path, ignore_missing in unit.get(SERVICE_INTERFACE, "EnvironmentFiles", "a(sb)"):
+        file = Path(path)
+        try:
+            lines = file.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            if ignore_missing:
+                continue
+            raise Refused(f"{unit_name}: its EnvironmentFile {path} is missing") from None
+        except (OSError, UnicodeError):
+            raise Refused(f"{unit_name}: its EnvironmentFile {path} cannot be read") from None
+        if not any(mention.search(line) for line in lines if not line.lstrip().startswith(("#", ";"))):
+            continue
+        info = file.lstat()
+        if file.is_symlink() or not stat.S_ISREG(info.st_mode):
+            raise Refused(f"{path}, which sets {name}, is not a regular file")
+        if os.name == "posix" and (info.st_uid != 0 or info.st_mode & 0o077):
+            raise Refused(f"{path}, which sets {name}, must be owned by root with mode 600 or 400")
+        files += 1
+    if not files:
+        raise Refused(f"{unit_name} sets {name} in no EnvironmentFile")
+    return f"ENV_SECRET_PROTECTED unit={unit_name} name={name} files={files}: root-only EnvironmentFile only"
+
+
 COMMANDS = {"unit": cmd_unit, "db-user": cmd_db_user, "load-credentials": cmd_load_credentials, "process": cmd_process, "scram": cmd_scram,
-            "authenticate": cmd_authenticate, "stripe-unit": cmd_stripe_unit, "stripe-process": cmd_stripe_process}
+            "authenticate": cmd_authenticate, "stripe-unit": cmd_stripe_unit, "stripe-process": cmd_stripe_process,
+            "env-secret": cmd_env_secret}
 
 
 def main(argv: list[str]) -> int:

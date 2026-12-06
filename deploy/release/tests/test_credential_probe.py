@@ -508,3 +508,47 @@ def test_main_never_prints_a_stripe_secret(monkeypatch, tmp_path, capsys):
     assert "CREDENTIAL_REFUSED" in out.err
     for secret in (LIVE_KEY, HOOK, "ANOTHERkey"):
         assert secret not in out.out + out.err
+
+
+# --- the Resend key: an environment secret, from root-only EnvironmentFiles only --------------------------------
+
+RESEND = "re_" + "RESENDkeyNEVERprinted0123"
+
+
+def resend_world(monkeypatch, tmp_path, line="KALILLAC_RESEND_API_KEY=" + RESEND, **unit):
+    env_file = tmp_path / "service.env"
+    env_file.write_text("KALILLAC_EMAIL_PROVIDER=resend" + chr(10) + line + chr(10))
+    if os.name == "posix":
+        env_file.chmod(0o600)
+    unit.setdefault("files", [(str(env_file), False), (str(tmp_path / "absent.env"), True)])
+    systemd(monkeypatch, **unit)
+    return env_file
+
+
+def test_the_resend_key_from_a_root_only_environment_file_is_protected(monkeypatch, tmp_path):
+    resend_world(monkeypatch, tmp_path)
+    out = probe.cmd_env_secret([UNIT, "KALILLAC_RESEND_API_KEY"])
+    assert out.startswith(f"ENV_SECRET_PROTECTED unit={UNIT} name=KALILLAC_RESEND_API_KEY files=1") and RESEND not in out
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"environment": ["KALILLAC_RESEND_API_KEY=" + RESEND]}, "in Environment=, which any local user reads"),
+    ({"passed": ["KALILLAC_RESEND_API_KEY"]}, "PassEnvironment="),
+    ({"line": "# KALILLAC_RESEND_API_KEY= (commented out)"}, "in no EnvironmentFile"),
+], ids=["environment-is-world-readable", "manager-environment", "not-set"])
+def test_the_resend_key_anywhere_else_is_refused(monkeypatch, tmp_path, change, reason):
+    resend_world(monkeypatch, tmp_path, **change)
+    message = refused("env-secret", UNIT, "KALILLAC_RESEND_API_KEY")
+    assert reason in message and RESEND not in message
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_an_environment_file_readable_by_others_is_refused(monkeypatch, tmp_path):
+    env_file = resend_world(monkeypatch, tmp_path)
+    env_file.chmod(0o644)
+    assert "must be owned by root with mode 600 or 400" in refused("env-secret", UNIT, "KALILLAC_RESEND_API_KEY")
+
+
+def test_only_known_environment_secrets_are_probed(monkeypatch, tmp_path):
+    resend_world(monkeypatch, tmp_path)
+    assert "not an environment secret" in refused("env-secret", UNIT, "PATH")

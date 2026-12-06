@@ -197,3 +197,14 @@ def test_the_process_check_runs_fenced_after_the_fence_proof_and_before_the_bill
     check = RECONFIGURE.index('stripe_process_ready "$NEW_PID" || die')
     assert proof < check < RECONFIGURE.index("record_billing_authority || die") < RECONFIGURE.index("PHASE=exposed\n")
     assert check < RECONFIGURE.index("traffic_fence_off || die")
+
+
+# --- the Resend key (C2 and later): root-only EnvironmentFile lines only, checked typed ----------------------------
+
+def test_a_profile_with_recovery_requires_the_resend_key_in_root_only_environment_files_only():
+    gate = RECONFIGURE.index('resend_key_protected || die "account recovery requires the Resend key')
+    assert RECONFIGURE.index('service_context || die "the service\'s execution context could not be read"') < gate
+    assert gate < RECONFIGURE.index('echo "READY_TO_RECONFIGURE $PROFILE_NAME"')
+    assert 'if is_on PROFILE_POLICY_ "$RECOVERY_FLAG" && strict_environment; then' in RECONFIGURE[gate - 120:gate]
+    assert 'credential_probe env-secret "$SERVICE" KALILLAC_RESEND_API_KEY' in _function(RECONFIGURE,
+                                                                                         "resend_key_protected")

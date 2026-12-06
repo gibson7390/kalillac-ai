@@ -1364,7 +1364,9 @@ def test_the_dashboard_holds_no_data_and_writes_no_markup():
 def test_revenue_is_an_estimate_from_subscriptions_and_the_ledger(world):
     body = world.client.get(P + "/revenue", headers=AUTH).json()
     assert body["basis"] == "estimate" and body["authoritative"] == {"revenue": "stripe_dashboard",
-                                                                     "provider_cost": "finance_ledger"}
+                                                                     "provider_cost": "provider_invoices"}
+    assert body["estimated_from"] == {"revenue": "active_subscriptions_x_configured_price",
+                                      "provider_cost": "finance_ledger_configured_prices"}
     assert body["price_configured"] is False and body["estimated_monthly_revenue_usd"] is None
     assert body["subscriptions"]["active"] >= 1
     priced = world.build(settings=AdminSettings(token_sha256=bytes.fromhex(DIGEST), actor="owner-test",

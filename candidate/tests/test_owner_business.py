@@ -26,6 +26,9 @@ def test_revenue_is_active_subscriptions_times_the_configured_price():
     found = business.estimate({"active": 12, "trialing": 3, "past_due": 2, "canceled": 9}, 1, ledger(),
                               2000, MID_MONTH)
     assert found["basis"] == "estimate" and found["authoritative"]["revenue"] == "stripe_dashboard"
+    # The ledger is an estimate at configured prices: never named the authority for what providers charged.
+    assert found["authoritative"]["provider_cost"] == "provider_invoices"
+    assert found["estimated_from"]["provider_cost"] == "finance_ledger_configured_prices"
     assert found["subscriptions"] == {"active": 12, "trialing": 3, "past_due": 2, "cancel_scheduled": 1}
     assert found["estimated_monthly_revenue_usd"] == "240.00" and found["price_per_month_usd"] == "20.00"
     assert "stripe_fees" in found["excludes"] and "refunds" in found["excludes"]

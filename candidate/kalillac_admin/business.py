@@ -3,8 +3,11 @@
 Everything here is an ESTIMATE from two local sources and is labelled so:
   * revenue: active subscriptions x the owner's configured list price (KALILLAC_ADMIN_PLAN_PRICE_USD). The
     database stores no amounts; Stripe is authoritative for what was actually charged, refunded or discounted;
-  * provider cost: the finance ledger's settled charges this UTC month (the ledger is authoritative for what
-    the service spent through its providers), with in-flight reservations shown separately.
+  * provider cost: the finance ledger's settled charges this UTC month, with in-flight reservations shown
+    separately. The ledger prices each call with the CONFIGURED prices, conservatively (an unknown outcome is
+    charged its full reservation): it is authoritative for what the service admitted and reserved, not for what
+    the providers charged. Their invoices and usage pages are the authority for cost (`authoritative`), and
+    `finance_ledger_admin.py compare-provider` measures the gap.
 Stripe fees, taxes, refunds, discounts, hosting and other costs are not included. Pure functions only.
 """
 from __future__ import annotations
@@ -54,7 +57,9 @@ def estimate(by_status, cancel_scheduled, finance_summary, price_cents, now):
                      .quantize(CENT, rounding=ROUND_HALF_UP))
     return {
         "basis": "estimate",
-        "authoritative": {"revenue": "stripe_dashboard", "provider_cost": "finance_ledger"},
+        "authoritative": {"revenue": "stripe_dashboard", "provider_cost": "provider_invoices"},
+        "estimated_from": {"revenue": "active_subscriptions_x_configured_price",
+                           "provider_cost": "finance_ledger_configured_prices"},
         "excludes": list(EXCLUDES),
         "month": now.strftime("%Y-%m"),
         "price_per_month_usd": None if price_cents is None else usd_from_cents(price_cents),

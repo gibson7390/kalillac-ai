@@ -853,6 +853,22 @@ systemctl stop "$CRED_UNIT"
 if grep -rqF -e "disposable$SID" -e "rotated$SID" "$LOGS" 2>/dev/null; then bad "a Stripe placeholder value reached the output"
 else ok "  no Stripe value in any output"; fi
 
+# The Resend key (C2): read by the application from its environment, so it must come from root-only
+# EnvironmentFile lines only; Environment= is printed to any local user by systemctl show.
+(umask 077; printf 'KALILLAC_RESEND_API_KEY=re_disposable%s\n' "$SID" >"$CDIR/resend.env")
+cred_unit "EnvironmentFile=$CDIR/resend.env"
+check "Resend: the key from a root-only EnvironmentFile only (env-secret, reconfigure.sh)" \
+    test "$(probe env-secret "$CRED_UNIT" KALILLAC_RESEND_API_KEY | grep -c '^ENV_SECRET_PROTECTED .* files=1:')" == 1
+cred_unit "EnvironmentFile=$CDIR/resend.env" "Environment=KALILLAC_RESEND_API_KEY=x"
+check "  the key in Environment= (world-readable through systemctl show): refused" \
+    refused_with "in Environment=" env-secret "$CRED_UNIT" KALILLAC_RESEND_API_KEY
+chmod 644 "$CDIR/resend.env"
+cred_unit "EnvironmentFile=$CDIR/resend.env"
+check "  an EnvironmentFile readable by others: refused" \
+    refused_with "must be owned by root with mode 600 or 400" env-secret "$CRED_UNIT" KALILLAC_RESEND_API_KEY
+if grep -rqF -e "re_disposable$SID" "$LOGS" 2>/dev/null; then bad "a Resend placeholder value reached the output"
+else ok "  no Resend value in any output"; fi
+
 # ------------------------------------------------------------------------------------------ 11
 section "11. no credential in any output or state file"
 if grep -rqF -- "$SENTINEL" "$LOGS" "$T"/rollbacks/*/state 2>/dev/null; then bad "sentinel secret found in output/state"

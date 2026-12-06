@@ -21,13 +21,13 @@ References:
 ## Read this first: actual, projected and estimated money
 
 The dashboard holds **no record of money collected**. The database stores no amounts
-(`candidate/kalillac_admin/business.py:3-8`). Every dollar figure it shows falls into one of three kinds:
+(`candidate/kalillac_admin/business.py:3-11`). Every dollar figure it shows falls into one of three kinds:
 
 | Kind | What it is | Where the owner reads it | The dashboard's figure and its source |
 | --- | --- | --- | --- |
-| **(a) ACTUAL collections** | What Stripe charged, refunded, disputed, its fees, and payouts | **Stripe Dashboard only** (test mode: *Balance → Transactions*, *Payments*, *Invoices*) | **None.** `/revenue` names Stripe as the authority for revenue (`authoritative.revenue = "stripe_dashboard"`, `business.py:57`). |
-| **(b) PROJECTED revenue** | Active subscriptions × the configured list price, for one month | `/admin/v1/revenue`, panel *Revenue, provider cost and margin (estimate)* | `estimated_monthly_revenue_usd` = `subscriptions.active` × `KALILLAC_ADMIN_PLAN_PRICE_USD` (`business.py:32-35`). `active` is the count of `account_billing` rows whose mirrored `subscription_status` is `active` (`kalillac_admin/queries.py:64-68`); `trialing` and `past_due` are shown but not counted. The price is this server's setting, not read from Stripe. Unset, the figure is `null`. `basis: "estimate"`, and `excludes` lists Stripe fees, taxes, refunds, discounts, hosting and other costs (`business.py:16,55-58`). |
-| **(c) ESTIMATED provider costs** | The Financial Safeguards ledger: reservations and settlements priced with the **configured** prices, conservatively | `/admin/v1/revenue` → `provider_cost`; `/admin/v1/finance` → `summary` | `month_to_date_usd` and `by_provider_month_to_date_usd`: the provider buckets' `settled` amounts for the current UTC month. `in_flight_usd`: their `reserved` amounts, admitted but not yet settled. `projected_month_usd`: month to date × days in month ÷ elapsed time, with a minimum of one hour (`business.py:37-49`; buckets from `kalillac_db/repositories/finance_admin.py:134-162`). `estimated_monthly_margin_usd` = (b) minus `projected_month_usd` (`business.py:51-54`). In `/finance`, `reserved`, `settled`, `overrun` and `limit` are **integers in micro-dollars** (1 USD = 1,000,000). |
+| **(a) ACTUAL collections** | What Stripe charged, refunded, disputed, its fees, and payouts | **Stripe Dashboard only** (test mode: *Balance → Transactions*, *Payments*, *Invoices*) | **None.** `/revenue` names Stripe as the authority for revenue (`authoritative.revenue = "stripe_dashboard"`, `business.py:60`). |
+| **(b) PROJECTED revenue** | Active subscriptions × the configured list price, for one month | `/admin/v1/revenue`, panel *Revenue, provider cost and margin (estimate)* | `estimated_monthly_revenue_usd` = `subscriptions.active` × `KALILLAC_ADMIN_PLAN_PRICE_USD` (`business.py:35-38`). `active` is the count of `account_billing` rows whose mirrored `subscription_status` is `active` (`kalillac_admin/queries.py:64-68`); `trialing` and `past_due` are shown but not counted. The price is this server's setting, not read from Stripe. Unset, the figure is `null`. `basis: "estimate"`, and `excludes` lists Stripe fees, taxes, refunds, discounts, hosting and other costs (`business.py:19,58-63`). |
+| **(c) ESTIMATED provider costs** | The Financial Safeguards ledger: reservations and settlements priced with the **configured** prices, conservatively | `/admin/v1/revenue` → `provider_cost`; `/admin/v1/finance` → `summary` | `month_to_date_usd` and `by_provider_month_to_date_usd`: the provider buckets' `settled` amounts for the current UTC month. `in_flight_usd`: their `reserved` amounts, admitted but not yet settled. `projected_month_usd`: month to date × days in month ÷ elapsed time, with a minimum of one hour (`business.py:40-52`; buckets from `kalillac_db/repositories/finance_admin.py:134-162`). `estimated_monthly_margin_usd` = (b) minus `projected_month_usd` (`business.py:54-57`). In `/finance`, `reserved`, `settled`, `overrun` and `limit` are **integers in micro-dollars** (1 USD = 1,000,000). |
 
 Why (c) is an estimate, not the invoice:
 * a dispatched attempt whose outcome is unknown is charged its full reservation;
@@ -38,11 +38,11 @@ Why (c) is an estimate, not the invoice:
 authority for what was spent. `finance_ledger_admin.py compare-provider` measures the gap.
 
 **Known labelling gaps** (reported to engineering, not changed here). Read the figures as the table says:
-* `/revenue` reports `authoritative.provider_cost = "finance_ledger"` (`business.py:57`). The dashboard's
-  header says "the finance ledger [is authoritative] for provider cost"
-  (`kalillac_admin/dashboard/index.html:15-16`), and `business.py:6` and `docs/OWNER_ADMIN_API.md` (`/revenue`)
-  say the same. The ledger is authoritative for what the service **admitted and reserved**. For **cost**, the
-  providers' invoices are.
+* Corrected: `/revenue` reports `authoritative.provider_cost = "provider_invoices"` and
+  `estimated_from.provider_cost = "finance_ledger_configured_prices"` (`business.py:60-62`). The dashboard's
+  header, `business.py:6-10` and `docs/OWNER_ADMIN_API.md` (`/revenue`) say the same: the ledger is authoritative
+  for what the service **admitted and reserved**; for **cost**, the providers' invoices are. It formerly named
+  the ledger the authority for provider cost.
 * `provider_cost.month_to_date_usd` does not say "estimated" in its name. Only the panel title and
   `basis: "estimate"` do.
 * `/finance` amounts carry no unit. They are micro-dollars, while `/revenue` shows dollars.

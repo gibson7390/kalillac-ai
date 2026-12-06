@@ -504,6 +504,18 @@ stripe_process_ready() {
     log "$out"
 }
 
+# The Resend key (account recovery's email provider) is read by the application from its environment only
+# (kalillac_accounts/email_provider.py), so it reaches the service through EnvironmentFile lines: each file that
+# names it root-only, and never Environment= (`systemctl show` prints that to any local user) or PassEnvironment=
+# (credential_probe.py env-secret, typed). The value is never read here or printed; envcheck.py's snapshot holds
+# only sha256(NAME=VALUE).
+resend_key_protected() {
+    local out
+    out=$(credential_probe env-secret "$SERVICE" KALILLAC_RESEND_API_KEY 2>&1) \
+        || { log "Resend key: ${out##*$'\n'}"; return 1; }
+    log "$out"
+}
+
 # The running release, exactly as identify_live proves it, except that the operator's added settings
 # (PROFILE_CHANGES) may already be pending for the next start.
 ENV_ALLOW_CHANGES=$PROFILE_CHANGES
@@ -521,6 +533,9 @@ db_check
 service_context || die "the service's execution context could not be read"
 if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     stripe_credentials_ready || die "billing requires Stripe's secrets as systemd credentials of $SERVICE (above)"
+fi
+if is_on PROFILE_POLICY_ "$RECOVERY_FLAG" && strict_environment; then
+    resend_key_protected || die "account recovery requires the Resend key in root-only EnvironmentFile lines of $SERVICE only (above)"
 fi
 
 # The V1 latch the profile needs, and whether this run moves it.

@@ -152,10 +152,22 @@ not the repository, not a ticket, not a chat, not the evidence.
 * **Production:** profile C2 (`deploy/release/profiles/C2-recovery.env.template`) lists
   `KALILLAC_RESEND_API_KEY`, `KALILLAC_EMAIL_PROVIDER`, `KALILLAC_EMAIL_FROM` and
   `KALILLAC_ACCOUNT_RECOVERY_URL` in `PROFILE_CHANGES`. The operator adds these four names, with the owner's
-  values, to the production service's existing `EnvironmentFile` before `reconfigure.sh apply`. The key is
-  therefore an environment variable of the service, read only from its environment
-  (`kalillac_accounts/email_provider.py`). It is not a systemd credential. That file must be root:root 0600.
-  `reconfigure.sh` allows exactly these names to change at the next start. It never prints the value.
+  values, to the production service's existing `EnvironmentFile` before `reconfigure.sh apply`.
+
+**How the key actually reaches the application.** The application reads `KALILLAC_RESEND_API_KEY` from its
+process environment only (`kalillac_accounts/email_provider.py`). It is **not** a systemd credential: systemd
+reads it from an `EnvironmentFile` line at each start and places it in the process environment. The process
+environment is readable by root and the service user (`/proc/<pid>/environ`). It is protected as follows:
+* **Not in the repository.** Templates name the setting, never a value. Staging's preflight refuses a key line
+  in `settings.env`.
+* **Not world-readable.** Before C2 or any later profile, `reconfigure.sh` runs `credential_probe.py env-secret`
+  against the unit's typed configuration. It refuses the key in `Environment=`, whose value
+  `systemctl show` prints to any local user, or in `PassEnvironment=`. It also refuses an `EnvironmentFile` that
+  names the key unless that file is a regular, root-owned file with mode 600 or 400. Staging's
+  `provider-keys.env` is root:root 0600 for the same reason.
+* **Not in logs or evidence.** The tooling prints names only. `envcheck.py`'s restart snapshot stores
+  `sha256(NAME=VALUE)` per variable, never a value. The application's configuration errors name the setting,
+  never the value. `reconfigure.sh` allows exactly the profile's names to change at the next start.
 
 Rotation: create the new key, replace the line, restart the unit (staging), or apply the change at the next
 authorized restart (production). Delete the old key in Resend once the new one has delivered a message.
@@ -181,7 +193,8 @@ documented in its docstring and in `deploy/release/README.md`, "Commercial activ
    * a closed (deletion-requested) account;
    * an account whose e-mail is not verified.
 2. `KALILLAC_STAGING_PASSWORD=... python -I -B recovery_staging.py request --base-url https://<staging host>
-   --email <customer> --state <dir> --closed-email <closed> --unverified-email <unverified>`. It must print
+   --email <customer> --state <dir> --closed-email <closed> --unverified-email <unverified>
+   [--access-credential <root-only Access header file>]`. It must print
    `RECOVERY_STAGING_REQUESTED`, and every request must answer the same `202`.
 3. Read the customer's reset e-mail:
    * check its headers (section 1);
@@ -212,8 +225,11 @@ Any failure line (`RECOVERY_STAGING_FAILED ...`, exit 1) or refusal (exit 2) fai
 Then the owner writes the attestation to `$ROLLBACK_PARENT/recovery-staging.approved` (root 600), as the
 tool prints it. Delete the token file and the state directory.
 
-The tool sends no Cloudflare Access credentials. It must run from a machine whose requests reach the staging
-API through the Access policy (`deploy/staging/CLOUDFLARE-ACCESS.md`). Otherwise it fails at the edge.
+Staging sits behind Cloudflare Access. With `--access-credential <file>` (both phases), the tool sends the
+Access service token from the root-only two-line header file that `deploy/staging/CLOUDFLARE-ACCESS.md`
+describes. It never takes the token from the environment and never prints it. Without that option, the tool
+must run from a machine whose requests reach the staging API through the Access policy. A redirect (an Access
+login) is refused, never followed: the step fails at the edge.
 
 ### Owner decisions
 
