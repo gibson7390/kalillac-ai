@@ -300,7 +300,11 @@ jobs:
           # lists (test_public_identity.py -3, test_homepage_handoff.py -1): 2638 -> 2634. test_faq.py keeps its 26:
           # its 13 page checks skip with the withheld reason above (29 -> 42 skipped) and three navigation checks now
           # prove the FAQ unreachable (no chat footer link, no built entry, sitemap entry or chunk, no site link).
-          expected = {"tests": 2634, "passed": 2592, "skipped": 42, "failures": 0, "errors": 0}
+          # Website integration through the password corrections (kalillac-product-ux 7719b4e..ad3a023: /app/
+          # navigation and Spaces, How It Works, gallery, Premium, Settings, Spaces conversation lifecycle, password
+          # form): test_account_ui.py +152, test_homepage_interaction.py +62, test_frontend_error_contract.py +60,
+          # test_account_dashboard.py +2 (from `pytest --collect-only`): 2634 -> 2910, skips unchanged.
+          expected = {"tests": 2910, "passed": 2868, "skipped": 42, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY
