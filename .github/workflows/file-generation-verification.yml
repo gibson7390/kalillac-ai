@@ -173,6 +173,10 @@ jobs:
       # the flag and 1 unset handoff refused, 6 package controls; test_file_worker.py) and, with files disabled,
       # GET /api/plan offers no files, loads nothing of kalillac_files and no /api/files path exists
       # (test_files_chat_handoff.py): 1371. No test was removed or renamed.
+      # The staging-readiness corrections added 12 (test_file_worker.py): the guard is recognized only with the
+      # application's exact enabled semantics; 9 more refusals (disabled values, a value added, inverted sets, the
+      # raw value, another variable, a non-literal set) and 3 accepted spellings of the enabled set: 1383.
+      # No test was removed or renamed.
       # The worker's memory-limit test runs only on POSIX, so it must run here.
       - name: Require every file test to have run
         if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
@@ -184,6 +188,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1371, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1383, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the file verification did not run completely")
           PY

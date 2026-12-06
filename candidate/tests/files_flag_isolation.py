@@ -3,8 +3,10 @@
 Shared by the flag-isolation checks of the file tests. A reference to kalillac_files (an import, a name or a
 string naming it; comments are not code) is allowed only:
 
-* inside `if os.getenv("KALILLAC_FILES_ENABLED", ...) ... in {...}:`, the block that runs only with files
-  enabled (its `else`, and the `not in` block that runs with files disabled, are outside); or
+* inside `if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}:`, the
+  application's own test, which is true only when files are enabled. Only that exact value expression and exactly
+  those enabled values are recognized: any other membership test (disabled values, a value added or missing,
+  `not in`, another variable, the raw value) is not a guard. The `else` of the enabled block is outside it; or
 * inside `if _file_chat_handoff is not None:`, provided `_file_chat_handoff` is bound once to None at module
   level and to anything else only inside the files-enabled block, and nothing rebinds it from a function.
 
@@ -18,11 +20,21 @@ FLAG = "KALILLAC_FILES_ENABLED"
 HANDOFF = "_file_chat_handoff"
 BOM = "﻿"   # A source file may begin with one; Python ignores it, ast.parse of decoded text does not.
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+# The application's enabled semantics (app_fastapi_candidate.py): the value, stripped and lower-cased, is one of these.
+FLAG_VALUE = f"os.getenv({FLAG!r}, '').strip().lower()"
+ENABLED_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def _files_enabled(test) -> bool:
-    return (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In)
-            and "getenv" in ast.unparse(test.left) and repr(FLAG) in ast.unparse(test.left).replace('"', "'"))
+    """True only for `<FLAG_VALUE> in <a literal set, tuple or list of exactly ENABLED_VALUES>`."""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.In)):
+        return False
+    values = test.comparators[0]
+    if ast.unparse(test.left) != FLAG_VALUE or not isinstance(values, (ast.Set, ast.Tuple, ast.List)):
+        return False
+    if not all(isinstance(value, ast.Constant) and isinstance(value.value, str) for value in values.elts):
+        return False
+    return {value.value for value in values.elts} == ENABLED_VALUES
 
 
 def _handoff_set(test) -> bool:
@@ -49,7 +61,8 @@ def _binds_locally(function) -> bool:
                                        *([arguments.kwarg] if arguments.kwarg else []))):
         return True
     for node in ast.walk(function):
-        if node is not function and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))                 and node.name == HANDOFF:
+        if (node is not function and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                and node.name == HANDOFF):
             return True
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == HANDOFF:
             return True

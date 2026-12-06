@@ -261,7 +261,8 @@ def test_the_application_reaches_files_only_behind_their_flag():
     assert any(guard == "flag" for _line, guard in references(source))
 
 
-_ENABLED = 'os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}'
+_VALUE = 'os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower()'
+_ENABLED = _VALUE + ' in {"1", "true", "yes", "on"}'
 _ISOLATED = f"""
 import os
 if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() not in {{"1", "true", "yes", "on"}}:
@@ -289,13 +290,36 @@ async def api_plan():
     "        from kalillac_files.images import EXTENSIONS\n",
     "def inner():\n    _file_chat_handoff = 1\n    if _file_chat_handoff is not None:\n"
     "        import kalillac_files\n",
+    # Only the application's enabled semantics guard: exactly its value expression and exactly its enabled values.
+    f"if {_VALUE} in {{'0', 'false', 'no', 'off'}}:\n    from kalillac_files.store import FileStore\n",
+    f"if {_VALUE} in {{'0', 'false', 'no', 'off', ''}}:\n    _file_chat_handoff = object()\n",
+    f"if {_VALUE} in {{'1', 'true', 'yes', 'on', 'off'}}:\n    from kalillac_files.store import FileStore\n",
+    f"if {_VALUE} in {{'1', 'true', 'yes', 'on', ''}}:\n    from kalillac_files.store import FileStore\n",
+    f"if {_VALUE} not in {{'1', 'true', 'yes', 'on'}}:\n    from kalillac_files.store import FileStore\n",
+    f"if {_VALUE} not in {{'0', 'false', 'no', 'off'}}:\n    from kalillac_files.store import FileStore\n",
+    "if os.getenv('KALILLAC_FILES_ENABLED') in {'1', 'true', 'yes', 'on'}:\n    import kalillac_files\n",
+    "if os.getenv('KALILLAC_FILES_PREVIEW', '').strip().lower() in {'1', 'true', 'yes', 'on'}:\n"
+    "    import kalillac_files\n",
+    f"ENABLED = {{'1', 'true', 'yes', 'on'}}\nif {_VALUE} in ENABLED:\n    import kalillac_files\n",
 ], ids=["import", "from-import", "import-by-name", "in-a-function", "in-the-disabled-block",
         "in-the-enabled-blocks-else", "handoff-set-outside", "handoff-set-by-a-function",
-        "handoff-argument", "handoff-local"])
+        "handoff-argument", "handoff-local", "explicit-disabled-values", "handoff-set-for-disabled-values",
+        "a-disabled-value-added", "the-empty-default-added", "inverted-set", "inverted-disabled-set",
+        "raw-value", "another-variable", "values-not-literal"])
 def test_the_flag_isolation_check_refuses_every_way_around_the_flag(change):
     from files_flag_isolation import violations
     assert violations(_ISOLATED) == []
     assert violations(_ISOLATED + change), change
+
+
+@pytest.mark.parametrize("guard", [
+    _ENABLED,
+    _VALUE + " in ('on', 'yes', 'true', '1')",
+    _VALUE + " in ['1', 'true', 'yes', 'on']",
+], ids=["the-applications-set", "a-tuple-in-another-order", "a-list"])
+def test_the_flag_isolation_check_recognizes_exactly_the_enabled_values(guard):
+    from files_flag_isolation import violations
+    assert violations(_ISOLATED.replace(f"if {_ENABLED}:", f"if {guard}:")) == []
 
 
 def test_the_flag_isolation_check_requires_the_handoff_to_be_set_behind_the_flag():
