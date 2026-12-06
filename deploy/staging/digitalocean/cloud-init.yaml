@@ -15,6 +15,26 @@ write_files:
     permissions: "0644"
     content: |
       create_main_cluster = false
+  # Production's public origin is never reachable from this server, on any port (owner, 2026-12-06). Its private
+  # network already is not (a VPC of its own), and the Cloud Firewall cannot refuse one destination. The address is
+  # not in this public file: the operator replaces <PRODUCTION_ORIGIN_IPV4> from the protected operator record when
+  # pasting this user data (DigitalOcean keeps user data private to the droplet); left unreplaced, nftables refuses
+  # the file, the table is absent and step C6 stops the rehearsal. Written after
+  # the package upgrade (defer) so no package replaces it; loaded by nftables at every boot. The table name has no
+  # "kalillac" in it: the rehearsal reads any such table as a leftover traffic fence (STAGING_REHEARSAL.md).
+  - path: /etc/nftables.conf
+    owner: root:root
+    permissions: "0644"
+    defer: true
+    content: |
+      #!/usr/sbin/nft -f
+      flush ruleset
+      table inet staging_isolation {
+        chain output {
+          type filter hook output priority filter; policy accept;
+          ip daddr <PRODUCTION_ORIGIN_IPV4> counter reject comment "production origin"
+        }
+      }
 
 packages:
   - postgresql-16
@@ -33,5 +53,7 @@ runcmd:
   # No public web listener: Nginx serves only the loopback site installed in phase C.
   - [rm, -f, /etc/nginx/sites-enabled/default]
   - [systemctl, reload-or-restart, nginx]
-  - [systemctl, enable, --now, nftables]
+  - [systemctl, enable, nftables]
+  - [systemctl, restart, nftables]
+  - [sh, -c, "nft list table inet staging_isolation > /root/staging-isolation.txt"]
   - [sh, -c, "echo KALILLAC_STAGING_CLOUD_INIT_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ) > /root/cloud-init-receipt.txt"]

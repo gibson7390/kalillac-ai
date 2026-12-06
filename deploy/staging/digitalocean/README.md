@@ -21,6 +21,7 @@ Files prepared here (no secret in any of them):
 | Region | Any region, but in a **new VPC** of its own (`kalillac-staging-temp`). Never production's VPC, so production's private network is unreachable |
 | Inbound | DigitalOcean Cloud Firewall (free): TCP 22 from the operator's current public address only. Nothing else, not even 80 or 443 |
 | Outbound | The same firewall: TCP 443, TCP 80 (packages; remove it after setup), TCP and UDP 53, UDP 123, TCP and UDP 7844 (Cloudflare Tunnel). Every other port is closed, so production's SSH (22) and database (5432) are unreachable |
+| Production's public address | Refused on every port by the server itself: `cloud-init.yaml` loads an nftables rule that rejects all traffic to production's origin address, supplied by the operator from the protected record, never written in this repository (the Cloud Firewall can only allow, not refuse one destination, and its outbound 443 is open to any address). IPv6 stays off, so there is no second path. Checked in step C6 |
 | Public access | A Cloudflare Tunnel: the server dials out to Cloudflare, so it has no public web port. `staging.kalillac.ai` reaches it only through Cloudflare Access |
 | Login | A new SSH key made only for this server. Never the production key |
 | Encryption | Two LUKS2 volumes on loop files on the droplet's own disk: `/srv/kalillac-rehearsal` (20 GiB) and `/var/lib/postgresql` (10 GiB). The release tooling's volume check accepts a crypt device on a loop file. The operator types the passphrase, and it is stored nowhere. No swap, which the check accepts. No paid Block Storage |
@@ -115,8 +116,10 @@ documentation as of 2026-12-06.
 ### Phase B: provision (the meter starts; record the time; the deadline is 96 hours later)
 
 1. In DigitalOcean, a new project `kalillac-staging-temp`, a new VPC, and the Cloud Firewall from section 1.
-2. The droplet from section 1, with `cloud-init.yaml` as user data, the new SSH key, monitoring on, backups off,
-   tag `kalillac-staging-temp`.
+2. The droplet from section 1, with `cloud-init.yaml` as user data (its `<PRODUCTION_ORIGIN_IPV4>` replaced from the
+   protected operator record first), the new SSH key, monitoring on, backups off,
+   **IPv6 off**, in the new VPC only, tag `kalillac-staging-temp`. Log in with `ssh -o IdentitiesOnly=yes -i <new key>`
+   and never with agent forwarding (`-A`): production's key must never be offered to this server.
 3. Log in, `cloud-init status --wait`, then remove the outbound TCP 80 rule once packages are installed.
 
 ### Phase C: build (`STAGING_REHEARSAL.md` sections 1 to 3)
@@ -136,7 +139,21 @@ documentation as of 2026-12-06.
 * **C5:** complete `/etc/kalillac-rehearsal/staging.env` from `staging.env.draft`. The operator types each secret
   into its root-only file at the terminal: the Access service token, the Stripe key and webhook secret, the Resend
   key and the AI keys.
-* **C6:** the isolation checks of section 3, step 6, and `bash check.sh`.
+* **C6:** the isolation checks of section 3, step 6, and `bash check.sh`. Then prove production's public address is
+  unreachable (each line must print `refused`; any `REACHABLE` stops the rehearsal until it is explained):
+
+  ```
+  nft list table inet staging_isolation                     # the reject rule and its counter; absent = stop
+  origin=$(nft list table inet staging_isolation | grep -oE 'ip daddr [0-9.]+' | cut -d' ' -f3)
+  [ -n "$origin" ] || echo "NO ISOLATION RULE (stop)"
+  for port in 22 80 443 5432; do
+    timeout 5 bash -c "exec 3<>/dev/tcp/$origin/$port" 2>/dev/null && echo "REACHABLE $port" || echo "refused $port"
+  done
+  ip -6 addr show scope global | grep -q inet6 && echo "IPv6 PRESENT (stop)" || echo "no IPv6"
+  ```
+
+  Record the output and the counter (it rises by one per refused attempt) in the evidence, with the address
+  replaced by `<production origin>`: the evidence may be shared, the address is not.
 
 ### Phase D: the rehearsal (`STAGING_REHEARSAL.md` sections 4 to 6)
 
