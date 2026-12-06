@@ -51,10 +51,25 @@ class Gateway:
                                  current_period_end=datetime.now(timezone.utc) + timedelta(days=30),
                                  kalillac_user_id=str(self.user))
 
+    # The closure's customer-wide reading (A3) lists every open Checkout Session, subscription, invoice and
+    # PaymentIntent of the customer, as StripeGateway does; a listing the gateway lacks refuses the closure
+    # (customer_listing_unsupported: hosted run 47596468187). This customer has only the linked subscription
+    # (which the account-wide check skips) and nothing else open, owing or pending.
+    def list_customer_open_checkout_sessions_page(self, *, customer_id, starting_after):
+        from kalillac_billing.gateway import CheckoutSessionPage
+        return CheckoutSessionPage(sessions=(), has_more=False, last_id=None)
+
     def list_customer_subscriptions_page(self, *, customer_id, starting_after):
-        # The customer has only the linked subscription (which the closure's account-wide check skips).
         from kalillac_billing.gateway import SubscriptionPage
         return SubscriptionPage(subscriptions=(), has_more=False, last_id=None)
+
+    def list_customer_invoices_page(self, *, customer_id, starting_after):
+        from kalillac_billing.gateway import InvoicePage
+        return InvoicePage(invoices=(), has_more=False, last_id=None)
+
+    def list_customer_payment_intents_page(self, *, customer_id, starting_after):
+        from kalillac_billing.gateway import PaymentIntentPage
+        return PaymentIntentPage(payment_intents=(), has_more=False, last_id=None)
 
 
 def denied(engine, statement, **params):

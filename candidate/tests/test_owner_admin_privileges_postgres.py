@@ -48,6 +48,9 @@ HOLD = "spending-hold routine"
 ASSUMED = "can be assumed by another role"
 CONNECTIONS = "foreign data or open further database connections"
 OBJECTS = "privileges or ownership on other database objects"
+ROUTINES = "unexpected database, schema, routine, or sequence privileges"
+DBLINK_DEFINER_REVOKES = ("REVOKE ALL ON FUNCTION probe_links.dblink_connect_u(text) FROM PUBLIC",
+                          "REVOKE ALL ON FUNCTION probe_links.dblink_connect_u(text, text) FROM PUBLIC")
 # Private customer content in the database: conversations, their messages, Spaces (with their
 # instructions), the file references of Space messages and the pending Space file operations (reply text
 # and file list). Uploaded file content itself is on disk in the file store, never in the database.
@@ -430,7 +433,16 @@ def test_an_executable_dblink_is_refused(world):
             refused(p, CONNECTIONS)                 # Its routines are PUBLIC-executable SECURITY INVOKER.
             admin_sql(w, "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA probe_links FROM PUBLIC")
             passes(p)
-            admin_sql(w, "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA probe_links TO PUBLIC")
+            # Back to the extension's installed privileges: every routine PUBLIC-executable except the two
+            # SECURITY DEFINER dblink_connect_u, which its install script revokes from PUBLIC (dblink--1.2.sql).
+            admin_sql(w, "GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA probe_links TO PUBLIC",
+                      *DBLINK_DEFINER_REVOKES)
+            refused(p, CONNECTIONS)
+            # PUBLIC EXECUTE on a SECURITY DEFINER routine outside kalillac is refused by the earlier routine
+            # rule, whatever it reaches (the former full re-grant included these two: hosted run 47596468187).
+            admin_sql(w, "GRANT EXECUTE ON FUNCTION probe_links.dblink_connect_u(text) TO PUBLIC")
+            refused(p, ROUTINES)
+            admin_sql(w, *DBLINK_DEFINER_REVOKES)
             refused(p, CONNECTIONS)
         finally:
             admin_sql(w, "DROP EXTENSION dblink", "DROP SCHEMA probe_links")

@@ -711,6 +711,13 @@ refused_with() {   # the probe's sanitized line (names, paths, reasons; never a 
     printf '%s\n' "== want=${want:-<any refusal>} rc=$rc: $*" "$out" >>"$LOGS/credential-probe-refusals.txt"
     ((rc != 0)) && [[ $out == *"$want"* ]]
 }
+loads_exactly() {   # loads_exactly <evidence> <name:path>...: the unit's typed LoadCredential= entries are exactly
+    # these, each once (a duplicate, a missing or an unexpected entry fails), in whatever order systemd lists
+    # them; the probe's output (names and paths only) and status are kept as evidence either way.
+    local evidence=$1 out rc=0; shift; out=$(probe load-credentials "$CRED_UNIT") || rc=$?
+    printf '%s\n' "rc=$rc" "$out" >"$LOGS/$evidence"
+    ((rc == 0)) && [[ "$(LC_ALL=C sort <<<"$out")" == "$(printf '%s\n' "$@" | LC_ALL=C sort)" ]]
+}
 cred_unit() {   # cred_unit [extra [Service] lines...]: the unit file, reloaded
     {
         printf '[Unit]\nDescription=Kalillac credential probe test %s\n[Service]\nType=simple\nExecStart=/bin/sleep 600\n' "$ID"
@@ -729,8 +736,8 @@ systemctl show -p LoadCredential "$CRED_UNIT" >"$LOGS/systemctl-show-loadcredent
 # A source the unit really loads, under another name than the application reads. (A file the unit does not load
 # is refused earlier, for having no entry, and proves nothing about the name.)
 cred_unit "LoadCredential=kalillac_db_password_other:$CDIR/never"
-check "  the unit loads the second file under another name (typed)" \
-    test "$(probe load-credentials "$CRED_UNIT")" == "kalillac_db_password:$CDIR/db"$'\n'"kalillac_db_password_other:$CDIR/never"
+check "  the unit loads the second file under another name (typed): exactly these two entries, in any order" \
+    loads_exactly load-credentials-two-names.txt "kalillac_db_password:$CDIR/db" "kalillac_db_password_other:$CDIR/never"
 check "  another credential name than the application reads: refused" \
     refused_with "as 'kalillac_db_password_other', but the application reads 'kalillac_db_password'" \
     unit "$CRED_UNIT" "$CDIR/never" --name kalillac_db_password
