@@ -53,11 +53,15 @@
 #      the database revision; the latch bound to this deployment and release.
 #   6. public exposure: the traffic fence lifted; the public checks. Prints KALILLAC_RESTORE_HANDOFF_COMPLETE.
 #
-# Any failure before step 6 halts fenced (RESTORE_HANDOFF_HALTED): the service stopped, POST_MIGRATION_LOGIN_ROLES
-# NOLOGIN again with their sessions ended, S and P NOLOGIN without passwords if this deployment's rebind had
-# committed (v1_security_transition.py refence; it refuses on any other latch, so restored verifiers are never
-# erased), the traffic fence left on. Nothing is restored here and no backup is taken. Nothing printed holds a
-# secret.
+# Any failure before the end halts fenced: the edge traffic fence on first, the service and every unit this run
+# started stopped, S and P NOLOGIN without passwords if this deployment's rebind had committed
+# (v1_security_transition.py refence; it refuses on any other latch, so restored verifiers are never erased, and it
+# shows S and P without login or session), POST_MIGRATION_LOGIN_ROLES NOLOGIN again with their sessions ended. Each
+# step is bounded and recorded. Then every condition is read again live (RH-2): the edge reject rule, the service
+# inactive with no process of its user, the restore fence (restorecheck.py --fence), S and P, and no session of a
+# fenced role in the cluster. RESTORE_HANDOFF_HALTED only if all of it is shown; otherwise
+# RESTORE_HANDOFF_HALTED_UNVERIFIED: the service disabled and a record the preflight refuses until an operator has
+# established the fence by hand. Nothing is restored here and no backup is taken. Nothing printed holds a secret.
 set -euo pipefail
 umask 077
 # shellcheck source=deploy/release/lib.sh
@@ -174,10 +178,10 @@ reconcile() {
 }
 
 # restore_binding <command> <arguments...>: the recovery-authority judge (read-only).
-restore_binding() { "$SYSTEM_PYTHON" -I -B "$KD_DIR/restore_binding.py" "$@"; }
+restore_binding() { ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restore_binding.py" "$@"; }
 # restorecheck <arguments...>: restorecheck.py, live and read-only, as the database OS user's peer.
 restorecheck() {
-    "$SYSTEM_PYTHON" -I -B "$KD_DIR/restorecheck.py" --db-os-user "$DB_OS_USER" --database "$DB_NAME" \
+    ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restorecheck.py" --db-os-user "$DB_OS_USER" --database "$DB_NAME" \
         --revision "$DB_REVISION" "$@"
 }
 # restore_identity: "<cluster system identifier>:<database oid>", as restorecheck.py's target_identity reads it.
@@ -201,37 +205,232 @@ restore_fence_holds() {
         || { log "the restore fence before $step is not this qualified target's: $(tail -n 1 "$out")"; return 1; }
 }
 
-halt_fenced() {   # every failure before the exposure: fenced, nothing served, nothing new able to log in
-    set +e
-    systemctl stop "$SERVICE" >/dev/null 2>&1
-    e2_settle >/dev/null 2>&1
-    if ((REBIND_APPLIED)) || [[ $(v1_latch 2>/dev/null) == "active $DEPLOYMENT_ID "* ]]; then
-        # A rebind of this deployment committed (in this run or an earlier one): S and P NOLOGIN without passwords
-        # (the tool itself refuses any other latch, so restored verifiers are never erased). The next run redoes
-        # it with the same release, target and credential files.
-        [[ -z $IDENTITY ]] || e2 refence refence --expect-target "$IDENTITY" --apply >/dev/null 2>&1
-        e2_settle >/dev/null 2>&1
-    fi
-    if ((UNFENCED)); then
-        psql_admin "$(for r in $POST_MIGRATION_LOGIN_ROLES; do printf 'ALTER ROLE %s NOLOGIN; ' "$r"; done)" >/dev/null 2>&1
-        psql_admin "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
-                    WHERE usename = ANY ($(sql_names $POST_MIGRATION_LOGIN_ROLES))" >/dev/null 2>&1
-    fi
-    ((TRAFFIC_FENCED)) || traffic_fence_on >/dev/null 2>&1
+# ---------------------------------------------------------------- the halt: fenced, and shown to be (RH-2)
+# Nothing about a halt is assumed. Each cleanup step is bounded and its outcome recorded (never discarded); then
+# every condition is read again, live. RESTORE_HANDOFF_HALTED only when every step succeeded and every condition is
+# shown; otherwise RESTORE_HANDOFF_HALTED_UNVERIFIED names what is not established, disables the service (no start
+# at boot, when the edge fence, an nft table, is gone) and leaves UNVERIFIED_HALT, which the preflight refuses until
+# an operator has established the fence by hand and removed it. Every line is a fixed identifier: no secret.
+readonly HALT_STEP_SECONDS=120      # one cleanup step: a stop, the refence, one statement
+readonly HALT_CHECK_SECONDS=60      # one verification read
+readonly HALT_SETTLE_SECONDS=30     # for ended sessions and stopped processes to be gone
+declare -a HALT_BOUND=()            # the halt's bound on restorecheck.py and restore_binding.py
+HALT_EVIDENCE=/dev/null
+HALT_UNVERIFIED=""
+HALT_ENABLED_BEFORE=unknown
+UNVERIFIED_HALT=""
+
+halt_note() {   # halt_note <step|check> <name> <ok|failed|verified|unverified> [fixed reason]: printed and recorded
+    local line="halt $1 $2 $3${4:+ $4}"
+    printf '  %s\n' "$line"
+    printf '%s\n' "$line" >>"$HALT_EVIDENCE" 2>/dev/null
+    [[ $3 == ok || $3 == verified ]] || HALT_UNVERIFIED+="${HALT_UNVERIFIED:+ }$2"
 }
+halt_sql() {      # halt_sql <statement>: as the database OS user's peer, bounded
+    timeout -k 5 "$HALT_STEP_SECONDS" runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 \
+        -d "$DB_NAME" -c "$1" 2>/dev/null
+}
+halt_sql_ro() {   # halt_sql_ro <query>: the same, read-only
+    timeout -k 5 "$HALT_CHECK_SECONDS" runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 \
+        -d "$DB_NAME" -c 'SET default_transaction_read_only = on' -c "$1" 2>/dev/null
+}
+halt_unit_state() {   # <unit>: its ActiveState, or "unknown" when systemd does not answer within the bound
+    local state
+    state=$(timeout -k 5 "$HALT_CHECK_SECONDS" systemctl show -p ActiveState --value "$1" 2>/dev/null) || state=""
+    state=${state//[^a-z-]/}
+    printf '%s' "${state:-unknown}"
+}
+halt_units() {    # every transient unit this run started (the V1 tool, the reconciliation)
+    [[ -n ${ROLLBACK_DIR:-} ]] || return 0
+    cat -- "$ROLLBACK_DIR/e2-units" "$ROLLBACK_DIR/reconcile-units" 2>/dev/null \
+        | { grep -Ex 'kalillac-(v1-transition|restore-reconcile)-[A-Za-z0-9._-]+\.service' || true; } | sort -u
+}
+edge_fence_verified() {   # the reject rule for EDGE_USER's connections to LISTEN_PORT, read from nft itself
+    local uid rules
+    uid=$(id -u "$EDGE_USER" 2>/dev/null) && [[ $uid =~ ^[1-9][0-9]*$ ]] || return 1
+    traffic_fence_holds || return 1
+    rules=$(timeout -k 5 "$HALT_CHECK_SECONDS" nft list table inet "$TRAFFIC_TABLE" 2>/dev/null) || return 1
+    grep -Eq "skuid (\"?${EDGE_USER}\"?|${uid}) .*dport ${LISTEN_PORT} .*reject" <<<"$rules"
+}
+# The V1 tool's own verified outcome (v1_security_transition.py refence): S and P unable to log in, no session left.
+readonly REFENCE_VERIFIED='^\{"applied": true, "command": "refence", "logins": 0, "sessions_ended": [0-9]+, "sessions_remaining": 0, "to": "fenced"\}$'
+
+halt_fenced() {   # every failure before the exposure: fence, stop, refence, NOLOGIN; each bounded and recorded
+    set +e
+    local unit job tries status latch=""
+    export PGCONNECT_TIMEOUT=10 PGOPTIONS="-c statement_timeout=30000 -c lock_timeout=10000"
+    HALT_BOUND=(timeout -k 5 "$HALT_CHECK_SECONDS")
+    [[ -n ${ROLLBACK_DIR:-} && -d $ROLLBACK_DIR/state ]] && HALT_EVIDENCE=$ROLLBACK_DIR/state/halt.txt
+    # 1. the edge first: nothing public reaches the service while the rest is undone
+    if [[ -n $EDGE_USER ]]; then
+        if traffic_fence_on >/dev/null 2>&1; then halt_note step edge_fence_on ok
+        else halt_note step edge_fence_on failed nft_refused; fi
+    fi
+    # 2. the service; a stop that fails or outlives its bound is followed by SIGKILL to the whole unit
+    if timeout -k 10 "$HALT_STEP_SECONDS" systemctl stop "$SERVICE" >/dev/null 2>&1; then
+        halt_note step service_stop ok
+    else
+        halt_note step service_stop failed stop_failed_or_timed_out
+        if timeout -k 5 30 systemctl kill --signal=SIGKILL "$SERVICE" >/dev/null 2>&1; then halt_note step service_kill ok
+        else halt_note step service_kill failed kill_failed; fi
+    fi
+    # 3. every unit this run started, if still running
+    for unit in $(halt_units); do
+        [[ $(halt_unit_state "$unit") =~ ^(inactive|failed)$ ]] && continue
+        if timeout -k 10 "$HALT_STEP_SECONDS" systemctl stop "$unit" >/dev/null 2>&1; then halt_note step transient_unit_stop ok "$unit"
+        else halt_note step transient_unit_stop failed "$unit"; fi
+    done
+    # 4. a rebind of this deployment committed (in this run or an earlier one): S and P NOLOGIN without passwords,
+    # every session of theirs ended and shown ended by the tool (it refuses any other latch, so restored verifiers
+    # are never erased). The next run redoes it with the same release, target and credential files.
+    latch=$(v1_latch 2>/dev/null) || halt_note step v1_latch_read failed unreadable
+    if ((REBIND_APPLIED)) || [[ -z $latch || $latch == "active $DEPLOYMENT_ID "* ]]; then
+        if [[ -z $IDENTITY ]]; then
+            halt_note step v1_refence failed no_qualified_target
+        else
+            e2 refence refence --expect-target "$IDENTITY" --apply >"$ROLLBACK_DIR/state/halt-refence.txt" 2>&1 &
+            job=$! tries=0
+            while kill -0 "$job" 2>/dev/null && ((tries++ < HALT_STEP_SECONDS)); do sleep 1; done
+            E2_UNIT=kalillac-v1-transition-$RELEASE_SHORT-$TS-refence.service
+            e2_settle >/dev/null 2>&1                 # its unit stopped if it outlived the bound
+            kill -KILL "$job" 2>/dev/null             # TERM is ignored during the halt, and inherited as ignored
+            wait "$job"; status=$?
+            if ((status == 0)) && [[ $(tail -n 1 "$ROLLBACK_DIR/state/halt-refence.txt") =~ $REFENCE_VERIFIED ]]; then
+                halt_note step v1_refence ok
+            else
+                halt_note step v1_refence failed "exit_$status"
+            fi
+        fi
+    else
+        halt_note step v1_refence ok no_committed_rebind
+    fi
+    # 5. NOLOGIN for every POST_MIGRATION_LOGIN_ROLE (again, whatever this run did), then their sessions ended
+    if halt_sql "$(for r in $POST_MIGRATION_LOGIN_ROLES; do printf 'ALTER ROLE %s NOLOGIN; ' "$r"; done)" >/dev/null; then
+        halt_note step login_roles_nologin ok
+    else
+        halt_note step login_roles_nologin failed statement_failed_or_timed_out
+    fi
+    if halt_sql "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity
+                 WHERE usename = ANY ($(sql_names $POST_MIGRATION_LOGIN_ROLES)) AND pid <> pg_catalog.pg_backend_pid()" >/dev/null; then
+        halt_note step login_role_sessions_end ok
+    else
+        halt_note step login_role_sessions_end failed statement_failed_or_timed_out
+    fi
+    halt_verify
+}
+
+halt_verify() {   # every condition read again, live: nothing the steps above reported is taken as evidence
+    local state pid out n tries broken unit status left=""
+    # The edge: the reject rule itself, read from nft.
+    if [[ -z $EDGE_USER ]]; then halt_note check edge_fence unverified no_edge_user_configured
+    elif edge_fence_verified; then halt_note check edge_fence verified
+    else halt_note check edge_fence unverified reject_rule_absent; fi
+    # The service: inactive, no main process.
+    state=$(halt_unit_state "$SERVICE")
+    pid=$(timeout -k 5 "$HALT_CHECK_SECONDS" systemctl show -p MainPID --value "$SERVICE" 2>/dev/null) || pid=""
+    if [[ $state =~ ^(inactive|failed)$ && $pid == 0 ]]; then halt_note check service_stopped verified
+    else halt_note check service_stopped unverified "active_state=$state"; fi
+    for unit in $(halt_units); do
+        state=$(halt_unit_state "$unit")
+        [[ $state =~ ^(inactive|failed)$ ]] || left+="${left:+,}$unit=$state"
+    done
+    if [[ -z $left ]]; then halt_note check transient_units_ended verified
+    else halt_note check transient_units_ended unverified "$left"; fi
+    # No process of the application's user is left (the service, its children, the units run in its context).
+    for ((tries = 0; ; tries++)); do
+        [[ -n $SVC_USER ]] || { n=unknown_user; break; }
+        out=$(timeout -k 5 "$HALT_CHECK_SECONDS" pgrep -u "$SVC_USER"); status=$?
+        ((status == 0 || status == 1)) || { n=unreadable; break; }
+        n=$(grep -c . <<<"$out")
+        ((n == 0 || tries >= HALT_SETTLE_SECONDS)) && break
+        sleep 1
+    done
+    if [[ $n == 0 ]]; then halt_note check application_processes verified
+    else halt_note check application_processes unverified "remaining=$n"; fi
+    # The database: restorecheck.py --fence on the qualified target, judged whole (the same reading as before the
+    # rotation): every POST_MIGRATION_LOGIN_ROLE and every role reaching V1 authority (S, P) unable to log in, no
+    # non-superuser session in DB_NAME, the target and its revision.
+    for ((tries = 0; ; tries += 2)); do
+        restore_fence_holds halt $POST_MIGRATION_LOGIN_ROLES >/dev/null 2>&1 && break
+        ((tries >= HALT_SETTLE_SECONDS)) && break
+        sleep 2
+    done
+    out=$ROLLBACK_DIR/state/fence-halt.txt
+    if [[ -n $IDENTITY ]] && grep -qx FENCE_HOLDS "$out" 2>/dev/null && [[ $(tail -n 1 "$out") == fence_holds ]]; then
+        halt_note check database_fence verified
+    else
+        broken=$(sed -n 's/^FENCE_BROKEN //p' "$out" 2>/dev/null | tr -cd 'a-z_ ' | tr ' ' ',')
+        halt_note check database_fence unverified "${broken:-unreadable}"
+    fi
+    # S and P explicitly: the fence's own V1-authority check passed, and the refence (when one was needed) showed
+    # every session of S and P ended and neither able to log in.
+    if grep -qxF '{"check": "v1_authority_logins", "ok": true, "value": "0"}' "$out" 2>/dev/null \
+            && [[ " $HALT_UNVERIFIED " != *" v1_refence "* && " $HALT_UNVERIFIED " != *" v1_latch_read "* ]]; then
+        halt_note check s_and_p_fenced verified
+    else
+        halt_note check s_and_p_fenced unverified not_shown
+    fi
+    # No session of a POST_MIGRATION_LOGIN_ROLE anywhere in the cluster (the fence above reads DB_NAME only).
+    for ((tries = 0; ; tries++)); do
+        n=$(halt_sql_ro "SELECT count(*) FROM pg_catalog.pg_stat_activity
+                         WHERE usename = ANY ($(sql_names $POST_MIGRATION_LOGIN_ROLES)) AND pid <> pg_catalog.pg_backend_pid()") \
+            && [[ $n =~ ^[0-9]+$ ]] || { n=unreadable; break; }
+        ((n == 0 || tries >= HALT_SETTLE_SECONDS)) && break
+        sleep 1
+    done
+    if [[ $n == 0 ]]; then halt_note check login_role_sessions verified
+    else halt_note check login_role_sessions unverified "remaining=$n"; fi
+}
+
+halt_unverified() {   # no start at boot and no rerun until an operator has established the fence by hand
+    HALT_ENABLED_BEFORE=$(timeout -k 5 "$HALT_CHECK_SECONDS" systemctl is-enabled "$SERVICE" 2>/dev/null)
+    HALT_ENABLED_BEFORE=${HALT_ENABLED_BEFORE//[^a-z-]/}
+    HALT_ENABLED_BEFORE=${HALT_ENABLED_BEFORE:-unknown}
+    if timeout -k 10 "$HALT_STEP_SECONDS" systemctl disable --quiet "$SERVICE" >/dev/null 2>&1; then
+        halt_note step service_disable ok "was_$HALT_ENABLED_BEFORE"
+    else
+        halt_note step service_disable failed "was_$HALT_ENABLED_BEFORE"
+    fi
+    if {
+        echo "phase=$PHASE"
+        echo "halted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "not_established=$HALT_UNVERIFIED"
+        echo "service_enabled_before=$HALT_ENABLED_BEFORE"
+        echo "evidence=${ROLLBACK_DIR:-}"
+    } >"$UNVERIFIED_HALT.new" 2>/dev/null && chmod 600 "$UNVERIFIED_HALT.new" && mv -f -- "$UNVERIFIED_HALT.new" "$UNVERIFIED_HALT"
+    then
+        halt_note step unverified_record ok
+    else
+        halt_note step unverified_record failed write_failed
+    fi
+}
+
 on_exit() {
-    local status=$1
+    local status=$1 line=$FAILED_LINE
     trap - EXIT
     if ((DONE)); then exit 0; fi
     echo
-    echo "RESTORE_HANDOFF_HALTED in phase $PHASE${FAILED_LINE:+ (line $FAILED_LINE)}"
-    if [[ $PHASE != preflight ]]; then
-        trap '' INT TERM HUP          # the halt itself always completes
-        halt_fenced
-        echo "  The service is stopped, [$POST_MIGRATION_LOGIN_ROLES] are NOLOGIN again and the edge traffic fence is on."
-        echo "  Run this handoff again once the cause is fixed: a committed rebind is resumed, nothing else is repeated twice."
-        [[ -z ${ROLLBACK_DIR:-} ]] || echo "  State: $ROLLBACK_DIR"
+    if [[ $PHASE == preflight ]]; then          # nothing was changed
+        echo "RESTORE_HANDOFF_HALTED in phase preflight${line:+ (line $line)}"
+        exit $((status == 0 ? 1 : status))
     fi
+    trap '' INT TERM HUP                        # the halt itself always completes; each of its steps is bounded
+    echo "The handoff failed in phase $PHASE${line:+ (line $line)}: fencing, then verifying the fence"
+    halt_fenced
+    if [[ -z $HALT_UNVERIFIED ]]; then
+        echo "RESTORE_HANDOFF_HALTED in phase $PHASE${line:+ (line $line)}"
+        echo "  Verified live: $SERVICE stopped with no process of $SVC_USER left; [$POST_MIGRATION_LOGIN_ROLES], S and P"
+        echo "  unable to log in, with no session; the edge traffic fence on."
+        echo "  Run this handoff again once the cause is fixed: a committed rebind is resumed, nothing else is repeated twice."
+    else
+        halt_unverified
+        echo "RESTORE_HANDOFF_HALTED_UNVERIFIED in phase $PHASE${line:+ (line $line)}"
+        echo "  NOT ESTABLISHED: $HALT_UNVERIFIED"
+        echo "  OPERATOR INTERVENTION REQUIRED. Do not start $SERVICE and do not lift the edge traffic fence until each"
+        echo "  condition is established by hand. $SERVICE was disabled (it was '$HALT_ENABLED_BEFORE')."
+        echo "  This handoff refuses to run again until $UNVERIFIED_HALT is removed."
+    fi
+    [[ -z ${ROLLBACK_DIR:-} ]] || echo "  Evidence: $ROLLBACK_DIR/state/halt.txt"
     exit $((status == 0 ? 1 : status))
 }
 FAILED_LINE=""
@@ -242,7 +441,10 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 # ================================================================ 0. preflight (read-only)
 log "Preflight"
 require_root_and_tools
-for tool in psql systemd-run; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
+for tool in psql systemd-run timeout pgrep; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
+UNVERIFIED_HALT=$ROLLBACK_PARENT/restore-handoff-unverified-$DB_NAME
+[[ ! -e $UNVERIFIED_HALT && ! -L $UNVERIFIED_HALT ]] \
+    || die "an earlier handoff halted without showing its fence ($UNVERIFIED_HALT): establish it by hand, re-enable $SERVICE if it was enabled, then remove that record"
 [[ $DB_CHECK == psql-peer ]] || die "the restore handoff needs DB_CHECK=psql-peer"
 [[ -n $POST_MIGRATION_LOGIN_ROLES && -n $RUNTIME_CREDENTIALS && -n $DEPLOYMENT_ID ]] \
     || die "production.env: POST_MIGRATION_LOGIN_ROLES, RUNTIME_CREDENTIALS and DEPLOYMENT_ID are required"

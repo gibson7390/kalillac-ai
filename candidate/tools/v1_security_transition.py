@@ -69,6 +69,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -87,6 +88,10 @@ class Refused(Exception):
 
 class Failed(Exception):
     pass
+
+
+class Unfenced(Failed):
+    """refence committed NOLOGIN, but S and P were not shown fenced within the bound (a login or a session left)."""
 
 
 def scram_verifier(password, iterations=4096, salt=None):
@@ -203,6 +208,9 @@ def _verifier_accepts(password, verifier, role):
 
 _FENCED_SESSIONS = ("FROM pg_catalog.pg_stat_activity WHERE usename = ANY(:r)"
                     " AND pid <> pg_catalog.pg_backend_pid()")
+_FENCED_LOGINS = "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolcanlogin AND rolname = ANY(:r)"
+REFENCE_SETTLE_SECONDS = 15.0
+REFENCE_POLL_SECONDS = 0.25
 
 
 def refence(connection, *, deployment=None, apply=True):
@@ -213,7 +221,9 @@ def refence(connection, *, deployment=None, apply=True):
     Without apply nothing live is touched: the statements run in a transaction that is rolled back, and no session
     is ended (ending a backend cannot be rolled back); the sessions that apply would end are only counted. With
     apply, the NOLOGIN is committed first and only then is every remaining session of S and P ended, so no login
-    can begin between the two."""
+    can begin between the two. Ending a backend only signals it: S and P count as fenced only once neither can log
+    in and no session of either is left anywhere in the cluster, each read in a new transaction (a fresh activity
+    snapshot) within REFENCE_SETTLE_SECONDS; otherwise Unfenced, with the counts."""
     from sqlalchemy import text
     roles = _roles()
     fenced = [roles["service"], roles["operator"]]
@@ -238,7 +248,18 @@ def refence(connection, *, deployment=None, apply=True):
     with connection.begin():
         ended = connection.execute(text("SELECT count(*) FILTER (WHERE pg_catalog.pg_terminate_backend(pid)) "
                                         + _FENCED_SESSIONS), {"r": fenced}).scalar_one()
-    return {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": ended}
+    deadline = time.monotonic() + REFENCE_SETTLE_SECONDS
+    while True:
+        with connection.begin():
+            logins = connection.execute(text(_FENCED_LOGINS), {"r": fenced}).scalar_one()
+            remaining = connection.execute(text("SELECT count(*) " + _FENCED_SESSIONS), {"r": fenced}).scalar_one()
+        if logins == 0 and remaining == 0:
+            return {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": ended,
+                    "logins": 0, "sessions_remaining": 0}
+        if time.monotonic() >= deadline:
+            raise Unfenced(f"S and P are not shown fenced: {int(logins)} can log in and {int(remaining)} session(s)"
+                           f" remain after {REFENCE_SETTLE_SECONDS:g}s")
+        time.sleep(REFENCE_POLL_SECONDS)
 
 
 def rebind(connection, *, environ, read_file, release_sha=None, apply=False, resumable=False, begun=False):
@@ -493,7 +514,7 @@ def _rebind_begun(record, deployment):
 
 # A recorded rebind authorizes resuming only if it may have committed: applied, resumed, fenced again after a
 # failed service login, or interrupted (no outcome recorded). A refused or rolled-back rebind changed nothing.
-AUTHORIZING_OUTCOMES = frozenset({"applied", "resumed", "failed_and_refenced", None})
+AUTHORIZING_OUTCOMES = frozenset({"applied", "resumed", "failed_and_refenced", "failed_refence_unverified", None})
 _TARGET_SQL = ("SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text"
                " FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
 
@@ -673,6 +694,9 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
         except Refused as refused:
             print(f"refused: {refused}")
             outcome, code = "refused", 2
+        except Unfenced as unfenced:        # NOLOGIN committed; a login or session left: not a rollback
+            print(f"failed: {unfenced}")
+            outcome, code = "refence_unverified", 1
         except Failed as failed:
             print(f"failed and rolled back: {failed}")
             outcome, code = "failed", 1
@@ -688,9 +712,13 @@ def run(argv, *, admin_engine_factory, environ, read_file, verify_service=None):
                 outcome, code = "failed_and_rolled_back", 1
             elif apply and args.command == "rebind" and verify_service is not None and not verify_service():
                 print("failed: S could not log in through the application path; S and P are NOLOGIN again")
-                with engine.connect() as connection:
-                    refence(connection)
                 outcome, code = "failed_and_refenced", 1
+                try:
+                    with engine.connect() as connection:
+                        refence(connection)
+                except Unfenced as unfenced:
+                    print(f"failed: {unfenced}")
+                    outcome = "failed_refence_unverified"
         if apply:
             _append(record, {**entry, "at": datetime.now(timezone.utc).isoformat(), "phase": "outcome",
                              "outcome": outcome})

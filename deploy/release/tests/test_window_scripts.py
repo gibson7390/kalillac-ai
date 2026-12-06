@@ -384,13 +384,44 @@ def test_the_restore_handoff_order_fenced_until_verified():
 def test_a_halted_restore_handoff_stays_fenced():
     source = text("restore-handoff.sh")
     halt = _function(source, "halt_fenced")
-    ordered(halt, ['systemctl stop "$SERVICE"', "e2_settle",
-                   '[[ $(v1_latch 2>/dev/null) == "active $DEPLOYMENT_ID "* ]]',
-                   'e2 refence refence --expect-target "$IDENTITY" --apply',
-                   "NOLOGIN", "pg_terminate_backend", "traffic_fence_on"])
+    ordered(halt, ["traffic_fence_on",                                   # the edge first
+                   'systemctl stop "$SERVICE"', "systemctl kill --signal=SIGKILL",
+                   'systemctl stop "$unit"',
+                   'latch=$(v1_latch 2>/dev/null)', '$latch == "active $DEPLOYMENT_ID "*',
+                   'e2 refence refence --expect-target "$IDENTITY" --apply', "e2_settle", "kill -KILL",
+                   "$REFENCE_VERIFIED", "NOLOGIN", "pg_terminate_backend", "halt_verify"])
     assert "traffic_fence_off" not in halt
     on_exit = _function(source, "on_exit")
-    ordered(on_exit, ["if ((DONE)); then exit 0; fi", "RESTORE_HANDOFF_HALTED", "trap '' INT TERM HUP", "halt_fenced"])
+    ordered(on_exit, ["if ((DONE)); then exit 0; fi", "trap '' INT TERM HUP", "halt_fenced",
+                      'if [[ -z $HALT_UNVERIFIED ]]; then', "RESTORE_HANDOFF_HALTED in phase $PHASE",
+                      "halt_unverified", "RESTORE_HANDOFF_HALTED_UNVERIFIED in phase $PHASE"])
+    # Success is printed only after the verification, never before it.
+    assert on_exit.index("halt_fenced") < on_exit.index("RESTORE_HANDOFF_HALTED in phase $PHASE")
+
+
+def test_an_unverified_halt_blocks_every_rerun_from_the_preflight():
+    source = text("restore-handoff.sh")
+    body = source[source.index("# ================================================================ 0. preflight"):]
+    ordered(body, ["UNVERIFIED_HALT=$ROLLBACK_PARENT/restore-handoff-unverified-$DB_NAME",
+                   "[[ ! -e $UNVERIFIED_HALT && ! -L $UNVERIFIED_HALT ]]", "db_revision", "acquire_deploy_lock",
+                   "traffic_fence_on"])
+
+
+def test_the_halt_reads_the_v1_tools_own_verified_refence_and_the_fences_own_lines():
+    """The halt's patterns are exactly what the tools print: the refence summary json.dumps(..., sort_keys=True)
+    (v1_security_transition.run) and restorecheck.py --fence's check line for V1 authority."""
+    import json
+    source = text("restore-handoff.sh")
+    pattern = re.search(r"readonly REFENCE_VERIFIED='([^']+)'", source).group(1)
+    summary = {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": 2, "logins": 0,
+               "sessions_remaining": 0}
+    assert re.fullmatch(pattern, json.dumps(summary, sort_keys=True))
+    for unfenced in ({**summary, "sessions_remaining": 1}, {**summary, "logins": 1},
+                     {k: v for k, v in summary.items() if k not in ("logins", "sessions_remaining")}):
+        assert not re.fullmatch(pattern, json.dumps(unfenced, sort_keys=True))
+    line = json.dumps({"check": "v1_authority_logins", "value": "0", "ok": True}, sort_keys=True)
+    assert f"'{line}'" in _function(source, "halt_verify")
+    assert 'print(json.dumps(result, sort_keys=True))' in text("restorecheck.py")
 
 
 def test_the_restore_handoff_takes_no_receipt_as_recovery_authority():
@@ -594,3 +625,179 @@ def test_the_recovery_probe_fails_unless_the_route_answers_the_canonical_origin_
     out, requests = _probe(tmp_path, origin=origin, configured=configured, app=app)
     assert "PROBE_PASSED" not in out and refusal in out, out
     assert len(requests) == sent
+
+
+# ---------------------------------------------------------------- RH-2: the halt is verified, never assumed
+# restore-handoff.sh's REAL halt (halt_fenced, halt_verify, halt_unverified, on_exit and their helpers), extracted and
+# run in bash. Every outside effect is a stub driven by KD_* variables: systemd, nft, psql, pgrep, the V1 tool and
+# restorecheck.py. Each case injects partial or complete cleanup failures; success may be printed only when every
+# condition is read back as established.
+HALT_STUBS = r"""
+set +e
+T=$KD_T
+command -v cygpath >/dev/null && T=$(cygpath -u "$T")
+CALLS=$T/calls
+log() { :; }
+sleep() { :; }
+timeout() { shift 3; "$@"; }
+id() { [[ $1 == -u ]] && { echo 33; return 0; }; command id "$@"; }
+sql_names() { local n out=""; for n in "$@"; do out+="${out:+,}'$n'"; done; printf 'ARRAY[%s]::name[]' "${out:-NULL}"; }
+systemctl() {
+    echo "systemctl $*" >>"$CALLS"
+    [[ ${KD_SYSTEMD_DOWN:-0} == 1 ]] && return 1
+    case "$1 $2" in
+        "stop $SERVICE") return "${KD_STOP:-0}" ;;
+        "stop kalillac-"*) return "${KD_UNIT_STOP:-0}" ;;
+        "kill --signal=SIGKILL") return "${KD_KILL:-0}" ;;
+        "is-enabled $SERVICE") echo enabled ;;
+        "disable --quiet") return "${KD_DISABLE:-0}" ;;
+        "show -p")
+            case "$3 $5" in
+                "ActiveState $SERVICE") echo "${KD_SERVICE_STATE:-inactive}" ;;
+                "MainPID $SERVICE") echo "${KD_MAINPID:-0}" ;;
+                "ActiveState "*) echo "${KD_UNIT_STATE:-inactive}" ;;
+            esac ;;
+    esac
+}
+traffic_fence_on() { echo "traffic_fence_on" >>"$CALLS"; return "${KD_EDGE_ON:-0}"; }
+traffic_fence_holds() { return "${KD_EDGE_HOLDS:-0}"; }
+nft() { [[ ${KD_EDGE_HOLDS:-0} == 0 ]] || return 1
+        printf 'table inet %s {\n\tchain output {\n' "$TRAFFIC_TABLE"
+        printf '\t\tmeta skuid %s tcp dport %s counter packets 0 bytes 0 reject with tcp reset\n' \
+            "${KD_EDGE_RULE_USER:-www-data}" "${KD_EDGE_RULE_PORT:-8000}"
+        printf '\t}\n}\n'; }
+v1_latch() { [[ ${KD_DB_DOWN:-0} == 1 || ( -n ${KD_LATCH+x} && -z $KD_LATCH ) ]] && return 1
+             printf '%s' "${KD_LATCH:-active prod-1 $(printf 'c%.0s' {1..40})}"; }
+e2() { echo "e2 $*" >>"$CALLS"
+       [[ ${KD_REFENCE_HANGS:-0} == 1 ]] && command sleep 3
+       [[ ${KD_DB_DOWN:-0} == 1 ]] && { echo "unexpected_error OperationalError"; return 1; }
+       [[ -n ${KD_REFENCE_OUT+x} ]] && { printf '%s\n' "$KD_REFENCE_OUT"; return "${KD_REFENCE_RC:-0}"; }
+       printf '{"applied": true, "command": "refence", "logins": 0, "sessions_ended": 1, '
+       printf '"sessions_remaining": 0, "to": "fenced"}\n'
+       return "${KD_REFENCE_RC:-0}"; }
+e2_settle() { return 0; }
+runuser() {
+    local sql=${!#}
+    echo "psql $sql" | tr '\n' ' ' >>"$CALLS"; echo >>"$CALLS"
+    [[ ${KD_DB_DOWN:-0} == 1 ]] && return 2
+    case $sql in
+        *"ALTER ROLE"*) return "${KD_NOLOGIN_RC:-0}" ;;
+        *pg_terminate_backend*) echo 1; return "${KD_TERMINATE_RC:-0}" ;;
+        *"SELECT count(*) FROM pg_catalog.pg_stat_activity"*) echo "${KD_SESSIONS:-0}" ;;
+    esac
+}
+pgrep() { [[ ${KD_PGREP_FAILS:-0} == 1 ]] && return 3; [[ -n ${KD_PROCS:-} ]] || return 1; printf '%s\n' $KD_PROCS; }
+restorecheck() {
+    [[ ${KD_DB_DOWN:-0} == 1 ]] && return 2
+    local check ok broken=""
+    for check in target_identity revision prepared_transactions fenced_roles_present fenced_roles_that_can_log_in \
+                 v1_authority_logins application_sessions_open; do
+        ok=true; [[ " ${KD_BROKEN:-} " == *" $check "* ]] && { ok=false; broken+=" $check"; }
+        printf '{"check": "%s", "ok": %s, "value": "0"}\n' "$check" "$ok"
+    done
+    if [[ -n $broken ]]; then echo "FENCE_BROKEN${broken}"; return 2; fi
+    echo FENCE_HOLDS
+}
+restore_binding() { [[ $1 == fence ]] && grep -qx FENCE_HOLDS "$2" && echo fence_holds; }
+SERVICE=kalillac.service SVC_USER=kalillac EDGE_USER=${KD_EDGE_USER-www-data} LISTEN_PORT=8000
+TRAFFIC_TABLE=kalillac_traffic_fence POST_MIGRATION_LOGIN_ROLES="kalillac_app kalillac_worker"
+DB_OS_USER=postgres DB_NAME=kalillac DB_REVISION=0039_billing_closure_guard DEPLOYMENT_ID=prod-1
+IDENTITY=7311234567890123456:16384 RELEASE_SHORT=cccccccccccc TS=20261205T000000Z E2_UNIT=""
+REBIND_APPLIED=${KD_REBIND:-1} PHASE=${KD_PHASE:-reconciliation} FAILED_LINE=342 DONE=0
+ROLLBACK_PARENT=$T ROLLBACK_DIR=$T/run
+mkdir -p "$ROLLBACK_DIR/state"; : >"$CALLS"
+[[ -z ${KD_UNITS:-} ]] || printf '%s\n' $KD_UNITS >"$ROLLBACK_DIR/reconcile-units"
+"""
+
+
+def _halt(tmp_path, **env):
+    source = text("restore-handoff.sh")
+    block = source[source.index("# ---------------------------------------------------------------- the halt: fenced"):
+                   source.index('FAILED_LINE=""\ntrap')]
+    script = tmp_path / "halt.sh"
+    script.write_bytes((HALT_STUBS + _function(source, "restore_fence_holds") + block
+                        + "UNVERIFIED_HALT=$T/restore-handoff-unverified-kalillac\non_exit 1\n").encode())
+    done = _subprocess.run([_BASH, str(script)], capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, KD_T=str(tmp_path), **{k: str(v) for k, v in env.items()}))
+    calls = (tmp_path / "calls").read_text(encoding="utf-8") if (tmp_path / "calls").exists() else ""
+    evidence = tmp_path / "run" / "state" / "halt.txt"
+    return done.returncode, done.stdout + done.stderr, calls, evidence.read_text() if evidence.exists() else ""
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("env", [{}, {"KD_REBIND": 0, "KD_LATCH": "active restored-7 -"}, {"KD_PHASE": "exposed"}],
+                         ids=["committed_rebind_refenced", "no_rebind_restored_fence", "exposure_failed"])
+def test_a_halt_whose_every_condition_is_shown_reports_halted(tmp_path, env):
+    code, out, calls, evidence = _halt(tmp_path, **env)
+    assert code != 0 and "RESTORE_HANDOFF_HALTED in phase" in out and "Verified live" in out, out
+    assert "UNVERIFIED" not in out and not (tmp_path / "restore-handoff-unverified-kalillac").exists()
+    assert "disable" not in calls
+    for check in ("edge_fence", "service_stopped", "transient_units_ended", "application_processes",
+                  "database_fence", "s_and_p_fenced", "login_role_sessions"):
+        assert f"halt check {check} verified" in evidence, check
+    # The edge fence before the service stop; every cleanup statement before any verification read.
+    assert calls.index("traffic_fence_on") < calls.index("systemctl stop kalillac.service")
+    assert ("e2 refence refence" in calls) == (env.get("KD_REBIND", 1) == 1)
+
+
+UNVERIFIED_CASES = {
+    # partial cleanup failures
+    "stop_failed_but_killed": ({"KD_STOP": 1}, ["service_stop"]),
+    "service_still_running": ({"KD_STOP": 1, "KD_KILL": 1, "KD_SERVICE_STATE": "deactivating", "KD_MAINPID": 4242},
+                              ["service_stop", "service_kill", "service_stopped"]),
+    "application_process_left": ({"KD_PROCS": "4243 4244"}, ["application_processes"]),
+    "reconciliation_unit_left": ({"KD_UNITS": "kalillac-restore-reconcile-cccc-x-apply.service",
+                                  "KD_UNIT_STATE": "active", "KD_UNIT_STOP": 1},
+                                 ["transient_unit_stop", "transient_units_ended"]),
+    "refence_failed": ({"KD_REFENCE_RC": 1, "KD_REFENCE_OUT": "failed: S and P are not shown fenced"},
+                       ["v1_refence", "s_and_p_fenced"]),
+    "refence_without_verified_counts": ({"KD_REFENCE_OUT": '{"applied": true, "command": "refence", '
+                                                           '"sessions_ended": 3, "to": "fenced"}'},
+                                        ["v1_refence", "s_and_p_fenced"]),
+    "refence_hung": ({"KD_REFENCE_HANGS": 1}, ["v1_refence", "s_and_p_fenced"]),
+    "latch_unreadable": ({"KD_REBIND": 0, "KD_LATCH": ""}, ["v1_latch_read", "s_and_p_fenced"]),
+    "nologin_failed": ({"KD_NOLOGIN_RC": 1, "KD_BROKEN": "fenced_roles_that_can_log_in"},
+                       ["login_roles_nologin", "database_fence"]),
+    "sp_login_left": ({"KD_BROKEN": "v1_authority_logins"}, ["database_fence", "s_and_p_fenced"]),
+    "application_session_left": ({"KD_BROKEN": "application_sessions_open"}, ["database_fence"]),
+    "session_left_in_another_database": ({"KD_SESSIONS": 2}, ["login_role_sessions"]),
+    "terminate_failed": ({"KD_TERMINATE_RC": 1}, ["login_role_sessions_end"]),
+    "edge_fence_refused": ({"KD_EDGE_ON": 1, "KD_EDGE_HOLDS": 1}, ["edge_fence_on", "edge_fence"]),
+    "edge_rule_for_another_port": ({"KD_EDGE_RULE_PORT": 9000}, ["edge_fence"]),
+    "edge_rule_for_another_user": ({"KD_EDGE_RULE_USER": "nobody"}, ["edge_fence"]),
+    "no_edge_user": ({"KD_EDGE_USER": ""}, ["edge_fence"]),
+    "process_list_unreadable": ({"KD_PGREP_FAILS": 1}, ["application_processes"]),
+    # complete failure: nothing answers
+    "complete_failure": ({"KD_SYSTEMD_DOWN": 1, "KD_DB_DOWN": 1, "KD_EDGE_ON": 1, "KD_EDGE_HOLDS": 1,
+                          "KD_PGREP_FAILS": 1, "KD_DISABLE": 1},
+                         ["edge_fence_on", "service_stop", "service_kill", "v1_latch_read", "v1_refence",
+                          "login_roles_nologin", "login_role_sessions_end", "edge_fence", "service_stopped",
+                          "application_processes", "database_fence", "s_and_p_fenced", "login_role_sessions",
+                          "service_disable"]),
+}
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("case", sorted(UNVERIFIED_CASES))
+def test_a_halt_that_cannot_show_a_condition_is_unverified_and_blocks_startup(tmp_path, case):
+    env, unverified = UNVERIFIED_CASES[case]
+    code, out, calls, evidence = _halt(tmp_path, **env)
+    lines = out.splitlines()
+    assert code != 0
+    assert not any(line.startswith("RESTORE_HANDOFF_HALTED in phase") for line in lines), out
+    assert "Verified live" not in out
+    assert any(line.startswith("RESTORE_HANDOFF_HALTED_UNVERIFIED in phase") for line in lines), out
+    named = next(line for line in lines if "NOT ESTABLISHED:" in line).split(":", 1)[1].split()
+    assert set(unverified) <= set(named), (named, unverified)
+    assert "OPERATOR INTERVENTION REQUIRED" in out
+    # No automatic start: the service is disabled (or its failure recorded), and the rerun is blocked.
+    assert "systemctl disable --quiet kalillac.service" in calls
+    record = (tmp_path / "restore-handoff-unverified-kalillac").read_text()
+    assert "not_established=" in record and all(name in record for name in unverified)
+    assert "service_enabled_before=" in record
+    # Every cleanup failure is reported, none suppressed; the evidence holds fixed identifiers only.
+    for name in unverified:
+        assert f" {name} " in out and f" {name} " in evidence
+    assert "S and P are not shown fenced" not in out          # the tool's own output stays in its evidence file
+    # The edge fence is never lifted by a halt.
+    assert "traffic_fence_off" not in calls

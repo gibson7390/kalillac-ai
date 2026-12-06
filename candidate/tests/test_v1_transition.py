@@ -184,7 +184,8 @@ def _authority_record(tmp_path, *, outcome="__none__", **changes):
     return str(record), current, material
 
 
-@pytest.mark.parametrize("outcome", ["__none__", "applied", "resumed", "failed_and_refenced"])
+@pytest.mark.parametrize("outcome", ["__none__", "applied", "resumed", "failed_and_refenced",
+                                     "failed_refence_unverified"])
 def test_a_rebind_that_may_have_committed_authorizes_resuming_only_itself(tmp_path, outcome):
     record, current, material = _authority_record(tmp_path, outcome=outcome)
     assert transition._rebind_authorized(record, current, material)
@@ -347,10 +348,13 @@ def test_an_unidentifiable_target_is_refused(monkeypatch, tmp_path, capsys):
 
 
 class _Recorder:
-    """A connection that records every statement; the latch reads as bound to `bound`."""
+    """A connection that records every statement; the latch reads as bound to `bound`. Before any session is
+    ended, `sessions` are open; after, each verification read returns the next of `after` (logins, sessions)
+    (the last one repeated)."""
 
-    def __init__(self, bound=("active", "recovery"), sessions=3):
+    def __init__(self, bound=("active", "recovery"), sessions=3, after=((0, 0),)):
         self.statements, self.events, self.bound, self.sessions = [], [], bound, sessions
+        self.after, self.ended, self.reads = list(after), False, 0
 
     def begin(self):
         recorder = self
@@ -388,7 +392,14 @@ class _Recorder:
                 return recorder.bound
 
             def scalar_one(self):
-                return recorder.sessions
+                if "pg_terminate_backend" in sql:
+                    recorder.ended = True
+                    return recorder.sessions
+                if not recorder.ended:
+                    return recorder.sessions
+                logins, sessions = recorder.after[min(recorder.reads // 2, len(recorder.after) - 1)]
+                recorder.reads += 1
+                return logins if "rolcanlogin" in sql else sessions
         return Result()
 
 
@@ -405,10 +416,52 @@ def test_refence_with_apply_ends_sessions_only_after_the_nologin_is_committed(mo
     monkeypatch.setattr(transition, "_roles", lambda: {"service": "kalillac_s", "operator": "kalillac_p"})
     connection = _Recorder()
     summary = transition.refence(connection, deployment="recovery", apply=True)
-    assert summary == {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": 3}
+    assert summary == {"command": "refence", "to": "fenced", "applied": True, "sessions_ended": 3,
+                       "logins": 0, "sessions_remaining": 0}
     terminate = next(i for i, sql in enumerate(connection.statements) if "pg_terminate_backend" in sql)
     assert all("NOLOGIN" not in sql for sql in connection.statements[terminate:])
-    assert connection.events == ["begin", "commit", "begin", "commit"]
+    # The verification reads come after the termination, in their own transaction (a fresh activity snapshot).
+    assert any("rolcanlogin" in sql for sql in connection.statements[terminate:])
+    assert connection.events == ["begin", "commit", "begin", "commit", "begin", "commit"]
+
+
+def test_refence_waits_within_its_bound_for_terminated_sessions_to_end(monkeypatch):
+    """RH-2: pg_terminate_backend only signals a backend. A session still listed is read again, each time in a
+    new transaction, until none is left."""
+    monkeypatch.setattr(transition, "_roles", lambda: {"service": "kalillac_s", "operator": "kalillac_p"})
+    monkeypatch.setattr(transition.time, "sleep", lambda seconds: None)
+    connection = _Recorder(after=((0, 2), (0, 1), (0, 0)))
+    summary = transition.refence(connection, deployment="recovery", apply=True)
+    assert summary["sessions_remaining"] == 0 and summary["logins"] == 0
+    assert connection.events.count("begin") == 2 + 3
+
+
+@pytest.mark.parametrize("left", [(0, 1), (1, 0), (2, 3)], ids=["a_session_left", "a_login_left", "both_left"])
+def test_refence_that_cannot_show_s_and_p_fenced_fails_naming_what_is_left(monkeypatch, left):
+    """RH-2: never reported fenced on the signal alone. A session that survives the bound, or a login that came
+    back, fails the refence (Unfenced: the NOLOGIN stays committed; nothing is rolled back or claimed)."""
+    monkeypatch.setattr(transition, "_roles", lambda: {"service": "kalillac_s", "operator": "kalillac_p"})
+    monkeypatch.setattr(transition, "REFENCE_SETTLE_SECONDS", 0.0)
+    monkeypatch.setattr(transition.time, "sleep", lambda seconds: None)
+    connection = _Recorder(after=(left,))
+    with pytest.raises(transition.Unfenced) as failed:
+        transition.refence(connection, deployment="recovery", apply=True)
+    assert f"{left[0]} can log in and {left[1]} session(s) remain" in str(failed.value)
+    assert isinstance(failed.value, transition.Failed)
+
+
+def test_an_unverified_refence_is_reported_as_such_never_as_rolled_back(monkeypatch, tmp_path, capsys):
+    import json
+    environ, record, read_file, reads, seen, engine = _harness(monkeypatch, tmp_path)
+
+    def unfenced(connection, command, **kwargs):
+        raise transition.Unfenced("S and P are not shown fenced: 0 can log in and 1 session(s) remain after 15s")
+    monkeypatch.setattr(transition, "transition", unfenced)
+    code = transition.run(["refence", "--expect-target", TARGET, "--apply"], admin_engine_factory=lambda: engine,
+                          environ=environ, read_file=read_file)
+    out = capsys.readouterr().out
+    assert code == 1 and "failed: S and P are not shown fenced" in out and "rolled back" not in out
+    assert json.loads(record.read_text().splitlines()[-1])["outcome"] == "refence_unverified"
 
 
 def test_refence_of_another_latch_is_refused_before_any_statement(monkeypatch):

@@ -364,7 +364,8 @@ the schema's owner.
 
 **The restore handoff** (`restore-handoff.sh <point> <reconciliation.json> <operator signers> <live|test>`, as
 root, on the recovery host, with the service stopped) is the only path from a qualified restore to public traffic.
-It runs these steps in order, and any failure before the last one halts fenced (`RESTORE_HANDOFF_HALTED`).
+It runs these steps in order, and any failure before the last one halts fenced (`RESTORE_HANDOFF_HALTED`, or
+`RESTORE_HANDOFF_HALTED_UNVERIFIED`: below).
 
 Its recovery authority is never a success line, a revision, a file's age or an exit code alone
 (`restore_binding.py`). It runs `restorecheck.py` itself, live, with the point, the signed evidence, `DB_NAME`,
@@ -390,6 +391,30 @@ redoes the rebind with the same release, target and credential files.
 5. Qualified startup, on the same restore target: health, `runtime_credentials_consumed` (typed configuration,
    actual authentication, old passwords refused), the effective unit and process, the revision and the latch binding.
 6. The fence lifted. Prints `KALILLAC_RESTORE_HANDOFF_COMPLETE`.
+
+**A halt is verified, never assumed (RH-2).** The halt first puts the edge traffic fence on. It then stops the
+service, escalating to `SIGKILL` if the stop fails, and stops every transient unit this run started. If this
+deployment's rebind committed, it runs `refence`. The tool shows S and P unable to log in, with no session left
+anywhere in the cluster, read in fresh transactions within 15 s; otherwise it fails with `refence_unverified`. The
+halt then sets every `POST_MIGRATION_LOGIN_ROLE` to `NOLOGIN` and ends its sessions. Each step is bounded
+(`timeout`, `PGCONNECT_TIMEOUT`, `statement_timeout`), and each step's outcome is recorded in
+`<state>/halt.txt`, never discarded.
+
+Every condition is then read again, live:
+* the edge reject rule for `EDGE_USER` and `LISTEN_PORT`, from `nft`;
+* the service inactive, with no main PID;
+* every transient unit ended;
+* no process of the service's user;
+* `restorecheck.py --fence` on the qualified target, judged by `restore_binding.py fence`;
+* S and P, through the fence's `v1_authority_logins` and the refence's own counts;
+* no session of a fenced role anywhere in the cluster.
+
+`RESTORE_HANDOFF_HALTED` is printed only when every step succeeded and every condition is shown. Otherwise the
+halt prints `RESTORE_HANDOFF_HALTED_UNVERIFIED` and names each condition not established. The service is disabled,
+so it does not start at boot, when the nft fence is gone. A record,
+`$ROLLBACK_PARENT/restore-handoff-unverified-$DB_NAME`, makes the handoff refuse to run again: an operator must
+establish the fence by hand, re-enable the service if it was enabled, and remove the record. A halt with no
+`EDGE_USER` cannot show the edge fence, so it is always unverified.
 
 **Customer-account recovery after a restore** is restricted and audited. A recoverable account comes back only by
 `tools/v1_account_support.py reinstate` (the operator role P, `v1_reinstate`, event `account_reinstate`, the
