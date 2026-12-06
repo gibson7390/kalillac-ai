@@ -29,6 +29,17 @@ establishes one fact, fails closed (exit 1, one reason on stderr) and prints one
       the database the process is configured for: the session is <role>. With --obsolete, the previous password
       is refused by the server with the same parameters; with --not-before, no other session of <role> began
       before the rotation.
+  stripe-unit <unit>
+      (reconfigure.sh, billing on) stripe_secret_key and stripe_webhook_secret each from exactly one LoadCredential=
+      with an absolute path, no LoadCredentialEncrypted=/SetCredential*/ImportCredential= for either name, and no
+      environment fallback (KALILLAC_STRIPE_SECRET_KEY, KALILLAC_STRIPE_WEBHOOK_SECRET) in Environment=,
+      PassEnvironment= or any line of an EnvironmentFile= in any spelling. Prints "<name>:<path>" per line.
+  stripe-process <unit> <pid> --expect-mode test|live [--confirmation FILE]
+      The restarted process: in the unit's cgroup, no fallback in its environment, CREDENTIALS_DIRECTORY is
+      systemd's directory, KALILLAC_STRIPE_MODE and the key's own mode are the expected mode, and the copies mounted
+      for the process equal their source files (compared by digest, never printed). Test mode also requires FILE:
+      candidate/tools/stripe_probes.py evidence (root 600) in which Stripe identified this very key (fingerprint)
+      as a test-mode key, with no live-mode or unidentified answer.
 """
 from __future__ import annotations
 
@@ -367,8 +378,166 @@ def cmd_authenticate(args: list[str]) -> str:
     return f"RUNTIME_AUTHENTICATED unit={unit_name} pid={pid} role={role} name={name} obsolete={refused}"
 
 
+# --------------------------------------------------------------------------- Stripe's secrets (reconfigure.sh, C3)
+# The application reads them from its systemd credentials (kalillac_billing.config) and falls back to these variables
+# only when a credential is absent or empty: any of them configured or present competes with the credential.
+STRIPE_CREDENTIALS = ("stripe_secret_key", "stripe_webhook_secret")
+STRIPE_FALLBACKS = ("KALILLAC_STRIPE_SECRET_KEY", "KALILLAC_STRIPE_WEBHOOK_SECRET")
+STRIPE_FORMATS = {"stripe_secret_key": re.compile(r"(sk|rk)_(test|live)_[A-Za-z0-9]+"),
+                  "stripe_webhook_secret": re.compile(r"whsec_[A-Za-z0-9]+")}
+# The same fingerprint candidate/tools/stripe_probes.py records with Stripe's own test-mode identification.
+STRIPE_FINGERPRINT_DOMAIN = b"kalillac-stripe-key-fingerprint-v1\0"
+STRIPE_EVIDENCE_SCHEMA = "kalillac-stripe-probes v1"
+
+
+def stripe_fingerprint(key: str) -> str:
+    return hashlib.sha256(STRIPE_FINGERPRINT_DOMAIN + key.encode("utf-8")).hexdigest()
+
+
+def stripe_sources(unit: Unit) -> dict[str, str]:
+    """Each Stripe secret from exactly one LoadCredential= and no other source, and no environment fallback in the
+    unit's effective configuration (Environment=, EnvironmentFile=, PassEnvironment=)."""
+    sources = unit.sources()
+    env = unit.environment()
+    fallback = set(STRIPE_FALLBACKS) & (set(env["values"]) | set(env["passed"]))
+    # Stricter than the parser above: a line of an EnvironmentFile that names a fallback in any spelling (`export`,
+    # spaces around `=`, quoting) is refused, whether or not systemd would read it as an assignment.
+    for path, _ignore_missing in unit.get(SERVICE_INTERFACE, "EnvironmentFiles", "a(sb)"):
+        try:
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            continue                                   # environment() above already refused a required one
+        except (OSError, UnicodeError):
+            raise Refused(f"{unit.name}: its EnvironmentFile {path} cannot be read") from None
+        fallback |= {name for line in lines if not line.lstrip().startswith(("#", ";"))
+                     for name in STRIPE_FALLBACKS if re.search(rf"(?<![A-Za-z0-9_]){name}(?![A-Za-z0-9_])", line)}
+    fallback = sorted(fallback)
+    if fallback:
+        raise Refused(f"{unit.name} sets {', '.join(fallback)}: an environment fallback competing with the systemd "
+                      "credential")
+    paths = {}
+    for name in STRIPE_CREDENTIALS:
+        loads = [path for n, path in sources["load"] if n == name]
+        if len(loads) != 1:
+            raise Refused(f"{unit.name} loads {name} through {len(loads)} LoadCredential= entries, expected exactly one")
+        others = (sum(1 for n, _ in sources["load_encrypted"] if n == name) + sources["set"].count(name)
+                  + sources["set_encrypted"].count(name)
+                  + sum(1 for pattern in sources["import"] if fnmatch.fnmatchcase(name, pattern)))
+        if others:
+            raise Refused(f"{unit.name} has {others} competing source(s) for {name} "
+                          "(LoadCredentialEncrypted=/SetCredential*/ImportCredential=)")
+        if not Path(loads[0]).is_absolute() or any(c.isspace() for c in loads[0]):
+            raise Refused(f"{unit.name} loads {name} from a path that is not absolute")
+        paths[name] = loads[0]
+    return paths
+
+
+def cmd_stripe_unit(args: list[str]) -> str:
+    (unit_name,) = args
+    return "\n".join(f"{name}:{path}" for name, path in stripe_sources(Unit(unit_name)).items())
+
+
+def _secret(path: Path, what: str) -> str:
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"{what} is not a regular file")
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        raise Refused(f"{what} cannot be read") from None
+    if not value:
+        raise Refused(f"{what} is empty")
+    return value
+
+
+def _same(a: str, b: str) -> bool:
+    return hmac.compare_digest(hashlib.sha256(a.encode()).digest(), hashlib.sha256(b.encode()).digest())
+
+
+def stripe_confirmed(evidence_path: str, fingerprint: str) -> None:
+    """Stripe's own answer that this exact key is a test-mode key: the evidence of candidate/tools/stripe_probes.py
+    run with it (its first call answered livemode:false, and no object it saw was live), root's alone."""
+    path = Path(evidence_path)
+    if path.is_symlink() or not path.is_file():
+        raise Refused("the Stripe test-mode confirmation is not a regular file")
+    if os.name == "posix":
+        info = path.stat()
+        if info.st_uid != 0 or info.st_mode & 0o077:
+            raise Refused("the Stripe test-mode confirmation must be owned by root with mode 600 or 400")
+    try:
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        raise Refused("the Stripe test-mode confirmation is not readable JSON") from None
+    if not isinstance(evidence, dict) or evidence.get("schema") != STRIPE_EVIDENCE_SCHEMA \
+            or evidence.get("expect_mode") != "test":
+        raise Refused("the Stripe test-mode confirmation is not stripe_probes.py evidence of a test-mode run")
+    if evidence.get("test_mode_identified") is not True or str(evidence.get("abort") or "").startswith(
+            ("livemode", "first_answer")):
+        raise Refused("Stripe did not identify the key as a test-mode key in that run")
+    key = evidence.get("key")
+    recorded = key.get("fingerprint") if isinstance(key, dict) else None
+    if not isinstance(recorded, str) or not hmac.compare_digest(recorded, fingerprint):
+        raise Refused("the Stripe test-mode confirmation is for another key than the one the service was handed")
+
+
+def cmd_stripe_process(args: list[str]) -> str:
+    unit_name, pid, *rest = args
+    mode = confirmation = None
+    while rest:
+        flag, value, *rest = rest
+        if flag == "--expect-mode" and value in ("test", "live"):
+            mode = value
+        elif flag == "--confirmation":
+            confirmation = value
+        else:
+            raise Refused(f"unknown option {flag} {value}")
+    if mode is None:
+        raise Refused("--expect-mode test|live is required")
+    if not UNIT_RE.match(unit_name):
+        raise Refused("invalid unit")
+    paths = stripe_sources(Unit(unit_name))
+    env = process_environment(pid)
+    try:
+        cgroup = (PROC / pid / "cgroup").read_text(encoding="utf-8")
+    except OSError:
+        raise Refused(f"process {pid} cannot be read") from None
+    if not any(line.rstrip().endswith("/" + unit_name) for line in cgroup.splitlines()):
+        raise Refused(f"process {pid} does not run in {unit_name}")
+    fallback = sorted(set(STRIPE_FALLBACKS) & set(env))
+    if fallback:
+        raise Refused(f"process {pid} has {', '.join(fallback)} in its environment: a fallback competing with the "
+                      "systemd credential")
+    if env.get("CREDENTIALS_DIRECTORY") != f"/run/credentials/{unit_name}":
+        raise Refused(f"process {pid} does not read its credentials from systemd's directory for {unit_name}")
+    if env.get("KALILLAC_STRIPE_MODE", "").strip() != mode:
+        raise Refused(f"process {pid} does not run with KALILLAC_STRIPE_MODE={mode}")
+    # The copies the restarted process was handed, as its own mount namespace shows them.
+    mounted = PROC / pid / "root" / "run" / "credentials" / unit_name
+    if not mounted.is_dir():
+        mounted = RUN_CREDENTIALS / unit_name
+    copies = {}
+    for name in STRIPE_CREDENTIALS:
+        copy = _secret(mounted / name, f"the copy of {name} handed to process {pid}")
+        if not _same(copy, _secret(Path(paths[name]), f"the source of {name}")):
+            raise Refused(f"the copy of {name} handed to process {pid} is not its source file: the process runs on "
+                          "another secret (restart it after the credential changed)")
+        if not STRIPE_FORMATS[name].fullmatch(copy):
+            raise Refused(f"{name} has an invalid format")
+        copies[name] = copy
+    if not copies["stripe_secret_key"].startswith((f"sk_{mode}_", f"rk_{mode}_")):
+        raise Refused(f"stripe_secret_key is not a {mode}-mode key")
+    confirmed = ""
+    if mode == "test":
+        if confirmation is None:
+            raise Refused("test mode must be confirmed by Stripe for this key: --confirmation <stripe_probes.py "
+                          "evidence>")
+        stripe_confirmed(confirmation, stripe_fingerprint(copies["stripe_secret_key"]))
+        confirmed = ", confirmed by Stripe for this key"
+    return (f"STRIPE_CREDENTIALS_CONSUMED unit={unit_name} pid={pid} mode={mode}{confirmed}: systemd credentials "
+            "only, the copies handed to the process equal their sources, no environment fallback")
+
+
 COMMANDS = {"unit": cmd_unit, "db-user": cmd_db_user, "load-credentials": cmd_load_credentials, "process": cmd_process, "scram": cmd_scram,
-            "authenticate": cmd_authenticate}
+            "authenticate": cmd_authenticate, "stripe-unit": cmd_stripe_unit, "stripe-process": cmd_stripe_process}
 
 
 def main(argv: list[str]) -> int:

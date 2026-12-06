@@ -438,9 +438,20 @@ recovery_gate
 # CREDENTIALS_DIRECTORY), each exactly once from a root-only, non-empty regular file, and no EnvironmentFile of the
 # service names KALILLAC_STRIPE_SECRET_KEY or KALILLAC_STRIPE_WEBHOOK_SECRET (a development fallback only). Neither
 # secret is read here: only the unit's typed entries, the files' type, size, owner and mode, and the settings' names.
+# The same sources are then read typed (credential_probe.py stripe-unit: D-Bus properties, the effective
+# configuration): exactly one LoadCredential= each, no LoadCredentialEncrypted=/SetCredential*/ImportCredential= for
+# either name, and no fallback in Environment=, an EnvironmentFile= (any spelling) or PassEnvironment=. Both views
+# must name the same files.
 readonly STRIPE_CREDENTIALS="stripe_secret_key stripe_webhook_secret"
+# Staging bills in Stripe TEST mode only, and only once Stripe itself identified the key as a test-mode key:
+# stripe_probes.py's evidence (`test_mode_identified`, the key's fingerprint), run by the operator with the key file
+# staging loads and written here, root-only. Production bills in live mode and has no such file.
+STRIPE_CONFIRMATION=$ROLLBACK_PARENT/stripe-test-mode.json
+stripe_expected_mode() {
+    case $ENVIRONMENT_KIND in staging) echo test ;; production) echo live ;; *) echo "" ;; esac
+}
 stripe_credentials_ready() {
-    local name entry path n problems=0 envfile
+    local name entry path n problems=0 envfile found="" typed
     for name in $STRIPE_CREDENTIALS; do
         n=0; path=""
         for entry in "${SERVICE_CONTEXT[@]}"; do
@@ -456,6 +467,7 @@ stripe_credentials_ready() {
         fi
         [[ "$(stat -c '%U %a' -- "$path")" =~ ^root\ [46]00$ ]] \
             || { log "Stripe credential $name: $path must be owned by root with mode 600 or 400"; problems=1; }
+        found+="$name:$path"$'\n'
     done
     for entry in "${SERVICE_CONTEXT[@]}"; do
         [[ $entry == EnvironmentFile=* ]] || continue
@@ -466,7 +478,30 @@ stripe_credentials_ready() {
         fi
     done
     ((problems == 0)) || return 1
-    log "Stripe credentials: $STRIPE_CREDENTIALS loaded from root-only files (not read); none in the environment"
+    if strict_environment; then
+        typed=$(credential_probe stripe-unit "$SERVICE" 2>&1) \
+            || { log "Stripe credentials (typed): ${typed##*$'\n'}"; return 1; }
+        [[ $typed == "${found%$'\n'}" ]] \
+            || { log "Stripe credentials: the typed effective configuration names other files than the unit's entries"; return 1; }
+    fi
+    if [[ $(stripe_expected_mode) == test ]]; then
+        [[ -f $STRIPE_CONFIRMATION && ! -L $STRIPE_CONFIRMATION && "$(stat -c '%U %a' -- "$STRIPE_CONFIRMATION")" =~ ^root\ [46]00$ ]] \
+            || { log "Stripe test mode: $STRIPE_CONFIRMATION (stripe_probes.py evidence, root 600) is required before staging billing"; return 1; }
+    fi
+    log "Stripe credentials: $STRIPE_CREDENTIALS loaded from root-only files (not read); typed, no competing source; none in the environment"
+}
+
+# The restarted process, before the edge reaches it: it runs on systemd's copies of exactly those files (no
+# environment fallback, systemd's credential directory, KALILLAC_STRIPE_MODE and the key's mode as expected) and,
+# on staging, Stripe identified that very key as a test-mode key. Values are compared, never printed.
+stripe_process_ready() {
+    local mode out confirm=()
+    mode=$(stripe_expected_mode)
+    if [[ -z $mode ]]; then log "Stripe process check: SKIPPED (environment $ENVIRONMENT_KIND)"; return 0; fi
+    [[ $mode == test ]] && confirm=(--confirmation "$STRIPE_CONFIRMATION")
+    out=$(credential_probe stripe-process "$SERVICE" "$1" --expect-mode "$mode" "${confirm[@]}" 2>&1) || true
+    [[ $out == STRIPE_CREDENTIALS_CONSUMED* ]] || { log "Stripe process check: ${out##*$'\n'}"; return 1; }
+    log "$out"
 }
 
 # The running release, exactly as identify_live proves it, except that the operator's added settings
@@ -624,6 +659,7 @@ db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
 traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
 if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
+    stripe_process_ready "$NEW_PID" || die "the restarted process does not run on Stripe's verified systemd credentials"
     # From the moment the edge reaches this process, payment obligations can exist: the billing authority and
     # the profile are persisted first, and from here a failure never turns billing off (on_exit: exposed).
     record_billing_authority || die "the billing authority could not be recorded before exposure"

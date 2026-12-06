@@ -817,6 +817,42 @@ else
 fi
 systemctl stop "$CRED_UNIT"
 
+# Stripe's secrets (C3), on a real unit: each from exactly one typed LoadCredential=, no competing source and no
+# environment fallback in any spelling, and the running process on systemd's copies of exactly those files.
+# Placeholder values of the right shape (never real keys); the probe prints names and paths only.
+SID=${ID//[^A-Za-z0-9]/}
+(umask 077; printf 'sk_%s_disposable%s' live "$SID" >"$CDIR/stripe_key"; printf 'whsec_%s' "disposable$SID" >"$CDIR/stripe_hook"
+ printf 'sk_%s_rotated%s' live "$SID" >"$CDIR/stripe_key_next")
+STRIPE_UNIT=("LoadCredential=stripe_secret_key:$CDIR/stripe_key" "LoadCredential=stripe_webhook_secret:$CDIR/stripe_hook"
+             "Environment=KALILLAC_STRIPE_MODE=live")
+cred_unit "${STRIPE_UNIT[@]}"
+check "Stripe: each secret from exactly one typed LoadCredential= (stripe-unit, reconfigure.sh)" \
+    test "$(probe stripe-unit "$CRED_UNIT")" == "$(printf 'stripe_secret_key:%s\nstripe_webhook_secret:%s' "$CDIR/stripe_key" "$CDIR/stripe_hook")"
+cred_unit "${STRIPE_UNIT[@]}" "Environment=KALILLAC_STRIPE_WEBHOOK_SECRET=x"
+check "  Environment=KALILLAC_STRIPE_WEBHOOK_SECRET: refused as a fallback" refused_with "environment fallback" stripe-unit "$CRED_UNIT"
+printf '  export KALILLAC_STRIPE_SECRET_KEY = x\n' >"$CDIR/stripe.env"
+cred_unit "${STRIPE_UNIT[@]}" "EnvironmentFile=-$CDIR/stripe.env"
+check "  an EnvironmentFile naming KALILLAC_STRIPE_SECRET_KEY (any spelling): refused" refused_with "environment fallback" stripe-unit "$CRED_UNIT"
+cred_unit "${STRIPE_UNIT[@]}" "PassEnvironment=KALILLAC_STRIPE_SECRET_KEY"
+check "  PassEnvironment=KALILLAC_STRIPE_SECRET_KEY: refused" refused_with "environment fallback" stripe-unit "$CRED_UNIT"
+cred_unit "${STRIPE_UNIT[@]}" "SetCredential=stripe_webhook_secret:x"
+check "  SetCredential= for a Stripe name: refused (competing source)" refused_with "" stripe-unit "$CRED_UNIT"
+cred_unit "${STRIPE_UNIT[@]}"
+systemctl start "$CRED_UNIT"
+CPID=$(systemctl show -p MainPID --value "$CRED_UNIT")
+check "the running process consumes systemd's copies of exactly those files, in live mode" \
+    test "$(probe stripe-process "$CRED_UNIT" "$CPID" --expect-mode live | grep -c '^STRIPE_CREDENTIALS_CONSUMED .* mode=live: ')" == 1
+check "  test mode without Stripe's confirmation: refused" refused_with "" stripe-process "$CRED_UNIT" "$CPID" --expect-mode test
+cp -p "$CDIR/stripe_key_next" "$CDIR/stripe_key"     # the source replaced, the process not restarted
+check "  a replaced source the running process does not hold: refused" refused_with "is not its source file" stripe-process "$CRED_UNIT" "$CPID" --expect-mode live
+systemctl restart "$CRED_UNIT"
+CPID=$(systemctl show -p MainPID --value "$CRED_UNIT")
+check "  after the restart, the new copy is consumed" \
+    test "$(probe stripe-process "$CRED_UNIT" "$CPID" --expect-mode live | grep -c '^STRIPE_CREDENTIALS_CONSUMED ')" == 1
+systemctl stop "$CRED_UNIT"
+if grep -rqF -e "disposable$SID" -e "rotated$SID" "$LOGS" 2>/dev/null; then bad "a Stripe placeholder value reached the output"
+else ok "  no Stripe value in any output"; fi
+
 # ------------------------------------------------------------------------------------------ 11
 section "11. no credential in any output or state file"
 if grep -rqF -- "$SENTINEL" "$LOGS" "$T"/rollbacks/*/state 2>/dev/null; then bad "sentinel secret found in output/state"

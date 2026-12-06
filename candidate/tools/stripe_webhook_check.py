@@ -12,6 +12,9 @@ Sends synthetic events signed exactly as Stripe signs them (Stripe-Signature: t=
   W6 as W5 with two v1 signatures, another secret's first (the
      shape Stripe sends while a rolled secret's old one is valid)  -> 200 {"received": true, "result": "ignored"}
   W7 (manual) duplicate delivery and reconciliation with REAL Stripe test events: printed, never sent.
+  W8 (with --retired-secret-file, after a rotation) signed with the RETIRED secret only -> 400 {"error":
+     "invalid_signature"}; W6 then signs with the retired secret first. The rotation is VERIFIED only when W5 (the
+     replacement secret works), W6 and W8 (the retired secret is refused) all pass.
 
 Every synthetic event has the type `kalillac.webhook_check`, which Kalillac does not handle: the route checks
 the signature, then the mode, then answers "ignored" before any database or Stripe access. No synthetic event can
@@ -28,9 +31,12 @@ bits on POSIX) holding a whsec_ secret, never printed or recorded; --evidence na
 Usage (from candidate/; docs/STRIPE_TEST_MODE_SETUP.md section 4):
     python tools/stripe_webhook_check.py --expect-mode test --i-am-authorized \\
         --url http://127.0.0.1:<PORT>/api/billing/stripe/webhook --allow-loopback-http \\
-        --secret-file <DIR>/private/stripe_webhook_secret --evidence <new file>
+        --secret-file <DIR>/private/stripe_webhook_secret --evidence <new file> \\
+        [--retired-secret-file <the replaced secret's file, kept root-only until this passes>]
 
-Exit codes: 0 W1-W6 as expected; 1 any differs (a blocker: record it, do not retry or work around it);
+The retired secret must differ from the current one; neither is printed or recorded.
+
+Exit codes: 0 W1-W6 (and W8) as expected; 1 any differs (a blocker: record it, do not retry or work around it);
 2 refused; 4 aborted (a transport failure: nothing further is sent).
 """
 from __future__ import annotations
@@ -156,6 +162,10 @@ CHECKS = (
     Check("W6", "two v1 signatures (another secret's first, then the correct one), fresh, livemode false",
           {"http_status": 200, "received": True, "result": "ignored"}),
 )
+# After a rotation (--retired-secret-file): W5 shows the replacement secret works; W8 shows the retired one is
+# refused; W6 then carries the retired secret's signature first, the shape Stripe sends during its overlap.
+ROTATION_CHECK = Check("W8", "rotation: v1 signature made with the RETIRED secret only, fresh, livemode false",
+                       {"http_status": 400, "error": "invalid_signature"})
 
 
 def observe(status: int, raw: bytes) -> dict:
@@ -183,18 +193,22 @@ def matches(expected: dict, observed: dict) -> bool:
     return all(observed.get(name) == value for name, value in expected.items())
 
 
+def checks_for(rotation: bool) -> tuple[Check, ...]:
+    return CHECKS + ((ROTATION_CHECK,) if rotation else ())
+
+
 def run_checks(transport: Transport, url: str, secret: str, clock: Callable[[], float], nonce: str,
-               say: Callable[[str], None]) -> tuple[list[dict], str | None]:
+               say: Callable[[str], None], retired: str | None = None) -> tuple[list[dict], str | None]:
     results = []
     other = "whsec_" + secrets.token_hex(24)            # a well-formed secret that is not the endpoint's
-    for number, check in enumerate(CHECKS, 1):
+    for number, check in enumerate(checks_for(retired is not None), 1):
         now = int(clock())
         livemode = check.name == "W4"
         timestamp = now - STALE_SECONDS if check.name == "W3" else now
         body = synthetic_event(f"evt_kalillac_check_{nonce}_{number}", livemode=livemode, created=timestamp)
         headers = {"Content-Type": "application/json", "User-Agent": "kalillac-webhook-check/1"}
         if check.name != "W1":
-            signers = {"W2": [other], "W6": [other, secret]}.get(check.name, [secret])
+            signers = {"W2": [other], "W6": [retired or other, secret], "W8": [retired]}.get(check.name, [secret])
             headers["Stripe-Signature"] = signature_header(timestamp, body, signers)
         try:
             status, raw = transport.post(url, body, headers)
@@ -226,6 +240,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--url")
     parser.add_argument("--allow-loopback-http", action="store_true")
     parser.add_argument("--secret-file")
+    parser.add_argument("--retired-secret-file")
     parser.add_argument("--evidence")
     return parser
 
@@ -255,9 +270,9 @@ def validate_url(url: str | None, allow_loopback_http: bool) -> str:
     raise Refused("https_required")
 
 
-def print_plan(say: Callable[[str], None]) -> None:
+def print_plan(say: Callable[[str], None], rotation: bool = False) -> None:
     say("DRY RUN: nothing is read or sent. Plan:")
-    for check in CHECKS:
+    for check in checks_for(rotation):
         say(f"  {check.name}: {check.sends} -> expect {json.dumps(check.expected, sort_keys=True)}")
     for line in DUPLICATE_AND_RECONCILIATION:
         say(line)
@@ -275,13 +290,19 @@ def main(argv=None, environ=None, *, transport: Transport | None = None, clock: 
         if args.dry_run or not args.authorized:
             if args.url is not None:
                 validate_url(args.url, args.allow_loopback_http)
-            print_plan(say)
+            print_plan(say, rotation=args.retired_secret_file is not None)
             return 0
         url = validate_url(args.url, args.allow_loopback_http)
         if not args.secret_file:
             raise Refused("secret_file_required")
         target = check_evidence_path(args.evidence)
         secret, mode_checked = read_secret_file(args.secret_file, _SECRET_RE, mismatch="not_a_webhook_secret")
+        retired, retired_mode_checked = None, None
+        if args.retired_secret_file is not None:
+            retired, retired_mode_checked = read_secret_file(args.retired_secret_file, _SECRET_RE,
+                                                             mismatch="not_a_webhook_secret")
+            if hmac.compare_digest(retired.encode(), secret.encode()):
+                raise Refused("retired_secret_is_the_current_secret")
     except Refused as refused:
         say(f"REFUSED: {refused.code}")
         return 2
@@ -289,10 +310,16 @@ def main(argv=None, environ=None, *, transport: Transport | None = None, clock: 
     parts = urlsplit(url)
     nonce = secrets.token_hex(6)
     started = utc_now_iso()
-    results, abort = run_checks(transport or UrllibTransport(), url, secret, clock, nonce, say)
-    del secret
+    results, abort = run_checks(transport or UrllibTransport(), url, secret, clock, nonce, say, retired)
+    del secret, retired
     failed = abort is not None or any(r["verdict"] != "PASS" for r in results)
     verdict = "ABORTED" if abort else ("FAIL" if failed else "PASS")
+    rotation = None
+    if retired_mode_checked is not None:
+        passed = {r["check"] for r in results if r["verdict"] == "PASS"}
+        rotation = {"retired_secret": {"prefix": "whsec_", "file_mode_checked": retired_mode_checked},
+                    "replacement_accepted": "W5" in passed, "retired_refused": "W8" in passed,
+                    "verdict": "VERIFIED" if {"W5", "W6", "W8"} <= passed and not abort else "NOT_VERIFIED"}
     evidence = {
         "schema": EVIDENCE_SCHEMA, "tool": "candidate/tools/stripe_webhook_check.py",
         "tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -300,7 +327,7 @@ def main(argv=None, environ=None, *, transport: Transport | None = None, clock: 
         "endpoint": {"scheme": parts.scheme, "host": parts.hostname, "port": parts.port, "path": parts.path},
         "secret": {"prefix": "whsec_", "file_mode_checked": mode_checked},
         "synthetic_event_type": SYNTHETIC_TYPE, "run_nonce": nonce, "tolerance_seconds": TOLERANCE_SECONDS,
-        "checks": results, "abort": abort,
+        "checks": results, "abort": abort, "rotation": rotation,
         "manual": {"check": "W7", "verdict": "MANUAL", "steps": list(DUPLICATE_AND_RECONCILIATION[1:])},
         "result": verdict,
         "rule": "Any FAIL is an acceptance blocker: record it, do not retry or work around it.",
@@ -315,7 +342,11 @@ def main(argv=None, environ=None, *, transport: Transport | None = None, clock: 
         say(line)
     if abort:
         say(f"ABORTED: {abort}")
-    say(f"RESULT: {verdict} ({sum(r['verdict'] == 'PASS' for r in results)}/{len(CHECKS)} automatic checks passed)")
+    if rotation is not None:
+        say(f"ROTATION: {rotation['verdict']} (replacement accepted: {rotation['replacement_accepted']}, "
+            f"retired refused: {rotation['retired_refused']})")
+    total = len(checks_for(rotation is not None))
+    say(f"RESULT: {verdict} ({sum(r['verdict'] == 'PASS' for r in results)}/{total} automatic checks passed)")
     return code
 
 

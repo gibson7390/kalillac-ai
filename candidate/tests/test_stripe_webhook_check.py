@@ -82,7 +82,7 @@ class RouteTransport:
     """POSTs to the application's own webhook route (build_billing_router with the real StripeGateway, whose
     parse_webhook is stripe's construct_event). Synthetic events never reach the session factory."""
 
-    def __init__(self, mode="test"):
+    def __init__(self, mode="test", webhook_secret=SECRET):
         pytest.importorskip("fastapi")
         pytest.importorskip("stripe")
         from fastapi import FastAPI
@@ -92,7 +92,7 @@ class RouteTransport:
         from kalillac_billing.router import build_billing_router
         from kalillac_billing.stripe_gateway import StripeGateway
 
-        config = BillingConfig(secret_key=f"sk_{mode}_routeTransport0000", webhook_secret=SECRET,
+        config = BillingConfig(secret_key=f"sk_{mode}_routeTransport0000", webhook_secret=webhook_secret,
                                price_id="price_route0001", success_url="https://kalillac.ai/s",
                                cancel_url="https://kalillac.ai/c", portal_return_url="https://kalillac.ai/a",
                                mode=mode, allowed_price_ids=frozenset({"price_route0001"}))
@@ -279,3 +279,63 @@ def test_dry_run_prints_the_plan_and_sends_nothing():
     assert tool.main(["--expect-mode", "test", "--url", URL], {}, transport=Never(), say=lines.append) == 0
     assert lines[0].startswith("DRY RUN")
     assert [line.split(":")[0].strip() for line in lines[1:7]] == ["W1", "W2", "W3", "W4", "W5", "W6"]
+
+
+# --------------------------------------------------------------------------- rotation: replacement works, retired refused
+
+RETIRED = "whsec_" + "RETIREDwebhookDoNotLeak012345678"
+
+
+@pytest.fixture
+def retired_file(tmp_path):
+    path = tmp_path / "stripe_webhook_secret.retired"
+    path.write_text(RETIRED + "\n", encoding="ascii")
+    os.chmod(path, 0o600)
+    return path
+
+
+def test_a_rotation_is_verified_only_when_the_replacement_works_and_the_retired_secret_is_refused(
+        tmp_path, secret_file, retired_file):
+    transport = RouteTransport()                       # the service holds the replacement (SECRET)
+    code, lines, evidence = run_tool(tmp_path, transport, secret_file, "--retired-secret-file", str(retired_file))
+    assert code == 0 and evidence["result"] == "PASS", evidence
+    observed = {c["check"]: c["observed"] for c in evidence["checks"]}
+    assert observed["W8"] == {"http_status": 400, "error": "invalid_signature"}
+    assert observed["W5"]["result"] == observed["W6"]["result"] == "ignored"
+    assert evidence["rotation"]["verdict"] == "VERIFIED"
+    assert evidence["rotation"]["replacement_accepted"] is True and evidence["rotation"]["retired_refused"] is True
+    assert "ROTATION: VERIFIED" in "\n".join(lines) and lines[-1].endswith("(7/7 automatic checks passed)")
+    assert RETIRED not in (tmp_path / "evidence.json").read_text(encoding="utf-8") and RETIRED not in "\n".join(lines)
+
+
+def test_a_service_still_holding_the_retired_secret_fails_the_rotation(tmp_path, secret_file, retired_file):
+    code, _, evidence = run_tool(tmp_path, RouteTransport(webhook_secret=RETIRED), secret_file,
+                                 "--retired-secret-file", str(retired_file))
+    verdicts = {c["check"]: c["verdict"] for c in evidence["checks"]}
+    assert code == 1 and verdicts["W5"] == verdicts["W8"] == "FAIL"
+    assert evidence["rotation"] == {**evidence["rotation"], "verdict": "NOT_VERIFIED", "replacement_accepted": False,
+                                    "retired_refused": False}
+
+
+def test_a_service_accepting_both_secrets_fails_the_rotation(tmp_path, secret_file, retired_file):
+    class BothAccepted:
+        def __init__(self):
+            self.new, self.old = RouteTransport(), RouteTransport(webhook_secret=RETIRED)
+
+        def post(self, url, body, headers):
+            status, raw = self.new.post(url, body, headers)
+            return (status, raw) if status == 200 else self.old.post(url, body, headers)
+
+    code, _, evidence = run_tool(tmp_path, BothAccepted(), secret_file, "--retired-secret-file", str(retired_file))
+    assert code == 1 and evidence["rotation"]["verdict"] == "NOT_VERIFIED"
+    assert evidence["rotation"]["replacement_accepted"] is True and evidence["rotation"]["retired_refused"] is False
+
+
+def test_the_retired_secret_must_differ_from_the_current_one(tmp_path, secret_file):
+    code, lines, evidence = run_tool(tmp_path, RouteTransport(), secret_file, "--retired-secret-file", str(secret_file))
+    assert code == 2 and evidence is None and lines == ["REFUSED: retired_secret_is_the_current_secret"]
+
+
+def test_without_a_retired_secret_there_is_no_rotation_claim(tmp_path, secret_file):
+    _, _, evidence = run_tool(tmp_path, RouteTransport(), secret_file)
+    assert evidence["rotation"] is None and "W8" not in {c["check"] for c in evidence["checks"]}

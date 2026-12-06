@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import importlib.util
 import os
 import sys
@@ -366,3 +367,144 @@ def test_main_reports_one_refusal_line_and_never_a_password(monkeypatch, tmp_pat
     out = capsys.readouterr()
     assert out.err.startswith("CREDENTIAL_REFUSED") and "the-old-secret" not in out.err + out.out
     assert probe.main(["nonsense"]) == 2
+
+
+# --- Stripe's secrets: systemd credentials only, the restarted process's copies, Stripe's own test-mode answer ----
+
+TOOLS = HERE.parents[1] / "candidate" / "tools"
+_spec = importlib.util.spec_from_file_location("stripe_probes_for_fingerprint", TOOLS / "stripe_probes.py")
+stripe_probes = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = stripe_probes
+_spec.loader.exec_module(stripe_probes)
+LIVE_KEY = "sk_" + "live_LIVEsecretNEVERprinted0123"
+TEST_KEY = "sk_" + "test_TESTsecretNEVERprinted0123"
+HOOK = "whsec_" + "HOOKsecretNEVERprinted0123"
+
+
+def stripe_world(monkeypatch, tmp_path, *, key=LIVE_KEY, hook=HOOK, copy_key=None, copy_hook=None, env=None,
+                 load=None, **unit):
+    sources = tmp_path / "etc"
+    sources.mkdir()
+    (sources / "stripe_secret_key").write_text(key + "\n")
+    (sources / "stripe_webhook_secret").write_text(hook + "\n")
+    entries = load if load is not None else [("stripe_secret_key", str(sources / "stripe_secret_key")),
+                                             ("stripe_webhook_secret", str(sources / "stripe_webhook_secret"))]
+    systemd(monkeypatch, load=entries, **unit)
+    mode = "live" if key.startswith(("sk_live_", "rk_live_")) else "test"
+    pid = proc(monkeypatch, tmp_path, {"CREDENTIALS_DIRECTORY": f"/run/credentials/{UNIT}", "KALILLAC_STRIPE_MODE": mode,
+                                       **(env or {})}, copy=None)
+    mounted = tmp_path / "proc" / pid / "root" / "run" / "credentials" / UNIT
+    for name, value in (("stripe_secret_key", key if copy_key is None else copy_key),
+                        ("stripe_webhook_secret", hook if copy_hook is None else copy_hook)):
+        if value != "absent":
+            (mounted / name).write_text(value + "\n")
+    return pid
+
+
+def confirmation(tmp_path, key=TEST_KEY, **change):
+    evidence = {"schema": "kalillac-stripe-probes v1", "expect_mode": "test", "test_mode_identified": True,
+                "abort": None, "key": {"prefix": "sk_test_", "fingerprint": stripe_probes.key_fingerprint(key)}}
+    evidence.update(change)
+    path = tmp_path / "stripe-test-mode.json"
+    path.write_text(json.dumps(evidence))
+    if os.name == "posix":
+        path.chmod(0o600)
+    return str(path)
+
+
+def test_the_probe_and_the_tooling_fingerprint_a_key_alike():
+    assert probe.stripe_fingerprint(TEST_KEY) == stripe_probes.key_fingerprint(TEST_KEY)
+    assert TEST_KEY not in probe.stripe_fingerprint(TEST_KEY)
+
+
+def test_the_effective_stripe_sources_are_one_load_credential_each(monkeypatch, tmp_path):
+    stripe_world(monkeypatch, tmp_path)
+    lines = probe.cmd_stripe_unit([UNIT]).splitlines()
+    assert [line.split(":", 1)[0] for line in lines] == ["stripe_secret_key", "stripe_webhook_secret"]
+
+
+@pytest.mark.parametrize("unit, reason", [
+    ({"load": [("stripe_webhook_secret", "/etc/kalillac/private/hook")]}, "stripe_secret_key through 0"),
+    ({"load": [("stripe_secret_key", "/a"), ("stripe_secret_key", "/b"), ("stripe_webhook_secret", "/c")]},
+     "stripe_secret_key through 2"),
+    ({"load_encrypted": [("stripe_secret_key", "/etc/credstore.encrypted/k")]}, "competing source"),
+    ({"set_": ["stripe_webhook_secret"]}, "competing source"),
+    ({"imports": ["stripe_*"]}, "competing source"),
+    ({"environment": ["KALILLAC_STRIPE_SECRET_KEY=sk_test_x"]}, "environment fallback"),
+    ({"environment": ["KALILLAC_STRIPE_WEBHOOK_SECRET="]}, "environment fallback"),
+    ({"passed": ["KALILLAC_STRIPE_SECRET_KEY"]}, "environment fallback"),
+], ids=["missing", "twice", "encrypted-too", "set-credential", "import-credential", "environment",
+        "empty-environment", "pass-environment"])
+def test_a_competing_or_missing_stripe_source_refuses(monkeypatch, tmp_path, unit, reason):
+    load = unit.pop("load", None)
+    stripe_world(monkeypatch, tmp_path, load=load, **unit)
+    assert reason in refused("stripe-unit", UNIT)
+
+
+def test_a_stripe_fallback_in_an_environment_file_refuses(monkeypatch, tmp_path):
+    env_file = tmp_path / "app.env"
+    env_file.write_text("KALILLAC_STRIPE_MODE=live" + chr(10) + "export KALILLAC_STRIPE_SECRET_KEY = x" + chr(10))
+    stripe_world(monkeypatch, tmp_path, files=[(str(env_file), False)])
+    assert "environment fallback" in refused("stripe-unit", UNIT)
+    env_file.write_text("KALILLAC_STRIPE_WEBHOOK_SECRET=whsec_x" + chr(10))
+    assert "environment fallback" in refused("stripe-unit", UNIT)
+
+
+def test_the_restarted_process_runs_on_its_own_copies_of_the_live_secrets(monkeypatch, tmp_path):
+    pid = stripe_world(monkeypatch, tmp_path)
+    out = probe.cmd_stripe_process([UNIT, pid, "--expect-mode", "live"])
+    assert out.startswith(f"STRIPE_CREDENTIALS_CONSUMED unit={UNIT} pid={pid} mode=live")
+    assert LIVE_KEY not in out and HOOK not in out
+
+
+def test_test_mode_is_exposed_only_with_stripes_confirmation_for_this_exact_key(monkeypatch, tmp_path):
+    pid = stripe_world(monkeypatch, tmp_path, key=TEST_KEY)
+    assert "--confirmation" in refused("stripe-process", UNIT, pid, "--expect-mode", "test")
+    out = probe.cmd_stripe_process([UNIT, pid, "--expect-mode", "test", "--confirmation", confirmation(tmp_path)])
+    assert "mode=test, confirmed by Stripe for this key" in out and TEST_KEY not in out
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"key": TEST_KEY.replace("TEST", "OTHR")}, "for another key"),
+    ({"test_mode_identified": False}, "did not identify the key as a test-mode key"),
+    ({"abort": "livemode_not_false"}, "did not identify"),
+    ({"expect_mode": "live"}, "not stripe_probes.py evidence"),
+    ({"schema": "something else"}, "not stripe_probes.py evidence"),
+], ids=["another-key", "not-identified", "a-live-object-seen", "not-a-test-run", "not-probe-evidence"])
+def test_a_confirmation_that_does_not_establish_test_mode_for_this_key_refuses(monkeypatch, tmp_path, change, reason):
+    pid = stripe_world(monkeypatch, tmp_path, key=TEST_KEY)
+    key = change.pop("key", TEST_KEY)
+    assert reason in refused("stripe-process", UNIT, pid, "--expect-mode", "test", "--confirmation",
+                             confirmation(tmp_path, key=key, **change))
+
+
+@pytest.mark.parametrize("world, args, reason", [
+    ({"env": {"KALILLAC_STRIPE_SECRET_KEY": LIVE_KEY}}, ["--expect-mode", "live"], "in its environment"),
+    ({"env": {"KALILLAC_STRIPE_WEBHOOK_SECRET": ""}}, ["--expect-mode", "live"], "in its environment"),
+    ({"copy_key": "sk_" + "live_ANOTHERkeyFROMbefore0123"}, ["--expect-mode", "live"], "is not its source file"),
+    ({"copy_hook": "whsec_" + "RETIREDhookSECRET0123"}, ["--expect-mode", "live"], "is not its source file"),
+    ({"copy_key": "absent"}, ["--expect-mode", "live"], "is not a regular file"),
+    ({"env": {"CREDENTIALS_DIRECTORY": "/tmp/copied"}}, ["--expect-mode", "live"], "systemd's directory"),
+    ({"env": {"KALILLAC_STRIPE_MODE": "test"}}, ["--expect-mode", "live"], "KALILLAC_STRIPE_MODE=live"),
+    ({"key": TEST_KEY, "env": {"KALILLAC_STRIPE_MODE": "live"}}, ["--expect-mode", "live"], "not a live-mode key"),
+    ({}, [], "--expect-mode test|live is required"),
+], ids=["secret-in-environment", "empty-fallback-in-environment", "stale-key-copy", "retired-webhook-copy",
+        "no-copy", "copied-credentials", "process-mode", "key-mode", "no-mode"])
+def test_the_process_check_refuses_anything_but_its_own_systemd_copies(monkeypatch, tmp_path, world, args, reason):
+    pid = stripe_world(monkeypatch, tmp_path, **world)
+    assert reason in refused("stripe-process", UNIT, pid, *args)
+
+
+def test_a_process_of_another_unit_is_no_stripe_evidence(monkeypatch, tmp_path):
+    pid = stripe_world(monkeypatch, tmp_path)
+    (tmp_path / "proc" / pid / "cgroup").write_text("0::/system.slice/other.service" + chr(10))
+    assert "does not run in" in refused("stripe-process", UNIT, pid, "--expect-mode", "live")
+
+
+def test_main_never_prints_a_stripe_secret(monkeypatch, tmp_path, capsys):
+    pid = stripe_world(monkeypatch, tmp_path, copy_key="sk_" + "live_ANOTHERkeyFROMbefore0123")
+    assert probe.main(["stripe-process", UNIT, pid, "--expect-mode", "live"]) == 1
+    out = capsys.readouterr()
+    assert "CREDENTIAL_REFUSED" in out.err
+    for secret in (LIVE_KEY, HOOK, "ANOTHERkey"):
+        assert secret not in out.out + out.err

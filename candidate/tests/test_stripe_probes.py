@@ -321,7 +321,9 @@ def test_full_run_passes_with_manual_steps_pending(tmp_path, key_file):
     assert code == 3 and evidence["result"] == "INCOMPLETE"
     assert evidence["schema"] == tool.EVIDENCE_SCHEMA
     assert evidence["tool_sha256"] == tool.tool_sha256() and len(evidence["tool_sha256"]) == 64
-    assert evidence["key"] == {"prefix": "sk_test_", "file_mode_checked": os.name == "posix"}
+    assert evidence["key"] == {"prefix": "sk_test_", "file_mode_checked": os.name == "posix",
+                               "fingerprint": tool.key_fingerprint(KEY)}
+    assert evidence["test_mode_identified"] is True and KEY not in json.dumps(evidence)
     assert evidence["started_at"] and evidence["finished_at"] and evidence["clock_offset_seconds"] == 0
     assert evidence["abort"] is None
     for result in evidence["probes"]:
@@ -369,6 +371,7 @@ def test_livemode_true_in_the_first_answer_aborts_before_anything_else(tmp_path,
     fake = FakeStripe(livemode_true_at=1)
     code, lines, evidence, _ = run_tool(tmp_path, fake, key_file)
     assert code == 4 and evidence["abort"] == "livemode_not_false" and evidence["result"] == "ABORTED"
+    assert evidence["test_mode_identified"] is False         # no test-mode confirmation for that key
     assert len(fake.calls) == 1 and evidence["calls"] == 1
     assert all(p["verdict"] == "NOT_RUN" for p in evidence["probes"])
     assert_no_key(lines, tmp_path / "evidence.json")

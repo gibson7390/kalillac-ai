@@ -108,6 +108,14 @@ PLAN = {
 }
 
 _KEY_RE = re.compile(r"sk_test_[0-9A-Za-z]{8,}")
+# A one-way fingerprint of the key, recorded with Stripe's test-mode identification so that the release tooling
+# (deploy/release/credential_probe.py stripe-process --confirmation) can bind that confirmation to the exact key a
+# staging service is handed. The same domain and hash there; never the key itself.
+_FINGERPRINT_DOMAIN = b"kalillac-stripe-key-fingerprint-v1\0"
+
+
+def key_fingerprint(key: str) -> str:
+    return hashlib.sha256(_FINGERPRINT_DOMAIN + key.encode("utf-8")).hexdigest()
 _PRICE_RE = re.compile(r"price_[0-9A-Za-z]{4,}")
 _CUSTOMER_RE = re.compile(r"cus_[0-9A-Za-z]{4,}")
 _SESSION_RE = re.compile(r"cs_test_[0-9A-Za-z]{4,}")
@@ -433,6 +441,7 @@ class GuardedStripe:
         self.calls = 0
         self.aborted: str | None = None
         self.clock_offset: int | None = None
+        self.identified = False     # Stripe's first answer was 2xx and livemode:false (the key is a test-mode key)
 
     def now(self) -> int:
         return int(self._clock() + (self.clock_offset or 0))
@@ -455,6 +464,8 @@ class GuardedStripe:
             self._learn_clock(response)
         if 200 <= response.status < 300 and not self._all_test_mode(response.body):
             self._abort("livemode_not_false")
+        if first:
+            self.identified = True
         return response
 
     def _abort(self, reason: str):
@@ -971,6 +982,7 @@ def main(argv=None, environ=None, *, transport_factory: Callable[[str, str], Tra
 
     factory = transport_factory or (lambda key, version: UrllibTransport(key, version))
     transport = factory(secret_key, api_version)
+    fingerprint = key_fingerprint(secret_key)
     del secret_key
     stripe = GuardedStripe(transport, clock)
     nonce = secrets.token_hex(6)
@@ -982,7 +994,8 @@ def main(argv=None, environ=None, *, transport_factory: Callable[[str, str], Tra
     evidence = {
         "schema": EVIDENCE_SCHEMA, "tool": "candidate/tools/stripe_probes.py", "tool_sha256": tool_sha256(),
         "started_at": started, "finished_at": utc_now_iso(), "expect_mode": "test",
-        "key": {"prefix": "sk_test_", "file_mode_checked": mode_checked},
+        "key": {"prefix": "sk_test_", "file_mode_checked": mode_checked, "fingerprint": fingerprint},
+        "test_mode_identified": stripe.identified,
         "stripe_api_version": api_version, "clock_offset_seconds": stripe.clock_offset,
         "run_nonce": nonce, "selected": list(selected), "calls": stripe.calls,
         "preconditions": preconditions, "abort": abort,
