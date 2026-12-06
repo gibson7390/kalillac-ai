@@ -28,11 +28,12 @@ FENCE = "0034_commercial_checkout_fence"           # The last revision that carr
 
 
 def _shape(w):
-    """Everything about the guard except its body: owner, definer, configuration, ACL, trigger rendering."""
+    """Everything about the guard except its body: owner, definer, configuration, ACL, trigger rendering. tgenabled
+    is a "char": cast to text, since PostgreSQL 16 finds `text || "char"` ambiguous (hosted run 47587973905)."""
     with w.admin_engine.connect() as c:
         return c.execute(text(
             "SELECT pg_get_userbyid(p.proowner), p.prosecdef, p.proconfig, p.proacl::text, p.provolatile,"
-            "       p.proparallel, (SELECT array_agg(pg_get_triggerdef(t.oid, false) || ':' || t.tgenabled)"
+            "       p.proparallel, (SELECT array_agg(pg_get_triggerdef(t.oid, false) || ':' || t.tgenabled::text)"
             "                         FROM pg_trigger t WHERE t.tgfoid = p.oid)"
             "  FROM pg_proc p WHERE p.oid = to_regprocedure(:f)"), {"f": closure.GUARD_SIGNATURE}).one()
 
