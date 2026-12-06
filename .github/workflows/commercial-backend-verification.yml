@@ -568,12 +568,13 @@ jobs:
           version="$("$KALILLAC_GOVERNED_PGBIN/postgres" --version)"; echo "$version"
           [[ "$version" =~ \(PostgreSQL\)\ 16\. ]] || { echo "::error::PostgreSQL 16 is required"; exit 1; }
           if env | grep -qE '^PG'; then echo "::error::ambient libpq (PG*) variables are set"; exit 1; fi
-      # Every suite step runs even if an earlier one failed, so the evidence covers all four.
+      # Every suite step runs even if an earlier one failed, so the evidence covers all four. governed-static has 25
+      # minutes (F): its boundary test alone takes about 15, and 8 cut it off before collection (run 47587973905).
       - name: Default-off, pins, boundary controls, triggers and the CI gate's controls (no database)
         if: ${{ !cancelled() && steps.pg.outcome == 'success' }}
         run: >-
           python -B ci/commercial/run_suite.py --suite governed-static --raw "$RAW" --root candidate
-          --deadline-minutes 8 --rerun-deadline-minutes 5
+          --deadline-minutes 25 --rerun-deadline-minutes 5
       - name: The governed module, the Space runner, cold start, shutdown and privacy (controls and trace on)
         if: ${{ !cancelled() && steps.pg.outcome == 'success' }}
         env:
