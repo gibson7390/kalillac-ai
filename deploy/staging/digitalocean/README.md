@@ -87,7 +87,10 @@ documentation as of 2026-12-06.
   `deploy/staging/build_webroot.py`), with sha256 sums of both.
 * **A2, owner, Stripe test mode:** section 5 below. **Done 2026-12-06** (the outcome column there); the object ids
   are in the operator's private execution record, not in this repository.
-* **A3, owner, Cloudflare:**
+* **A3, owner, Cloudflare:** **done 2026-12-06** (before any spending). The zone had no `staging` record and no
+  wildcard; the Access applications were created before the tunnel, so the name never existed unprotected; the
+  tunnel route leaves Access JWT validation off (Stripe's bypassed deliveries carry no Access token); the service
+  token lasts 7 days and its secret is in the owner's password manager only.
   * turn on Zero Trust (free plan);
   * create a tunnel `kalillac-staging-temp`, with public hostname `staging.kalillac.ai` to `http://127.0.0.1:8080`
     (keep its token for step C4; do not run it yet);
@@ -205,7 +208,7 @@ Price, portal and endpoint: test objects do not carry over.
 2. ~~Stripe test mode: create the $14.99 Price; archive the $1 Price; cancel any leftover test subscriptions; check
    the portal; disable the `/webhook-staging` endpoint; add the new endpoint; decide whether to reuse or roll the
    test key.~~ Done 2026-12-06 (section 5).
-3. Cloudflare: Zero Trust on, the tunnel, two Access applications, the Service Auth token.
+3. ~~Cloudflare: Zero Trust on, the tunnel, two Access applications, the Service Auth token.~~ Done 2026-12-06.
 4. Resend: confirm the domain and the staging key (no new key unless a check fails).
 5. AI keys: staging-only, with the hard limits in section 3.
 6. Name the two test mailboxes and the never-verified address.
