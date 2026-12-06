@@ -6,6 +6,7 @@ A fake service with the recovery rules of the real one (one-time tokens, every s
 sign-in on reset, no enumeration) passes; a service that breaks any one rule fails the exercise. No network.
 """
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -158,7 +159,7 @@ def test_completion_refuses_without_its_evidence(tmp_path, capsys, change, reaso
     assert service.password == OLD                                      # nothing was reset
 
 
-ACCESS = {"KALILLAC_STAGING_ACCESS_CLIENT_ID": "0123abcd.access", "KALILLAC_STAGING_ACCESS_CLIENT_SECRET": "ACCESS_SECRET_NEVER_PRINTED"}
+ACCESS_LINES = "CF-Access-Client-Id: 0123abcd.access" + chr(10) + "CF-Access-Client-Secret: ACCESS_SECRET_NEVER_PRINTED" + chr(10)
 
 
 def test_the_real_client_sends_the_access_service_token_on_every_request(monkeypatch):
@@ -190,6 +191,14 @@ def test_the_real_client_sends_the_access_service_token_on_every_request(monkeyp
         ("0123abcd.access", "ACCESS_SECRET"), ("0123abcd.access", "ACCESS_SECRET"), (None, None)]
 
 
+def _access_file(tmp_path, text=ACCESS_LINES):
+    path = tmp_path / "access-service-token"
+    path.write_text(text, encoding="ascii")
+    if os.name == "posix":
+        path.chmod(0o600)
+    return str(path)
+
+
 def test_the_exercise_passes_through_access_and_never_prints_the_service_token(tmp_path, capsys):
     service, given = Service(), []
 
@@ -197,21 +206,41 @@ def test_the_exercise_passes_through_access_and_never_prints_the_service_token(t
         given.append(access)
         return FakeClient(service, base)
 
-    environ = {"KALILLAC_STAGING_PASSWORD": OLD, "KALILLAC_STAGING_NEW_PASSWORD": NEW, **ACCESS}
-    argv = ["request", "--base-url", BASE, "--email", "a@example.test", "--state", str(tmp_path / "state")]
+    environ = {"KALILLAC_STAGING_PASSWORD": OLD, "KALILLAC_STAGING_NEW_PASSWORD": NEW}
+    argv = ["request", "--base-url", BASE, "--email", "a@example.test", "--state", str(tmp_path / "state"),
+            "--access-credential", _access_file(tmp_path)]
     assert staging.main(argv, environ=environ, client_factory=factory) == 0
     assert given == [("0123abcd.access", "ACCESS_SECRET_NEVER_PRINTED")]
     assert "ACCESS_SECRET_NEVER_PRINTED" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("missing", sorted(ACCESS))
-def test_half_an_access_service_token_is_refused_before_any_request(tmp_path, capsys, missing):
-    environ = {"KALILLAC_STAGING_PASSWORD": OLD, **{k: v for k, v in ACCESS.items() if k != missing}}
+@pytest.mark.parametrize("text, environ, reason", [
+    ("CF-Access-Client-Id: 0123abcd.access" + chr(10), {}, "must hold exactly the lines"),
+    (ACCESS_LINES + "X-Extra: 1" + chr(10), {}, "must hold exactly the lines"),
+    (ACCESS_LINES.replace("NEVER_PRINTED", "NEVER PRINTED"), {}, "must hold exactly the lines"),
+    (ACCESS_LINES, {"KALILLAC_STAGING_ACCESS_CLIENT_SECRET": "ACCESS_SECRET_NEVER_PRINTED"}, "read only from"),
+    (None, {"KALILLAC_STAGING_ACCESS_CLIENT_ID": "0123abcd.access"}, "read only from"),
+], ids=["no-secret", "an-extra-header", "a-malformed-secret", "token-in-the-environment", "id-in-the-environment"])
+def test_an_access_token_outside_its_exact_root_only_file_is_refused_before_any_request(tmp_path, capsys, text,
+                                                                                         environ, reason):
     argv = ["request", "--base-url", BASE, "--email", "a@example.test", "--state", str(tmp_path / "state")]
+    if text is not None:
+        argv += ["--access-credential", _access_file(tmp_path, text)]
+    environ = {"KALILLAC_STAGING_PASSWORD": OLD, **environ}
     assert staging.main(argv, environ=environ, client_factory=lambda *a, **k: pytest.fail("no request")) == 2
     out = capsys.readouterr().out
-    assert "set both KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET" in out
-    assert "ACCESS_SECRET_NEVER_PRINTED" not in out
+    assert reason in out and "ACCESS_SECRET_NEVER_PRINTED" not in out
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_an_access_file_readable_by_others_is_refused(tmp_path, capsys):
+    path = _access_file(tmp_path)
+    os.chmod(path, 0o644)
+    argv = ["request", "--base-url", BASE, "--email", "a@example.test", "--state", str(tmp_path / "state"),
+            "--access-credential", path]
+    assert staging.main(argv, environ={"KALILLAC_STAGING_PASSWORD": OLD},
+                        client_factory=lambda *a, **k: pytest.fail("no request")) == 2
+    assert "group or others" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("cookie", [None, ("kalillac_session", "s1")], ids=["jar", "restored-cookie"])

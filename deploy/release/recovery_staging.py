@@ -23,9 +23,11 @@ closed (deletion-requested) account and an account whose email is not verified.
        in; the same token is refused (one-time); the session from step 1 is ended; the old password is refused; the
        new password signs in. Prints RECOVERY_STAGING_PASSED and the attestation line for the owner.
 
-Staging behind Cloudflare Access: set KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET
-(an Access service token the owner issued for this exercise only, allowed by staging's Access policy; both or
-neither). Every request then carries them as CF-Access-Client-Id and CF-Access-Client-Secret; they are never printed.
+Staging behind Cloudflare Access: --access-credential <file> (both phases) names the root-only header file of the
+Access service token staging's policy allows (the file EDGE_ACCESS_CREDENTIAL names for lib.sh's edge probes:
+exactly `CF-Access-Client-Id: <id>` and `CF-Access-Client-Secret: <secret>`, mode 600 or 400). Every request then
+carries both headers; the token is never taken from argv or the environment, never printed, and a redirect (an
+Access login) is refused, never followed.
 
 The state directory (mode 700) holds the step-1 session cookie: a staging secret, deleted by `complete`. Nothing
 printed holds a password, a token or a cookie. Exit codes: 0 passed; 2 refused (arguments, production); 1 a check
@@ -118,14 +120,33 @@ def _base_url(value):
     return f"https://{parsed.netloc}"
 
 
-def _access(environ):
-    client_id = environ.get("KALILLAC_STAGING_ACCESS_CLIENT_ID", "")
-    secret = environ.get("KALILLAC_STAGING_ACCESS_CLIENT_SECRET", "")
-    if bool(client_id) != bool(secret):
-        raise Refused("set both KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET, or neither")
-    if client_id and any(c.isspace() or not c.isprintable() for value in (client_id, secret) for c in value):
-        raise Refused("the Access service token must be printable, without spaces")
-    return (client_id, secret) if client_id else None
+ACCESS_ID = re.compile(r"CF-Access-Client-Id: ([A-Za-z0-9._-]{8,200})")
+ACCESS_SECRET = re.compile(r"CF-Access-Client-Secret: ([A-Za-z0-9._-]{16,200})")
+
+
+def _access(path, environ):
+    """The Access service token from the same root-only header file lib.sh's edge probes use (EDGE_ACCESS_CREDENTIAL:
+    exactly `CF-Access-Client-Id: <id>` and `CF-Access-Client-Secret: <secret>`). Never from argv or the environment,
+    where a shell's history or a process listing could keep it."""
+    if any(name in environ for name in ("KALILLAC_STAGING_ACCESS_CLIENT_ID", "KALILLAC_STAGING_ACCESS_CLIENT_SECRET")):
+        raise Refused("the Access service token is read only from --access-credential <file>: unset "
+                      "KALILLAC_STAGING_ACCESS_CLIENT_ID/KALILLAC_STAGING_ACCESS_CLIENT_SECRET")
+    if path is None:
+        return None
+    file = Path(path)
+    if file.is_symlink() or not file.is_file():
+        raise Refused("--access-credential is not a regular file")
+    if os.name == "posix" and file.stat().st_mode & 0o077:
+        raise Refused("--access-credential must not be readable by group or others (mode 600 or 400)")
+    try:
+        lines = file.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError):
+        raise Refused("--access-credential cannot be read") from None
+    found = (len(lines) == 2 and ACCESS_ID.fullmatch(lines[0]), len(lines) == 2 and ACCESS_SECRET.fullmatch(lines[1]))
+    if not all(found):
+        raise Refused("--access-credential must hold exactly the lines CF-Access-Client-Id: <id> and "
+                      "CF-Access-Client-Secret: <secret>")
+    return found[0].group(1), found[1].group(1)
 
 
 def _token(text):
@@ -204,6 +225,7 @@ def main(argv=None, environ=None, client_factory=Client):
         phase.add_argument("--base-url", required=True)
         phase.add_argument("--email", required=True)
         phase.add_argument("--state", required=True)
+        phase.add_argument("--access-credential")
     phases.choices["request"].add_argument("--closed-email")
     phases.choices["request"].add_argument("--unverified-email")
     phases.choices["complete"].add_argument("--token-file", required=True)
@@ -215,7 +237,7 @@ def main(argv=None, environ=None, client_factory=Client):
         return 0 if stop.code == 0 else 2
     try:
         base = _base_url(args.base_url)
-        access = _access(environ)
+        access = _access(args.access_credential, environ)
         factory = client_factory if access is None else (lambda url: client_factory(url, access=access))
         password = environ.get("KALILLAC_STAGING_PASSWORD", "")
         if not password:
