@@ -363,6 +363,7 @@ def test_the_restore_handoff_order_fenced_until_verified():
         "runtime_credential_loaders_stopped", "runtime_credentials_ok", "e2_inputs_ok", "service_context",
         "v1_latch", "acquire_deploy_lock",
         'restorecheck "${fenced[@]}"', "restore_binding qualified",      # the live qualification, judged whole
+        'restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME"',
         "traffic_fence_on",                                              # 1. nothing public from here
         "restore_fence_holds rotation $POST_MIGRATION_LOGIN_ROLES",       # the actual fence, before any change
         "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",
@@ -376,6 +377,7 @@ def test_the_restore_handoff_order_fenced_until_verified():
         '--identity "$IDENTITY") \\',                                  # every account, on the qualified target
         '[[ $(restore_identity) == "$IDENTITY" ]]',                     # still the qualified target
         'systemctl start "$SERVICE"', "wait_healthy", 'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID"',
+        'restored_filestore_served "$NEW_PID" || die',                  # the FileStore restored with it
         "verify_running", "verify_flags", "verify_process_isolation", "db_check",
         "traffic_fence_proven running",                                  # the fence shown on the public path
         "traffic_fence_off",                                             # 6. exposure only after all of it

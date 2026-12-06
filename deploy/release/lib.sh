@@ -93,7 +93,7 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     ?RECOVERY_OS_USER ?BACKUP_SOURCE_PROFILE ?BACKUP_RECIPIENTS ?BACKUP_SIGNING_KEY ?BACKUP_FILES_ROOT ?BACKUP_RO_MOUNT
     ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR
     ?POST_MIGRATION_LOGIN_ROLES ?RUNTIME_CREDENTIALS ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID
-    ?EDGE_ACCESS_CREDENTIAL)
+    ?EDGE_ACCESS_CREDENTIAL ?RECOVERY_TARGET ?RECOVERY_FILES_ROOT)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -114,10 +114,18 @@ staging_environment_ok() {
     [[ $PUBLIC_BASE =~ ^https://([a-z0-9.-]+)(:[0-9]+)?$ ]] || die "staging requires PUBLIC_BASE=https://<its own host>"
     host=${BASH_REMATCH[1]}
     [[ ! $host =~ $PRODUCTION_HOSTS_RE ]] || die "staging PUBLIC_BASE must not be a production host ($host)"
-    [[ $DB_NAME =~ ^kalillac_rehearsal[a-z0-9_]{0,40}$ ]] || die "staging DB_NAME must be its own kalillac_rehearsal* database"
+    # Its own kalillac_rehearsal* database or, after a recovery, the database deploy/recovery restored a staging
+    # point into: kalillac_dr_<16 hex>, accepted only with the target it was registered for (under $STAGING_FILES,
+    # its identity file naming exactly this database) and the served copy of that point's FileStore.
+    if [[ $DB_NAME =~ ^kalillac_dr_[0-9a-f]{16}$ ]]; then
+        [[ -n $RECOVERY_TARGET && -n $RECOVERY_FILES_ROOT ]] \
+            || die "staging DB_NAME $DB_NAME is a recovery target's database: RECOVERY_TARGET and RECOVERY_FILES_ROOT are required"
+    elif [[ ! $DB_NAME =~ ^kalillac_rehearsal[a-z0-9_]{0,40}$ ]]; then
+        die "staging DB_NAME must be its own kalillac_rehearsal* database, or a registered kalillac_dr_* recovery target"
+    fi
     [[ $DEPLOYMENT_ID =~ ^rehearsal-[A-Za-z0-9._-]{1,54}$ ]] || die "staging DEPLOYMENT_ID must be its own rehearsal-* identifier"
     for key in RELEASE_PARENT ROLLBACK_PARENT VENV WEBROOT OPS_STATE_DIR BACKUP_FILES_ROOT BACKUP_RO_MOUNT RECOVERY_COLLECTION \
-               REHEARSAL_RECEIPT; do
+               REHEARSAL_RECEIPT RECOVERY_TARGET RECOVERY_FILES_ROOT; do
         value=${!key}
         [[ -z $value && $key != RELEASE_PARENT && $key != ROLLBACK_PARENT && $key != VENV && $key != WEBROOT ]] && continue
         [[ $value == "$STAGING_FILES"/* && $value != *..* ]] || die "staging $key must lie under $STAGING_FILES (got ${value:-nothing})"
@@ -137,7 +145,17 @@ staging_environment_ok() {
     for entry in $RUNTIME_CREDENTIALS; do
         [[ ${entry#*:} == "$STAGING_SECRETS"/* ]] || die "staging RUNTIME_CREDENTIALS must lie under $STAGING_SECRETS (got $entry)"
     done
+    if [[ $DB_NAME == kalillac_dr_* ]]; then
+        recovery_target_registered || die "staging DB_NAME $DB_NAME is not the database of the registered recovery target $RECOVERY_TARGET"
+    fi
     staging_host_isolated
+}
+# deploy/recovery's own registration of RECOVERY_TARGET names DB_NAME (restore_binding.py target, read-only).
+recovery_target_registered() {
+    local out
+    out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/restore_binding.py" target "$RECOVERY_TARGET" --database "$DB_NAME" 2>&1) \
+        || { log "recovery target: ${out##*$'\n'}"; return 1; }
+    log "recovery target: $RECOVERY_TARGET registered for $DB_NAME (${out#target=})"
 }
 # The production service must not be installed where staging runs (a unit file or a loaded unit of that name).
 staging_host_isolated() {
@@ -186,9 +204,14 @@ load_all_conf() {
         [[ $APP_PREFLIGHT == import && $DB_CHECK == psql-peer && -n $PUBLIC_BASE ]] \
             || die "production requires APP_PREFLIGHT=import, DB_CHECK=psql-peer and PUBLIC_BASE"
         [[ -z $EDGE_ACCESS_CREDENTIAL ]] || die "production's public site is not behind Access: EDGE_ACCESS_CREDENTIAL must be empty"
+        [[ $RECOVERY_TARGET != "$STAGING_FILES"/* && $RECOVERY_FILES_ROOT != "$STAGING_FILES"/* ]] \
+            || die "production never serves a staging recovery target"
     fi
-    [[ -z $EDGE_ACCESS_CREDENTIAL || ( $EDGE_ACCESS_CREDENTIAL =~ ^/[A-Za-z0-9._/-]+$ && $EDGE_ACCESS_CREDENTIAL != *..* ) ]] \
-        || die "EDGE_ACCESS_CREDENTIAL must be an absolute path"
+    local path_key
+    for path_key in EDGE_ACCESS_CREDENTIAL RECOVERY_TARGET RECOVERY_FILES_ROOT; do
+        [[ -z ${!path_key} || ( ${!path_key} =~ ^/[A-Za-z0-9._/-]+$ && ${!path_key} != *..* ) ]] \
+            || die "$path_key must be an absolute path"
+    done
     [[ $APP_PREFLIGHT == import || $APP_PREFLIGHT == skip ]] || die "APP_PREFLIGHT must be import or skip"
     [[ $DB_CHECK == psql-peer || $DB_CHECK == none ]] || die "DB_CHECK must be psql-peer or none"
     [[ $RELEASE_COMMIT =~ ^[0-9a-f]{40}$ && $PREVIOUS_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "release commits must be full SHAs"

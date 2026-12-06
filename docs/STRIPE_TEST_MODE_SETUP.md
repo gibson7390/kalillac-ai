@@ -149,6 +149,15 @@ What each probe sends and expects is in `ci/commercial/stripe_probes.md`. It nee
    Expected: `P2c: PASS` (still `expired`, not paid), `P2d: PASS` (`complete`, expire 400, still `complete`),
    `RESULT: PASS`, exit 0.
 
+**Stripe's test-mode confirmation for billing exposure.** Every run records `test_mode_identified` (true once
+Stripe's first answer showed `livemode: false`) and the key's fingerprint (a domain-separated SHA-256, never the
+key). On the release rehearsal server (`deploy/release/STAGING_REHEARSAL.md`), `reconfigure.sh` exposes C3
+billing only with such evidence, made with the very key file the service loads, at
+`$ROLLBACK_PARENT/stripe-test-mode.json` (root 600; pass that path as `--evidence`, which must not exist yet).
+After the restart and before the edge is opened, `credential_probe.py stripe-process` compares its fingerprint
+with the key copy systemd mounted for the restarted process. Evidence for another key, a run that saw a live
+object, or one whose first answer identified nothing is refused.
+
 Other outcomes:
 * Exit 1: a probe disagrees. That is a blocker.
 * Exit 4: an abort. The cause is a returned object without `livemode: false`, a first answer that does not
@@ -167,7 +176,8 @@ Stripe signs (`t=<unix>,v1=<hex HMAC-SHA256("<t>.<body>")>` with the whole `whse
 | W3 | a correct signature 600 s old (the library's tolerance is 300 s) | 400 `invalid_signature` |
 | W4 | correctly signed, fresh, `livemode: true` | 400 `livemode_mismatch` |
 | W5 | correctly signed, fresh, `livemode: false` | 200 `{"received": true, "result": "ignored"}` |
-| W6 | as W5 with two `v1` signatures, another secret's first (the rotation overlap) | 200 `ignored` |
+| W6 | as W5 with two `v1` signatures, another secret's first (the rotation overlap; after a rotation, the retired secret's) | 200 `ignored` |
+| W8 | only with `--retired-secret-file`: signed with the retired secret alone | 400 `invalid_signature` |
 
 The route answers `ignored` before any database or Stripe access, so no synthetic event changes or records
 anything. W4 with W5 identify the endpoint's mode: a live endpoint would ignore W4 and refuse W5.
@@ -247,15 +257,21 @@ W6 confirms it on the deployed endpoint.
      1. `bash reconfigure.sh check profiles/<C3>.env`, using the C3 profile that is already active. It
         ends `READY_TO_RECONFIGURE`.
      2. `bash reconfigure.sh apply profiles/<C3>.env`. It performs one verified restart behind the traffic
-        fence, and `stripe_credentials_ready` checks the credential files.
+        fence. Before it, `stripe_credentials_ready` checks the credential files and the unit's typed effective
+        configuration (`credential_probe.py stripe-unit`: one `LoadCredential=` per secret, no competing source,
+        no environment fallback). After it, `credential_probe.py stripe-process` shows the restarted process
+        holds copies equal to the files, so the new secret is the one in use.
 
      Billing is never switched off: a failure after exposure ends `RECONFIGURE_HALTED_BILLING_LIVE`, with
      the service running under C3. The tooling restores drop-ins, not credential files: to roll back the
      secret, use step 6.
 4. **Verify.**
-   * Staging: run `tools/stripe_webhook_check.py` as in section 4.2, with the new file. W1–W6 must PASS.
-     Optionally, run it again with `--secret-file /root/stripe_webhook_secret.previous`. That run must FAIL
-     W4–W6 (exit 1, the expected result here): the endpoint no longer verifies with the old secret alone.
+   * Staging: run `tools/stripe_webhook_check.py` as in section 4.2, with the new file **and**
+     `--retired-secret-file /root/stripe_webhook_secret.previous` (it must differ from the new one). W1–W6 and
+     W8 must PASS, and the run prints `ROTATION: VERIFIED`: the replacement secret is accepted (W5, W6) and the
+     retired secret alone is refused (W8). The evidence records `rotation.verdict`; `NOT_VERIFIED` (the
+     service still holds the retired secret, or accepts both) is a blocker. Neither secret is printed or
+     recorded.
    * Both environments: make a real event (staging: `stripe trigger customer.subscription.updated` or a test
      Checkout; production: the next live event). The Dashboard's delivery log must show 200 for it.
    * The webhook check is test-mode only. On production, the live delivery log is the verification.

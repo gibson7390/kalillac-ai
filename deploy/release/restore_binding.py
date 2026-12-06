@@ -19,6 +19,16 @@ whole output of the step it judges and accepts it only if every part agrees with
       nothing else is listed; both runs end with their summary lines. pending, escalated, outcome_unknown, an
       incomplete enumeration, another target or any other word refuses. Prints `reconciled=<n> examined=<N>`.
 
+  target <directory> --database D
+      deploy/recovery registered <directory> as the recovery target of database D (recovery.py register-target:
+      its identity file, format 1, `isolated-rehearsal`, D = `kalillac_dr_` + the first 16 hex of the target id,
+      the directory's device and inode). Prints `target=<id>`.
+  restored <directory> --point P --database D --files-root F
+      as `target`, and the database and the FileStore the service is given come from the same verified point:
+      the receipt restore/restored.json is P's complete restore into this target (no restore/failed.json), and
+      F, the served copy of the FileStore outside the target, holds exactly the entries and bytes of
+      restore/files (no link, no special file). Prints `files=<n> bytes=<b> tree=<sha256>` (never a name).
+
 An input larger than the judge reads (64 MiB) refuses: nothing is ever judged in part.
 
 Exit codes: 0 accepted; 2 refused (one line `refused: <reason>`, never a row or a secret); 1 unreadable input.
@@ -26,11 +36,17 @@ Exit codes: 0 accepted; 2 refused (one line `refused: <reason>`, never a row or 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
+import stat
 import sys
 
 IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,10}")
+TARGET_ID = re.compile(r"[0-9a-f]{32}")
+TARGET_IDENTITY_FILE = ".kalillac-dr-target.json"      # deploy/recovery/guard.py IDENTITY_FILE
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 FENCE_CHECKS = ("target_identity", "revision", "prepared_transactions", "fenced_roles_present",
                 "fenced_roles_that_can_log_in", "v1_authority_logins", "application_sessions_open")
@@ -191,6 +207,92 @@ def reconciled(dry_run, applied, *, identity):
     return len(outcomes), applied_examined
 
 
+def _small_json(path, what):
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"{what} is not a regular file")
+    with open(path, "rb") as handle:
+        raw = handle.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise Refused(f"{what} is too large")
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refused(f"{what} is not JSON") from None
+    if not isinstance(value, dict):
+        raise Refused(f"{what} is not a JSON object")
+    return value
+
+
+def target(directory, *, database):
+    """deploy/recovery's registration of the target (recovery.py register-target): its identity file names this
+    very database, `kalillac_dr_` and the first 16 hex of the target id, for this directory (device and inode)."""
+    root = Path(directory)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise Refused("the recovery target is not an absolute directory")
+    identity = _small_json(root / TARGET_IDENTITY_FILE, "the target's identity file")
+    target_id = identity.get("id")
+    if not (isinstance(target_id, str) and TARGET_ID.fullmatch(target_id) and identity.get("format") == 1
+            and identity.get("purpose") == "isolated-rehearsal"):
+        raise Refused("the target's identity file is not a registration of deploy/recovery")
+    if identity.get("database") != "kalillac_dr_" + target_id[:16] or identity.get("database") != database:
+        raise Refused("the registered target's database is not DB_NAME")
+    info = root.stat()
+    if (identity.get("device"), identity.get("inode")) != (info.st_dev, info.st_ino):
+        raise Refused("the identity file was registered for another directory")
+    return root, target_id
+
+
+def _tree(root):
+    """{relative path: (size, sha256) or None for a directory}; a symbolic link or a special file refuses."""
+    entries = {}
+    for current, directories, files in os.walk(root, followlinks=False):
+        base = Path(current)
+        for name in directories + files:
+            path = base / name
+            relative = path.relative_to(root).as_posix()
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                entries[relative] = None
+            elif stat.S_ISREG(mode):
+                digest = hashlib.sha256()
+                with open(path, "rb") as handle:
+                    for block in iter(lambda: handle.read(1024 * 1024), b""):
+                        digest.update(block)
+                entries[relative] = (path.stat().st_size, digest.hexdigest())
+            else:
+                raise Refused("a FileStore holds a symbolic link or a special file")
+    return entries
+
+
+def restored(directory, *, point, database, files_root):
+    """The restored database and the served FileStore come from the same verified recovery point: the target is
+    registered for DB_NAME, its receipt says this point was restored there completely, and the FileStore the service
+    is given (files_root, a copy the service user owns) holds exactly the restored FileStore's entries and bytes."""
+    root, target_id = target(directory, database=database)
+    state = root / "restore"
+    if (state / "failed.json").exists() or (state / "failed.json").is_symlink():
+        raise Refused("the restore into this target failed (restore/failed.json)")
+    receipt = _small_json(state / "restored.json", "the restore receipt")
+    if (receipt.get("status"), receipt.get("point"), receipt.get("target")) != (
+            "restored_isolated_review_required", point, target_id):
+        raise Refused("the restore receipt is not this point's complete restore into this target")
+    source, served = state / "files", Path(files_root)
+    if source.is_symlink() or not source.is_dir():
+        raise Refused("the restored FileStore (restore/files) is missing")
+    if not served.is_absolute() or served.is_symlink() or not served.is_dir():
+        raise Refused("the served FileStore is not an absolute directory")
+    if served.resolve() == source.resolve() or root.resolve() in served.resolve().parents:
+        raise Refused("the served FileStore must be a copy outside the recovery target")
+    expected, actual = _tree(source), _tree(served)
+    if expected != actual:
+        differing = len(set(expected.items()) ^ set(actual.items()))
+        raise Refused(f"the served FileStore is not the restored point's FileStore ({differing} differing entries)")
+    listing = json.dumps(sorted(expected.items()), separators=(",", ":")).encode("utf-8")
+    files = [entry for entry in expected.values() if entry is not None]
+    return (f"files={len(files)} bytes={sum(size for size, _ in files)} "
+            f"tree={hashlib.sha256(listing).hexdigest()}")
+
+
 def _read(path):
     with open(path, encoding="utf-8") as handle:
         text = handle.read(READ_LIMIT + 1)
@@ -216,12 +318,24 @@ def main(argv=None):
     r.add_argument("dry_run")
     r.add_argument("applied")
     r.add_argument("--identity", required=True)
+    t = commands.add_parser("target")
+    t.add_argument("directory")
+    t.add_argument("--database", required=True)
+    s = commands.add_parser("restored")
+    s.add_argument("directory")
+    s.add_argument("--point", required=True)
+    s.add_argument("--database", required=True)
+    s.add_argument("--files-root", required=True)
     try:
         args = parser.parse_args(argv)
     except SystemExit as stop:
         return 0 if stop.code == 0 else 2
     try:
-        if args.command == "qualified":
+        if args.command == "target":
+            print("target=" + target(args.directory, database=args.database)[1])
+        elif args.command == "restored":
+            print(restored(args.directory, point=args.point, database=args.database, files_root=args.files_root))
+        elif args.command == "qualified":
             print("identity=" + qualified(_read(args.output), point=args.point, database=args.database,
                                           revision=args.revision))
         elif args.command == "fence":

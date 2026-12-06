@@ -29,11 +29,17 @@ announces changes), update the IP ranges; until then a delivery from a new addre
 and Stripe retries it, so nothing is lost or wrongly accepted. Cloudflare Zero Trust's free plan covers
 this (up to 50 users); enabling it is the owner's account decision.
 
-For the staging recovery exercise only (`deploy/release/STAGING_REHEARSAL.md` §5), the owner adds to the Staging
+For the staging rehearsal's tooling only (`deploy/release/STAGING_REHEARSAL.md`), the owner adds to the Staging
 application a second policy, **Service Auth**, including one service token made for it (a short duration, named
-for the exercise). `recovery_staging.py` sends it from the operator's environment
-(`KALILLAC_STAGING_ACCESS_CLIENT_ID`, `KALILLAC_STAGING_ACCESS_CLIENT_SECRET`) and never prints it. Remove the
-policy and revoke the token when the exercise is done. Never add a service token to the webhook bypass.
+for the rehearsal). It is never a Bypass: every request still meets Access and must carry the token. The operator
+writes it once to a root-only file of exactly two lines, `CF-Access-Client-Id: <id>` and
+`CF-Access-Client-Secret: <secret>`; `EDGE_ACCESS_CREDENTIAL` names it. lib.sh's public checks and the
+traffic-fence proof pass it to curl as `-H @<file>`, and `recovery_staging.py --access-credential <file>` reads
+the same file. The token is therefore never on a command line, in the environment, in a log or in an evidence
+file. Every such request refuses redirects (`--max-redirs 0`; `recovery_staging.py` never follows one). A 302 to
+the Access login means the token is missing or not allowed, and it fails the check rather than being followed.
+Remove the policy and revoke the token when the rehearsal is done. Never add a service token to the webhook
+bypass.
 
 ## 2. Nginx on the staging origin
 

@@ -136,6 +136,11 @@ launcher's. The running release is proven by all of the following, never by a he
   `… uvicorn app_fastapi_candidate:api --host 127.0.0.1 --port 8001 --workers 1`), compared argument by
   argument, never as a substring; its executable is the resolved venv interpreter; its cwd is
   `<release>/candidate`; no environment variable points into another release directory;
+* one worker, enforced: the account recovery and request throttles and the file locks are in-process
+  (`candidate/ACCOUNT_RECOVERY.md`), so `load_all_conf` refuses a `PROCESS_ARGV` that does not name
+  `--workers 1` exactly once, or that names `--workers=…`, `-w`, `--reload…` or a missing count. The launcher
+  refuses `UVICORN_*` and `WEB_CONCURRENCY` in `LAUNCHER_ENV_VARS`, so no environment can add a worker
+  (`single_worker_argv_ok`, `tests/test_edge_fence.py`);
 * the port's listener belongs to that process;
 * the release's Git HEAD and every tracked file, and the launcher's content, mode and owner.
 
@@ -390,8 +395,18 @@ redoes the rebind with the same release, target and credential files.
    incomplete enumeration or another target halts fenced. Every listed account must end reconciled or unchanged,
    judged per account: `pending`, `escalated` or `outcome_unknown` halts fenced.
 5. Qualified startup, on the same restore target: health, `runtime_credentials_consumed` (typed configuration,
-   actual authentication, old passwords refused), the effective unit and process, the revision and the latch binding.
-6. The fence lifted. Prints `KALILLAC_RESTORE_HANDOFF_COMPLETE`.
+   actual authentication, old passwords refused), the FileStore restored with the database served by the process
+   (`restored_filestore_served`), the effective unit and process, the revision and the latch binding.
+6. The fence proven on the public path (`traffic_fence_proven`), then lifted. Prints
+   `KALILLAC_RESTORE_HANDOFF_COMPLETE`.
+
+**One point, database and FileStore together.** The handoff requires `RECOVERY_TARGET`, the target
+deploy/recovery registered and restored into, and `RECOVERY_FILES_ROOT`, the copy of the FileStore the service
+is given. In the preflight, `restore_binding.py restored` checks three things: the target's identity file names
+exactly `DB_NAME` (`kalillac_dr_` + the first 16 hex of the target id); its receipt is this point's complete
+restore; and `RECOVERY_FILES_ROOT` holds exactly the entries and bytes of `restore/files`. After the start, the
+process's `KALILLAC_FILES_ROOT` must be that very directory (device and inode). A release without a FileStore is
+accepted only when the point restored no file.
 
 **A halt is verified, never assumed (RH-2).** The halt first puts the edge traffic fence on. It then stops the
 service, escalating to `SIGKILL` if the stop fails, and stops every transient unit this run started. If this
@@ -402,7 +417,9 @@ halt then sets every `POST_MIGRATION_LOGIN_ROLE` to `NOLOGIN` and ends its sessi
 `<state>/halt.txt`, never discarded.
 
 Every condition is then read again, live:
-* the edge reject rule for `EDGE_USER` and `LISTEN_PORT`, from `nft`;
+* the edge reject rule for `EDGE_USER` and `LISTEN_PORT`, from `nft`, and shown on the public path: a request
+  through the edge answers 5xx while that rule's counter rises (`traffic_fence_proven`; otherwise
+  `edge_fence unverified public_path_not_shown_refused`);
 * the service inactive, with no main PID;
 * every transient unit ended;
 * no process of the service's user;
@@ -668,6 +685,12 @@ existing V1 recovery's (`v1_issue_reset_token`, `v1_reset_password`); the profil
      required account limits (and billing for C3) configured;
    * the latch, the inactive routes, the recovery route when recovery is on, and the database.
 
+   With billing on (C3), `credential_probe.py stripe-process` then shows the restarted process holds copies
+   equal to the Stripe credential files. It also shows no environment fallback, systemd's credential directory,
+   and `KALILLAC_STRIPE_MODE` plus a key of the environment's mode: live in production; test on staging, with
+   Stripe's own identification of that key (`$ROLLBACK_PARENT/stripe-test-mode.json`). The fence is then proven
+   on the public path (`traffic_fence_proven`).
+
    Only then is the fence lifted, the public check run and the writers restarted. With billing on (C3), the
    billing authority and the active profile are recorded (synced) BEFORE the fence is lifted: from that moment
    payment obligations can exist.
@@ -751,4 +774,14 @@ configuration with nothing of production's: a `kalillac-rehearsal-*` service, a 
 settings, credentials and recovery keys under `/etc/kalillac-rehearsal`, on a server where the production unit is
 not installed. Every production safeguard stays required: the traffic fence, process isolation, verified
 encryption, the import preflight and the peer database check (`staging_environment_ok`, `strict_environment`;
-`tests/test_staging_environment.py`). The procedure is `STAGING_REHEARSAL.md`.
+`tests/test_staging_environment.py`). Its public checks authenticate through Cloudflare Access with
+`EDGE_ACCESS_CREDENTIAL`, a root-only header file curl reads, and refuse redirects. After a recovery, its database
+may be the `kalillac_dr_*` database of a recovery target deploy/recovery registered under `/srv/kalillac-rehearsal`
+(`RECOVERY_TARGET`, `RECOVERY_FILES_ROOT`); production refuses a staging target. The procedure is
+`STAGING_REHEARSAL.md`.
+
+**Public checks and the traffic fence, in every environment.** `edge_get` sends each public request HTTPS only,
+with `--max-redirs 0`, and with the Access header file where one is configured (production has none, and
+refuses one). A redirect fails the check. An installed rule or a stopped service is never taken as a fence: before
+any script lifts it, `traffic_fence_proven` requires an edge 5xx on the public path while the rule's own counter
+rises, and the service answering locally (`tests/test_edge_fence.py`).

@@ -57,6 +57,8 @@ VALID = {
     "BACKUP_SIGNING_KEY": "/etc/kalillac-rehearsal/recovery/signing_key",
     "BACKUP_ATTESTATION_KEY": "/etc/kalillac-rehearsal/recovery/attestation_key",
     "EDGE_ACCESS_CREDENTIAL": "/etc/kalillac-rehearsal/private/access-service-token",
+    "RECOVERY_TARGET": "",                 # optional keys are set, empty, by load_conf
+    "RECOVERY_FILES_ROOT": "",
     "MIGRATION_ENV_FILE": "/etc/kalillac-rehearsal/migration.env",
     "V1_TRANSITION_ENV_FILE": "/etc/kalillac-rehearsal/v1-transition.env",
     "RUNTIME_CREDENTIALS": "kalillac_app:/etc/kalillac-rehearsal/private/app kalillac_worker:/etc/kalillac-rehearsal/private/worker",

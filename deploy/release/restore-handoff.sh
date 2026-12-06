@@ -78,6 +78,8 @@ banner restore-handoff
 readonly E2_TOOL=tools/v1_security_transition.py
 readonly RECONCILE_TOOL=tools/billing_reconcile_all.py
 QUALIFICATION=""
+FILESTORE=""
+RESTORED_FILES=""
 IDENTITY=""
 REBIND_APPLIED=0
 declare -a fenced=()
@@ -179,6 +181,20 @@ reconcile() {
 
 # restore_binding <command> <arguments...>: the recovery-authority judge (read-only).
 restore_binding() { ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restore_binding.py" "$@"; }
+# restored_filestore_served <pid>: the started process's KALILLAC_FILES_ROOT is RECOVERY_FILES_ROOT, the copy the
+# preflight bound to this point (device and inode). A release that sets no FileStore is accepted only when the
+# point restored no file: otherwise files restored with the database would not be served with it.
+restored_filestore_served() {
+    local root
+    if ! proc_has_env "$1" KALILLAC_FILES_ROOT; then
+        [[ $RESTORED_FILES == 0 ]] && { log "FileStore: the release sets none; the point restored no file"; return 0; }
+        log "FileStore: the process sets no KALILLAC_FILES_ROOT, but the point restored $RESTORED_FILES file(s)"; return 1
+    fi
+    root=$(proc_env "$1" KALILLAC_FILES_ROOT)
+    [[ $root == /* && -d $root && "$(stat -L -c '%d:%i' -- "$root")" == "$(stat -L -c '%d:%i' -- "$RECOVERY_FILES_ROOT")" ]] \
+        || { log "FileStore: the process uses $root, not $RECOVERY_FILES_ROOT (the restored point's FileStore)"; return 1; }
+    log "FileStore: pid $1 serves $RECOVERY_FILES_ROOT, restored with the database from point $RESTORE_POINT"
+}
 # restorecheck <arguments...>: restorecheck.py, live and read-only, as the database OS user's peer.
 restorecheck() {
     ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restorecheck.py" --db-os-user "$DB_OS_USER" --database "$DB_NAME" \
@@ -493,6 +509,17 @@ else
     [[ $judged =~ ^identity=([0-9]{1,20}:[0-9]{1,10})$ ]] || die "the qualification names no restore target"
     IDENTITY=${BASH_REMATCH[1]}
 fi
+# The database and the FileStore from the same verified point: deploy/recovery's target registered for DB_NAME,
+# its receipt this point's complete restore, and RECOVERY_FILES_ROOT (the copy the service is given) exactly the
+# FileStore restored with it. The running process is then shown to use that copy (step 5).
+[[ -n $RECOVERY_TARGET && -n $RECOVERY_FILES_ROOT ]] \
+    || die "RECOVERY_TARGET (the registered recovery target) and RECOVERY_FILES_ROOT (the served copy of its FileStore) are required"
+FILESTORE=$(restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME" \
+            --files-root "$RECOVERY_FILES_ROOT") \
+    || die "the FileStore is not bound to this restore: $FILESTORE"
+[[ $FILESTORE =~ ^files=([0-9]+)\ bytes=[0-9]+\ tree=[0-9a-f]{64}$ ]] || die "the FileStore binding is unreadable"
+RESTORED_FILES=${BASH_REMATCH[1]}
+log "FileStore: $RECOVERY_FILES_ROOT holds exactly the point's restored FileStore ($FILESTORE)"
 log "Preflight passed: restored database at $DB_REVISION, release $RELEASE_SHORT, deployment $DEPLOYMENT_ID, latch [$latch]"
 
 ROLLBACK_DIR=$ROLLBACK_PARENT/restore-handoff-$RELEASE_SHORT-$TS
@@ -514,6 +541,7 @@ fi
     echo "db_revision=$DB_REVISION"
     echo "deployment=$DEPLOYMENT_ID"
     echo "latch_before=$latch"
+    echo "filestore=$RECOVERY_FILES_ROOT $FILESTORE"
     echo "qualification=$(sed -n 's/^binding=//p' -- "$QUALIFICATION")"
     echo "qualification_sha256=$(sha256 "$QUALIFICATION")"
 } >"$ROLLBACK_DIR/state/state.txt"
@@ -562,6 +590,7 @@ systemctl start "$SERVICE"
 wait_healthy "$NEW_CWD" new "" || die "the service did not become healthy on the restored database"
 NEW_PID=$HEALTHY_PID
 runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID" || die "$SERVICE does not run on the rotated runtime credentials"
+restored_filestore_served "$NEW_PID" || die "$SERVICE does not serve the FileStore restored with this database"
 verify_effective_unit "$NEW_RELEASE"
 verify_running "$NEW_PID" "$NEW_RELEASE" "$RELEASE_COMMIT" "$APP_BLOB"
 verify_flags "$NEW_PID"
