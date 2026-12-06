@@ -177,13 +177,14 @@ def test_the_head_is_fingerprinted_exactly_and_the_preflight_accepts_it(world, v
     w = world
     found = fingerprint(w)
     assert (found.classification, found.revision, found.installed) == (catalog.HEAD, HEAD, HEAD)
+    # The head's guard is 0039's body (complete); terminal is 0033's, valid only before GUARD_REVISION.
     assert (found.c0030, found.c0031, found.c0032, found.audit_actions, found.c0034, found.admin_grants) == (
-        catalog.TERMINAL, catalog.PRESENT, catalog.CORRECTED, catalog.ACTIONS_0033, catalog.PRESENT, catalog.NONE)
+        catalog.COMPLETE, catalog.PRESENT, catalog.CORRECTED, catalog.ACTIONS_0033, catalog.PRESENT, catalog.NONE)
     assert found.runtime_role == w.names["app"] and found.reasons == ()
     assert preflight.check_database_head({**version_login, "KALILLAC_DB_HOST": "127.0.0.1"}) == HEAD
     assert repair(w, "--apply") == (0, (
         f"commercial_schema classification=head revision={HEAD} installed={HEAD}\n"
-        "components c0030=terminal c0031=present c0032=corrected audit_actions=0033 c0034=present admin_grants=none\n"
+        "components c0030=complete c0031=present c0032=corrected audit_actions=0033 c0034=present admin_grants=none\n"
         "no_repair_needed head\n"))
 
 
