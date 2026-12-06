@@ -134,11 +134,15 @@ documentation as of 2026-12-06.
 * **C2:** users, the `16/rehearsal` cluster on 5432, roles, the previous release, keys (section 3, steps 1 to 4).
 * **C3:** upload the `$V` package and web root from step A1 and check their sha256 sums. Install
   `nginx-staging.conf`.
-* **C4:** install `cloudflared` with the commands the tunnel's page shows for Ubuntu 24.04, and give it the tunnel
-  token from a root-only file.
+* **C4:** install `cloudflared` with the commands the tunnel's page shows for Ubuntu 24.04, but give it the tunnel
+  token from a root-only file, never on its command line:
+  `sudo bash install-credential.sh tunnel-token /etc/cloudflared/tunnel-token`.
 * **C5:** complete `/etc/kalillac-rehearsal/staging.env` from `staging.env.draft`. The operator types each secret
-  into its root-only file at the terminal: the Access service token, the Stripe key and webhook secret, the Resend
-  key and the AI keys.
+  into its root-only file at the terminal with `install-credential.sh` (a hidden prompt; the value is format-checked,
+  never echoed, never in argv, the shell history or a log; root:root 0600; an existing file is refused), one kind
+  at a time: `edge-access`, `stripe-key`, `stripe-webhook` (revealed in the Dashboard at that moment),
+  `provider-keys` (OpenAI, Brave, Tavily, Resend). The owner reads each value from the password manager or the
+  provider's page; nothing passes through chat, email, a file on another machine or the clipboard history.
 * **C6:** the isolation checks of section 3, step 6, and `bash check.sh`. Then prove production's public address is
   unreachable (each line must print `refused`; any `REACHABLE` stops the rehearsal until it is explained):
 
