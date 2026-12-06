@@ -126,7 +126,10 @@ def parse_env_file(path):
     return env
 
 
-def next_start_environment(service):
+def next_start_environment(service, reviewed_pre=()):
+    """(environment, sources) of the next start. reviewed_pre: exact ExecStartPre argv lists a caller has reviewed
+    as unable to change the environment (the staging guard drop-in's read-only checks); the release tooling passes
+    none, so any ExecStartPre= is refused there, as before."""
     unit = bus("call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                "org.freedesktop.systemd1.Manager", "GetUnit", "s", service)[0]
 
@@ -138,7 +141,9 @@ def next_start_environment(service):
             raise Refuse("unsupported: the unit sets " + name + "=")
     if prop("PAMName"):
         raise Refuse("unsupported: the unit sets PAMName= (pam_env can change the environment)")
-    if prop("ExecStartPre"):
+    reviewed = [list(argv) for argv in reviewed_pre]
+    if any(not (isinstance(entry, list) and len(entry) >= 2 and entry[1] in reviewed and entry[0] == entry[1][0])
+           for entry in prop("ExecStartPre")):
         raise Refuse("unsupported: the unit has ExecStartPre= (it could rewrite an EnvironmentFile before the start)")
     manager = bus("get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                   "org.freedesktop.systemd1.Manager", "Environment")

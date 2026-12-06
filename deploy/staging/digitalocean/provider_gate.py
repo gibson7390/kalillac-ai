@@ -17,8 +17,11 @@ billable provider key in such a process could spend without the approved $0.50 c
                                   profiles/C1-staging-providers.env (PROFILE_CHANGES = the three key names only).
     provider_gate.py verify       the restart succeeded: the unit is active under a NEW main process (not the PID
                                   recorded by attach), which holds the keys AND the approved ceilings
-    provider_gate.py detach       removes the drop-in and proves systemd's whole next-start configuration (key
-                                  file, Environment=, every EnvironmentFile and drop-in) names no provider key
+    provider_gate.py detach       removes the drop-in and proves complete absence for the next start with the
+                                  release tooling's typed composition (envcheck.py: manager environment,
+                                  Environment=, every EnvironmentFile), refusing PassEnvironment=,
+                                  UnsetEnvironment=, PAMName=, an unreviewed ExecStartPre= and any systemd
+                                  credential that names a provider key or the key file
     provider_gate.py verify-detached  after the next start: a new main process with none of the three names
 
 There is no rollback below C1: once N1 has migrated the schema and the V1 latch is active, rollback.sh to an earlier
@@ -219,32 +222,58 @@ def verify(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=ST
             "BRAVE_API_KEY and TAVILY_API_KEY equal the installed values; the approved ceilings are in force")
 
 
-ENV_FILE = re.compile(r"(\S+) \(ignore_errors=(?:yes|no)\)")
+GUARDS = "/usr/local/lib/kalillac-staging/"
+REVIEWED_PRE = (("/usr/bin/python3", "-I", GUARDS + "staging_deadline.py", "admit"),       # 10-staging-guards.conf:
+                ("/usr/bin/python3", "-I", GUARDS + "staging_isolation.py", "check"),      # read-only checks that
+                ("/usr/bin/python3", "-I", GUARDS + "provider_gate.py", "startcheck"))     # write no environment
+CREDENTIAL_PROPS = ("LoadCredential", "LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted")
+PROVIDER_WORDS = ("openai", "brave", "tavily", "provider")
+SYSTEMD = "org.freedesktop.systemd1"
 
 
-def _names_in(path):
-    with open(path) as handle:
-        return {line.split("=", 1)[0].strip().removeprefix("export ").strip()
-                for line in handle if "=" in line and not line.lstrip().startswith("#")}
+def _envcheck():
+    """The release tooling's envcheck.py (installed beside this file in step B4; in the repository, in
+    deploy/release), loaded by path: its typed composition of the next start is reused, not re-implemented."""
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "envcheck.py"), os.path.join(here, "..", "..", "release", "envcheck.py")):
+        if os.path.isfile(path):
+            spec = importlib.util.spec_from_file_location("envcheck", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    raise Refused("envcheck.py is not installed beside provider_gate.py")
 
 
-def effective_absent(unit=UNIT, keys=KEYS_FILE, run=subprocess.run):
-    """systemd's next start of the unit names no provider key anywhere: not the key file, not a key in Environment=,
-    in any EnvironmentFile it reads, or in any drop-in."""
-    props = _show(unit, run, "EnvironmentFiles", "Environment", "DropInPaths")
-    files = ENV_FILE.findall(props.get("EnvironmentFiles", ""))
-    if keys in files or keys in props.get("EnvironmentFiles", ""):
-        raise Refused("systemd's next start still names the provider key file")
-    if any(re.search(rf"(^|\s){name}=", props.get("Environment", "")) for name in PROVIDER_KEYS):
-        raise Refused("systemd's next start still sets a provider key in Environment=")
-    for path in files:
-        if os.path.exists(path) and _names_in(path) & set(PROVIDER_KEYS):
-            raise Refused("an EnvironmentFile of the next start holds a provider key")
-    for path in props.get("DropInPaths", "").split():
-        with open(path) as handle:
-            text = handle.read()
-        if keys in text or any(name in text for name in PROVIDER_KEYS):
-            raise Refused("a drop-in of the unit still names the provider keys")
+def effective_absent(unit=UNIT, keys=KEYS_FILE):
+    """Complete absence for the next start, from systemd's loaded state over D-Bus (envcheck): the key file is not
+    named; the composed environment (manager environment, Environment=, every EnvironmentFile, typed and strictly
+    parsed) holds none of the three names; no PassEnvironment=, UnsetEnvironment=, PAMName= or unreviewed
+    ExecStartPre= could change it; and no systemd credential carries a provider key or the key file. Anything that
+    cannot be modelled is refused."""
+    envcheck = _envcheck()
+    try:
+        path = envcheck.bus("call", SYSTEMD, "/org/freedesktop/systemd1", SYSTEMD + ".Manager", "GetUnit", "s",
+                            unit)[0]
+
+        def prop(name):
+            return envcheck.bus("get-property", SYSTEMD, path, SYSTEMD + ".Service", name)
+
+        if any(entry[0] == keys for entry in prop("EnvironmentFiles")):
+            raise Refused("systemd's next start still names the provider key file")
+        env, _ = envcheck.next_start_environment(unit, reviewed_pre=REVIEWED_PRE)
+        present = [name for name in PROVIDER_KEYS if name in env]
+        if present:
+            raise Refused("systemd's next start would still receive " + ", ".join(present))
+        if prop("ImportCredential"):
+            raise Refused("unsupported credential source for the next start: ImportCredential=")
+        for name in CREDENTIAL_PROPS:
+            for entry in prop(name):
+                words = " ".join(str(part) for part in entry[:2] if isinstance(part, str)).lower()
+                if keys in entry or any(word in words for word in PROVIDER_WORDS):
+                    raise Refused(f"a {name}= credential of the next start names a provider key or the key file")
+    except envcheck.Refuse as error:
+        raise Refused("the next start cannot be shown to be free of provider keys: " + str(error)) from None
 
 
 def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DROPIN_DIR, state=STATE_FILE):
@@ -256,10 +285,10 @@ def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
     except FileNotFoundError:
         pass
     run(["systemctl", "daemon-reload"], check=True, timeout=60)
-    effective_absent(unit, keys, run)
+    effective_absent(unit, keys)                      # complete absence first; only then is detachment recorded
     with open(state, "w") as handle:
         handle.write(f"detached {pid}\n")
-    return ("PROVIDER_KEYS_DETACHED: systemd's next start names no provider key (the running process keeps its "
+    return ("PROVIDER_KEYS_DETACHED: systemd's next start holds no provider key (the running process keeps its "
             "keys until it restarts); then provider_gate.py verify-detached")
 
 
@@ -269,7 +298,7 @@ def verify_detached(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc",
         recorded = handle.read().split()
     if len(recorded) != 2 or recorded[0] != "detached" or not recorded[1].isdigit():
         raise Refused("no detach record: run provider_gate.py detach first")
-    effective_absent(unit, keys, run)
+    effective_absent(unit, keys)
     pid, environ = running_environ(unit, run, proc)
     if pid == recorded[1]:
         raise Refused("the main process is still the one that held the keys: restart it, then verify again")

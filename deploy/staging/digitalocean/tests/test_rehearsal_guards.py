@@ -180,10 +180,16 @@ class FakePostgres:
     SQL = re.compile(r"ALTER ROLE \"(\w+)\" PASSWORD '(SCRAM-SHA-256\$4096:([A-Za-z0-9+/=]+)\$[A-Za-z0-9+/=]+:"
                      r"[A-Za-z0-9+/=]+)';\n")
 
-    def __init__(self, current=None, refuse=(), trust=False, hba=True, deny=()):
+    REJECTED = ('psql: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  password '
+                'authentication failed for user "kalillac_admin"\n')
+    OUTAGE = 'psql: error: connection to server at "127.0.0.1", port 5432 failed: timeout expired\n'
+
+    def __init__(self, current=None, refuse=(), trust=False, hba=True, deny=(), outage=(), down=False):
         self.verifier = ic.scram_verifier(current) if current else None
         self.refuse, self.trust, self.hba, self.calls, self.passfiles = set(refuse), trust, hba, [], []
         self.deny = set(deny)                   # passwords whose connection fails even with a matching verifier
+        self.outage = set(outage) if isinstance(outage, (tuple, list)) else outage   # attempts that time out
+        self.down = down                        # the server cannot be reached at all
 
     def _matches(self, verifier, password):
         salt = base64.b64decode(verifier.split("$")[1].split(":")[1])
@@ -197,7 +203,7 @@ class FakePostgres:
         pg = self
 
         class Out:
-            returncode, stdout = 1, ""
+            returncode, stdout, stderr = 1, "", ""
         if argv[:4] == ["runuser", "-u", "postgres", "--"]:
             found = pg.SQL.fullmatch(input or "")
             if found and found.group(1) == LOGIN and not any(pg._matches(found.group(2), r) for r in pg.refuse):
@@ -205,8 +211,12 @@ class FakePostgres:
         elif argv[0] == "psql" and "-w" in argv and argv[argv.index("-h") + 1] == "127.0.0.1":
             pg.passfiles.append(env["PGPASSFILE"])
             password = Path(env["PGPASSFILE"]).read_text().strip().split(":")[-1]
-            if pg.hba and password not in pg.deny and (pg.trust or pg.accepts(password)):
+            if pg.down or password in pg.outage:
+                Out.returncode, Out.stderr = 2, pg.OUTAGE
+            elif pg.hba and password not in pg.deny and (pg.trust or pg.accepts(password)):
                 Out.returncode, Out.stdout = 0, argv[argv.index("-U") + 1] + "\n"
+            else:
+                Out.returncode, Out.stderr = 2, pg.REJECTED
         return Out()
 
 
@@ -243,7 +253,7 @@ def test_apply_installs_the_verifier_proves_authentication_then_removes_the_sql(
 @pytest.mark.parametrize("pg,match", [
     (FakePostgres(refuse=[OLD]), "did not accept the verifier"),
     (FakePostgres(hba=False), "does not authenticate"),
-    (FakePostgres(trust=True), "authenticates without it"),
+    (FakePostgres(trust=True), "not explicitly rejected"),
 ], ids=["verifier-refused", "no-authentication", "authenticates-without-password"])
 def test_apply_removes_nothing_unless_the_login_authenticates_with_exactly_its_password(admin, pg, match):
     url, put = admin
@@ -322,7 +332,7 @@ def test_rotation_refuses_a_replacement_for_another_login_or_the_same_password(a
 def test_rotation_never_overwrites_a_previous_credential(admin):
     url, put = admin
     put("url.previous", _url("c" * 64))
-    with pytest.raises(db.Refused, match="a .previous file exists"):
+    with pytest.raises(db.Refused, match="earlier rotation"):
         _rotation(admin, FakePostgres(OLD))
     assert Path(url + ".previous").read_bytes() == _url("c" * 64).encode()
 
@@ -368,6 +378,123 @@ def test_the_previous_credential_is_discarded_only_while_the_current_one_authent
     pg.verifier = ic.scram_verifier(NEW)
     assert db.discard_previous(url, pg.run, OWNER) == "ADMIN_LOGIN_PREVIOUS_DISCARDED"
     assert not os.path.exists(url + ".previous")
+
+
+class AnyWrong(set):
+    """Matches every password except the two real ones: the random wrong one of the control."""
+    def __contains__(self, password):
+        return password not in (OLD, NEW)
+
+
+@pytest.mark.parametrize("pg", [FakePostgres(outage=AnyWrong()), FakePostgres(down=True)],
+                         ids=["control-times-out", "server-unreachable"])
+def test_apply_needs_an_explicit_rejection_not_a_failed_connection(admin, pg):
+    url, put = admin
+    put("url.scram.sql", "ALTER ROLE ...;\n")
+    with pytest.raises(db.Refused):
+        db.apply(url, pg.run, OWNER)
+    assert os.path.exists(url + ".scram.sql")
+
+
+def test_rotation_treats_a_timeout_of_the_replaced_password_as_unproven_and_restores(admin):
+    pg = FakePostgres(OLD)
+    url, put = admin
+    put("url.next", _url(NEW))
+    original = pg.run
+
+    def run(argv, **kw):                       # once the new verifier is set, the old password only times out
+        pg.outage = {OLD} if pg.accepts(NEW) else set()
+        return original(argv, **kw)
+    with pytest.raises(db.Refused, match="ROTATION_FAILED_PREVIOUS_RESTORED"):
+        db.rotate(url, run, OWNER)
+    assert pg.accepts(OLD) and Path(url).read_bytes() == _url(OLD).encode() and not os.path.exists(url + ".previous")
+
+
+def test_rotation_changes_nothing_while_postgres_cannot_be_reached(admin):
+    pg = FakePostgres(OLD, down=True)
+    url, _ = _rotation_files(admin)
+    with pytest.raises(db.Refused, match="could not be reached"):
+        db.rotate(url, pg.run, OWNER)
+    assert not any(c[0][0] == "runuser" for c in pg.calls) and pg.accepts(OLD)
+    assert Path(url + ".next").exists() and not Path(url + ".previous").exists()
+
+
+def _rotation_files(admin):
+    url, put = admin
+    put("url.next", _url(NEW))
+    put("url.next.scram.sql", "ALTER ROLE ...;\n")
+    return url, put
+
+
+class Interrupted(BaseException):
+    """A crash or power loss at a transition (BaseException: nothing in db_login may catch it)."""
+
+
+def _interrupt(monkeypatch, step):
+    def stop(*args, **kwargs):
+        raise Interrupted(step)
+    monkeypatch.setattr(db, step, stop, raising=False)
+
+
+FINAL = {"url": _url(NEW), "url.previous": _url(OLD)}
+
+
+def _files(url):
+    folder = Path(url).parent
+    return {p.name: p.read_text() for p in folder.iterdir() if p.name.startswith("url")}
+
+
+@pytest.mark.parametrize("step", ["_keep_previous", "_promote", "_cleanup"],
+                         ids=["after-verifier-change", "after-previous-before-promotion", "after-promotion"])
+def test_an_interrupted_rotation_resumes_to_the_same_final_state(admin, monkeypatch, step):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation_files(admin)
+    _interrupt(monkeypatch, step)
+    with pytest.raises(Interrupted):
+        db.rotate(url, pg.run, OWNER)
+    assert pg.accepts(NEW) and Path(url + ".previous").exists() == (step != "_keep_previous")
+    assert Path(url).read_text() == (_url(NEW) if step == "_cleanup" else _url(OLD))   # never without a working file
+    monkeypatch.undo()
+    if not hasattr(os, "getuid"):
+        monkeypatch.setattr(db, "_private_ok", lambda st, owner: True)
+    assert db.rotate(url, pg.run, OWNER).startswith("ADMIN_LOGIN_ROTATED")
+    assert _files(url) == FINAL and pg.accepts(NEW) and not pg.accepts(OLD)
+
+
+@pytest.mark.parametrize("step", ["_keep_previous", "_promote", "_cleanup"],
+                         ids=["after-verifier-change", "after-previous-before-promotion", "after-promotion"])
+def test_an_interrupted_rotation_can_instead_return_to_the_previous_credential(admin, monkeypatch, step):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation_files(admin)
+    _interrupt(monkeypatch, step)
+    with pytest.raises(Interrupted):
+        db.rotate(url, pg.run, OWNER)
+    monkeypatch.undo()
+    if not hasattr(os, "getuid"):
+        monkeypatch.setattr(db, "_private_ok", lambda st, owner: True)
+    if step == "_keep_previous":                         # no .previous yet: the current file is the old credential
+        assert db.apply(url, pg.run, OWNER).startswith("ADMIN_LOGIN_APPLIED")
+    else:
+        assert db.restore_previous(url, pg.run, OWNER).startswith("ADMIN_LOGIN_PREVIOUS_RESTORED")
+    assert pg.accepts(OLD) and not pg.accepts(NEW) and Path(url).read_text() == _url(OLD)
+    assert not Path(url + ".previous").exists()
+
+
+def test_a_new_rotation_never_overwrites_an_earlier_previous(admin):
+    url, put = _rotation_files(admin)
+    put("url.previous", _url("c" * 64))                 # an older rotation not yet discarded
+    with pytest.raises(db.Refused, match="earlier rotation"):
+        db.rotate(url, FakePostgres(OLD).run, OWNER)
+    assert Path(url + ".previous").read_text() == _url("c" * 64)
+
+
+def test_discarding_the_previous_needs_its_explicit_rejection(admin):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation(admin, pg)
+    pg.outage = {OLD}                                   # the previous password's check times out
+    with pytest.raises(db.Refused):
+        db.discard_previous(url, pg.run, OWNER)
+    assert Path(url + ".previous").exists()
 
 
 def test_db_login_takes_only_an_absolute_file_and_no_secret_in_argv(capsys):
@@ -655,6 +782,53 @@ def test_indirect_rewrites_queues_and_unreviewed_paths_cannot_bypass_isolation(o
         iso.counters(ruleset(GOOD, others=others), [ORIGIN])
 
 
+M = lambda left, right, op="==": {"match": {"op": op, "left": left, "right": right}}  # noqa: E731
+TCP_DPORT, IP_SADDR = {"payload": {"protocol": "tcp", "field": "dport"}}, {"payload": {"protocol": "ip", "field": "saddr"}}
+
+
+def test_reviewed_filter_expressions_are_accepted():
+    rules = [
+        [M({"ct": {"key": "state"}}, {"set": ["established", "related"]}, "in"), {"accept": None}],
+        [M(IP_SADDR, {"prefix": {"addr": "10.0.0.0", "len": 8}}), COUNTER, {"drop": None}],
+        [M({"meta": {"key": "l4proto"}}, "tcp"), M(TCP_DPORT, {"set": [80, 443, {"range": [8000, 8100]}]}),
+         {"counter": {"packets": 3, "bytes": 180}}, {"reject": {"type": "tcp reset"}}],
+        [M({"meta": {"key": "oifname"}}, "lo", "!="), {"limit": {"rate": 5, "per": "minute"}},
+         {"log": {"prefix": "out "}}, {"return": None}],
+        [{"counter": None}, {"reject": None}],
+    ]
+    for hook, family in (("output", "inet"), ("postrouting", "ip"), ("egress", "netdev")):
+        chain = (_chain("c", hook=hook, family=family), rules)
+        assert iso.counters(ruleset(GOOD, others=[chain]), [ORIGIN]) == {ORIGIN: 0, "ipv6": 0}
+
+
+@pytest.mark.parametrize("rule,kind", [
+    ([{"xt": {"type": "target", "name": "MASQUERADE"}}], {}),                       # opaque iptables-nft target
+    ([{"xt": {"type": "match", "name": "owner"}}, {"accept": None}], {}),             # opaque compatibility match
+    ([{"notrack": None}], {}),
+    ([{"flow": {"op": "add", "flowtable": "@ft"}}], {}),                             # flow offload skips netfilter
+    ([{"tproxy": {"family": "ip", "addr": "198.51.100.1", "port": 1}}], {}),
+    ([{"ct helper": "ftp"}], {}),
+    ([{"set": {"op": "add", "elem": {"payload": {"protocol": "ip", "field": "daddr"}}, "set": "@s"}}], {}),
+    ([{"synproxy": {"mss": 1460}}], {}),
+    ([M({"fib": {"result": "oif", "flags": ["daddr"]}}, "eth0")], {}),               # an unknown expression
+    ([M({"payload": {"protocol": "ip", "field": "ttl"}}, 1)], {}),                    # an unreviewed field
+    ([M({"meta": {"key": "skuid"}}, {"payload": {"protocol": "ip", "field": "saddr"}})], {}),   # nested right side
+    ([{"counter": "named-counter"}], {}),
+    ([{"log": {"group": 1}}], {}),                                                    # a copy to userspace
+    ([{"reject": {"type": "icmpx", "expr": "admin-prohibited", "extra": 1}}], {}),
+    ([{"accept": None, "drop": None}], {}),
+    (["accept"], {}),
+    ([{"accept": None}], {"kind": "route"}),                                         # route chains re-route
+    ([{"accept": None}], {"kind": "unknown"}),
+], ids=["xt-target", "xt-match", "notrack", "flow-offload", "tproxy", "ct-helper", "set-update", "synproxy",
+        "fib", "unreviewed-field", "nested-right", "named-counter", "log-group", "reject-extra", "two-statements",
+        "bare-string", "route-chain", "unknown-chain-type"])
+def test_any_unreviewed_expression_or_chain_type_is_refused(rule, kind):
+    chain = (_chain("c", prio=5, **kind), [rule])
+    with pytest.raises(iso.NotIsolated):
+        iso.counters(ruleset(GOOD, others=[chain]), [ORIGIN])
+
+
 def test_plain_filter_chains_and_other_hooks_are_accepted():
     plain = (_chain("out", prio=5), [[{"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": 1000}},
                                       COUNTER, {"drop": None}]])
@@ -795,11 +969,22 @@ def test_a_start_with_a_provider_key_and_no_approved_safeguards_is_refused(envir
         gate.startcheck(environ)
 
 
+GUARD_PRE = [line.split("=+", 1)[1].split() for line in (KIT / "units/10-staging-guards.conf").read_text().splitlines()
+             if line.startswith("ExecStartPre=+")]           # the reviewed guard commands, from the drop-in itself
+
+
 class FakeSystem:
-    def __init__(self, tmp_path, environ, cgroup_unit=gate.UNIT, pids=("4242", "4242"), env_files="",
-                 environment="", dropins=""):
-        self.proc, self.pids, self.calls, self.env_files = tmp_path / "proc", list(pids), [], env_files
-        self.environment, self.dropins = environment, dropins
+    """systemd for the application unit: `systemctl show` for the running process, and the D-Bus properties that
+    envcheck.next_start_environment composes the next start from."""
+    def __init__(self, tmp_path, environ, cgroup_unit=gate.UNIT, pids=("4242", "4242"), env_files=(),
+                 environment=(), manager=(), props=None):
+        self.proc, self.pids, self.calls = tmp_path / "proc", list(pids), []
+        self.env_files, self.environment, self.manager = list(env_files), list(environment), list(manager)
+        self.props = {"PassEnvironment": [], "UnsetEnvironment": [], "PAMName": "", "LoadCredential": [],
+                      "LoadCredentialEncrypted": [], "SetCredential": [], "SetCredentialEncrypted": [],
+                      "ImportCredential": [],
+                      "ExecStartPre": [[argv[0], argv, False, 0, 0, 0, 0, 0, 0, 0] for argv in GUARD_PRE],
+                      **(props or {})}
         tmp_path.mkdir(parents=True, exist_ok=True)
         self.keys = tmp_path / "provider-keys.env"
         self.keys.write_bytes("".join(f"{k}={v}\n" for k, v in KEYS.items()).encode())
@@ -809,6 +994,8 @@ class FakeSystem:
             (self.proc / pid / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in environ.items()))
         self.base, self.state = tmp_path / "systemd", str(tmp_path / "gate.pid")
         (self.base / (gate.UNIT + ".d")).mkdir(parents=True)
+        self.envcheck = _load(RELEASE / "envcheck.py", "envcheck_for_gate")
+        self.envcheck.bus = self.bus
 
     def run(self, argv, **kwargs):
         self.calls.append(argv)
@@ -816,12 +1003,34 @@ class FakeSystem:
 
         class Out:
             stdout = ""
-        if argv[1] == "show" and "EnvironmentFiles" in argv:
-            Out.stdout = (f"EnvironmentFiles={system.env_files}\nEnvironment={system.environment}\n"
-                          f"DropInPaths={system.dropins}\n")
+        if argv[1] == "show" and "EnvironmentFiles" in argv:          # what systemctl show prints of the same
+            files = " ".join(f"{p} (ignore_errors={'yes' if i else 'no'})" for p, i in system.env_files)
+            env = " ".join(f'"{e}"' if " " in e else e for e in system.environment)
+            Out.stdout = f"EnvironmentFiles={files}\nEnvironment={env}\nDropInPaths=\n"
         elif argv[1] == "show":
             Out.stdout = f"LoadState=loaded\nActiveState=active\nMainPID={system.pids.pop(0)}\n"
         return Out()
+
+    def bus(self, *args):
+        if args[0] == "call":
+            return ["/org/freedesktop/systemd1/unit/app"]
+        _, _, path, interface, name = args
+        if interface.endswith(".Manager"):
+            return list(self.manager)
+        return {"EnvironmentFiles": [[p, i] for p, i in self.env_files], "Environment": list(self.environment),
+                **self.props}[name]
+
+    def _with_envcheck(self, call):
+        had = hasattr(gate, "_envcheck")
+        original = getattr(gate, "_envcheck", None)
+        gate._envcheck = lambda: self.envcheck
+        try:
+            return call()
+        finally:
+            if had:
+                gate._envcheck = original
+            else:
+                del gate._envcheck
 
     def attach(self):
         return gate.attach(run=self.run, proc=str(self.proc), base=str(self.base), state=self.state,
@@ -832,11 +1041,12 @@ class FakeSystem:
                            check_keys=lambda path: None)
 
     def detach(self):
-        return gate.detach(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc), base=str(self.base),
-                           state=self.state)
+        return self._with_envcheck(lambda: gate.detach(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc),
+                                                       base=str(self.base), state=self.state))
 
     def verify_detached(self):
-        return gate.verify_detached(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc), state=self.state)
+        return self._with_envcheck(lambda: gate.verify_detached(keys=gate.KEYS_FILE, run=self.run,
+                                                                proc=str(self.proc), state=self.state))
 
 
 def test_attach_refuses_while_the_running_process_is_n1_and_attaches_nothing(tmp_path):
@@ -899,16 +1109,29 @@ def _other_env(tmp_path, text):
     path = tmp_path / "other.env"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(text.encode())
-    return f"{path.as_posix()} (ignore_errors=no)"
+    return path.as_posix(), False
 
 
 @pytest.mark.parametrize("make,match", [
-    (lambda t: {"env_files": f"{gate.KEYS_FILE} (ignore_errors=no)"}, "still names the provider key file"),
-    (lambda t: {"env_files": f"{gate.KEYS_FILE} (ignore_errors=yes)"}, "still names the provider key file"),
-    (lambda t: {"environment": "LANG=C BRAVE_API_KEY=x"}, "Environment="),
-    (lambda t: {"env_files": _other_env(t, "# OPENAI_API_KEY=\nexport OPENAI_API_KEY=x\n")}, "EnvironmentFile"),
-    (lambda t: {"dropins": _other_env(t, f"[Service]\nEnvironmentFile={gate.KEYS_FILE}\n").split()[0]}, "drop-in"),
-], ids=["key-file", "key-file-optional", "environment", "other-env-file", "other-drop-in"])
+    (lambda t: {"env_files": [(gate.KEYS_FILE, False)]}, "provider key file"),
+    (lambda t: {"env_files": [(gate.KEYS_FILE, True)]}, "provider key file"),
+    (lambda t: {"environment": ["LANG=C", "BRAVE_API_KEY=x"]}, "BRAVE_API_KEY"),
+    (lambda t: {"environment": ["LANG=C", "OPENAI_API_KEY=a b"]}, "OPENAI_API_KEY"),      # quoted by systemctl show
+    (lambda t: {"env_files": [_other_env(t, "# OPENAI_API_KEY=\nexport OPENAI_API_KEY=x\n")]}, "EnvironmentFile"),
+    (lambda t: {"env_files": [_other_env(t, "LANG=C\nTAVILY_API_KEY = 'x'\n")]}, "TAVILY_API_KEY"),
+    (lambda t: {"manager": ["PATH=/usr/bin", "OPENAI_API_KEY=x"]}, "OPENAI_API_KEY"),      # systemctl set-environment
+    (lambda t: {"props": {"PassEnvironment": ["OPENAI_API_KEY"]}}, "PassEnvironment"),
+    (lambda t: {"props": {"UnsetEnvironment": ["LANG"]}}, "UnsetEnvironment"),
+    (lambda t: {"props": {"PAMName": "login"}}, "PAMName"),
+    (lambda t: {"props": {"ExecStartPre": [["/bin/sh", ["/bin/sh", "-c", "cp /root/k /etc/x.env"], False,
+                                            0, 0, 0, 0, 0, 0, 0]]}}, "ExecStartPre"),
+    (lambda t: {"props": {"LoadCredential": [["openai_api_key", "/etc/kalillac-rehearsal/private/x"]]}}, "credential"),
+    (lambda t: {"props": {"LoadCredential": [["k", gate.KEYS_FILE]]}}, "credential"),
+    (lambda t: {"props": {"SetCredential": [["tavily", [1, 2]]]}}, "credential"),
+    (lambda t: {"props": {"ImportCredential": ["brave*"]}}, "credential"),
+], ids=["key-file", "key-file-optional", "environment", "environment-quoted", "env-file-syntax", "env-file-spaces",
+        "manager-environment", "pass-environment", "unset-environment", "pam", "unreviewed-pre",
+        "credential-id", "credential-key-file", "set-credential", "import-credential"])
 def test_detach_refuses_while_any_part_of_the_next_start_still_carries_a_key(tmp_path, make, match):
     system = FakeSystem(tmp_path, C1, **make(tmp_path / "x"))
     with pytest.raises(gate.Refused, match=match):
@@ -916,8 +1139,41 @@ def test_detach_refuses_while_any_part_of_the_next_start_still_carries_a_key(tmp
     assert not Path(system.state).exists()             # nothing recorded as detached
 
 
+def test_detach_reports_success_only_with_the_complete_next_start_composed(tmp_path):
+    """The reviewed guard commands, other settings, the manager's own environment and unrelated credentials are
+    all accepted; the result is the composed environment, not a text search."""
+    other = _other_env(tmp_path / "x", "LANG=C\nKALILLAC_DB_ENABLED=true\n")
+    system = FakeSystem(tmp_path, C1, env_files=[other], environment=["TZ=UTC"], manager=["PATH=/usr/bin"],
+                        props={"LoadCredential": [["stripe_secret_key", "/etc/kalillac-rehearsal/private/stripe"]]})
+    assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
+
+
+def test_verify_detached_composes_the_next_start_too(tmp_path):
+    Path(tmp_path / "gate.pid").write_text("detached 4242\n")
+    system = FakeSystem(tmp_path / "s", C1, pids=("5151", "5151"), manager=["BRAVE_API_KEY=x"])
+    system.state = str(tmp_path / "gate.pid")
+    with pytest.raises(gate.Refused, match="BRAVE_API_KEY"):
+        system.verify_detached()
+
+
+def test_the_gate_admits_exactly_the_guard_commands_and_envcheck_still_refuses_any_other(tmp_path):
+    assert [list(a) for a in getattr(gate, "REVIEWED_PRE", ())] == GUARD_PRE
+    system = FakeSystem(tmp_path, C1)
+    with pytest.raises(system.envcheck.Refuse, match="ExecStartPre"):    # the release tooling's default: unchanged
+        system.envcheck.next_start_environment(gate.UNIT)
+
+
+def test_the_gate_reuses_the_release_tooling_s_envcheck_and_b4_installs_it():
+    module = gate._envcheck()
+    assert Path(module.__file__).resolve() == (RELEASE / "envcheck.py").resolve()
+    assert "reviewed_pre" in module.next_start_environment.__code__.co_varnames
+    install = [line for line in (KIT / "README.md").read_text(encoding="utf-8").splitlines()
+               if "/usr/local/lib/kalillac-staging/" in line and line.strip().startswith("install -o root")]
+    assert install and "../../release/envcheck.py" in install[0] and "provider_gate.py" in install[0]
+
+
 def test_a_commented_key_name_in_another_env_file_is_not_a_key(tmp_path):
-    system = FakeSystem(tmp_path, C1, env_files=_other_env(tmp_path / "x", "# OPENAI_API_KEY=\nLANG=C\n"))
+    system = FakeSystem(tmp_path, C1, env_files=[_other_env(tmp_path / "x", "# OPENAI_API_KEY=\nLANG=C\n")])
     assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
 
 

@@ -145,8 +145,8 @@ ceilings). There is no rollback below C1: with the schema migrated and the V1 la
 earlier release is unsupported and not used; recovery to an earlier release or database state is the fenced
 recovery of section 6, whose restored service runs with the safeguards. From then on a restart without those
 ceilings refuses to start (`BILLABLE_PROVIDERS_REFUSED`), and the evidence records it. To remove the keys:
-`python3 -I provider_gate.py detach` (`PROVIDER_KEYS_DETACHED`: systemd's whole next-start configuration names no
-key), restart, then `python3 -I provider_gate.py verify-detached` (`PROVIDER_KEYS_ABSENT`).
+`python3 -I provider_gate.py detach` (`PROVIDER_KEYS_DETACHED`: the next start, composed by `envcheck.py`, holds no
+key, and no unsupported credential source exists), restart, then `python3 -I provider_gate.py verify-detached` (`PROVIDER_KEYS_ABSENT`).
 
 **The unfenced session (W3, B2).** Create a login outside `DB_FENCE_ROLES` that is not a member of any fenced
 role, with peer authentication only:

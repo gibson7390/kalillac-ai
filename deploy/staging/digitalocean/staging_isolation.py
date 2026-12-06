@@ -18,9 +18,11 @@ What `check` accepts, exactly:
   (comment "production origin <n>"), then `meta nfproto ipv6 oifname != "lo" counter reject ...`. A rule with an
   extra match (a port, an interface), a rule placed before them (which could accept or return first), a missing
   counter or a different reject, or a comment on a rule that does not do what it says, is refused;
-* fail closed for every other chain on a hook a locally sent packet meets (output, postrouting, egress; any table
-  or family): no jump, goto or verdict map, no queue, dup, NAT, mangle or fwd, and no NAT chain at all (see
-  _ordering). Only plain filter chains such as the release tooling's traffic fence are accepted;
+* an allowlist for every other chain on a hook a locally sent packet meets (output, postrouting, egress; any table
+  or family): a filter chain whose rules hold only reviewed statements (matches of reviewed fields against
+  literals, counters, accept, drop, return, continue, reject, log, limit). Anything else, including an unknown
+  statement or an iptables-nft compatibility target, is refused (see _ordering and safe_statement). The release
+  tooling's traffic fence passes;
 * IPv6 independently of nft: every interface's disable_ipv6 is 1 and no IPv6 address exists at all.
 
 The table has no "kalillac" in its name: the release tooling reads such a table as its own traffic fence. `load`
@@ -173,41 +175,106 @@ def counters(document, addresses):
     return result
 
 
-def _walk(value):
-    if isinstance(value, dict):
-        yield value
-        for item in value.values():
-            yield from _walk(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _walk(item)
-
-
 LATER_HOOKS = ("output", "postrouting", "egress")      # every hook a locally sent packet meets, from ours on
-FORBIDDEN = ("jump", "goto", "vmap", "queue", "dup", "dnat", "snat", "redirect", "masquerade", "mangle", "fwd")
+# The reviewed allowlist. Anything not listed here (a jump, goto or verdict map; a queue, dup, NAT, mangle, fwd,
+# flow offload, tproxy, notrack, ct helper, set update; an iptables-nft "xt" compatibility target or match, whose
+# behaviour nft cannot show; an unknown expression or field) is refused.
+SAFE_OPS = ("==", "!=", "<", ">", "<=", ">=", "in")
+SAFE_PAYLOAD = {("ip", "saddr"), ("ip", "daddr"), ("ip", "protocol"), ("ip6", "saddr"), ("ip6", "daddr"),
+                ("ip6", "nexthdr"), ("tcp", "sport"), ("tcp", "dport"), ("udp", "sport"), ("udp", "dport"),
+                ("icmp", "type"), ("icmpv6", "type")}
+SAFE_META = ("skuid", "skgid", "oif", "oifname", "iif", "iifname", "nfproto", "l4proto", "protocol", "mark")
+SAFE_CT = ("state", "direction", "status")
+SAFE_VERDICTS = ("accept", "drop", "return", "continue")
+SAFE_LIMIT = {"rate": int, "per": str, "burst": int, "rate_unit": str, "burst_unit": str, "inv": bool}
+
+
+def _scalar(value):
+    return isinstance(value, (str, int)) and not isinstance(value, bool)
+
+
+def _safe_value(value):
+    """A literal: a string or number, a set or list of literals, a range or a prefix. Never an expression."""
+    if _scalar(value):
+        return True
+    if isinstance(value, list):
+        return all(_safe_value(item) for item in value)
+    if not isinstance(value, dict) or len(value) != 1:
+        return False
+    (kind, inner), = value.items()
+    if kind == "set":
+        return isinstance(inner, list) and all(_safe_value(item) for item in inner)
+    if kind == "range":
+        return isinstance(inner, list) and len(inner) == 2 and all(_scalar(item) for item in inner)
+    if kind == "prefix":
+        return (isinstance(inner, dict) and set(inner) == {"addr", "len"} and isinstance(inner["addr"], str)
+                and _scalar(inner["len"]) and isinstance(inner["len"], int))
+    return False
+
+
+def _safe_left(value):
+    if not isinstance(value, dict) or len(value) != 1:
+        return False
+    (kind, inner), = value.items()
+    if not isinstance(inner, dict):
+        return False
+    if kind == "payload":
+        return set(inner) == {"protocol", "field"} and (inner["protocol"], inner["field"]) in SAFE_PAYLOAD
+    if kind == "meta":
+        return set(inner) == {"key"} and inner["key"] in SAFE_META
+    if kind == "ct":
+        return set(inner) == {"key"} and inner["key"] in SAFE_CT
+    return False
+
+
+def safe_statement(statement):
+    """True only for a reviewed filter statement: a match of a reviewed field against a literal, a counter, a
+    verdict that ends or continues this chain, a reject, a log line (no userspace group) or a rate limit."""
+    if not isinstance(statement, dict) or len(statement) != 1:
+        return False
+    (kind, inner), = statement.items()
+    if kind == "match":
+        return (isinstance(inner, dict) and set(inner) == {"op", "left", "right"} and inner["op"] in SAFE_OPS
+                and _safe_left(inner["left"]) and _safe_value(inner["right"]))
+    if kind == "counter":
+        return inner is None or (isinstance(inner, dict) and set(inner) <= {"packets", "bytes"}
+                                 and all(_scalar(v) and isinstance(v, int) for v in inner.values()))
+    if kind in SAFE_VERDICTS:
+        return inner is None
+    if kind == "reject":
+        return inner is None or (isinstance(inner, dict) and set(inner) <= {"type", "expr"}
+                                 and all(isinstance(v, str) for v in inner.values()))
+    if kind == "log":
+        return (isinstance(inner, dict) and set(inner) <= {"prefix", "level"}
+                and all(isinstance(v, str) for v in inner.values()))
+    if kind == "limit":
+        return (isinstance(inner, dict) and set(inner) <= set(SAFE_LIMIT)
+                and all(type(v) is SAFE_LIMIT[k] for k, v in inner.items()))
+    return False
 
 
 def _ordering(document):
-    """Fail closed: no chain other than the isolation chain, in any table or family, on any hook a locally sent
-    packet meets (output, postrouting, egress), may hold a construct that could move a packet past the isolation
-    or change where it goes: a jump, goto or verdict map (an unreviewed path into a regular chain), a queue to
-    userspace (which may rewrite and reinject), a duplicate (sent without netfilter), NAT of any kind, any field
-    rewrite (mangle) or a forward. Nor may a NAT-type chain exist on those hooks. The staging firewall needs none of
-    them: the release tooling's traffic fence is a plain filter chain (match, counter, reject)."""
+    """Fail closed by allowlist: every other chain, in any table or family, on a hook a locally sent packet meets
+    (output, postrouting, egress) must be a filter chain whose every rule consists only of reviewed statements
+    (safe_statement). An unknown statement, an opaque compatibility target, an unsupported action or another chain
+    type (nat, route) is refused, so no unreviewed path, rewrite or queue can carry a packet past the isolation.
+    The release tooling's traffic fence (match, counter, reject) passes."""
     for chain in _items(document, "chain"):
         if chain.get("table") == TABLE and chain.get("family") == "inet":
             continue
         if chain.get("hook") not in LATER_HOOKS:
             continue
-        if chain.get("type") == "nat":
-            raise NotIsolated("a NAT chain sits on a hook every locally sent packet meets")
-        nodes = list(_walk([r.get("expr", []) for r in _items(document, "rule")
-                            if r.get("table") == chain.get("table") and r.get("family") == chain.get("family")
-                            and r.get("chain") == chain.get("name")]))
-        found = sorted({key for node in nodes for key in node if key in FORBIDDEN})
-        if found:
-            raise NotIsolated("a chain on a hook every locally sent packet meets holds " + ", ".join(found)
-                              + ": an unreviewed path, a rewrite or a queue could bypass the isolation")
+        if chain.get("type") != "filter":
+            raise NotIsolated("a chain that is not a filter chain sits on a hook every locally sent packet meets")
+        for rule in _items(document, "rule"):
+            if (rule.get("table"), rule.get("family"), rule.get("chain")) != \
+                    (chain.get("table"), chain.get("family"), chain.get("name")):
+                continue
+            expressions = rule.get("expr", [])
+            if not isinstance(expressions, list) or not all(safe_statement(e) for e in expressions):
+                raise NotIsolated("a chain on a hook every locally sent packet meets holds a statement outside the "
+                                  "reviewed filter allowlist: an unreviewed path, rewrite or queue could bypass "
+                                  "the isolation")
 
 
 def ipv6_disabled(proc="/proc"):

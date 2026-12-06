@@ -145,7 +145,7 @@ documentation as of 2026-12-06.
 
    ```
    install -d -o root -g root -m 755 /usr/local/lib/kalillac-staging
-   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py staging_deadline.py /usr/local/lib/kalillac-staging/
+   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py staging_deadline.py ../../release/envcheck.py /usr/local/lib/kalillac-staging/
    install -o root -g root -m 644 units/staging-isolation.service units/cloudflared-staging.service units/staging-deadline.service units/staging-deadline.timer /etc/systemd/system/
    install -d -o root -g root -m 700 /etc/staging-isolation
    python3 -I /usr/local/lib/kalillac-staging/install_credential.py production-origins /etc/staging-isolation/production-origins
@@ -239,8 +239,10 @@ profile with the safeguards, so the guard admits it with the keys attached. A st
 refused rather than allowed to spend.
 
 **Removing the keys** (end of phase D, or before any start that must run without them): `provider_gate.py detach`
-must print `PROVIDER_KEYS_DETACHED` (systemd's whole next-start configuration, key file, `Environment=`, every
-`EnvironmentFile` and drop-in, names no provider key); restart the application; then `provider_gate.py
+must print `PROVIDER_KEYS_DETACHED` (the next start composed by the release tooling's `envcheck.py`, manager
+environment, `Environment=` and every `EnvironmentFile`, holds no provider key; `PassEnvironment=`,
+`UnsetEnvironment=`, `PAMName=`, an unreviewed `ExecStartPre=` and any credential naming a provider key are
+refused); restart the application; then `provider_gate.py
 verify-detached` must print `PROVIDER_KEYS_ABSENT` (a new main process with none of the three names).
 
 The migration, backup and configuration-change windows with their forced failures; then real password recovery

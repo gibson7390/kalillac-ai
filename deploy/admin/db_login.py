@@ -6,25 +6,27 @@ shell through sudo: every privileged file is read by this process as root, never
         Sets the login's SCRAM-SHA-256 verifier from the password in <url-file> (root:root 0600, written by
         install_credential.py postgres-login), as the postgres superuser over its local socket (runuser, SQL on
         stdin). Then the login must authenticate over 127.0.0.1 with that password, as the service connects, and must
-        be refused with a random wrong one (password authentication is really in force). Only then is
+        be explicitly rejected with a random wrong one (PostgreSQL's password-authentication failure; a timeout or
+        a failed connection proves nothing). Only then is
         <url-file>.scram.sql removed. On any failure nothing is removed; fix the cause and run apply again.
 
     sudo python3 -I db_login.py rotate <url-file>
         Replaces the password with the one in <url-file>.next (install_credential.py postgres-login <url-file>.next
         with the same login, port and database). The current password must authenticate first (that is the recovery
         path). After the new verifier is set, the new password must authenticate and the current one must be
-        refused. If not, the current verifier is set again and must authenticate: ROTATION_FAILED_PREVIOUS_RESTORED,
+        explicitly rejected. If not, the current verifier is set again and must authenticate: ROTATION_FAILED_PREVIOUS_RESTORED,
         every file unchanged. Only after success: <url-file> is kept as <url-file>.previous (never overwritten), the
-        new file takes its name, and <url-file>.next.scram.sql is removed. Resumable: if it was interrupted after the
-        new verifier was set, running it again finds the new password authenticating and finishes.
+        new file takes its name, and <url-file>.next.scram.sql is removed. Resumable: interrupted after the verifier
+        change, after keeping .previous or after promoting .next, running it again proves the new password in force
+        and finishes (see rotate); restore-previous returns to the previous credential instead.
 
     sudo python3 -I db_login.py restore-previous <url-file>
         Recovery, while <url-file>.previous exists: sets its verifier again, proves it authenticates, then puts it
         back under <url-file>. Restart the service afterwards.
 
     sudo python3 -I db_login.py discard-previous <url-file>
-        Only after the restarted service is verified with the new password: proves <url-file> authenticates, then
-        removes <url-file>.previous.
+        Only after the restarted service is verified with the new password: proves <url-file> authenticates and the
+        previous password is explicitly rejected, then removes <url-file>.previous.
 
 No password, URL or verifier is printed, put in argv or in the environment: the test connection reads a pgpass file
 in a private temporary directory (0700, file 0600), removed afterwards. Exit 0 done, 1 refused or failed with the
@@ -98,8 +100,13 @@ def set_verifier(login, password, run, scram):
     return out.returncode == 0
 
 
-def authenticates(login, password, run):
-    """Connects as the service does (127.0.0.1, password required) and checks current_user."""
+AUTHENTICATED, REJECTED, UNKNOWN = "authenticated", "rejected", "unknown"
+
+
+def attempt(login, password, run):
+    """Connects as the service does (127.0.0.1, password required). AUTHENTICATED: current_user is the login.
+    REJECTED: only PostgreSQL's explicit password-authentication failure for this login. Anything else (a refused
+    or timed-out connection, a pg_hba rejection, a missing psql, any other answer) is UNKNOWN and proves nothing."""
     name, _, port, database = login
     private = tempfile.mkdtemp(prefix="db-login.")
     try:
@@ -110,23 +117,47 @@ def authenticates(login, password, run):
         out = run(["psql", "-X", "-w", "-A", "-t", "-h", "127.0.0.1", "-p", port, "-d", database, "-U", name,
                    "-c", "SELECT current_user"], capture_output=True, text=True, timeout=30, cwd="/",
                   env={"PATH": PATH, "LC_ALL": "C", "PGPASSFILE": passfile, "PGCONNECT_TIMEOUT": "10"})
-        return out.returncode == 0 and out.stdout.strip() == name
     except (OSError, subprocess.SubprocessError):
-        return False
+        return UNKNOWN
     finally:
         shutil.rmtree(private, ignore_errors=True)
+    if out.returncode == 0 and out.stdout.strip() == name:
+        return AUTHENTICATED
+    if out.returncode == 2 and re.search(r'FATAL:\s+password authentication failed for user "' + re.escape(name)
+                                         + '"', out.stderr or ""):
+        return REJECTED
+    return UNKNOWN
 
 
-def _proven(login, password, run, refused=None):
-    """The password authenticates, and a wrong one (or the replaced one) is refused."""
-    if not authenticates(login, password, run):
-        return False
-    return not authenticates(login, refused or secrets.token_hex(32), run)
+def in_force(login, password, run, replaced=None):
+    """The password authenticates, and the replaced one (or a random wrong one) is explicitly rejected."""
+    return (attempt(login, password, run) == AUTHENTICATED
+            and attempt(login, replaced or secrets.token_hex(32), run) == REJECTED)
 
 
 def _hold():
     if hasattr(signal, "pthread_sigmask") and HELD:
         signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+# The three file transitions of a rotation, in order. Each leaves a state that `rotate` recognizes and finishes.
+def _keep_previous(path):
+    os.link(path, path + ".previous")                   # never replaces: an existing .previous fails here
+
+
+def _promote(path):
+    os.replace(path + ".next", path)
+
+
+def _cleanup(path):
+    _unlink(path + ".next.scram.sql")
 
 
 def apply(path, run=subprocess.run, owner=0, scram=None):
@@ -135,60 +166,96 @@ def apply(path, run=subprocess.run, owner=0, scram=None):
     if not set_verifier(login, login[1], run, scram):
         raise Refused("PostgreSQL did not accept the verifier (is the role created and the cluster up?); nothing "
                       "was removed")
-    if not _proven(login, login[1], run):
-        raise Refused("the login does not authenticate with the stored password over 127.0.0.1, or authenticates "
-                      "without it (check pg_hba.conf); nothing was removed")
-    try:
-        os.unlink(path + ".scram.sql")
-    except FileNotFoundError:
-        pass
-    return ("ADMIN_LOGIN_APPLIED: verifier installed; the login authenticates with the stored password and is "
-            "refused without it; the .scram.sql file is removed")
+    if attempt(login, login[1], run) != AUTHENTICATED:
+        raise Refused("the login does not authenticate with the stored password over 127.0.0.1 (check the cluster "
+                      "and pg_hba.conf); nothing was removed")
+    if attempt(login, secrets.token_hex(32), run) != REJECTED:
+        raise Refused("a wrong password was not explicitly rejected (a timeout, a failed connection or trust "
+                      "authentication proves nothing); nothing was removed")
+    _unlink(path + ".scram.sql")
+    return ("ADMIN_LOGIN_APPLIED: verifier installed; the login authenticates with the stored password and a wrong "
+            "one is explicitly rejected; the .scram.sql file is removed")
 
 
-def rotate(path, run=subprocess.run, owner=0, scram=None):
-    scram = scram or _installer().scram_verifier
-    current, new = read_login(path, owner), read_login(path + ".next", owner)
+ROTATED = ("ADMIN_LOGIN_ROTATED: the new password authenticates and the replaced one is explicitly rejected; the "
+           "replaced file is kept as .previous. Restart the service, verify it, then discard-previous")
+
+
+def _same_target(current, new):
     if current[0::2] != new[0::2]:
         raise Refused("the .next file is for a different login, port or database")
     if current[1] == new[1]:
         raise Refused("the .next file holds the current password")
-    if os.path.lexists(path + ".previous"):
-        raise Refused("a .previous file exists: finish the last rotation (discard-previous or restore-previous)")
-    if authenticates(current, current[1], run):
+
+
+def rotate(path, run=subprocess.run, owner=0, scram=None):
+    """Resumable. The states it starts from:
+    no .previous            a new rotation, or one interrupted after the verifier change (current rejected, new
+                            in force): the verifier is changed (if needed) and proven, then the three transitions;
+    .previous == current,   interrupted after keeping .previous, before promoting .next: proven, then promoted;
+      and .next
+    .previous != current,   interrupted after promotion, before cleanup (or already complete): proven, then
+      no .next              cleaned up.
+    A .previous from an earlier rotation alongside a new .next is refused: it is never overwritten."""
+    scram = scram or _installer().scram_verifier
+    nxt, prev = path + ".next", path + ".previous"
+    current = read_login(path, owner)
+    if os.path.lexists(prev):
+        previous = read_login(prev, owner)
+        if os.path.lexists(nxt):
+            new = read_login(nxt, owner)
+            if previous != current:
+                raise Refused("a .previous file from an earlier rotation exists: discard-previous or "
+                              "restore-previous first; it is never overwritten")
+            _same_target(current, new)
+            if not in_force(new, new[1], run, replaced=current[1]):
+                raise Refused("an interrupted rotation was found, but its new password is not proven in force: "
+                              "restore-previous")
+            _promote(path)
+        else:
+            if previous[0::2] != current[0::2] or previous[1] == current[1]:
+                raise Refused("the .previous file does not belong to a rotation of this login")
+            if not in_force(current, current[1], run, replaced=previous[1]):
+                raise Refused("the promoted password is not proven in force: restore-previous")
+        _cleanup(path)
+        return ROTATED
+    new = read_login(nxt, owner)
+    _same_target(current, new)
+    state = attempt(current, current[1], run)
+    if state == UNKNOWN:
+        raise Refused("PostgreSQL could not be reached or did not answer as expected: nothing was changed")
+    if state == AUTHENTICATED:
         changed = set_verifier(new, new[1], run, scram)
-        if not (changed and _proven(new, new[1], run, refused=current[1])):
-            if not (set_verifier(current, current[1], run, scram) and authenticates(current, current[1], run)):
+        if not (changed and in_force(new, new[1], run, replaced=current[1])):
+            if not (set_verifier(current, current[1], run, scram)
+                    and attempt(current, current[1], run) == AUTHENTICATED):
                 raise RestoreFailed("the new password was not proven and the current one could not be restored")
             raise Refused("ROTATION_FAILED_PREVIOUS_RESTORED: the new password was not proven; the current one is "
                           "set again and authenticates; every file is unchanged")
-    elif not _proven(new, new[1], run, refused=current[1]):
-        raise Refused("the current password does not authenticate (and no interrupted rotation was found): "
-                      "nothing was changed; run apply on the current file first")
-    os.link(path, path + ".previous")
-    os.replace(path + ".next", path)
-    try:
-        os.unlink(path + ".next.scram.sql")
-    except FileNotFoundError:
-        pass
-    return ("ADMIN_LOGIN_ROTATED: the new password authenticates and the replaced one is refused; the replaced file "
-            "is kept as .previous. Restart the service, verify it, then discard-previous")
+    elif not in_force(new, new[1], run, replaced=current[1]):
+        raise Refused("the current password is rejected and the new one is not proven (no interrupted rotation "
+                      "was found): nothing was changed; run apply on the current file first")
+    _keep_previous(path)
+    _promote(path)
+    _cleanup(path)
+    return ROTATED
 
 
 def restore_previous(path, run=subprocess.run, owner=0, scram=None):
     scram = scram or _installer().scram_verifier
     previous = read_login(path + ".previous", owner)
-    if not (set_verifier(previous, previous[1], run, scram) and authenticates(previous, previous[1], run)):
+    if not (set_verifier(previous, previous[1], run, scram)
+            and attempt(previous, previous[1], run) == AUTHENTICATED):
         raise RestoreFailed("the previous password could not be set again; both files are unchanged")
     os.replace(path + ".previous", path)
     return "ADMIN_LOGIN_PREVIOUS_RESTORED: the previous password is set, authenticates and is back in place; restart"
 
 
 def discard_previous(path, run=subprocess.run, owner=0):
-    current = read_login(path, owner)
-    read_login(path + ".previous", owner)
-    if not authenticates(current, current[1], run):
-        raise Refused("the current password does not authenticate: keep .previous (restore-previous)")
+    current, previous = read_login(path, owner), read_login(path + ".previous", owner)
+    if current[1] == previous[1] or not in_force(current, current[1], run, replaced=previous[1]):
+        raise Refused("the current password is not shown to authenticate with the previous one explicitly "
+                      "rejected: keep .previous (restore-previous)")
     os.unlink(path + ".previous")
     return "ADMIN_LOGIN_PREVIOUS_DISCARDED"
 
