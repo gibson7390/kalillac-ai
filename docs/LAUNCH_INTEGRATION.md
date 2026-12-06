@@ -216,6 +216,40 @@ database the same way.
 evidence showed only that the as-built rendering no longer matched, not the text. The next run's
 `renderings-after-rotation.txt` records which rendering each check has.
 
+## 0h. Consolidated commercial acceptance corrections (after `62c22813`)
+
+**Hosted runs at `62c22813` (first attempts, preserved):**
+* launch-schema 47587194873: **success** in 110 s. Steps 1 to 8 all completed, including every step 7 addition (the
+  SET ROLE-only refusal, the interrupted rebind, the dry-run reconciliation and the customer reset). After the
+  rotation, all six IN-list checks matched the reviewed `restored` rendering (three V1, three commercial), with
+  `RENDERINGS_OK` and 28 negative controls `ok`. The commercial catalog read `head` on the restored database
+  (`commercial-catalog-restored.txt`). This closes LS-1 to LS-3.
+* deploy-tooling 47587954686: 201 passed, 2 failed (H, M).
+* commercial V2 47587973905: B, C, D, E, I, J, K and L failed; F timed out. G was a source-trust refusal.
+
+Each correction below is its own local commit. Its "local evidence" ran on this machine; a case marked *hosted* runs
+only on PostgreSQL or real systemd and has been collected, not run.
+
+| Id | Finding | Correction | Local evidence |
+| --- | --- | --- | --- |
+| RH-2 | After a failure, `restore-handoff.sh` said the service was stopped and fenced without checking. | The halt fences the edge first and stops the unit, escalating to SIGKILL. It stops transient units, refences S/P through the V1 tool, and sets NOLOGIN on the login roles with their sessions ended. Each step is time-bounded and its failure is recorded. It then verifies seven conditions: edge fence, service stopped, transient units ended, no `SVC_USER` process, database fence, S/P fenced with zero logins, and zero login-role sessions. `RESTORE_HANDOFF_HALTED` is printed only when every condition holds. Otherwise `RESTORE_HANDOFF_HALTED_UNVERIFIED` names what was not established, the unit is disabled, and a mode-600 marker makes every rerun's preflight refuse until an operator intervenes. The tool's `refence` now polls until logins and sessions reach 0 and otherwise fails (`refence_unverified`). | `test_window_scripts.py`: 3 verified and 19 unverified cases (each partial failure, plus complete failure); `test_v1_transition.py` |
+| A | The diagnostic savepoint broke the classifier's SET/SELECT-only contract. | The savepoint is removed. Classification issues only SET and SELECT; mismatch reporting and fail-closed behaviour are unchanged. | `test_v1_schema_diagnostics.py` |
+| B | Test fixtures granted 0032's privileges, not the head's. | The fixtures grant exactly 0032's plus 0034's column grants (`head_column_grants`). | `test_owner_admin.py` (*hosted*: 11 cases) |
+| C | `text \|\| "char"` was ambiguous. | `tgenabled::text`. | *hosted* (2 cases) |
+| D | Closure guard expectation | A3's refusal codes are expected (`customer_listing_unavailable` / `provider_unavailable`). The refusal and its financial protection are unchanged. | *hosted* |
+| E | The repair fingerprint expected less than 0039. | Expects `catalog.COMPLETE` and `c0030=complete`. | *hosted* |
+| F | governed-static timed out at its internal 8-minute deadline. | The internal deadline is 25 minutes (rerun 5), inside the unchanged 80-minute job. The 71 identities are unchanged and no production timeout changed. | actionlint 1.7.12 |
+| G | Source trust refused the collector's finance import. | The collector may import exactly `kalillac_finance.limits.load_limits`, and the imports of `limits.py`, `money.py` and `scopes.py` are pinned. | `test_financial_pricing.py` |
+| H | The wrong-name control used a file the unit never loads, so it was refused for having no entry. | The unit loads that file as `kalillac_db_password_other` (confirmed typed). The control requires the name refusal itself. The probe is unchanged. | *hosted* (real systemd) |
+| I | The repair failed with ProgrammingError. | Cause: psycopg parsed the `%` of `%ROWTYPE` as a placeholder, client-side (no SQLSTATE), in `replace_closure_guard_body`. The DDL is now sent with `no_parameters`. Every step is tagged, and an unexpected failure prints only its class, step and SQLSTATE. | `test_commercial_catalog_unit.py` |
+| J | A stalled provider returned `provider_unavailable`, and a teardown error followed. | **Production defect.** A subscription change holds its gate connection while the dispatch boundary takes a second, and a closure refresh does the same. With a 3-connection pool, three stalled changes waited for each other until the pool timeout refused one. `service.two_connection_slot` admits at most capacity − 1 such operations per engine. Beyond that, an operation is refused before it takes a connection (busy; nothing sent). No deadline, pool size or timeout changed. Teardown: the account had no entitlement, so the webhook's seat (INSERT) waited for the held row before reading Stripe. The test seats it first, waits for the Stripe read, and joins its thread on every path. | `test_billing_elapsed_bounds.py` (admission, release, per engine, unbounded and SQLite); billing unit suites (789) |
+| K | Closure with no result | Under A3, an unreachable Stripe never closes an account. The test expects `provider_unavailable` with no result, `billing_unavailable`, nothing requested and the session kept. Refusal still holds while obligations are unresolved. | *hosted* |
+| L | Rollback digest mismatch | **Projection defect, not a mutation.** 0034's two `account_billing` columns were missing from the projection. All later-added columns are listed (0030, 0031, 0034). Each must be NULL before the rollback, the removed columns must be exactly those, every other column of every row must be unchanged, and a mismatch names the tables. | *hosted* |
+| M | The pending-reload control was accepted. | An idle unit is unloaded after daemon-reload, and `LoadUnit` re-reads it from disk: no reload is pending, and the configuration read is the file. That state is safe. The control now keeps the unit running (loaded), records the typed `NeedDaemonReload` (`need-daemon-reload.txt`), requires `b true`, then requires the refusal. Every probe refusal is kept (`credential-probe-refusals.txt`). The probe also asks again after reading the sources. | `test_credential_probe.py` (45) |
+
+The manifest digest is now `42c59bb53cbaada5bd701047bc1f492d0391ce2091675056d4a8305126686463`; the only additions are
+identities, none removed.
+
 ## 1. What was integrated
 
 | Commit | What | Notes |
@@ -344,7 +378,7 @@ V=<full SHA of the candidate>; S=${V:0:8}
 
 | Workflow | Command | Expected / max (min) |
 | --- | --- | --- |
-| `deploy-tooling-verification` | `git push origin $V:refs/heads/verify/deploy-tooling/launch-$S` | 10 (E) / 40 |
+| `deploy-tooling-verification` | `git push origin $V:refs/heads/verify/deploy-tooling/launch-$S` | 10 (9 at `62c22813`) / 40 |
 | `ops-monitoring-verification` | `git push origin $V:refs/heads/verify/ops-monitoring/launch-$S` | 10 / 60 |
 | `disaster-recovery-verification` | `git push origin $V:refs/heads/verify/disaster-recovery/launch-$S` | 6 / 20 |
 | `launch-schema-rehearsal` | `git push origin $V:refs/heads/verify/launch-schema/launch-$S` | 12 (E) / 30 |
@@ -355,7 +389,7 @@ V=<full SHA of the candidate>; S=${V:0:8}
 
 | Workflow | Command | Expected / max (min) |
 | --- | --- | --- |
-| `commercial-backend-verification` (15 jobs, 4 PostgreSQL shards) | `git push origin $V:refs/heads/verify/commercial-backend/launch-$S` | 150 (E) / 815 |
+| `commercial-backend-verification` (15 jobs, 4 PostgreSQL shards) | `git push origin $V:refs/heads/verify/commercial-backend/launch-$S` | 150 (E; 102 at `62c22813`, where governed-static stopped at its former 8-minute deadline) / 815 |
 
 ### Wave V3: previously accepted functionality, regression
 
@@ -416,7 +450,7 @@ push again at the new commit, with authorization.
     * the expired-checkout closure tests (`test_billing_closure_account_wide.py`, `test_billing_closure.py`);
     * the interrupted-rebind tests (`test_v1_transition.py`, `test_v1_transition_postgres.py`: migration-recovery,
       sf-v1-02d);
-  * manifest digest `7a628c99fe41cc2f4e9ca4d57a2f6bd5290fedf378c4a9e09422b0b1a032e9fc`;
+  * manifest digest `42c59bb53cbaada5bd701047bc1f492d0391ce2091675056d4a8305126686463` (§0h);
   * no skip in no-skip files or outside `skip-allowlist.txt`;
   * pytest exit 0;
   * negative controls and evidence sanitization as before.
@@ -476,18 +510,14 @@ otherwise.
 
 | Id | Blocker | Needs |
 | --- | --- | --- |
-| B-15 | No hosted run at the candidate | Owner authorization of V1–V3 (§6) |
-| LS-1 | The launch-schema timeout at `a224f25`: root cause not established (§0c R1). The step 7 additions (SET ROLE-only refusal, interrupted rebind, dry-run reconciliation, customer reset) have never run hosted. | An authorized launch-schema run at the corrected checkpoint; its `progress.txt` and `failure/` evidence on any failure |
-| LS-2 | Cause of the restored rebind's `inconsistent_schema`: found (run 47585051942, §0g): the restored rendering of three IN-list checks; corrected in C1–C3 | Closed by LS-3 |
-| LS-3 | The restored IN-list rendering (§0g) is a hypothesis until PostgreSQL shows it; the commercial catalog has never been read on a restored database; the step 7 recovery after the rebind has never run hosted | The next authorized launch-schema run: `renderings-*.txt`, `commercial-catalog-restored.txt` and step 7 completing |
-| RH-1 | `restore-handoff.sh` (§0d B3) and C2/C3 never ran on a host: the live qualification and fence, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
-| CB-1 | The §0d and §0e PostgreSQL and Linux-only cases were collected, never run (B1, B3 `refence`, B4; §0e R1–R3) | An authorized hosted commercial run (V2) |
-| WF-1 | The corrected launch-schema workflow (§0e W1) has not been checked by actionlint; GitHub's own validation runs only on a push | actionlint in an approved environment, then the authorized launch-schema run |
+| B-15 | No green hosted run of deploy-tooling or V2 at the corrected candidate (§0h). launch-schema is green at `62c22813`, and §0h does not touch it. | Owner authorization of deploy-tooling and V2 at the corrected candidate (§6), then V3 |
+| CB-1 | The §0h corrections marked *hosted* (B, C, D, E, I, J, K, L on PostgreSQL; H, M on real systemd), plus §0d/§0e's PostgreSQL and Linux-only cases, have been collected but not run at the corrected candidate. RH-2's 22 halt cases ran locally under bash; its POSIX-mode case runs hosted only. | The authorized deploy-tooling and V2 runs; their evidence (`need-daemon-reload.txt`, `credential-probe-refusals.txt`, per-suite JUnit) settles them in one wave |
+| RH-1 | `restore-handoff.sh` (§0d B3, §0h RH-2) and C2/C3 have never run on a host: the live qualification and fence, the verified halt, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
 | RS-1 | The staging recovery exercise (§0d B5) has not run; C3 is refused without its attestation | Staging with the email provider; owner attestation |
 | C0 | Commercial acceptance (G2) | Hosted run, Stripe probes (owner key, outside the repository), Codex verdict |
 | E-1, E-2 | No encrypted volumes and no encrypted swap yet. Production now verifies the derived coverage, so `window.sh` refuses until they exist. | Operator maintenance window |
 | ISO-1 | The production application must run as a dedicated non-root user (`verify_process_isolation` refuses otherwise in `window.sh`, `backup-window.sh` and `reconfigure.sh`) | Operator: unit `User=`, file ownership |
-| EDGE-1 | `EDGE_USER` and nft on the host, for the traffic fence | Operator |
+| EDGE-1 | `EDGE_USER` and nft on the host, for the traffic fence. Without them a failed restore handoff cannot verify its halt: it reports `RESTORE_HANDOFF_HALTED_UNVERIFIED`, disables the unit and blocks reruns until an operator intervenes (§0h RH-2) | Operator |
 | E-3, E-4 | Backup custody (signing key, age identity, attestation key) and off-host copy | Owner decisions |
 | B-18 | `window.sh`, `backup-window.sh` and the C1 path of `reconfigure.sh` (E2 in the service context) never ran end to end under systemd | Staging rehearsal (G4) |
 | D-8, D-9 | Production inventory values: `WRITER_UNITS`, `DB_FENCE_ROLES`, `POST_MIGRATION_LOGIN_ROLES`, `MIGRATION_*`, `RECOVERY_*`, `REHEARSAL_*`, `BACKUP_*`, `OPS_*`, `DEPLOYMENT_ID`, `V1_TRANSITION_ENV_FILE` | Operator, owner |
@@ -495,6 +525,13 @@ otherwise.
 | B-21 | External alert delivery | OPS-1 channel and OPS-11 outside check (owner) |
 | Commercial report §Remaining | Admin role before 0032 on PostgreSQL (`provision_roles.py`); refund, grace and dispute policy (D-4); account ceilings with `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true` | Owner decisions; C1 and C2 only |
 | AI-1 | The file assistant (F1) is not part of the launch; its activation is a protected AI-behaviour decision | Owner, separately supervised |
+
+Closed with evidence:
+* LS-1 (the launch-schema timeout), LS-2 and LS-3 (the restored IN-list rendering and the restored commercial
+  catalog): run 47587194873 at `62c22813` succeeded in 110 s, with every step 7 addition completing and the
+  renderings and catalog as recorded in §0h.
+* WF-1: the launch-schema workflow ran on that push. actionlint 1.7.12, the standalone binary with its sha256
+  verified, passed the launch-schema, commercial and deploy-tooling workflows.
 
 Not blockers at 0034: B-3, B-4, B-6 to B-10, B-16, B-17, B-19, B-20 (they apply to 0035+), B-22 (redesign),
 PR #40.
