@@ -222,10 +222,6 @@ def verify(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=ST
             "BRAVE_API_KEY and TAVILY_API_KEY equal the installed values; the approved ceilings are in force")
 
 
-GUARDS = "/usr/local/lib/kalillac-staging/"
-REVIEWED_PRE = (("/usr/bin/python3", "-I", GUARDS + "staging_deadline.py", "admit"),       # 10-staging-guards.conf:
-                ("/usr/bin/python3", "-I", GUARDS + "staging_isolation.py", "check"),      # read-only checks that
-                ("/usr/bin/python3", "-I", GUARDS + "provider_gate.py", "startcheck"))     # write no environment
 CREDENTIAL_PROPS = ("LoadCredential", "LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted")
 PROVIDER_WORDS = ("openai", "brave", "tavily", "provider")
 SYSTEMD = "org.freedesktop.systemd1"
@@ -261,7 +257,7 @@ def effective_absent(unit=UNIT, keys=KEYS_FILE):
 
         if any(entry[0] == keys for entry in prop("EnvironmentFiles")):
             raise Refused("systemd's next start still names the provider key file")
-        env, _ = envcheck.next_start_environment(unit, reviewed_pre=REVIEWED_PRE)
+        env, _ = envcheck.next_start_environment(unit, envcheck.reviewed_set("staging-guards", unit))
         present = [name for name in PROVIDER_KEYS if name in env]
         if present:
             raise Refused("systemd's next start would still receive " + ", ".join(present))

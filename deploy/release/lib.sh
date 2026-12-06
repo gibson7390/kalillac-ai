@@ -200,8 +200,10 @@ load_all_conf() {
     load_conf "$KD_DIR/release.env" "${RELEASE_KEYS[@]}"
     ENV_FILE=$env_file
     # A test environment can never be mistaken for production and vice versa.
+    STAGING_ENV_VALIDATED=0
     if [[ -n ${KALILLAC_DEPLOY_ENV:-} && $ENVIRONMENT_KIND == staging ]]; then
         staging_environment_ok
+        STAGING_ENV_VALIDATED=1
     elif [[ -n ${KALILLAC_DEPLOY_ENV:-} ]]; then
         [[ $ENVIRONMENT_KIND == disposable-test ]] || die "KALILLAC_DEPLOY_ENV may only name a disposable-test or staging environment"
         [[ $SERVICE =~ ^kalillac-deploytest-[a-z0-9-]+\.service$ ]] || die "a test environment must use a kalillac-deploytest-* service"
@@ -813,9 +815,18 @@ verify_public() {   # public health and /app/ through the edge (GET only, cache-
 # per-start and approved launcher-supplied names), and equal the approved snapshot when one is given. With
 # [snapshot out], writes the next-start snapshot there (names and per-variable hashes; no value).
 # Only variable names are ever printed.
+# The staging guard drop-in's three exact ExecStartPre checks (envcheck.py --reviewed-pre staging-guards) are
+# admitted only in a staging environment that staging_environment_ok accepted, for its kalillac-rehearsal-*
+# service. Anywhere else nothing is admitted: production keeps refusing every ExecStartPre=.
+reviewed_pre_set() {
+    if [[ ${STAGING_ENV_VALIDATED:-0} == 1 && $ENVIRONMENT_KIND == staging && $SERVICE =~ $STAGING_SERVICE_RE
+          && $SERVICE != "$PRODUCTION_SERVICE" ]]; then
+        echo staging-guards
+    fi
+}
 env_check() {
     local out
-    out=$("$VENV_PYTHON" -I -B "$KD_DIR/envcheck.py" --service "$SERVICE" --pid "${1#-}" --approved "${2:-}"         --snapshot-out "${3:-}" --flags-off "$FLAGS_OFF" --flags-on "$FLAGS_ON" --flag-values "$FLAG_VALUES"         --model "$OPENAI_MODEL_ALLOWED" --launcher-vars "$LAUNCHER_ENV_VARS" --allow-changes "${ENV_ALLOW_CHANGES:-}" --expect "${ENV_EXPECT:-}" 2>&1)         || { log "$(tail -n 1 <<<"$out")"; die "the next start would not use the approved configuration"; }
+    out=$("$VENV_PYTHON" -I -B "$KD_DIR/envcheck.py" --service "$SERVICE" --reviewed-pre "$(reviewed_pre_set)" --pid "${1#-}" --approved "${2:-}"         --snapshot-out "${3:-}" --flags-off "$FLAGS_OFF" --flags-on "$FLAGS_ON" --flag-values "$FLAG_VALUES"         --model "$OPENAI_MODEL_ALLOWED" --launcher-vars "$LAUNCHER_ENV_VARS" --allow-changes "${ENV_ALLOW_CHANGES:-}" --expect "${ENV_EXPECT:-}" 2>&1)         || { log "$(tail -n 1 <<<"$out")"; die "the next start would not use the approved configuration"; }
     log "$(tail -n 1 <<<"$out")"
 }
 

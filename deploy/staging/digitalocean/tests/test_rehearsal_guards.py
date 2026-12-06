@@ -1157,8 +1157,8 @@ def test_verify_detached_composes_the_next_start_too(tmp_path):
 
 
 def test_the_gate_admits_exactly_the_guard_commands_and_envcheck_still_refuses_any_other(tmp_path):
-    assert [list(a) for a in getattr(gate, "REVIEWED_PRE", ())] == GUARD_PRE
     system = FakeSystem(tmp_path, C1)
+    assert [list(a) for a in system.envcheck.STAGING_GUARD_PRE] == GUARD_PRE      # one list: envcheck's
     with pytest.raises(system.envcheck.Refuse, match="ExecStartPre"):    # the release tooling's default: unchanged
         system.envcheck.next_start_environment(gate.UNIT)
 

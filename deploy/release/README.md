@@ -87,6 +87,10 @@ rollback restart (which is refused, `ROLLBACK_INCOMPLETE`, rather than restart t
 under an unapproved configuration) and before a manual rollback. Unsupported mechanisms fail closed:
 `PassEnvironment=`, `UnsetEnvironment=`, `PAMName=`, `ExecStartPre=`, glob `EnvironmentFile` paths, and
 `EnvironmentFile` syntax beyond a strict subset (no backslash, `$`, backtick, CR or inline comment).
+The single reviewed exception is staging's: in a staging environment accepted by `staging_environment_ok`,
+`env_check` passes `--reviewed-pre staging-guards`, which admits exactly the three read-only checks of
+`deploy/staging/digitalocean/units/10-staging-guards.conf` (that executable and argv, failure not ignored) for
+the `kalillac-rehearsal-*` service. Production passes nothing and refuses every `ExecStartPre=`.
 
 Not covered: a change made by root in the moment between the last check and systemd reading the
 files during the restart (detected after the restart by the configuration hashes, which then

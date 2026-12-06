@@ -173,3 +173,57 @@ def test_a_staging_environment_with_an_empty_edge_user_is_refused_by_the_fence_p
     done = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
     assert done.returncode != 0 and "READY" not in done.stdout and "SKIPPED" not in done.stdout
     assert "EDGE_USER" in done.stderr
+
+
+
+# ---------------------------------------------------------------- the staging guard drop-in and env_check
+def _env_check_args(settings):
+    """lib.sh's REAL env_check and reviewed_pre_set, with envcheck.py replaced by a recorder of its arguments."""
+    script = ("set -Eeuo pipefail\nexec 3>&2\ndie() { printf 'ERROR: %s\\n' \"$*\" >&2; exit 1; }\nlog() { :; }\n"
+              "fakepy() { printf '<%s>\\n' \"$@\" >&3; echo ENV_CHECK_OK; }\n" + CONSTANTS
+              + _function("reviewed_pre_set") + _function("env_check")
+              + "VENV_PYTHON=fakepy KD_DIR=/kd FLAGS_OFF= FLAGS_ON= FLAG_VALUES= OPENAI_MODEL_ALLOWED=m "
+                "LAUNCHER_ENV_VARS=\n")
+    for key, value in settings.items():
+        script += f"{key}='{value}'\n"
+    script += "env_check 4242\n"
+    done = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    args = re.findall(r"^<(.*)>$", done.stderr, re.M)
+    return args[args.index("--reviewed-pre") + 1]
+
+
+STAGING = {"ENVIRONMENT_KIND": "staging", "SERVICE": "kalillac-rehearsal-app.service", "STAGING_ENV_VALIDATED": "1"}
+
+
+@pytest.mark.skipif(BASH is None, reason="bash")
+def test_env_check_admits_the_guard_commands_only_in_the_validated_staging_environment():
+    assert _env_check_args(STAGING) == "staging-guards"
+    assert _env_check_args({"ENVIRONMENT_KIND": "production", "SERVICE": "kalillac-ai-fastapi-staging.service",
+                            "STAGING_ENV_VALIDATED": "1"}) == ""
+    assert _env_check_args({**STAGING, "STAGING_ENV_VALIDATED": "0"}) == ""          # kind not validated
+    assert _env_check_args({**STAGING, "SERVICE": "kalillac-ai-fastapi-staging.service"}) == ""
+    assert _env_check_args({**STAGING, "ENVIRONMENT_KIND": "disposable-test",
+                            "SERVICE": "kalillac-deploytest-a.service"}) == ""
+
+
+def test_the_staging_kind_is_marked_validated_only_after_staging_environment_ok():
+    body = _function("load_all_conf")
+    assert body.index("STAGING_ENV_VALIDATED=0") < body.index("staging_environment_ok") \
+        < body.index("STAGING_ENV_VALIDATED=1")
+
+
+def test_every_tooling_script_validates_the_next_start_through_env_check_only():
+    """window.sh, reconfigure.sh, rollback.sh, backup-window.sh, activate.sh and check.sh reach envcheck.py only
+    through lib.sh's env_check (directly or by identify_live, rollback_to_previous, write_activation_state), so the
+    staging admission applies to all of them; restore-handoff.sh never composes the next start (its start is
+    guarded by the drop-in itself)."""
+    calls = [line for script in HERE.glob("*.sh") for line in script.read_text(encoding="utf-8").splitlines()
+             if "envcheck.py" in line and not line.lstrip().startswith("#")]
+    assert len([c for c in calls if '"$KD_DIR/envcheck.py"' in c]) == 1 and "--reviewed-pre" in \
+        next(c for c in calls if '"$KD_DIR/envcheck.py"' in c)
+    assert not any("python" in c for c in calls if '"$KD_DIR/envcheck.py"' not in c)
+    for name in ("window.sh", "reconfigure.sh"):
+        text = (HERE / name).read_text(encoding="utf-8")
+        assert "env_check " in text or "identify_live " in text
+    assert "env_check" not in (HERE / "restore-handoff.sh").read_text(encoding="utf-8")

@@ -13,6 +13,12 @@ PAMName= (pam_env), ExecStartPre= (could rewrite an EnvironmentFile just before 
 EnvironmentFile paths, and EnvironmentFile syntax outside a strict subset (quotes without escapes;
 no backslash, $, backtick or continuation lines).
 
+The one reviewed exception: --reviewed-pre staging-guards admits exactly the three read-only checks of
+the staging guard drop-in (deploy/staging/digitalocean/units/10-staging-guards.conf), each with this exact
+executable and argv and without "-" (ignored failure), and only for a kalillac-rehearsal-* service. lib.sh
+passes it only in a staging environment validated by staging_environment_ok. Production passes nothing:
+any ExecStartPre= is refused there, as before.
+
 Checks, by mode:
   --pid P        the next-start environment equals process P's environment, except names systemd
                  generates per start and names the launcher is approved to add or override
@@ -55,6 +61,23 @@ CEILING_KINDS = ("TOTAL_ATTEMPTS", "ANONYMOUS_ATTEMPTS", "PERIOD_SECONDS")
 
 class Refuse(Exception):
     pass
+
+
+GUARD_DIR = "/usr/local/lib/kalillac-staging/"
+STAGING_GUARD_PRE = (("/usr/bin/python3", "-I", GUARD_DIR + "staging_deadline.py", "admit"),
+                     ("/usr/bin/python3", "-I", GUARD_DIR + "staging_isolation.py", "check"),
+                     ("/usr/bin/python3", "-I", GUARD_DIR + "provider_gate.py", "startcheck"))
+REVIEWED_SETS = {"": (), "staging-guards": STAGING_GUARD_PRE}
+REHEARSAL_SERVICE = re.compile(r"kalillac-rehearsal-[a-z0-9-]+\.service\Z")
+
+
+def reviewed_set(name, service):
+    """The ExecStartPre commands a caller may admit: none, or the staging guards for a rehearsal service only."""
+    if name not in REVIEWED_SETS:
+        raise Refuse("unknown reviewed ExecStartPre set")
+    if name and not REHEARSAL_SERVICE.match(service):
+        raise Refuse("the staging guard commands are admitted only for a kalillac-rehearsal-* service")
+    return REVIEWED_SETS[name]
 
 
 CEILING_NAMES = re.compile(r"KALILLAC_(PROVIDER_CEILINGS_ENABLED|ANONYMOUS_ABUSE_ENABLED|ANONYMOUS_SESSION_[A-Z_]+|"
@@ -127,9 +150,9 @@ def parse_env_file(path):
 
 
 def next_start_environment(service, reviewed_pre=()):
-    """(environment, sources) of the next start. reviewed_pre: exact ExecStartPre argv lists a caller has reviewed
-    as unable to change the environment (the staging guard drop-in's read-only checks); the release tooling passes
-    none, so any ExecStartPre= is refused there, as before."""
+    """(environment, sources) of the next start. reviewed_pre: exact ExecStartPre argv lists (reviewed_set) that
+    cannot change the environment; each entry must be one of them, run that exact executable, and not ignore its
+    failure. Empty (production, and every caller that names no set): any ExecStartPre= is refused, as before."""
     unit = bus("call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                "org.freedesktop.systemd1.Manager", "GetUnit", "s", service)[0]
 
@@ -142,7 +165,8 @@ def next_start_environment(service, reviewed_pre=()):
     if prop("PAMName"):
         raise Refuse("unsupported: the unit sets PAMName= (pam_env can change the environment)")
     reviewed = [list(argv) for argv in reviewed_pre]
-    if any(not (isinstance(entry, list) and len(entry) >= 2 and entry[1] in reviewed and entry[0] == entry[1][0])
+    if any(not (isinstance(entry, list) and len(entry) >= 3 and entry[1] in reviewed and entry[0] == entry[1][0]
+                and entry[2] is False)
            for entry in prop("ExecStartPre")):
         raise Refuse("unsupported: the unit has ExecStartPre= (it could rewrite an EnvironmentFile before the start)")
     manager = bus("get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
@@ -248,13 +272,14 @@ def main(argv):
     parser.add_argument("--launcher-vars", default="")
     parser.add_argument("--allow-changes", default="")
     parser.add_argument("--expect", default="")
+    parser.add_argument("--reviewed-pre", default="")
     args = parser.parse_args(argv)
     try:
         launcher = set(args.launcher_vars.split())
         changes = allowed_changes(args.allow_changes)
         if changes and not args.pid:
             raise Refuse("--allow-changes compares with a running process: --pid is required")
-        env, sources = next_start_environment(args.service)
+        env, sources = next_start_environment(args.service, reviewed_set(args.reviewed_pre, args.service))
         policy(env, args)
         notes = []
         if args.pid:

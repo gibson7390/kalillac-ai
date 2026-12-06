@@ -219,3 +219,88 @@ def test_a_profile_may_never_change_ceilings_model_or_interpreter_settings(name)
     with pytest.raises(envcheck.Refuse) as refused:
         envcheck.allowed_changes("KALILLAC_ACCOUNTS_ENABLED " + name)
     assert name in str(refused.value)
+
+
+# ------------------------------------------------------------------ ExecStartPre: production strict, staging guards
+GUARD_DIR = "/usr/local/lib/kalillac-staging/"
+GUARDS = [["/usr/bin/python3", "-I", GUARD_DIR + "staging_deadline.py", "admit"],
+          ["/usr/bin/python3", "-I", GUARD_DIR + "staging_isolation.py", "check"],
+          ["/usr/bin/python3", "-I", GUARD_DIR + "provider_gate.py", "startcheck"]]
+REHEARSAL, PRODUCTION = "kalillac-rehearsal-app.service", "kalillac-ai-fastapi-staging.service"
+
+
+def _pre(argv, ignore=False, path=None):
+    """One ExecStartPre entry as busctl --json reports it: (path, argv, ignore-failure, times..., pid, status)."""
+    return [path or argv[0], list(argv), ignore, 0, 0, 0, 0, 0, 0, 0]
+
+
+def fake_bus(pre, manager=()):
+    def bus(*args):
+        if args[0] == "call":
+            return ["/org/freedesktop/systemd1/unit/x"]
+        if args[3].endswith(".Manager"):
+            return list(manager)
+        return {"PassEnvironment": [], "UnsetEnvironment": [], "PAMName": "", "ExecStartPre": pre,
+                "Environment": [], "EnvironmentFiles": []}[args[-1]]
+    return bus
+
+
+def _compose(monkeypatch, pre, service, reviewed):
+    monkeypatch.setattr(envcheck, "bus", fake_bus(pre))
+    return envcheck.next_start_environment(service, envcheck.reviewed_set(reviewed, service))
+
+
+@pytest.mark.parametrize("service", [PRODUCTION, REHEARSAL])
+def test_without_the_staging_set_every_exec_start_pre_is_refused_as_before(monkeypatch, service):
+    with pytest.raises(envcheck.Refuse, match="ExecStartPre"):
+        _compose(monkeypatch, [_pre(g) for g in GUARDS], service, "")
+
+
+def test_staging_admits_exactly_the_three_guard_commands(monkeypatch):
+    assert [list(g) for g in envcheck.STAGING_GUARD_PRE] == GUARDS
+    env, _ = _compose(monkeypatch, [_pre(g) for g in GUARDS], REHEARSAL, "staging-guards")
+    assert env == {}
+
+
+@pytest.mark.parametrize("pre", [
+    [_pre(GUARDS[0] + ["--force"])],                                               # an extra argument
+    [_pre(["/usr/bin/python3.12", *GUARDS[0][1:]])],                               # another interpreter
+    [_pre([GUARDS[0][0], *GUARDS[0][2:]])],                                        # without -I
+    [_pre(["/usr/bin/python3", "-I", GUARD_DIR + "envfix.py", "admit"])],          # another script
+    [_pre(["/bin/sh", "-c", "cp /root/keys.env /etc/kalillac-rehearsal/staging.env"])],
+    [_pre(GUARDS[1], ignore=True)],                                                # "-": its failure ignored
+    [_pre(GUARDS[2], path="/tmp/python3")],                                        # argv[0] is not what runs
+    [*(_pre(g) for g in GUARDS), _pre(["/usr/bin/true"])],                         # the guards plus another
+], ids=["extra-argument", "other-interpreter", "no-isolated-mode", "other-script", "shell", "ignore-failure",
+        "other-executable", "guards-plus-one"])
+def test_staging_refuses_any_unrecognized_or_altered_command(monkeypatch, pre):
+    with pytest.raises(envcheck.Refuse, match="ExecStartPre"):
+        _compose(monkeypatch, pre, REHEARSAL, "staging-guards")
+
+
+@pytest.mark.parametrize("service", [PRODUCTION, "kalillac-deploytest-a.service", "kalillac-rehearsal-.service",
+                                     "kalillac-rehearsal-app.service.d"])
+def test_the_staging_set_is_refused_outside_a_rehearsal_service(service):
+    with pytest.raises(envcheck.Refuse, match="rehearsal"):
+        envcheck.reviewed_set("staging-guards", service)
+
+
+@pytest.mark.parametrize("name", ["all", "*", "staging", "staging-guards "])
+def test_no_other_reviewed_set_exists(name):
+    with pytest.raises(envcheck.Refuse):
+        envcheck.reviewed_set(name, REHEARSAL)
+
+
+def _cli(monkeypatch, capsys, service, *extra):
+    monkeypatch.setattr(envcheck, "bus", fake_bus([_pre(g) for g in GUARDS], ["%s=%s" % kv for kv in GOOD.items()]))
+    code = envcheck.main(["--service", service, "--flags-off", ARGS.flags_off, "--flags-on", ARGS.flags_on,
+                          "--flag-values", ARGS.flag_values, "--model", ARGS.model, *extra])
+    return code, capsys.readouterr().out.strip().splitlines()[-1]
+
+
+def test_the_command_line_admits_the_guards_only_for_staging(monkeypatch, capsys):
+    code, line = _cli(monkeypatch, capsys, REHEARSAL, "--reviewed-pre", "staging-guards")
+    assert code == 0 and line.startswith("ENV_CHECK_OK")
+    for service, extra in ((REHEARSAL, ()), (PRODUCTION, ()), (PRODUCTION, ("--reviewed-pre", "staging-guards"))):
+        code, line = _cli(monkeypatch, capsys, service, *extra)
+        assert code == 1 and line.startswith("ENV_CHECK_FAILED")
