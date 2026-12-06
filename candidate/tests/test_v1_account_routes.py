@@ -498,6 +498,52 @@ def test_a_wrong_current_password_is_403_counts_as_a_failed_guess_and_reaches_no
     assert limiter.in_flight() == 0
 
 
+def test_an_unchanged_password_is_422_after_the_current_password_is_proven_and_changes_nothing(db, monkeypatch):
+    import kalillac_accounts.router as router_module
+    _, _, token, _ = signed_in(db)                                 # (Registration hashes; recorded from here.)
+    hashed = []
+    real_hash = router_module.hash_password
+    monkeypatch.setattr(router_module, "hash_password", lambda value: hashed.append(1) or real_hash(value))
+    before = state(db)
+    limiter, authority = RecordingLimiter(), Authority()
+    with v1_client(db, authority, limiter=limiter) as client:
+        response = post(client, "/api/account/password", token,
+                        json={"current_password": PASSWORD, "new_password": PASSWORD})
+        assert (response.status_code, response.json()) == (422, {"error": "password_unchanged"})
+        assert response.headers["cache-control"] == "no-store" and "set-cookie" not in response.headers
+        # The same session is still signed in.
+        assert client.get("/api/account/security", headers={"Cookie": f"{COOKIE}={token}"}).status_code == 200
+    assert authority.calls == [] and hashed == []                  # No authority: no hash update, no revocation.
+    assert limiter.calls == ["begin", "release"] and limiter.in_flight() == 0   # Proven, not a failed guess.
+    assert state(db) == before
+
+
+def test_a_different_new_password_still_changes_through_the_authority(db):
+    _, stored, token, session_id = signed_in(db)
+    limiter = RecordingLimiter()
+    authority = Authority(change_password=[PasswordChanged("changed", None, False)])
+    with v1_client(db, authority, limiter=limiter) as client:
+        response = post(client, "/api/account/password", token,
+                        json={"current_password": PASSWORD, "new_password": NEW_PASSWORD})
+    assert (response.status_code, response.json()) == (200, {"ok": True})
+    ((name, call),) = authority.calls
+    assert name == "change_password" and call["session_id"] == session_id and call["verified_password_hash"] == stored
+    assert verify_password(call["new_password_hash"], NEW_PASSWORD) and not verify_password(call["new_password_hash"],
+                                                                                            PASSWORD)
+    assert limiter.calls == ["begin", "success"] and limiter.in_flight() == 0
+
+
+def test_an_unchanged_password_with_a_wrong_current_password_keeps_the_authentication_refusal(db):
+    _, _, token, _ = signed_in(db)
+    before = state(db)
+    limiter, authority = RecordingLimiter(), Authority()
+    with v1_client(db, authority, limiter=limiter) as client:
+        response = post(client, "/api/account/password", token,
+                        json={"current_password": "not the password", "new_password": "not the password"})
+    assert (response.status_code, response.json()) == (403, {"error": "invalid_current_password"})
+    assert authority.calls == [] and limiter.calls == ["begin", "failure"] and state(db) == before
+
+
 @pytest.mark.parametrize("route", list(PROVEN))
 def test_failed_current_password_guesses_share_the_sign_in_limiter(db, route):
     path, body, _name, _kind, _success = PROVEN[route]
