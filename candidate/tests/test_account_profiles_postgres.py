@@ -32,7 +32,15 @@ BEFORE, HEAD = "0027_space_files", "0029_account_preferences"
 RELEASE_HEAD = "0039_billing_closure_guard"
 LATER_TABLES = frozenset({"admin_audit_events", "finance_account_buckets", "finance_spending_holds",
                           "support_request_notes", "support_requests"})
-LATER_BILLING_COLUMNS = ("checkout_reference", "closure_operation_id", "closure_backend_pid", "closure_proof_id")
+# The columns those revisions add to existing tables. Removing them discards data only where they hold some, so
+# the rollback test requires every one to be NULL first and compares every other column of every row (L: 0034's
+# two were missing from the projection, hosted run 47587973905).
+LATER_COLUMNS = {
+    "account_billing": ("checkout_reference", "closure_operation_id", "closure_backend_pid", "closure_proof_id",
+                        "checkout_session_deadline", "checkout_escalation"),        # 0030, then 0034
+    "finance_reservations": ("account_id",),                                      # 0031
+}
+LATER_BILLING_COLUMNS = LATER_COLUMNS["account_billing"]
 OTHER_ROLES = ("registration", "service", "executor", "operator")
 RIGHTS = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
 
@@ -52,22 +60,40 @@ def version(w):
 
 
 def tables(w, *, before_commercial_billing=False):
-    """Every kalillac table but the profiles and the version: (row count, digest of every row's every column)."""
+    """Every kalillac table but the profiles and the version: (row count, digest of every row's every column, by
+    name). before_commercial_billing: without the columns LATER_COLUMNS lists, as the rollback leaves them."""
     with w.admin_engine.connect() as c:
         names = [r[0] for r in c.execute(text("SELECT tablename FROM pg_tables WHERE schemaname='kalillac' ORDER BY 1"))]
         rows = {}
         for table in names:
             if table in ("account_profiles", "alembic_version"):
                 continue
-            value = "x::text"
-            if table == "account_billing":
-                value = ("(to_jsonb(x) - CAST(:later_columns AS text[]))::text"
-                         if before_commercial_billing else "to_jsonb(x)::text")
+            later = list(LATER_COLUMNS.get(table, ())) if before_commercial_billing else []
+            value = "(to_jsonb(x) - CAST(:later AS text[]))::text"
             rows[table] = tuple(c.execute(text(f"""
                 SELECT count(*), md5(coalesce(string_agg({value}, '|' ORDER BY {value}), ''))
                 FROM kalillac."{table}" x
-            """), {"later_columns": list(LATER_BILLING_COLUMNS)}).one())
+            """), {"later": later}).one())
         return rows
+
+
+def later_values(w):
+    """{table.column: rows holding a value} for every column LATER_COLUMNS lists."""
+    with w.admin_engine.connect() as c:
+        return {f"{table}.{column}":
+                c.scalar(text(f'SELECT count(*) FROM kalillac."{table}" WHERE "{column}" IS NOT NULL'))
+                for table, columns in LATER_COLUMNS.items() for column in columns}
+
+
+def columns(w):
+    with w.admin_engine.connect() as c:
+        return set(c.execute(text("SELECT table_name, column_name FROM information_schema.columns"
+                                  " WHERE table_schema = 'kalillac'")).tuples())
+
+
+def differing(now, expected):
+    """The tables whose rows differ (names only: the digests carry no data)."""
+    return sorted(name for name in set(now) | set(expected) if now.get(name) != expected.get(name))
 
 
 def billing_confirmation_columns(w):
@@ -174,21 +200,27 @@ def test_the_rollback_discards_every_name_and_nothing_else(world):
     before = tables(w)
     assert all(before[name][0] == 0 for name in LATER_TABLES)
     assert billing_confirmation_columns(w) == set(LATER_BILLING_COLUMNS)
+    assert {name: rows for name, rows in later_values(w).items() if rows} == {}  # The columns that go hold nothing.
     below = {name: value for name, value in tables(w, before_commercial_billing=True).items()
              if name not in LATER_TABLES}
+    head_columns = columns(w)
     migrate(w, BEFORE, "downgrade")
     assert billing_confirmation_columns(w) == set()
-    assert profiles(w) is None and tables(w) == below            # Only the names (and the empty later tables) went.
+    gone = {(table, column) for table, column in head_columns if table in LATER_TABLES | {"account_profiles"}}
+    assert head_columns - columns(w) == gone | {(t, c) for t, cs in LATER_COLUMNS.items() for c in cs}
+    assert columns(w) <= head_columns
+    assert profiles(w) is None
+    assert differing(tables(w), below) == []                     # Only the names (and the empty later tables) went.
     assert me(w, token).status_code == 200                       # The account works; it greets without a name.
     assert me(w, token).json()["user"]["display_name"] is None
     refused = put(w, token, "While Rolled Back")                 # And a save is refused, changing nothing.
     assert (refused.status_code, refused.json()) == (503, {"error": "account_unavailable"})
-    assert tables(w) == below
+    assert differing(tables(w), below) == []
     migrate(w, RELEASE_HEAD)
     assert billing_confirmation_columns(w) == set(LATER_BILLING_COLUMNS)
     renamed = profiles(w)
     assert set(renamed) == set(users(w)) and renamed[accounts["free"]] != "Chosen By Me"
-    assert tables(w) == before
+    assert differing(tables(w), before) == []
 
 
 def test_only_the_runtime_role_may_read_and_write_profiles(world):
