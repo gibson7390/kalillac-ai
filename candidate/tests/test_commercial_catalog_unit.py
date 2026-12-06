@@ -266,6 +266,93 @@ def test_sqlite_is_never_judged_or_repaired():
     engine.dispose()
 
 
+# --- I: every reviewed statement reaches PostgreSQL as written (hosted run 47587973905) ----------------------
+
+def _repair_statements():
+    """Every statement the repair sends through _ddl, from the migrations themselves."""
+    m30 = catalog.migration("0030_commercial_billing_closure")
+    m32 = catalog.migration("0032_commercial_support_admin")
+    columns, _cap = repair.corrected_0030_upgrade()
+    return {
+        "add_closure_columns": [f"ALTER TABLE kalillac.account_billing ADD COLUMN {n} {k}" for n, k in columns],
+        "replace_closure_guard_body": repair._guard_statements(m30),
+        "create_spending_hold_function": [m32.HOLD_FUNCTION_BODY],
+        "grant_reviewed_admin_privileges": list(m32.admin_grant_statements("kalillac_admin")),
+        "verify_reviewed_catalog": [m30.POSTCONDITION, catalog.migration("0033_commercial_closure_terminal")
+                                    .postcondition(), catalog.migration(catalog.GUARD_REVISION).postcondition()],
+    }
+
+
+def test_the_repair_sends_its_statements_without_parameter_parsing():
+    """The cause of I: exec_driver_sql gives the driver an empty parameter set unless told otherwise, and psycopg
+    then parses `%` (the corrected guard body's `account_billing%ROWTYPE`) as a placeholder: ProgrammingError on
+    every original-0030 repair, before PostgreSQL saw the statement (no SQLSTATE)."""
+    from psycopg import ProgrammingError, _queries, adapt
+    statements = _repair_statements()
+    guard = statements["replace_closure_guard_body"][1]
+    assert "%ROWTYPE" in guard
+    with pytest.raises(ProgrammingError, match="placeholders"):
+        _queries.PostgresQuery(adapt.Transformer()).convert(guard, {})     # what the repair sent before
+    for step, sent in statements.items():
+        for statement in sent:
+            _queries.PostgresQuery(adapt.Transformer()).convert(statement, None)   # sent as written: accepted
+
+    class Connection:
+        def __init__(self):
+            self.calls = []
+
+        def exec_driver_sql(self, statement, parameters=None, execution_options=None):
+            self.calls.append((statement, parameters, execution_options))
+
+    class FakeSession:
+        def __init__(self):
+            self.bound = Connection()
+
+        def connection(self):
+            return self.bound
+
+    session = FakeSession()
+    repair._ddl(session, guard)
+    assert session.bound.calls == [(guard, None, {"no_parameters": True})]
+
+
+def test_an_unexpected_failure_names_its_step_and_sqlstate_never_its_text(monkeypatch):
+    """Sanitized diagnostics: the error class, the fixed step and the SQLSTATE (or `none` when the driver refused
+    before the server answered); never the exception's message, which can carry SQL or connection details."""
+    from types import SimpleNamespace
+    from kalillac_db import commercial_repair
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def begin(self):
+            return self
+
+    secret = "postgresql://kalillac_migrate:hunter2@db/kalillac account 7d0c0de0"
+    for sqlstate, shown in ((None, "none"), ("42P01", "42P01"), ("bad state; DROP", "none")):
+        def run(session, *, apply, reporting):
+            with commercial_repair._step(commercial_repair.REPLACE_GUARD_BODY):
+                error = RuntimeError(secret)
+                error.orig = SimpleNamespace(sqlstate=sqlstate)
+                raise error
+        monkeypatch.setattr(commercial_repair, "begin", lambda session, read_only: None)
+        monkeypatch.setattr(commercial_repair, "run", run)
+        out = io.StringIO()
+        code = tool.run(["--apply"], factory=Session, out=out)
+        assert (code, out.getvalue()) == (tool.EXIT_FAILED, "unexpected_error RuntimeError"
+                                          f" step=replace_closure_guard_body sqlstate={shown} rolled_back\n")
+    # The innermost step is the one named.
+    with pytest.raises(RuntimeError) as raised:
+        with commercial_repair._step("verify_reviewed_catalog"):
+            with commercial_repair._step("fingerprint"):
+                raise RuntimeError("x")
+    assert raised.value.repair_step == "fingerprint"
+
+
 # --- the operator command ----------------------------------------------------------------------------------
 
 class NoDatabase:

@@ -143,7 +143,8 @@ def repair(factory, args, out):
     try:
         with factory() as session:
             with session.begin():
-                commercial_repair.begin(session, read_only=not args.apply)
+                with commercial_repair._step("begin"):
+                    commercial_repair.begin(session, read_only=not args.apply)
                 outcome = commercial_repair.run(session, apply=args.apply, reporting=report is not None)
                 if outcome.applied and report is not None:
                     write_report(report, outcome)
@@ -207,7 +208,12 @@ def run(argv, factory=None, out=None):
         if sqlstate == RAISED:
             print("postcondition_failed rolled_back", file=out)
             return EXIT_POSTCONDITION
-        print("unexpected_error " + type(error).__name__ + " rolled_back", file=out)
+        # Sanitized: the error class, the fixed step it happened in and the server's SQLSTATE (five characters,
+        # `none` for a client-side error such as the driver's), never its message.
+        step = getattr(error, "repair_step", None)
+        step = step if isinstance(step, str) and step.isidentifier() else "unattributed"
+        code = sqlstate if isinstance(sqlstate, str) and len(sqlstate) == 5 and sqlstate.isalnum() else "none"
+        print(f"unexpected_error {type(error).__name__} step={step} sqlstate={code} rolled_back", file=out)
         return EXIT_FAILED
 
 

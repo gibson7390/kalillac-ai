@@ -22,6 +22,7 @@ result must be the expected corrected classification or the whole transaction is
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -109,9 +110,30 @@ def _sql(session, statement, params=None):
     return session.execute(text(statement), params or {})
 
 
+# exec_driver_sql would otherwise hand the driver an empty parameter set, and psycopg then parses the statement
+# for placeholders: the corrected guard body's `account_billing%ROWTYPE` raised ProgrammingError on every
+# original-0030 repair (I, hosted run 47587973905). Alembic's op.execute escapes `%` itself; this does not need to.
+NO_PARAMETERS = {"no_parameters": True}
+
+
 def _ddl(session, statement):
     """A reviewed statement from a migration module, sent as written (no bind-parameter parsing)."""
-    session.connection().exec_driver_sql(statement)
+    session.connection().exec_driver_sql(statement, execution_options=NO_PARAMETERS)
+
+
+@contextmanager
+def _step(name):
+    """Name the operation an unexpected failure happened in (a fixed step identifier, never statement text), for
+    the operator's sanitized diagnostic (tools/commercial_schema_repair.py: step= and sqlstate=)."""
+    try:
+        yield
+    except Exception as error:
+        if getattr(error, "repair_step", None) is None:
+            try:
+                error.repair_step = name
+            except AttributeError:
+                pass
+        raise
 
 
 def begin(session, *, read_only: bool) -> None:
@@ -242,7 +264,8 @@ def run(session, *, apply: bool, reporting: bool = True) -> Outcome:
     """Fingerprint, plan and (with `apply`) repair inside the caller's transaction; begin() must have run.
     The caller commits only after this returns, and rolls back on any exception. Without `reporting` (no
     place for the entitlement-cap report) a repair that caps entitlements is refused before any change."""
-    fp = _fingerprint(session)
+    with _step("fingerprint"):
+        fp = _fingerprint(session)
     if fp.classification == catalog.BEFORE_COMMERCIAL and fp.revision not in release_predecessors():
         # A revision this release's graph does not have below 0030 (for example the unfinished S4 branch's
         # 0030_service_gate_key_state): alembic cannot upgrade it, and neither can this repair.
@@ -257,36 +280,44 @@ def run(session, *, apply: bool, reporting: bool = True) -> Outcome:
         # Never invented: the operator provisions it as docs/OWNER_ADMIN_API.md describes.
         outcome.notes.append("admin_role_not_provisioned")
     if fp.c0030 == catalog.ORIGINAL:
-        outcome.closed_with_live_subscription, outcome.closed_with_pending_checkout = _closure_counts(session)
+        with _step("closure_counts"):
+            outcome.closed_with_live_subscription, outcome.closed_with_pending_checkout = _closure_counts(session)
     if not apply or not steps:
         return outcome
     m30 = catalog.migration("0030_commercial_billing_closure")
     m32 = catalog.migration("0032_commercial_support_admin")
     if ADD_CLOSURE_COLUMNS in steps:
         columns, cap = corrected_0030_upgrade()
-        for name, kind in columns:
-            _ddl(session, f"ALTER TABLE kalillac.account_billing ADD COLUMN {name} {kind}")
-        outcome.caps = _cap_entitlements(session, cap)
-        for statement in _guard_statements(m30):
-            _ddl(session, statement)
+        with _step(ADD_CLOSURE_COLUMNS):
+            for name, kind in columns:
+                _ddl(session, f"ALTER TABLE kalillac.account_billing ADD COLUMN {name} {kind}")
+        with _step(CAP_ENTITLEMENTS):
+            outcome.caps = _cap_entitlements(session, cap)
+        with _step(REPLACE_GUARD_BODY):
+            for statement in _guard_statements(m30):
+                _ddl(session, statement)
     if CREATE_HOLD_FUNCTION in steps:
-        _ddl(session, m32.HOLD_FUNCTION_BODY)
-        _ddl(session, f"REVOKE ALL ON FUNCTION {m32.HOLD_FUNCTION} FROM PUBLIC")
+        with _step(CREATE_HOLD_FUNCTION):
+            _ddl(session, m32.HOLD_FUNCTION_BODY)
+            _ddl(session, f"REVOKE ALL ON FUNCTION {m32.HOLD_FUNCTION} FROM PUBLIC")
     if role is not None:
         from kalillac_db.admin_privileges import ADMIN_COLUMN_GRANTS_0034
         statements = list(m32.admin_grant_statements(role))
         if fp.c0034 == catalog.PRESENT:
             statements += [f"GRANT {privileges} ON TABLE kalillac.{table} TO {role}"
                            for table, privileges in ADMIN_COLUMN_GRANTS_0034.items()]
-        for statement in statements:
-            _ddl(session, statement)
+        with _step(GRANT_ADMIN_PRIVILEGES):
+            for statement in statements:
+                _ddl(session, statement)
     if outcome.plan.target_revision is not None:
-        updated = _sql(session, "UPDATE kalillac.alembic_version SET version_num = :target"
-                                " WHERE version_num = :current",
-                       {"target": outcome.plan.target_revision, "current": fp.revision}).rowcount
+        with _step(RESTAMP_REVISION):
+            updated = _sql(session, "UPDATE kalillac.alembic_version SET version_num = :target"
+                                    " WHERE version_num = :current",
+                           {"target": outcome.plan.target_revision, "current": fp.revision}).rowcount
         if updated != 1:
             raise RepairRefused("postcondition_failed")
-    outcome.after = _verify(session, fp, outcome.plan.target_revision or fp.revision)
+    with _step(VERIFY):
+        outcome.after = _verify(session, fp, outcome.plan.target_revision or fp.revision)
     if outcome.after.classification != outcome.plan.expected:
         raise RepairRefused("postcondition_failed")
     outcome.applied = True
