@@ -959,8 +959,10 @@ def test_padding_handler_is_scoped_and_never_intercepts_controls():
     handler = handler[: handler.index("});") + 3]
 
     assert 'var composerShell = document.getElementById("composer-shell");' in source
-    # The only document-level press listener is the file menu's own outside-press close (Phase 3D).
-    assert source.count('document.addEventListener("mousedown"') == 1
+    # The only document-level press listener is the file menu's own outside-press close (Phase 3D). Since the
+    # owner-approved /app/ navigation (51a8e0d) the phone sheet registers that same listener on its own path.
+    presses = re.findall(r'document\.addEventListener\("mousedown", ([^)]*)\)', source)
+    assert presses and set(presses) == {"onFileMenuOutside, true"}, presses
     assert 'document.addEventListener("mousedown", onFileMenuOutside, true);' in source
     assert "document.addEventListener('click'" not in source
     assert "if (target && target.closest && target.closest(COMPOSER_CONTROLS)) return;" in handler

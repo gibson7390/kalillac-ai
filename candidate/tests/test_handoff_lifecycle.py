@@ -15,6 +15,7 @@ into the synthetic browser only; the host clock is never changed. Every account 
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -269,6 +270,13 @@ def erase(page):
     page.click_selector("#erase-dialog-confirm")
 
 
+def no_erased_text(text):
+    """Nothing of the erased message is on the page. Since the owner-approved /app/ navigation (51a8e0d) the
+    sidebar lists the signed-in account's own Spaces, and Alice's fixture Space is named "Alice Zephyr Merger"
+    (test_account_protected_state.py); every other "Zephyr" on the page would be erased text."""
+    return re.search(r"Zephyr(?! Merger)", text) is None
+
+
 @pytest.mark.parametrize("after_send_window", [False, True])
 def test_review_confirmed_end_and_erase_cancels_a_pending_comparison(homes, after_send_window):
     open_window, site, home = homes
@@ -286,7 +294,7 @@ def test_review_confirmed_end_and_erase_cancels_a_pending_comparison(homes, afte
     page.eval(shift + "window.__releaseDigest(); return true;")
     settle(page, 1.0)
     after = state(page)
-    assert chats(site, start) == [] and after["draft"] == "" and "Zephyr" not in after["text"], after
+    assert chats(site, start) == [] and after["draft"] == "" and no_erased_text(after["text"]), after
     assert "cancelled with this conversation" in after["notice"]
 
 
@@ -306,7 +314,7 @@ def test_a_cancelled_message_stays_cancelled_after_the_same_account_is_confirmed
     settle(page, 1.2)
     after = state(page)
     assert page.eval("return window.__digests;") == 1                # No renewed comparison was even started.
-    assert chats(site, start) == [] and after["draft"] == "" and "Zephyr" not in after["text"]
+    assert chats(site, start) == [] and after["draft"] == "" and no_erased_text(after["text"])
 
 
 def test_a_cancelled_message_cannot_be_replayed(homes):
@@ -325,7 +333,7 @@ def test_a_cancelled_message_cannot_be_replayed(homes):
     page.open("/app/", ready=COMPOSER)
     settle(page, 1.0)
     after = state(page)
-    assert chats(site, start) == [] and after["draft"] == "" and "Zephyr" not in after["text"]
+    assert chats(site, start) == [] and after["draft"] == "" and no_erased_text(after["text"])
 
 
 def test_text_typed_while_a_message_is_decided_is_kept_and_nothing_is_sent(homes):
