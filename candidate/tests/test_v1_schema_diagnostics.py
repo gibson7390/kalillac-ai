@@ -359,3 +359,153 @@ def test_the_transition_names_the_unmet_requirements():
     assert transition._named(V1SchemaRefused("authority_roles_unconfigured")) == ""
     assert transition._named(V1SchemaRefused("inconsistent_schema", ("catalog.rules", SECRETS[0]))) == (
         " mismatches=catalog.rules,unlisted")
+
+
+# ---- restored IN-list checks (hosted run 47585051942) ----------------------------------------------------------
+# pg_dump writes an IN-list check on a character varying column as the migration rendered it; pg_restore parses that
+# text again and PostgreSQL renders the identical restriction another way. Each such check has exactly two reviewed
+# renderings; everything else about it (values, order, column, validity, deferrability) is compared as before.
+
+AS_BUILT = ("CHECK (((task_type)::text = ANY ((ARRAY['notification'::character varying,"
+            " 'reconciliation'::character varying])::text[])))")
+RESTORED = ("CHECK (((task_type)::text = ANY (ARRAY[('notification'::character varying)::text,"
+            " ('reconciliation'::character varying)::text])))")
+IN_LISTS = {"account_outbox": "ck_account_outbox_task_type",
+            "account_security_admission_aggregate": "ck_account_security_admission_aggregate_class",
+            "account_security_events": "ck_account_security_events_type"}
+OUTBOX = "catalog.account_outbox.constraints"
+
+
+def _observed(form, expected=None):
+    """The constraints as the classifier reads them; each IN-list check in rendering `form` (0 as built, 1 restored),
+    or per table when `form` is a dict."""
+    found = {}
+    for table, specs in (expected or v1_schema.CONSTRAINTS).items():
+        chosen = form.get(table, 0) if isinstance(form, dict) else form
+        found[table] = {}
+        for name, spec in specs.items():
+            forms = v1_schema._expected_constraint(name, *spec)
+            found[table][name] = forms[min(chosen, len(forms) - 1)]
+    return found
+
+
+def _judged(found, expected=None):
+    try:
+        v1_schema._judge_constraints(found, expected or v1_schema.CONSTRAINTS)
+        return ()
+    except V1SchemaRefused as refused:
+        return refused.details
+
+
+def test_each_in_list_check_has_exactly_its_two_reviewed_renderings():
+    assert v1_schema.CONSTRAINTS["account_outbox"]["ck_account_outbox_task_type"] == ("c", AS_BUILT, RESTORED)
+    # The as-built rendering is unchanged (test_v1_deletion_request_postgres compares it with PostgreSQL's).
+    assert v1_schema._among("task_type", ("notification", "reconciliation")) == AS_BUILT
+    two = {name for specs in v1_schema.CONSTRAINTS.values() for name, spec in specs.items() if len(spec) == 3}
+    assert two == set(IN_LISTS.values())
+    assert all(len(spec) == 2 for specs in v1_schema.CONSTRAINTS.values() for name, spec in specs.items()
+               if name not in two)
+    for table, name in IN_LISTS.items():
+        kind, built, restored = v1_schema.CONSTRAINTS[table][name]
+        values = tuple(re.findall(r"'([a-z_]+)'::character varying", built))
+        column = re.match(r"CHECK \(\(\(([a-z_]+)\)", built).group(1)
+        assert (kind, built, restored) == v1_schema._in_list(column, values)
+        assert tuple(re.findall(r"\('([a-z_]+)'::character varying\)::text", restored)) == values
+
+
+@pytest.mark.parametrize("form", [0, 1, {"account_outbox": 1}, {"account_security_events": 1}])
+def test_as_built_restored_and_mixed_renderings_are_accepted(form):
+    assert _judged(_observed(form)) == ()
+
+
+def test_the_widened_event_types_are_accepted_in_either_rendering_and_only_their_own():
+    expected = {table: dict(specs) for table, specs in v1_schema.CONSTRAINTS.items()}
+    expected["account_security_events"]["ck_account_security_events_type"] = v1_schema._in_list(
+        "event_type", v1_schema.EVENT_TYPES_V4)
+    for form in (0, 1):
+        assert _judged(_observed(form, expected), expected) == ()
+    earlier = _observed(1, expected)
+    earlier["account_security_events"]["ck_account_security_events_type"] = _observed(1)["account_security_events"][
+        "ck_account_security_events_type"]
+    assert _judged(earlier, expected) == ("catalog.account_security_events.constraints",)
+
+
+def _outbox(definition=None, flags=None, drop=False, extra=False):
+    found = _observed(1)
+    name = "ck_account_outbox_task_type"
+    kind, current, current_flags, index, schema = found["account_outbox"][name]
+    if drop:
+        del found["account_outbox"][name]
+    else:
+        found["account_outbox"][name] = (kind, definition or current, flags or current_flags, index, schema)
+    if extra:
+        found["account_outbox"]["ck_account_outbox_other"] = ("c", RESTORED, current_flags, None, None)
+    return found
+
+
+@pytest.mark.parametrize("found", [
+    _outbox(v1_schema._among_restored("task_type", ("notification", "reconciliation", "other"))),   # added value
+    _outbox(v1_schema._among("task_type", ("notification", "reconciliation", "other"))),
+    _outbox(v1_schema._among_restored("task_type", ("notification", "reconciled"))),                # altered value
+    _outbox(v1_schema._among_restored("task_type", ("notification",))),                             # removed value
+    _outbox(v1_schema._among_restored("task_type", ("reconciliation", "notification"))),            # reordered
+    _outbox(v1_schema._among_restored("operation_id", ("notification", "reconciliation"))),         # another column
+    _outbox(drop=True),                                                                              # dropped
+    _outbox(extra=True),                                                                             # another check
+    _outbox("CHECK (((task_type)::text = ANY (ARRAY['notification'::text, 'reconciliation'::text])))"),  # unreviewed
+    _outbox("CHECK (((task_type)::text = ANY (ARRAY['notification'::character varying,"
+            " ('reconciliation'::character varying)::text])))"),                                      # half of each
+    _outbox(RESTORED + " NOT VALID"),
+    _outbox(RESTORED.replace("CHECK (", "CHECK ((task_type IS NULL) OR ", 1)),                     # weakened
+    _outbox(flags=(False, False, False, False)),                                                     # not validated
+    _outbox(flags=(True, True, False, False)),                                                       # deferrable
+    _outbox(flags=(True, False, False, True)),                                                       # no inherit
+], ids=["added", "added_as_built", "altered", "removed", "reordered", "column", "dropped", "another", "unreviewed",
+        "half", "not_valid_text", "weakened", "not_validated", "deferrable", "no_inherit"])
+def test_any_other_definition_of_a_restored_check_is_refused(found):
+    assert _judged(found) == (OUTBOX,)
+
+
+# ---- the rehearsal's rendering check (deploy/release/tests/restored_constraints.py) --------------------------------
+
+def _rendering_helper():
+    import importlib.util
+    path = CANDIDATE.parent / "deploy" / "release" / "tests" / "restored_constraints.py"
+    spec = importlib.util.spec_from_file_location("restored_constraints", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_rehearsal_reads_exactly_the_checks_both_catalogs_compare():
+    from kalillac_db import commercial_catalog as catalog
+    helper = _rendering_helper()
+    entries = helper.reviewed(v1_schema, catalog)
+    assert [(e[0], e[1], e[2]) for e in entries] == [
+        ("v1", table, name) for table, name in IN_LISTS.items()] + [
+        ("commercial", "billing_cases", catalog.KIND_CHECK),
+        ("commercial", "account_billing", "ck_account_billing_checkout_escalation"),
+        ("commercial", "admin_audit_events", catalog.ACTION_CHECK)]
+    for entry in entries[:2]:
+        assert [(built, restored) for _values, built, restored in entry[4]] == [
+            v1_schema.CONSTRAINTS[entry[1]][entry[2]][1:]]
+    assert [tuple(f[1:]) for f in entries[2][4]] == [v1_schema._in_list("event_type", t)[1:] for t in (
+        v1_schema.EVENT_TYPES, v1_schema.EVENT_TYPES_V2, v1_schema.EVENT_TYPES_V3, v1_schema.EVENT_TYPES_V4)]
+    assert [tuple(f[1:]) for f in entries[4][4]] == [catalog.fence_checks()]
+    assert helper.judge(entries[0], AS_BUILT) == ("as_built", ("notification", "reconciliation"))
+    assert helper.judge(entries[0], RESTORED) == ("restored", ("notification", "reconciliation"))
+    assert helper.judge(entries[0], RESTORED + " NOT VALID")[0] == "unreviewed"
+    assert helper.judge(entries[0], None) == ("missing", None)
+
+
+def test_the_rehearsal_shape_of_an_unreviewed_rendering_carries_nothing_the_database_holds():
+    helper = _rendering_helper()
+    words = helper.WORDS | {"task_type", "notification", "reconciliation"}
+    hostile = ("CHECK ((((task_type)::text = ANY (ARRAY['notification'::text, '" + "', '".join(SECRETS)
+               + "', 'it''s'])) AND (kalillac_app <> 4242)))\n\t; DROP TABLE users; -- \u00e9")
+    shape = helper.shape(hostile, words)
+    assert not any(secret in shape for secret in SECRETS) and "4242" not in shape and "users" not in shape
+    assert "\n" not in shape and "DROP" not in shape and "\u00e9" not in shape
+    assert shape.startswith("CHECK ((((task_type)::text = ANY (ARRAY['notification'::text, 'unlisted'")
+    assert re.fullmatch(r"[A-Za-z_ ()\[\]:,=<>.'?0-9]*", shape)
+    assert len(helper.shape("x" * 5000 + " y" * 5000, words)) <= helper.SHAPE_LIMIT + 16

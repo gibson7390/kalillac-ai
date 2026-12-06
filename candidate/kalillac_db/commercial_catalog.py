@@ -225,9 +225,23 @@ def original_admin_grants() -> frozenset:
 
 
 def any_check(column: str, values) -> str:
-    """PostgreSQL's rendering of `column IN (...)` on a character varying column."""
+    """PostgreSQL's rendering of `column IN (...)` on a character varying column, as the migration adds it."""
     items = ", ".join(f"'{value}'::character varying" for value in values)
     return f"CHECK ((({column})::text = ANY ((ARRAY[{items}])::text[])))"
+
+
+def any_check_restored(column: str, values) -> str:
+    """The same check after pg_dump and pg_restore: pg_dump writes any_check's text, and parsing it again PostgreSQL
+    applies the explicit `::text[]` of an ARRAY[...] to each element instead (the V1 classifier's _among_restored,
+    hosted run 47585051942). The identical restriction: the same column compared as text with the same values, in
+    the same order. Reviewed as equivalent; no other rendering is."""
+    items = ", ".join(f"('{value}'::character varying)::text" for value in values)
+    return f"CHECK ((({column})::text = ANY (ARRAY[{items}])))"
+
+
+def any_checks(column: str, values) -> tuple:
+    """Each reviewed rendering of `column IN (...)`: as built, as restored."""
+    return any_check(column, values), any_check_restored(column, values)
 
 
 def guard_digests() -> dict:
@@ -525,9 +539,10 @@ def _column_details(notes, component, table, name, actual, expected) -> None:
                 notes.detail(component, table, "column", name, aspect)
 
 
-def _constraint_details(notes, component, table, name, actual, expected) -> bool:
-    """Whether a constraint is exactly (kind, definition) `expected`; its details when not."""
-    if actual == expected:
+def _constraint_details(notes, component, table, name, actual, expected, *reviewed) -> bool:
+    """Whether a constraint is exactly (kind, definition) `expected`, or one of its other `reviewed` renderings;
+    its details when not."""
+    if actual == expected or actual in reviewed:
         return True
     aspect = "missing" if actual is None else "kind" if actual[0] != expected[0] else "definition"
     notes.detail(component, table, "constraint", name, aspect)
@@ -673,10 +688,11 @@ def _c0030(facts, keeper, notes) -> str:
     columns = [facts["columns"].get(("account_billing", name)) for name, _ in CLOSURE_COLUMNS]
     kinds = facts["constraints"].get("billing_cases", {}).get(KIND_CHECK)
     if not functions and not facts["triggers"] and columns == [None] * len(columns) \
-            and kinds == ("c", any_check("kind", m30.KINDS_BEFORE)):
+            and kinds in [("c", check) for check in any_checks("kind", m30.KINDS_BEFORE)]:
         return ABSENT
     known = True
-    if not _constraint_details(notes, "c0030", "billing_cases", KIND_CHECK, kinds, ("c", any_check("kind", m30.KINDS))):
+    if not _constraint_details(notes, "c0030", "billing_cases", KIND_CHECK, kinds,
+                               *(("c", check) for check in any_checks("kind", m30.KINDS))):
         notes.reason("case_kinds_unrecognized")
         known = False
     shape = ["missing"] if not functions else ["count"] if len(functions) != 1 else _function_mismatches(
@@ -785,11 +801,17 @@ def _c0032(facts, keeper, admin, notes):
     return (CORRECTED if admin[0] in (NONE, EARLY, CORRECTED) else UNKNOWN), role
 
 
-def fence_check() -> str:
-    """PostgreSQL's rendering of 0034's escalation check (`x IS NULL OR x IN (...)`)."""
+def fence_check(render=any_check) -> str:
+    """PostgreSQL's rendering of 0034's escalation check (`x IS NULL OR x IN (...)`), its IN-list rendered by
+    `render` (any_check: as the migration adds it)."""
     m34 = migration(FENCE_REVISION)
-    inner = any_check(m34.ESCALATION, m34.ESCALATIONS)[len("CHECK ("):-1]
+    inner = render(m34.ESCALATION, m34.ESCALATIONS)[len("CHECK ("):-1]
     return f"CHECK ((({m34.ESCALATION} IS NULL) OR {inner}))"
+
+
+def fence_checks() -> tuple:
+    """Each reviewed rendering of 0034's escalation check: as built, as restored."""
+    return fence_check(any_check), fence_check(any_check_restored)
 
 
 def _c0034(facts, notes) -> str:
@@ -804,7 +826,8 @@ def _c0034(facts, notes) -> str:
         if got != want:
             _column_details(notes, "c0034", "account_billing", name, got, want)
             present = False
-    present &= _constraint_details(notes, "c0034", "account_billing", m34.ESCALATION_CHECK, check, ("c", fence_check()))
+    present &= _constraint_details(notes, "c0034", "account_billing", m34.ESCALATION_CHECK, check,
+                                   *(("c", reviewed) for reviewed in fence_checks()))
     if present:
         return PRESENT
     notes.reason("checkout_fence_unrecognized")
@@ -817,11 +840,12 @@ def _actions(facts, notes) -> str:
     check = facts["constraints"].get("admin_audit_events", {}).get(ACTION_CHECK)
     for state, name in ((ACTIONS_0032, "0032_commercial_support_admin"),
                         (ACTIONS_0033, "0033_commercial_closure_terminal")):
-        if check == ("c", any_check("action", migration(name).ACTIONS)):
+        if check in [("c", reviewed) for reviewed in any_checks("action", migration(name).ACTIONS)]:
             return state
     notes.reason("audit_actions_unrecognized")
     _constraint_details(notes, "audit_actions", "admin_audit_events", ACTION_CHECK, check,
-                        ("c", any_check("action", migration("0033_commercial_closure_terminal").ACTIONS)))
+                        *(("c", reviewed) for reviewed in any_checks(
+                            "action", migration("0033_commercial_closure_terminal").ACTIONS)))
     return UNKNOWN
 
 

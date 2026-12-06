@@ -36,6 +36,12 @@
 #      What the V1 classifier finds is recorded, never gated on, before the backup, after the restore and after
 #      the rotation (v1-stage-*.txt: the check command, its unmet requirements as fixed identifiers); a refused
 #      rebind names both the restored state's and the rebound state's.
+#      The IN-list checks both catalogs compare exactly are read on the real databases (restored_constraints.py):
+#      as built on the source; a reviewed rendering after the restore, with negative controls (an added, altered or
+#      reordered value, a dropped, unreviewed or unvalidated check: each refused; rebuilt as built: unchanged). The
+#      commercial catalog is checked on the restored database as in step 5 (the migration login acting as the owner,
+#      LOGIN for that check only, then its restored state back). These run before the rebind; their failures are
+#      reported after step 7, so one run also shows what the rest of the recovery does.
 #   8. runtime access bound to the release: lib.sh rotate_runtime_credentials (as window.sh runs it) gives each
 #      post-migration role a new password in its own credential file and only its SCRAM verifier to the server;
 #      per role, the new password logs in over TCP (libpq and psycopg), the previous one is refused on both, the
@@ -502,6 +508,10 @@ v1_stage() {   # <admin url file> <stage>: what the classifier finds at this sta
     v1_transition "$1" "$conf/unused" "$conf/unused" "$deployment" "postgresql+psycopg://unused@127.0.0.1:1/unused" \
         check >"$evidence/v1-stage-$2.txt" 2>/dev/null || true
 }
+renderings() {   # <admin url file> <as_built|reviewed> <stage> [controls]: the reviewed IN-list check renderings
+    (cd candidate && migration_env "$(command -v python)" -B ../deploy/release/tests/restored_constraints.py . "$1" "$2" \
+        ${4:+"$4"}) >"$evidence/renderings-$3.txt" 2>/dev/null || echo "IN-list check renderings ($3)" >>"$work/deferred"
+}
 deployment=launch-schema-rehearsal
 instance=$("${pgsrc[@]}" -At -d "$db" -c "SELECT database_instance_id FROM kalillac.account_registration_activation")
 s_source=$(v1_password)
@@ -524,6 +534,7 @@ v1_transition "$conf/source-admin.url" "$conf/source-service.json" "$conf/source
       WHERE rolname IN ('kalillac_v1_service', 'kalillac_v1_operator')") == "kalillac_v1_operator:true kalillac_v1_service:true" ]]
 tail -n 1 "$work/v1-record.jsonl" | grep -q '"outcome":"applied"'
 v1_stage "$conf/source-admin.url" before-backup
+renderings "$conf/source-admin.url" as_built before-backup
 echo "step 5c: a live subscription, a pending Checkout and an open dispute; V1 activated (latch active, bound to $deployment)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 6. a recovery point at 0039
@@ -703,6 +714,28 @@ SQL
             echo "the restored runtime password logs in"; exit 1
         fi
         v1_stage "$conf/target-admin.url" after-rotation
+        renderings "$conf/target-admin.url" reviewed after-rotation controls
+        # The commercial catalog on the restored database, read as step 5 reads it: the migration login acting as the
+        # owner, never a superuser. Fenced here, the login gets a fresh password and LOGIN for this check alone, then
+        # exactly its restored state back (NOLOGIN, the restored verifier) and no session left.
+        local m_new m_saved m_state m_restore="PASSWORD NULL"
+        m_state="SELECT md5(rolcanlogin::text || ':' || coalesce(rolpassword, '')) FROM pg_authid WHERE rolname = 'kalillac_migrate'"
+        m_saved=$("${pgt[@]}" -At -d postgres -c "$m_state")
+        m_new=$(openssl rand -hex 32)
+        [[ $("${pgt[@]}" -At -d postgres -c "SELECT rolpassword IS NULL FROM pg_authid WHERE rolname = 'kalillac_migrate'") == t ]] \
+            || m_restore="PASSWORD '$("${pgt[@]}" -At -d postgres -c "SELECT rolpassword FROM pg_authid WHERE rolname = 'kalillac_migrate'")'"
+        verifier=$(printf '%s' "$m_new" | bash -c 'source deploy/release/lib.sh; scram_verifier')
+        "${pgt[@]}" -d postgres >/dev/null <<<"ALTER ROLE kalillac_migrate LOGIN PASSWORD '$verifier';"
+        migration_env env KALILLAC_DATABASE_URL="postgresql+psycopg://kalillac_migrate:$m_new@127.0.0.1:$port/$target_db" \
+            KALILLAC_MIGRATION_OWNER_ROLE=kalillac_owner "$py" -I -B deploy/release/commercialcheck.py catalog "$py" \
+            "$release/candidate" >"$evidence/commercial-catalog-restored.txt" 2>/dev/null || true
+        "${pgt[@]}" -d postgres >/dev/null <<<"ALTER ROLE kalillac_migrate NOLOGIN $m_restore;"
+        "${pgt[@]}" -d postgres -c "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'kalillac_migrate'" >/dev/null
+        [[ $("${pgt[@]}" -At -d postgres -c "$m_state") == "$m_saved" ]]
+        unset m_new m_restore
+        cat "$evidence/commercial-catalog-restored.txt"
+        grep -Eq "^COMMERCIAL_CHECK_OK catalog identity=$target_db:[0-9]+:$port:[0-9]+ .* session_user=kalillac_migrate effective_role=kalillac_owner\$" \
+            "$evidence/commercial-catalog-restored.txt" || echo "the commercial catalog after the restore" >>"$work/deferred"
         # S and P: the audited rebind with the recovery deployment's NEW credential files; refused with S's restored one.
         [[ $("${pgt[@]}" -At -d "$target_db" -c "SELECT database_instance_id FROM kalillac.account_registration_activation") == "$instance" ]]
         local s_new p_new runtime_url="postgresql+psycopg://kalillac_app:$r_new@127.0.0.1:$port/$target_db"
@@ -849,6 +882,9 @@ SQL
 restore_and_qualify "$point15" 0015_finance_ledger "$previous" "$dst15" "$dst15_port" "$target15" pg15
 echo "step 7: the 0015 point restored in isolation and QUALIFIED; refused for other evidence, tampering and an open login" | tee -a "$evidence/steps.txt"
 restore_and_qualify "$point34" 0039_billing_closure_guard "$release" "$dst34" "$dst34_port" "$target34" pg34
+if [[ -s $work/deferred ]]; then   # the checks run before the rebind, reported once the recovery has been rehearsed
+    echo "step 7: refused:"; sed 's/^/  /' "$work/deferred"; cat "$evidence"/renderings-*.txt; exit 1
+fi
 echo "step 7: the activated 0039 point restored in isolation and QUALIFIED with its obligations reconciled; refused for other evidence, tampering, unreconciled or mismatched obligations, an open login, S able to log in and a SET ROLE-only path to P; recovered by rotation and the audited rebind (interrupted after its commit: fenced again, redone, then resumed unchanged), every restored credential refused, the outstanding payments listed through R alone, P reinstating only the changed customer, who signs in again only after a one-time password reset (the closed customer issued nothing)" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release

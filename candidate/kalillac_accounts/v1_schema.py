@@ -70,14 +70,29 @@ def _ring(column, bound):
 
 
 def _among(column, values):
+    """`column IN (values)` on a character varying column, as the migration that adds it renders."""
     return (f"CHECK ((({column})::text = ANY ((ARRAY["
             + ", ".join(f"'{v}'::character varying" for v in values) + "])::text[])))")
+
+
+def _among_restored(column, values):
+    """The same check after pg_dump and pg_restore (hosted run 47585051942). pg_dump writes _among's text; parsing
+    it again, PostgreSQL applies the explicit `::text[]` of an ARRAY[...] to each element instead, so the identical
+    restriction (the same column compared as text with the same values, in the same order) renders this way.
+    Reviewed as equivalent; no other rendering is."""
+    return (f"CHECK ((({column})::text = ANY (ARRAY["
+            + ", ".join(f"('{v}'::character varying)::text" for v in values) + "])))")
+
+
+def _in_list(column, values):
+    """An IN-list check's spec: its kind, then each reviewed rendering (as built, as restored)."""
+    return "c", _among(column, values), _among_restored(column, values)
 
 
 # PostgreSQL 16 renderings, as pinned for the registration catalog.
 CONSTRAINTS = {
     "account_outbox": {
-        "ck_account_outbox_task_type": ("c", _among("task_type", ("notification", "reconciliation"))),
+        "ck_account_outbox_task_type": _in_list("task_type", ("notification", "reconciliation")),
         "fk_account_outbox_operation_account": ("f", "FOREIGN KEY (operation_id, user_id) REFERENCES"
                                                      " kalillac.account_security_events(operation_id, user_id)"),
         "pk_account_outbox": ("p", "PRIMARY KEY (operation_id, task_type)")},
@@ -104,12 +119,12 @@ CONSTRAINTS = {
         "pk_account_security_admission": ("p", "PRIMARY KEY (entry_slot)"),
         "uq_account_security_admission_user": ("u", "UNIQUE (user_id)")},
     "account_security_admission_aggregate": {
-        "ck_account_security_admission_aggregate_class": ("c", _among("admission_class", ("manual", "recovery"))),
+        "ck_account_security_admission_aggregate_class": _in_list("admission_class", ("manual", "recovery")),
         "ck_account_security_admission_aggregate_ring": ("c", "CHECK (" + _ring("charges", 60) + ")"),
         "pk_account_security_admission_aggregate": ("p", "PRIMARY KEY (admission_class)")},
     "account_security_events": {
-        "ck_account_security_events_type": ("c", _among("event_type", ("session_revoke_others", "session_revoke_all",
-                                                                        "password_reset"))),
+        "ck_account_security_events_type": _in_list("event_type", ("session_revoke_others", "session_revoke_all",
+                                                                    "password_reset")),
         "fk_account_security_events_user": ("f", "FOREIGN KEY (user_id) REFERENCES kalillac.users(id)"),
         "pk_account_security_events": ("p", "PRIMARY KEY (operation_id)"),
         "uq_account_security_events_operation_account": ("u", "UNIQUE (operation_id, user_id)")},
@@ -424,9 +439,22 @@ def _refusal(*detail):
     return V1SchemaRefused("inconsistent_schema", dict.fromkeys((*(notes.failed if notes else ()), _detail(*detail))))
 
 
-def _expected_constraint(name, kind, definition):
+def _expected_constraint(name, kind, *definitions):
+    """Every reviewed form of one constraint: one per reviewed rendering, all else identical."""
     index = name if kind in "pu" else REFERENCED.get(name)
-    return kind, definition, (True, False, False, kind != "c"), index, "kalillac" if index else None
+    return tuple((kind, definition, (True, False, False, kind != "c"), index, "kalillac" if index else None)
+                 for definition in definitions)
+
+
+def _judge_constraints(constraints, expected):
+    """Every constraint on, or referencing, a V1 table ({table: {name: (kind, definition, flags, index, schema)}})
+    is one reviewed form of its expected spec, and no other constraint exists: one requirement per table."""
+    wanted_constraints = {table: {name: _expected_constraint(name, *spec) for name, spec in specs.items()}
+                          for table, specs in expected.items()}
+    for table in sorted(set(constraints) | set(wanted_constraints)):
+        found, wanted = constraints.get(table, {}), wanted_constraints.get(table, {})
+        _require(set(found) == set(wanted) and all(found[name] in wanted[name] for name in wanted),
+                 "catalog", table, "constraints")
 
 
 def _expected_index(table, unique, primary, keys):
@@ -613,7 +641,8 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
     for name in sorted(set(users) | set(wanted_users)):
         _require(users.get(name) == wanted_users.get(name), "catalog", "users", name)
     # Every primary, unique, foreign and check constraint on, or referencing, a
-    # V1 table: exact definition, validated, immediate, and its backing index.
+    # V1 table: exact definition, validated, immediate, and its backing index. An
+    # IN-list check has two reviewed renderings (as built, as restored: _in_list).
     constraints = {}
     for table, name, kind, definition, flags, index, index_schema in _rows(session, """SELECT t.relname,c.conname,
         c.contype::text,pg_get_constraintdef(c.oid,false),
@@ -626,13 +655,9 @@ def _catalog(session, roles, revocation, issuance, ending=False, resetting=False
         constraints.setdefault(table, {})[name] = (kind, definition, tuple(flags), index, index_schema)
     expected_constraints = {table: dict(specs) for table, specs in CONSTRAINTS.items()}
     if changing:                      # 0020 widened the audit event types, and 0022 and 0023 again.
-        expected_constraints["account_security_events"]["ck_account_security_events_type"] = (
-            "c", _among("event_type", EVENT_TYPES_V4 if deleting else EVENT_TYPES_V3 if quarantining
-                        else EVENT_TYPES_V2))
-    wanted_constraints = {table: {name: _expected_constraint(name, *spec) for name, spec in specs.items()}
-                          for table, specs in expected_constraints.items()}
-    for table in sorted(set(constraints) | set(wanted_constraints)):
-        _require(constraints.get(table) == wanted_constraints.get(table), "catalog", table, "constraints")
+        expected_constraints["account_security_events"]["ck_account_security_events_type"] = _in_list(
+            "event_type", EVENT_TYPES_V4 if deleting else EVENT_TYPES_V3 if quarantining else EVENT_TYPES_V2)
+    _judge_constraints(constraints, expected_constraints)
     # Every index: method, key columns and order, no expression or predicate,
     # validity and readiness, and PostgreSQL's own rendering of the remainder.
     indexes = {}

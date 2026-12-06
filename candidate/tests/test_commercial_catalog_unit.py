@@ -433,3 +433,85 @@ def test_the_hold_routine_arguments_are_compared_by_position():
         "CREATE FUNCTION kalillac.commercial_change_spending_hold(p_paused boolean, p_revision bigint,"
         " p_now timestamptz)")
     assert catalog.HOLD_NAME + "(boolean,bigint,timestamptz)" in catalog.migration(R34).HOLD_FUNCTION
+
+
+# ---- restored IN-list checks (hosted run 47585051942) ----------------------------------------------------------
+# pg_restore renders an IN-list check on a character varying column otherwise than the migration did (the V1
+# classifier's case). Each of the three checks compared exactly accepts that one reviewed rendering too; anything
+# else is refused and named as before.
+
+KIND_RESTORED = ("CHECK (((kind)::text = ANY (ARRAY[('refund'::character varying)::text,"
+                 " ('dispute'::character varying)::text, ('closed_account'::character varying)::text])))")
+
+
+def _checks():
+    m30, m33, m34 = catalog.migration(R30), catalog.migration(R33), catalog.migration(R34)
+    return {"kind": ("billing_cases", catalog.KIND_CHECK, "kind", m30.KINDS, "c0030"),
+            "escalation": ("account_billing", m34.ESCALATION_CHECK, m34.ESCALATION, m34.ESCALATIONS, "c0034"),
+            "action": ("admin_audit_events", catalog.ACTION_CHECK, "action", m33.ACTIONS, "audit_actions")}
+
+
+def _restored_facts(*which):
+    facts = support.head_facts()
+    for key in which:
+        table, name, column, values, _component = _checks()[key]
+        rendering = catalog.fence_checks()[1] if key == "escalation" else catalog.any_check_restored(column, values)
+        facts["constraints"][table][name] = ("c", rendering)
+    return facts
+
+
+def test_the_restored_renderings_are_pinned():
+    assert catalog.any_checks("kind", catalog.migration(R30).KINDS) == (
+        catalog.any_check("kind", catalog.migration(R30).KINDS), KIND_RESTORED)
+    m34 = catalog.migration(R34)
+    assert catalog.fence_checks()[0] == catalog.fence_check()
+    assert catalog.fence_checks()[1] == ("CHECK (((checkout_escalation IS NULL) OR ((checkout_escalation)::text = ANY"
+                                         " (ARRAY[" + ", ".join(f"('{v}'::character varying)::text"
+                                                                 for v in m34.ESCALATIONS) + "]))))")
+
+
+@pytest.mark.parametrize("which", [("kind", "escalation", "action"), ("kind",), ("escalation",), ("action",)])
+def test_a_restored_head_is_the_head(which):
+    found = catalog.judge(_restored_facts(*which), [R39])
+    assert (found.classification, found.reasons, found.details) == (catalog.HEAD, (), ())
+    assert (found.c0030, found.c0034, found.audit_actions) == (COMPLETE, PRESENT, A33)
+
+
+def test_a_restored_database_before_0030_is_still_recognized_as_without_it():
+    facts = {"functions": {}, "triggers": [], "columns": {}, "constraints": {"billing_cases": {
+        catalog.KIND_CHECK: ("c", catalog.any_check_restored("kind", catalog.migration(R30).KINDS_BEFORE))}}}
+    assert catalog._c0030(facts, support.KEEPER, catalog._Notes()) == ABSENT
+
+
+def _departures(key):
+    table, name, column, values, component = _checks()[key]
+    render = (lambda vs: catalog.fence_check(lambda c, _v: catalog.any_check_restored(c, vs))) \
+        if key == "escalation" else (lambda vs: catalog.any_check_restored(column, vs))
+    restored = render(values)
+    return {
+        "added": render((*values, "other")),
+        "altered": render((values[0] + "_altered", *values[1:])),
+        "removed": render(values[1:]),
+        "reordered": render(tuple(reversed(values))),
+        "unreviewed": restored.replace("('", "'").replace("'::character varying)::text", "'::text"),
+        "not_valid": restored + " NOT VALID",
+        "dropped": None,
+    }
+
+
+@pytest.mark.parametrize("key", ["kind", "escalation", "action"])
+@pytest.mark.parametrize("departure", ["added", "altered", "removed", "reordered", "unreviewed", "not_valid",
+                                       "dropped"])
+def test_any_other_definition_of_a_restored_check_is_refused_and_named(key, departure):
+    table, name, _column, _values, component = _checks()[key]
+    facts = _restored_facts("kind", "escalation", "action")
+    definition = _departures(key)[departure]
+    if definition is None:
+        del facts["constraints"][table][name]
+    else:
+        facts["constraints"][table][name] = ("c", definition)
+    found = catalog.judge(facts, [R39])
+    assert found.classification != catalog.HEAD and found.reasons
+    aspect = "missing" if departure == "dropped" else "definition"
+    assert f"{component}.{table}.constraint.{name}.{aspect}" in found.details, found.details
+    assert all(catalog.listed(detail) for detail in found.details)

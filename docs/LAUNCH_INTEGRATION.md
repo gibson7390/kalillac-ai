@@ -189,6 +189,33 @@ the rebind. The cause therefore needs the hosted evidence below.
 Expected by design: on an active latch, the restored, fenced state lists `principals.service.login` and
 `principals.operator.login`, and it lists `authority.registration_boundary.registration_not_login` while A is fenced.
 
+## 0g. Restored IN-list checks (after `866e7fb`)
+
+Hosted run 47585051942 at `866e7fb` recorded the classifier at each stage. Before the backup it named only the
+fence (`registration_not_login`). After the restore, and still after the rotation and in the refused rebind's
+restored state, it also named `catalog.account_outbox.constraints`,
+`catalog.account_security_admission_aggregate.constraints` and `catalog.account_security_events.constraints`. The
+rebound state named those three alone. So the restore introduced the inconsistency; the rebind added nothing.
+
+**Cause.** These are exactly the three V1 tables with an IN-list check on a `character varying` column (`_among`).
+The classifier pinned the rendering the migration produces, `(ARRAY['a'::character varying, …])::text[]`. pg_dump
+writes that text, and when pg_restore's server parses it again it applies the explicit `::text[]` of an `ARRAY[…]`
+to each element instead. The identical restriction (the same column compared as text with the same values, in the same
+order) then renders as `ARRAY[('a'::character varying)::text, …]`, which the classifier refused. The commercial
+catalog compares three checks built the same way (`any_check`: 0030's case kinds, 0034's escalation fence and the
+audit actions). The rehearsal never read it after a restore, but the deploy preflight would refuse a restored
+database the same way.
+
+| Id | Source files | Change | Local tests |
+| --- | --- | --- | --- |
+| C1 V1 classifier | `candidate/kalillac_accounts/v1_schema.py` | An IN-list check's spec (`_in_list`) carries exactly two reviewed renderings: as built (`_among`, unchanged) and as restored (`_among_restored`), both derived from the reviewed values. The observed rendering must equal one of them, with the same flags and nothing else; any other check is unchanged (`_judge_constraints`, one requirement per table as before). | `tests/test_v1_schema_diagnostics.py`: both renderings pinned; as built, restored and mixed accepted; an added, altered, removed or reordered value, another column, a dropped or additional check, an unreviewed or half-converted rendering, `NOT VALID`, a weakened check, and unvalidated, deferrable or no-inherit flags each refused and named |
+| C2 Commercial catalog | `candidate/kalillac_db/commercial_catalog.py` | `any_check_restored`, `any_checks` and `fence_checks`; the three exact comparisons (0030 kinds, including the before-0030 kinds that mean "absent", the 0034 fence and the audit actions) accept those two renderings only. No other requirement changes. | `tests/test_commercial_catalog_unit.py`: restored head (all three or any one) is `head`; restored before-0030 kinds still `absent`; for each check, an added, altered, removed or reordered value, an unreviewed rendering, `NOT VALID` and a dropped check are each refused and named |
+| C3 Rehearsal | `deploy/release/tests/launch-schema-rehearsal.sh`, `deploy/release/tests/restored_constraints.py` (new) | Reads the six checks on the real databases: every one as built on the source (before the backup), and a reviewed rendering after the restore. Each line records which rendering matched, or a sanitized shape if neither did. On the restored database, negative controls run inside transactions that are always rolled back: an added, altered (a value no row holds) or reordered value, a dropped, unreviewed or unvalidated check must each be refused, and a check rebuilt as built must change nothing (V1: outbox and audit event checks; commercial: case kinds). The commercial catalog is checked on the restored database as in step 5: the migration login acting as the owner, given LOGIN for that check only, then its restored state verified back. Failures are reported after step 7. | helper: vocabulary, judgement and sanitized shape (`tests/test_v1_schema_diagnostics.py`); script: `bash -n` |
+
+**Hypothesis until confirmed.** The restored rendering is derived from PostgreSQL's parser behaviour. The hosted
+evidence showed only that the as-built rendering no longer matched, not the text. The next run's
+`renderings-after-rotation.txt` records which rendering each check has.
+
 ## 1. What was integrated
 
 | Commit | What | Notes |
@@ -451,7 +478,8 @@ otherwise.
 | --- | --- | --- |
 | B-15 | No hosted run at the candidate | Owner authorization of V1–V3 (§6) |
 | LS-1 | The launch-schema timeout at `a224f25`: root cause not established (§0c R1). The step 7 additions (SET ROLE-only refusal, interrupted rebind, dry-run reconciliation, customer reset) have never run hosted. | An authorized launch-schema run at the corrected checkpoint; its `progress.txt` and `failure/` evidence on any failure |
-| LS-2 | Cause of the restored rebind's `inconsistent_schema` (run 47550018784): not established by source inspection (§0f) | The next authorized launch-schema run's `v1-stage-*.txt` and `rebound=` / `restored=` identifiers |
+| LS-2 | Cause of the restored rebind's `inconsistent_schema`: found (run 47585051942, §0g): the restored rendering of three IN-list checks; corrected in C1–C3 | Closed by LS-3 |
+| LS-3 | The restored IN-list rendering (§0g) is a hypothesis until PostgreSQL shows it; the commercial catalog has never been read on a restored database; the step 7 recovery after the rebind has never run hosted | The next authorized launch-schema run: `renderings-*.txt`, `commercial-catalog-restored.txt` and step 7 completing |
 | RH-1 | `restore-handoff.sh` (§0d B3) and C2/C3 never ran on a host: the live qualification and fence, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
 | CB-1 | The §0d and §0e PostgreSQL and Linux-only cases were collected, never run (B1, B3 `refence`, B4; §0e R1–R3) | An authorized hosted commercial run (V2) |
 | WF-1 | The corrected launch-schema workflow (§0e W1) has not been checked by actionlint; GitHub's own validation runs only on a push | actionlint in an approved environment, then the authorized launch-schema run |
