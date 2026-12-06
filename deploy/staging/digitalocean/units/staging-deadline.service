@@ -1,0 +1,8 @@
+# Containment at the rental deadline (staging_deadline.py enforce): stops the tunnel and the application and
+# verifies they are down. NOT destruction: the droplet bills until the owner destroys it by its ID.
+[Unit]
+Description=Stop the staging services after the rental deadline (containment, not destruction)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/kalillac-staging/staging_deadline.py enforce

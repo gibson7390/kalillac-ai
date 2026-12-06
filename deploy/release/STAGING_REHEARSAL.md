@@ -80,7 +80,7 @@ rehearsal. Every outcome line below is evidence.
    the template's `EnvironmentFile=<DIR>/private/provider-keys.env` line. Install the guard drop-in
    `deploy/staging/digitalocean/units/10-staging-guards.conf`: every start of this unit then requires the
    production isolation, and refuses a billable provider key without the approved Financial Safeguards. Provider
-   keys are attached only after C1b, by `provider_gate.py enable` (section 4, after C1b).
+   keys are attached only after C1b, by `provider_gate.py attach` (section 4, after C1b).
 5. **Environment file:** `/etc/kalillac-rehearsal/staging.env` (root 600). Copy the structure of the reviewed
    `production.env`, then set every value in section 1 to the rehearsal's own. Set `ENVIRONMENT_KIND=staging`.
    Every recovery, backup and ops key must be set, because the staging kind refuses production's. For the
@@ -104,7 +104,7 @@ rehearsal. Every outcome line below is evidence.
    systemctl show -p LoadState --value kalillac-ai-fastapi-staging.service        # not-found
    python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check    # ISOLATION_ENFORCED (against the protected inventory)
    python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py probe    # ISOLATION_PROVEN: ports 22, 80, 443, 5432, with controls
-   nft list ruleset | head -50                                                      # recorded
+   nft list tables                                                                   # recorded (names only)
    curl -sI https://<staging host>/ | head -3                                       # Access login, not the app
    grep -rl 'sk_live_\|rk_live_' /etc/kalillac-rehearsal /srv/kalillac-rehearsal 2>/dev/null | wc -l   # 0
    ```
@@ -136,9 +136,12 @@ the success it protects, so the success is shown on a server that already surviv
 
 **Billable providers after C1b.** The previous release, N1 and any rollback to them run without the Financial
 Safeguards, so they run without provider keys (no billable request is possible). Once C1b is active:
-`python3 -I provider_gate.py enable` (it reads the running process and requires the approved global, provider and
-account ceilings there), then `reconfigure.sh apply profiles/C1-commercial.env` again (the verified restart), then
-`python3 -I provider_gate.py verify`, which must print `PROVIDERS_ENABLED_UNDER_SAFEGUARDS`. From then on a
+`python3 -I provider_gate.py attach` (it reads the running process and requires the approved global, provider and
+account ceilings there), then `reconfigure.sh check` and `apply` with the staging-only
+`profiles/C1-staging-providers.env` (`deploy/staging/digitalocean/profiles/`: C1 itself, whose only allowed changes
+are the three provider key names), then `python3 -I provider_gate.py verify`, which must print
+`PROVIDERS_ENABLED_UNDER_SAFEGUARDS` (a new main process with the keys and the ceilings). Before any rollback below
+C1, `python3 -I provider_gate.py detach`. From then on a
 restart without those ceilings refuses to start (`BILLABLE_PROVIDERS_REFUSED`), and the evidence records it.
 
 **The unfenced session (W3, B2).** Create a login outside `DB_FENCE_ROLES` that is not a member of any fenced

@@ -13,6 +13,7 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 LoadCredential=tunnel-token:/etc/cloudflared/tunnel-token
+ExecStartPre=+/usr/bin/python3 -I /usr/local/lib/kalillac-staging/staging_deadline.py admit
 ExecStartPre=+/usr/bin/python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check
 ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run --token-file %d/tunnel-token
 Restart=on-failure

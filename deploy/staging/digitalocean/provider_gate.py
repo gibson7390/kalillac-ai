@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Billable AI providers on the staging rehearsal only under active Financial Safeguards.
+"""Billable AI providers on the staging rehearsal only under active Financial Safeguards. STAGING ONLY.
 
 The previous release, N1 and every rollback to them run without the Financial Safeguards (C1 turns them on). A
 billable provider key in such a process could spend without the approved $0.50 ceiling. So:
@@ -8,17 +8,22 @@ billable provider key in such a process could spend without the approved $0.50 c
                                   environment the process is about to get: with any provider key in it, the start
                                   is refused (exit 2) unless the safeguards are on and every ceiling is within the
                                   owner's approved staging values. Without a key, the start goes on (nothing billable).
-    provider_gate.py enable       once C1 is active: reads the RUNNING process's environment (service identity
-                                  checked as in PROD-READ: loaded, active, main PID in the unit's cgroup, PID
-                                  unchanged across the read), requires the approved ceilings there, then attaches
-                                  the root-only key file through a drop-in. The operator then re-applies the active
-                                  profile (reconfigure.sh apply, the tooling's verified restart)
-    provider_gate.py verify       the restarted process holds the keys AND the approved ceilings
-    provider_gate.py disable      removes the drop-in (the next start carries no key)
+                                  On staging the launcher may add no credential (lib.sh staging_environment_ok
+                                  refuses such LAUNCHER_ENV_VARS), so this is the environment the process runs with.
+    provider_gate.py attach       once C1 is active: reads the RUNNING process (service identity checked as in
+                                  PROD-READ), requires the approved ceilings there, records its PID, and attaches the
+                                  root-only key file (exactly the three provider keys) through a drop-in.
+                                  The restart is the tooling's own: reconfigure.sh check/apply of
+                                  profiles/C1-staging-providers.env (PROFILE_CHANGES = the three key names only).
+    provider_gate.py verify       the restart succeeded: the unit is active under a NEW main process (not the PID
+                                  recorded by attach), which holds the keys AND the approved ceilings
+    provider_gate.py detach       before any rollback to a release or profile without the safeguards (rollback.sh,
+                                  a re-application of N1's policy): removes the drop-in and proves systemd's next
+                                  start names no key file. The running process keeps its keys until that start.
 
 The approved values are fixed here (owner approval 2026-12-06, staging settings sheet), not read from a file the
 process could change. Lower ceilings and higher prices are accepted: both make the application refuse sooner.
-Output names settings, never a key.
+Output names settings, never a key. Application behaviour is unchanged: this only decides whether keys are present.
 """
 import os
 import subprocess
@@ -27,6 +32,7 @@ from decimal import Decimal, InvalidOperation
 
 UNIT = "kalillac-rehearsal-app.service"
 KEYS_FILE = "/etc/kalillac-rehearsal/private/provider-keys.env"
+STATE_FILE = "/etc/kalillac-rehearsal/provider-gate.pid"
 DROPIN_DIR = "/etc/systemd/system"
 DROPIN_NAME = "50-provider-keys.conf"
 PROVIDER_KEYS = ("OPENAI_API_KEY", "BRAVE_API_KEY", "TAVILY_API_KEY")
@@ -95,10 +101,16 @@ def startcheck(environ):
     return "PROVIDERS_UNDER_SAFEGUARDS: approved ceilings in force for this start"
 
 
+def _show(unit, run, *props):
+    args = ["systemctl", "show", unit]
+    for prop in props:
+        args += ["-p", prop]
+    out = run(args, capture_output=True, text=True, timeout=10, check=True).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
 def _service(unit, run):
-    out = run(["systemctl", "show", unit, "-p", "LoadState", "-p", "ActiveState", "-p", "MainPID"],
-              capture_output=True, text=True, timeout=10, check=True).stdout
-    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    props = _show(unit, run, "LoadState", "ActiveState", "MainPID")
     if props.get("LoadState") != "loaded" or props.get("ActiveState") != "active":
         raise Refused(f"{unit} is not loaded and active")
     pid = props.get("MainPID", "")
@@ -108,7 +120,7 @@ def _service(unit, run):
 
 
 def running_environ(unit=UNIT, run=subprocess.run, proc="/proc"):
-    """The running main process's environment, read only if the process is the unit's (PROD-READ's checks)."""
+    """(pid, environment) of the running main process, read only if it is the unit's and stays so."""
     pid = _service(unit, run)
     with open(f"{proc}/{pid}/cgroup", "rb") as handle:
         if not any(line.rstrip().endswith(b"/" + unit.encode()) for line in handle):
@@ -124,25 +136,28 @@ def running_environ(unit=UNIT, run=subprocess.run, proc="/proc"):
         name, sep, value = entry.partition(b"=")
         if sep:
             environ[name.decode("ascii", "replace")] = value.decode("utf-8", "replace")
-    return environ
+    return pid, environ
 
 
-def _keys_file_ok(path):
+def keys_file_ok(path, owner=0):
+    """Root-only regular file holding exactly the three provider keys (any other name would be a pending change the
+    C1-staging-providers profile does not allow)."""
     st = os.lstat(path)
-    if not os.path.isfile(path) or os.path.islink(path) or st.st_uid != 0 or st.st_mode & 0o077:
+    if not os.path.isfile(path) or os.path.islink(path) or st.st_uid != owner or st.st_mode & 0o077:
         raise Refused("the provider key file is not a root-only regular file")
     with open(path) as handle:
-        names = {line.split("=", 1)[0] for line in handle if "=" in line}
-    if not set(PROVIDER_KEYS) <= names:
-        raise Refused("the provider key file does not hold the three provider keys")
+        names = [line.split("=", 1)[0].strip() for line in handle if line.strip() and not line.startswith("#")]
+    if sorted(names) != sorted(PROVIDER_KEYS):
+        raise Refused("the provider key file must hold exactly OPENAI_API_KEY, BRAVE_API_KEY and TAVILY_API_KEY")
 
 
 def dropin_path(unit=UNIT, base=DROPIN_DIR):
     return os.path.join(base, unit + ".d", DROPIN_NAME)
 
 
-def enable(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DROPIN_DIR, check_keys=_keys_file_ok):
-    environ = running_environ(unit, run, proc)
+def attach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DROPIN_DIR, state=STATE_FILE,
+           check_keys=keys_file_ok):
+    pid, environ = running_environ(unit, run, proc)
     if has_provider_key(environ):
         raise Refused("the running process already holds a provider key")
     safeguarded(environ)
@@ -151,47 +166,52 @@ def enable(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
         fd = os.open(dropin_path(unit, base), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                      0o644)
     except FileExistsError:
-        raise Refused("the provider keys are already attached (provider_gate.py disable first)") from None
+        raise Refused("the provider keys are already attached (provider_gate.py detach first)") from None
     with os.fdopen(fd, "w") as handle:
-        handle.write("# provider_gate.py enable: attached only after the running process showed the approved\n"
-                     "# Financial Safeguards. Remove with provider_gate.py disable.\n"
+        handle.write("# provider_gate.py attach: only after the running process showed the approved Financial\n"
+                     "# Safeguards. Removed by provider_gate.py detach (before any rollback below C1).\n"
                      f"[Service]\nEnvironmentFile={keys}\n")
+    with open(state, "w") as handle:
+        handle.write(pid + "\n")
     run(["systemctl", "daemon-reload"], check=True, timeout=60)
-    return ("PROVIDER_KEYS_ATTACHED_PENDING_RESTART: re-apply the active profile (reconfigure.sh apply), then run "
-            "provider_gate.py verify")
+    return ("PROVIDER_KEYS_ATTACHED_PENDING_RESTART: now reconfigure.sh check, then apply, "
+            "profiles/C1-staging-providers.env; then provider_gate.py verify")
 
 
-def verify(unit=UNIT, run=subprocess.run, proc="/proc"):
-    environ = running_environ(unit, run, proc)
+def verify(unit=UNIT, run=subprocess.run, proc="/proc", state=STATE_FILE):
+    with open(state) as handle:
+        before = handle.read().strip()
+    pid, environ = running_environ(unit, run, proc)
+    if pid == before:
+        raise Refused("the main process is still the one from before the keys were attached: no restart happened")
     if not has_provider_key(environ):
-        raise Refused("the running process holds no provider key yet")
+        raise Refused("the restarted process holds no provider key")
     safeguarded(environ)
-    return "PROVIDERS_ENABLED_UNDER_SAFEGUARDS: the running process holds the keys and the approved ceilings"
+    return (f"PROVIDERS_ENABLED_UNDER_SAFEGUARDS: restart verified (main process changed), the keys and the approved "
+            f"ceilings are in the running process")
 
 
-def disable(unit=UNIT, run=subprocess.run, base=DROPIN_DIR):
+def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, base=DROPIN_DIR):
     try:
         os.unlink(dropin_path(unit, base))
     except FileNotFoundError:
         pass
     run(["systemctl", "daemon-reload"], check=True, timeout=60)
-    return "PROVIDER_KEYS_DETACHED: the next start of the service carries no provider key"
+    files = _show(unit, run, "EnvironmentFiles").get("EnvironmentFiles", "")
+    if keys in files:
+        raise Refused("systemd's next start still names the provider key file")
+    return ("PROVIDER_KEYS_DETACHED: the next start carries no provider key (the running process keeps its keys "
+            "until then); a rollback below C1 may proceed")
 
 
 def main(argv):
     command = argv[1] if len(argv) == 2 else ""
+    commands = {"startcheck": lambda: startcheck(os.environ), "attach": attach, "verify": verify, "detach": detach}
+    if command not in commands:
+        print("usage: provider_gate.py startcheck|attach|verify|detach")
+        return 2
     try:
-        if command == "startcheck":
-            print(startcheck(os.environ))
-        elif command == "enable":
-            print(enable())
-        elif command == "verify":
-            print(verify())
-        elif command == "disable":
-            print(disable())
-        else:
-            print("usage: provider_gate.py startcheck|enable|verify|disable")
-            return 2
+        print(commands[command]())
     except Refused as error:
         print(f"BILLABLE_PROVIDERS_REFUSED: {error}")
         return 2

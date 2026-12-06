@@ -36,39 +36,6 @@ write_files:
       X11Forwarding no
       PermitTunnel no
       PasswordAuthentication no
-  # Containment at the deadline, independent of the rehearsal: from the first boot's time + 92 hours, every 10
-  # minutes, the tunnel and the application are stopped (no traffic, no provider spending). This is NOT
-  # destruction: the droplet bills until the owner destroys it (README phase G, teardown_check.py).
-  - path: /usr/local/sbin/staging-deadline
-    owner: root:root
-    permissions: "0755"
-    content: |
-      #!/bin/sh
-      deadline=$(cat /etc/staging-deadline) || exit 1
-      [ "$(date -u +%s)" -ge "$deadline" ] || exit 0
-      systemctl stop cloudflared-staging.service kalillac-rehearsal-app.service 2>/dev/null
-      logger -t staging-deadline "deadline passed: tunnel and application stopped; DESTROY the droplet (it still bills)"
-  - path: /etc/systemd/system/staging-deadline.service
-    owner: root:root
-    permissions: "0644"
-    content: |
-      [Unit]
-      Description=Stop the staging services after the rental deadline (containment, not destruction)
-      [Service]
-      Type=oneshot
-      ExecStart=/usr/local/sbin/staging-deadline
-  - path: /etc/systemd/system/staging-deadline.timer
-    owner: root:root
-    permissions: "0644"
-    content: |
-      [Unit]
-      Description=Check the staging rental deadline every 10 minutes
-      [Timer]
-      OnBootSec=1min
-      OnUnitActiveSec=10min
-      [Install]
-      WantedBy=timers.target
-
 packages:
   - postgresql-16
   - postgresql-client-16
@@ -92,7 +59,8 @@ runcmd:
   - [systemctl, mask, nftables.service]
   - [sysctl, --system]
   - [systemctl, try-reload-or-restart, ssh.service]
-  - [sh, -c, "date -u -d '+92 hours' +%s > /etc/staging-deadline && chmod 0644 /etc/staging-deadline"]
-  - [systemctl, daemon-reload]
-  - [systemctl, enable, --now, staging-deadline.timer]
+  # The rental deadline, once, at first boot: 92 hours, inside the 96-hour window counted from creation.
+  # staging_deadline.py refuses every start of the tunnel and the application after it, and its timer
+  # (installed in step B4) stops and verifies them. Containment only: nothing on the server destroys.
+  - [sh, -c, "[ -e /etc/staging-deadline ] || { date -u -d '+92 hours' +%s > /etc/staging-deadline && chmod 0644 /etc/staging-deadline; }"]
   - [sh, -c, "echo KALILLAC_STAGING_CLOUD_INIT_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ) > /root/cloud-init-receipt.txt"]

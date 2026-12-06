@@ -123,6 +123,9 @@ REFUSED = {
     "no-access-credential": ({"EDGE_ACCESS_CREDENTIAL": ""}, "the public checks never use a bypass"),
     "shared-access-credential": ({"EDGE_ACCESS_CREDENTIAL": "/etc/kalillac/access"}, "EDGE_ACCESS_CREDENTIAL must lie under"),
     "shared-credential": ({"RUNTIME_CREDENTIALS": "kalillac_app:/etc/kalillac/private/app"}, "RUNTIME_CREDENTIALS"),
+    # The launcher acts after the staging guard's financial admission: it may add no billable credential.
+    "launcher-brave-key": ({"LAUNCHER_ENV_VARS": "BRAVE_API_KEY"}, "on staging every credential comes from the unit"),
+    "launcher-tavily-key": ({"LAUNCHER_ENV_VARS": "SOME_NAME TAVILY_API_KEY"}, "may not contain TAVILY_API_KEY"),
 }
 
 

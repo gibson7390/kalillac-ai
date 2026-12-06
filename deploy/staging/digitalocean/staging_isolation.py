@@ -2,18 +2,29 @@
 """Production isolation for the temporary staging server: production's public origin is unreachable from it.
 
     staging_isolation.py load    install the isolation table from the protected inventory (staging-isolation.service)
-    staging_isolation.py check   refuse (exit 2) unless the loaded rules enforce the inventory; ExecStartPre of the
-                                 application and of cloudflared-staging.service, so neither starts unisolated
-    staging_isolation.py probe   prove it on the wire (README step C6), with controls
+    staging_isolation.py check   refuse (exit 2) unless the effective ruleset enforces the inventory; ExecStartPre of
+                                 the application and of cloudflared-staging.service, so neither starts unisolated
+    staging_isolation.py probe   the full check, then proof on the wire (README step C6), with controls
 
 The expected addresses come from the protected inventory, /etc/staging-isolation/production-origins (root 0600,
 written with install_credential.py production-origins from the operator's private record), never from the rule
-under test. Output never prints an address: origins are numbered (origin#1), so the evidence may be shared.
+under test. Nothing here prints an address or the ruleset: origins are numbered (origin#1), so the output may go
+into the evidence as it is.
 
-The table is `inet staging_isolation` (no "kalillac" in its name: the release tooling reads such a table as its own
-traffic fence). `load` replaces this table only, in one nft transaction, and never flushes the ruleset, so the
-release tooling's independent traffic fence (deploy/release/lib.sh traffic_fence_on) survives every reload.
-IPv6: the sysctls disable it, and the table refuses any IPv6 packet leaving by a non-loopback interface.
+What `check` accepts, exactly:
+* table `inet staging_isolation` holds one chain: a base chain, type filter, hook output, priority 0 (filter),
+  policy accept; and that chain holds exactly the rules `render` writes, in that order, each expression complete
+  and nothing more: per inventory address `<ip|ip6> daddr <address> counter reject with icmpx admin-prohibited`
+  (comment "production origin <n>"), then `meta nfproto ipv6 oifname != "lo" counter reject ...`. A rule with an
+  extra match (a port, an interface), a rule placed before them (which could accept or return first), a missing
+  counter or a different reject, or a comment on a rule that does not do what it says, is refused;
+* no other output-hook chain, in any table, can act on a packet in a way that bypasses that chain: no address
+  rewrite (dnat, redirect, a daddr mangle) at or after its priority, no queue to userspace before or at it;
+* IPv6 independently of nft: every interface's disable_ipv6 is 1 and no IPv6 address exists at all.
+
+The table has no "kalillac" in its name: the release tooling reads such a table as its own traffic fence. `load`
+replaces this table only, in one nft transaction, and never flushes the ruleset, so the release tooling's
+independent traffic fence (deploy/release/lib.sh traffic_fence_on) survives every reload.
 """
 import ipaddress
 import json
@@ -22,15 +33,18 @@ import socket
 import stat
 import subprocess
 import sys
-import time
 
 TABLE = "staging_isolation"
+PRIORITY = 0
 INVENTORY = "/etc/staging-isolation/production-origins"
 PORTS = (22, 80, 443, 5432)
 IPV6_COMMENT = "no ipv6 beyond loopback"
+REJECT = {"reject": {"type": "icmpx", "expr": "admin-prohibited"}}
 # A documentation address (RFC 5737): never routed and never in the inventory. Connecting to it fails for a reason
 # that is not the isolation, so the probe must not count it as an isolation refusal.
 UNRELATED_FAILURE = ("192.0.2.1", 443)
+# A public IPv6 address that is not production's: with IPv6 refused, no connection to it may succeed.
+IPV6_CONTROL = ("2606:4700:4700::1111", 443)
 NFT = "/usr/sbin/nft"
 
 
@@ -69,95 +83,150 @@ def comment(index):
     return f"production origin {index}"
 
 
+def _family(address):
+    return "ip6" if ipaddress.ip_address(address).version == 6 else "ip"
+
+
 def render(addresses):
     """The nft transaction: create-if-absent, delete and re-create this table only. No flush of the ruleset."""
-    rules = []
-    for index, address in enumerate(addresses, 1):
-        family = "ip6" if ipaddress.ip_address(address).version == 6 else "ip"
-        rules.append(f'        {family} daddr {address} counter reject with icmpx admin-prohibited '
-                     f'comment "{comment(index)}"')
+    rules = [f'        {_family(a)} daddr {a} counter reject with icmpx admin-prohibited comment "{comment(i)}"'
+             for i, a in enumerate(addresses, 1)]
     rules.append(f'        meta nfproto ipv6 oifname != "lo" counter reject with icmpx admin-prohibited '
                  f'comment "{IPV6_COMMENT}"')
-    return "\n".join([
-        f"table inet {TABLE}",
-        f"delete table inet {TABLE}",
-        f"table inet {TABLE} {{",
-        "    chain output {",
-        "        type filter hook output priority filter; policy accept;",
-        *rules,
-        "    }",
-        "}",
-        ""])
+    return "\n".join([f"table inet {TABLE}", f"delete table inet {TABLE}", f"table inet {TABLE} {{",
+                      "    chain output {", "        type filter hook output priority filter; policy accept;",
+                      *rules, "    }", "}", ""])
+
+
+def expected_rules(addresses):
+    """(comment, expressions) of every rule `render` writes, in order, as `nft -j` reports them."""
+    rules = [(comment(i), [{"match": {"op": "==", "left": {"payload": {"protocol": _family(a), "field": "daddr"}},
+                                      "right": a}}, {"counter": None}, REJECT])
+             for i, a in enumerate(addresses, 1)]
+    rules.append((IPV6_COMMENT, [{"match": {"op": "==", "left": {"meta": {"key": "nfproto"}}, "right": "ipv6"}},
+                                 {"match": {"op": "!=", "left": {"meta": {"key": "oifname"}}, "right": "lo"}},
+                                 {"counter": None}, REJECT]))
+    return rules
 
 
 def nft_json(run=subprocess.run):
-    out = run([NFT, "-j", "list", "table", "inet", TABLE], capture_output=True, text=True, timeout=10)
+    """The whole ruleset as nft's JSON, held in memory only (it is never printed: it holds the addresses)."""
+    out = run([NFT, "-j", "list", "ruleset"], capture_output=True, text=True, timeout=10)
     if out.returncode != 0:
-        raise NotIsolated(f"the isolation table inet {TABLE} is not loaded")
+        raise NotIsolated("nft could not list the ruleset")
     return json.loads(out.stdout)
 
 
-def _rules(document):
-    chains = [i["chain"] for i in document.get("nftables", []) if "chain" in i]
-    output = [c for c in chains if c.get("table") == TABLE and c.get("hook") == "output"]
-    if len(output) != 1 or output[0].get("policy") != "accept" or output[0].get("type") != "filter":
-        raise NotIsolated("the isolation table has no single output filter chain")
-    name = output[0]["name"]
-    return [i["rule"] for i in document["nftables"] if "rule" in i and i["rule"].get("chain") == name
-            and i["rule"].get("table") == TABLE]
+def _items(document, kind):
+    return [item[kind] for item in document.get("nftables", []) if kind in item]
 
 
-def _matches_daddr(rule, address):
-    for expr in rule.get("expr", []):
-        match = expr.get("match")
-        if (match and match.get("op") == "==" and match.get("right") == address
-                and match.get("left", {}).get("payload", {}).get("field") == "daddr"):
-            return True
-    return False
+def _packets(expr):
+    counter = expr.get("counter")
+    if not isinstance(counter, dict) or not isinstance(counter.get("packets"), int) or set(expr) != {"counter"}:
+        raise NotIsolated("an isolation rule's counter is not a plain counter")
+    return counter["packets"]
 
 
-def _rejects(rule):
-    exprs = rule.get("expr", [])
-    return any("reject" in e for e in exprs) and any("counter" in e for e in exprs) \
-        and not any("accept" in e or "return" in e or "jump" in e or "goto" in e for e in exprs)
+def _same(actual, expected):
+    """Exact expression equality, the counter's values aside; returns the counter's packets."""
+    if len(actual) != len(expected):
+        return None
+    packets = None
+    for got, want in zip(actual, expected):
+        if want == {"counter": None}:
+            if set(got) != {"counter"}:
+                return None
+            packets = _packets(got)
+        elif got != want:
+            return None
+    return packets
 
 
 def counters(document, addresses):
-    """{address: packets} for each inventory address's reject rule; refuses if any address is not enforced."""
-    rules = _rules(document)
+    """{address: packets, "ipv6": packets} from the exact isolation chain; refuses anything else."""
+    tables = [t for t in _items(document, "table") if t.get("name") == TABLE]
+    if len(tables) != 1 or tables[0].get("family") != "inet":
+        raise NotIsolated(f"there is not exactly one table inet {TABLE}")
+    chains = [c for c in _items(document, "chain") if c.get("table") == TABLE and c.get("family") == "inet"]
+    if len(chains) != 1:
+        raise NotIsolated("the isolation table must hold exactly one chain")
+    chain = chains[0]
+    if (chain.get("type"), chain.get("hook"), chain.get("prio"), chain.get("policy")) != \
+            ("filter", "output", PRIORITY, "accept"):
+        raise NotIsolated("the isolation chain is not the output filter base chain at priority 0, policy accept")
+    rules = [r for r in _items(document, "rule") if r.get("table") == TABLE and r.get("family") == "inet"]
+    if any(r.get("chain") != chain.get("name") for r in rules):
+        raise NotIsolated("the isolation table holds a rule outside its chain")
+    expected = expected_rules(addresses)
+    if len(rules) != len(expected):
+        raise NotIsolated("the isolation chain does not hold exactly the expected rules")
     result = {}
-    for address in addresses:
-        found = [r for r in rules if _matches_daddr(r, address) and _rejects(r)]
-        if len(found) != 1:
-            raise NotIsolated("an inventory address has no reject rule in the isolation table")
-        result[address] = next(e["counter"]["packets"] for e in found[0]["expr"] if "counter" in e)
-    if not any(r.get("comment") == IPV6_COMMENT and _rejects(r) for r in rules):
-        raise NotIsolated("the isolation table has no IPv6 refusal")
+    for rule, (want_comment, want_expr), key in zip(rules, expected, [*addresses, "ipv6"]):
+        packets = _same(rule.get("expr", []), want_expr)
+        if packets is None or rule.get("comment") != want_comment:
+            raise NotIsolated("an isolation rule is not exactly the expected rule (an extra match, a missing counter, "
+                              "another verdict, or a comment that does not describe it)")
+        result[key] = packets
+    _ordering(document)
     return result
 
 
+def _walk(value):
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _walk(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _walk(item)
+
+
+def _ordering(document):
+    """No other output-hook chain may rewrite a destination after the isolation chain looks at it, or take a packet
+    to userspace before it does."""
+    for chain in _items(document, "chain"):
+        if chain.get("hook") != "output" or chain.get("table") == TABLE:
+            continue
+        prio = chain.get("prio")
+        if not isinstance(prio, int):
+            raise NotIsolated("an output-hook chain has a priority this check cannot order")
+        exprs = [r.get("expr", []) for r in _items(document, "rule")
+                 if r.get("table") == chain.get("table") and r.get("family") == chain.get("family")
+                 and r.get("chain") == chain.get("name")]
+        nodes = list(_walk(exprs))
+        rewrites = any("dnat" in n or "redirect" in n or ("mangle" in n and any(
+            k.get("field") == "daddr" for k in _walk(n["mangle"].get("key", {})))) for n in nodes)
+        if (rewrites or chain.get("type") == "nat") and prio >= PRIORITY:
+            raise NotIsolated("an output chain at or after the isolation's priority can rewrite a destination")
+        if any("queue" in n for n in nodes) and prio <= PRIORITY:
+            raise NotIsolated("an output chain at or before the isolation's priority queues packets to userspace")
+
+
 def ipv6_disabled(proc="/proc"):
-    for scope in ("all", "default"):
-        path = f"{proc}/sys/net/ipv6/conf/{scope}/disable_ipv6"
-        if os.path.exists(path):
+    """IPv6 off, independently of nft: every interface's disable_ipv6 is 1, and no IPv6 address exists."""
+    conf = f"{proc}/sys/net/ipv6/conf"
+    if os.path.isdir(conf):
+        for name in sorted(os.listdir(conf)):
+            path = f"{conf}/{name}/disable_ipv6"
+            if not os.path.exists(path):
+                return False
             with open(path) as handle:
                 if handle.read().strip() != "1":
                     return False
     path = f"{proc}/net/if_inet6"
     if os.path.exists(path):
         with open(path) as handle:
-            for line in handle:
-                fields = line.split()
-                if len(fields) >= 6 and fields[3] == "00" and fields[5] != "lo":   # a global address
-                    return False
+            if any(line.strip() for line in handle):
+                return False
     return True
 
 
-def check(inventory=INVENTORY, run=subprocess.run, proc="/proc", owner=0):
-    addresses = read_inventory(inventory, owner)
+def check(reader=read_inventory, run=subprocess.run, proc="/proc"):
+    addresses = reader()
     counters(nft_json(run), addresses)
     if not ipv6_disabled(proc):
-        raise NotIsolated("IPv6 is enabled or a global IPv6 address exists")
+        raise NotIsolated("IPv6 is enabled on an interface, or an IPv6 address exists")
     return addresses
 
 
@@ -172,7 +241,11 @@ def load(inventory=INVENTORY, run=subprocess.run, owner=0):
 def attempt(address, port, timeout=5.0):
     """'connected', or the errno name of the failure."""
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as sock:
+    try:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+    except OSError as error:
+        return os.strerror(error.errno) if error.errno else type(error).__name__
+    with sock:
         sock.settimeout(timeout)
         try:
             sock.connect((address, port))
@@ -191,23 +264,33 @@ def classify(outcome, before, after):
     return "UNEXPLAINED"       # it failed, but not at the isolation rule: proves nothing
 
 
-def probe(addresses=None, run=subprocess.run, connect=attempt, control=("www.cloudflare.com", 443), out=print):
-    """Each origin and port must fail AND raise that origin's own counter; two controls must behave."""
-    addresses = addresses or check(run=run)
+def probe(reader=read_inventory, run=subprocess.run, connect=attempt, control=("www.cloudflare.com", 443),
+          proc="/proc", out=print):
+    """The full check first (inventory, exact rules, ordering, IPv6), then the wire: each IPv4 origin and port must
+    fail AND raise that origin's own counter; IPv6 must carry nothing; two controls must behave."""
+    addresses = check(reader, run, proc)
     ok = True
     for index, address in enumerate(addresses, 1):
         for port in PORTS:
-            before = counters(nft_json(run), addresses)[address]
-            outcome = connect(address, port)
-            after = counters(nft_json(run), addresses)[address]
-            verdict = classify(outcome, before, after)
-            ok = ok and verdict == "refused by isolation"
-            out(f"origin#{index} port {port}: {verdict} ({outcome}; counter +{after - before})")
+            if _family(address) == "ip6":
+                outcome = connect(address, port)       # IPv6 is off: no counter can move, nothing may connect
+                verdict = "REACHABLE" if outcome == "connected" else "refused (IPv6 off)"
+            else:
+                before = counters(nft_json(run), addresses)[address]
+                outcome = connect(address, port)
+                after = counters(nft_json(run), addresses)[address]
+                verdict = classify(outcome, before, after)
+                outcome = f"{outcome}; counter +{after - before}"
+            ok = ok and verdict.startswith("refused")
+            out(f"origin#{index} port {port}: {verdict} ({outcome})")
+    outcome = connect(*IPV6_CONTROL)
+    ok = ok and outcome != "connected"
+    out(f"IPv6 control (public, not production): {outcome} -> {'ok' if outcome != 'connected' else 'FAILED'}")
     # Negative control: an unrelated failure must not be attributed to the isolation.
     before = counters(nft_json(run), addresses)
     outcome = connect(*UNRELATED_FAILURE)
     after = counters(nft_json(run), addresses)
-    rose = any(after[a] > before[a] for a in addresses)
+    rose = any(after[a] > before[a] for a in after)
     control_ok = outcome != "connected" and not rose
     ok = ok and control_ok
     out(f"negative control (documentation address): {outcome}; isolation counters unchanged: "
@@ -227,7 +310,7 @@ def main(argv):
             print(f"ISOLATION_LOADED {len(addresses)} production address(es)")
         elif command == "check":
             addresses = check()
-            print(f"ISOLATION_ENFORCED {len(addresses)} production address(es), IPv6 refused")
+            print(f"ISOLATION_ENFORCED {len(addresses)} production address(es), IPv6 off")
         elif command == "probe":
             ok = probe()
             print("ISOLATION_PROVEN" if ok else "ISOLATION_NOT_PROVEN (stop the rehearsal)")

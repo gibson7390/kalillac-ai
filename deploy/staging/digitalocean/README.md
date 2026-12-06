@@ -127,14 +127,17 @@ documentation as of 2026-12-06.
 ### Phase B: provision (the meter starts; record the time; the deadline is 96 hours later)
 
 1. In DigitalOcean, a new project `kalillac-staging-temp`, a new VPC, and the Cloud Firewall from section 1.
-2. The droplet from section 1, with `cloud-init.yaml` as user data (its `<PRODUCTION_ORIGIN_IPV4>` replaced from the
-   protected operator record first), the new SSH key, monitoring on, backups off,
+2. The droplet from section 1, with `cloud-init.yaml` as user data, unchanged (it holds no address and no
+   secret: production's addresses are typed into the protected inventory in step 4), the new SSH key, monitoring
+   on, backups off,
    **IPv6 off**, in the new VPC only, tag `kalillac-staging-temp`. Log in with `ssh -o IdentitiesOnly=yes -i <new key>`
    and never with agent forwarding (`-A`): production's key must never be offered to this server. The exact
    command: `ssh -a -o ForwardAgent=no -o IdentitiesOnly=yes -o IdentityAgent=none -i <new key> root@<droplet>`.
-   Record the creation time and run `python3 teardown_check.py schedule <created>` on the operator's machine:
-   it prints the planned destroy (72 hours) and the hard deadline (96 hours). The owner puts both in a calendar
-   with alarms; they hold whatever state the rehearsal is in.
+   Record the creation time and the droplet's ID, then on the operator's machine (never the server):
+   `python3 teardown_check.py schedule <created>` prints the planned destroy (72 hours) and the hard deadline
+   (96 hours), and `python3 teardown_check.py notify <created> <droplet ID> > staging-teardown.ics` writes both as
+   calendar events with alarms. The owner imports that file into their own calendar: the reminder does not depend
+   on the staging server. Both times hold whatever state the rehearsal is in.
 3. Log in, `cloud-init status --wait`, then remove the outbound TCP 80 rule once packages are installed. Check
    `sshd -T | grep -E '^allow(agent|tcp)forwarding '` prints `no` twice and `echo "${SSH_AUTH_SOCK:-none}"`
    prints `none`.
@@ -142,11 +145,12 @@ documentation as of 2026-12-06.
 
    ```
    install -d -o root -g root -m 755 /usr/local/lib/kalillac-staging
-   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py /usr/local/lib/kalillac-staging/
-   install -o root -g root -m 644 units/staging-isolation.service units/cloudflared-staging.service /etc/systemd/system/
+   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py staging_deadline.py /usr/local/lib/kalillac-staging/
+   install -o root -g root -m 644 units/staging-isolation.service units/cloudflared-staging.service units/staging-deadline.service units/staging-deadline.timer /etc/systemd/system/
    install -d -o root -g root -m 700 /etc/staging-isolation
    python3 -I /usr/local/lib/kalillac-staging/install_credential.py production-origins /etc/staging-isolation/production-origins
-   systemctl daemon-reload && systemctl enable --now staging-isolation.service
+   systemctl daemon-reload && systemctl enable --now staging-isolation.service staging-deadline.timer
+   python3 -I /usr/local/lib/kalillac-staging/staging_deadline.py admit       # DEADLINE_ADMITTED: <minutes> remain
    python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check     # ISOLATION_ENFORCED
    ```
 
@@ -183,7 +187,9 @@ documentation as of 2026-12-06.
   (a hidden prompt; format-checked; never echoed, never in argv, the shell history or the terminal log; root:root
   0600; the parent must be a root-only directory; an existing file, directory or link at the name is refused and
   nothing is replaced; Ctrl-C leaves nothing behind), one kind at a time: `edge-access`, `stripe-key`,
-  `stripe-webhook` (revealed in the Dashboard at that moment), `provider-keys` (OpenAI, Brave, Tavily, Resend).
+  `stripe-webhook` (revealed in the Dashboard at that moment), `provider-keys` (OpenAI, Brave and Tavily: the
+  billable keys, exactly those three), `email-key` (Resend, `DIR/private/email-key.env`, named in the unit by a
+  drop-in before profile C2, whose `KALILLAC_RESEND_API_KEY` it is).
   The provider key file is **not** named by the application unit: it is attached only after C1b (phase D).
   Install `units/10-staging-guards.conf` as the drop-in `/etc/systemd/system/kalillac-rehearsal-app.service.d/`
   before the application's first start. The owner reads each value from the password manager or the
@@ -205,10 +211,20 @@ documentation as of 2026-12-06.
 ### Phase D: the rehearsal (`STAGING_REHEARSAL.md` sections 4 to 6)
 
 **No billable provider before C1b.** The previous release, N1 and any rollback to them run with no provider key
-(the guard drop-in refuses a start that has one without the safeguards). After C1b: `provider_gate.py enable`
-(reads the running process, requires the approved $0.50 global, provider and account ceilings), `reconfigure.sh
-apply` of the active C1 profile (the verified restart), then `provider_gate.py verify`, which must print
-`PROVIDERS_ENABLED_UNDER_SAFEGUARDS`. The image-token measurement and every other provider call come after it.
+(the guard drop-in refuses a start that has one without the safeguards; on staging the launcher may add none).
+After C1b, with the tooling's own verified restart:
+
+1. `provider_gate.py attach`: the running C1 process must show the approved $0.50 global, provider and account
+   ceilings; it records that process and attaches the key file (exactly the three keys) through a drop-in;
+2. `reconfigure.sh check`, then `apply`, with `profiles/C1-staging-providers.env` (from
+   `profiles/C1-staging-providers.env.template` here: C1 unchanged, its only allowed changes the three key names).
+   Expect `KALILLAC_PROFILE_C1_ACTIVE`. A failed apply rolls back to C1 with the safeguards on;
+3. `provider_gate.py verify` must print `PROVIDERS_ENABLED_UNDER_SAFEGUARDS`: a new main process, holding the keys
+   and the approved ceilings. The image-token measurement and every other provider call come after it.
+
+**Before any rollback below C1** (`rollback.sh`, or re-applying a policy without the safeguards):
+`provider_gate.py detach` must print `PROVIDER_KEYS_DETACHED`. Its start then carries no key; if this is
+forgotten, the guard refuses that start rather than letting it spend.
 
 The migration, backup and configuration-change windows with their forced failures; then real password recovery
 by email and Stripe billing in test mode (including the test-mode confirmation and the webhook rotation); then

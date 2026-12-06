@@ -13,9 +13,17 @@ Kinds (deploy/staging/digitalocean/README.md, phases B and C):
     edge-access         EDGE_ACCESS_CREDENTIAL                      the Access service token: Client ID, then secret
     stripe-key          DIR/private/stripe_secret_key               rk_test_... or sk_test_... (never live)
     stripe-webhook      DIR/private/stripe_webhook_secret           whsec_...
-    provider-keys       DIR/private/provider-keys.env               OpenAI, Brave, Tavily, Resend; attached to the
-                                                                    service only by provider_gate.py enable
+    provider-keys       DIR/private/provider-keys.env               OpenAI, Brave, Tavily (billable); attached to the
+                                                                    service only by provider_gate.py attach
+    email-key           DIR/private/email-key.env                   Resend (profile C2's KALILLAC_RESEND_API_KEY)
     secret-line         any                                         one line without spaces (a database URL)
+    postgres-login      the database URL file                       no prompt: the password is generated here and
+                        login=<role> port=<n> database=<name>       never shown. Writes the URL file and, beside it,
+                                                                    <file>.scram.sql (ALTER ROLE with the SCRAM
+                                                                    verifier only, never the password) for psql
+
+Interruption: publication is one link(); SIGINT, SIGTERM and SIGHUP are held from just before it until the
+temporary name is gone, then delivered. The final line always says whether the destination was installed.
 
 Publication: every directory from / to the destination's parent must be a real directory (no symlink), owned by
 root and writable by nobody else; the parent stays open, so it cannot be swapped while the file is written. The
@@ -59,13 +67,40 @@ KINDS = {
     "provider-keys": [
         _field("OpenAI staging key", r"sk-[0-9A-Za-z_-]{20,300}", "OPENAI_API_KEY="),
         _field("Brave staging key", r"[0-9A-Za-z_-]{16,200}", "BRAVE_API_KEY="),
-        _field("Tavily staging key", r"tvly-[0-9A-Za-z_-]{16,200}", "TAVILY_API_KEY="),
-        _field("Resend staging key", r"re_[0-9A-Za-z_]{16,200}", "KALILLAC_RESEND_API_KEY=")],
+        _field("Tavily staging key", r"tvly-[0-9A-Za-z_-]{16,200}", "TAVILY_API_KEY=")],
+    "email-key": [_field("Resend staging key", r"re_[0-9A-Za-z_]{16,200}", "KALILLAC_RESEND_API_KEY=")],
     "secret-line": [_field("value", r"[!-~]{8,4000}")],
 }
 ORIGINS = "production-origins"
+POSTGRES_LOGIN = "postgres-login"
 MAX_ORIGINS = 8
 TEMP_PREFIX = ".install-credential."
+HELD = tuple(getattr(signal, n) for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n))   # all three on Linux
+PARAMS = {"login": re.compile(r"[a-z_][a-z0-9_]{0,62}"), "port": re.compile(r"[1-9][0-9]{0,4}"),
+          "database": re.compile(r"[a-z_][a-z0-9_]{0,62}")}
+
+
+def scram_verifier(password, salt=None, iterations=4096):
+    """PostgreSQL's SCRAM-SHA-256 verifier (RFC 5803 form): what psql's \\password sends, never the password."""
+    import base64
+    import hashlib
+    import hmac
+    salt = salt or secrets.token_bytes(16)
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+    server = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+    b64 = lambda raw: base64.b64encode(raw).decode()  # noqa: E731
+    return f"SCRAM-SHA-256${iterations}:{b64(salt)}${b64(hashlib.sha256(client).digest())}:{b64(server)}"
+
+
+def postgres_login(params):
+    """(URL file text, SQL file text) for a generated password that is never displayed."""
+    if set(params) != set(PARAMS) or not all(PARAMS[k].fullmatch(v) for k, v in params.items()):
+        raise Refused("postgres-login needs login=<role> port=<n> database=<name> (lower-case names)")
+    password = secrets.token_hex(32)
+    url = f"postgresql+psycopg://{params['login']}:{password}@127.0.0.1:{params['port']}/{params['database']}\n"
+    sql = f"ALTER ROLE \"{params['login']}\" PASSWORD '{scram_verifier(password)}';\n"
+    return url, sql
 
 
 def ask(label, pattern, read):
@@ -144,10 +179,23 @@ def open_trusted_parent(dest, owner=0, anchor="/"):
         raise
 
 
-def publish(dirfd, name, text, owner=0, group=0):
-    """Write text to a new temporary file in dirfd and link it to `name`; never replaces anything."""
+def _hold():
+    """Hold SIGINT, SIGTERM and SIGHUP (delivered when released), so publication and cleanup are not split."""
+    return signal.pthread_sigmask(signal.SIG_BLOCK, HELD) if hasattr(signal, "pthread_sigmask") else None
+
+
+def _release(previous):
+    if previous is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def publish(dirfd, name, text, owner=0, group=0, state=None, path=None):
+    """Write text to a new temporary file in dirfd and link it to `name`; never replaces anything. On success, and
+    from the instant of the link even if an exception follows, `path` is listed in state["published"]."""
+    state = {} if state is None else state
     temp = TEMP_PREFIX + secrets.token_hex(8)
     fd = -1
+    held = None
     try:
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dirfd)
         os.fchown(fd, owner, group)
@@ -158,68 +206,100 @@ def publish(dirfd, name, text, owner=0, group=0):
         os.fsync(fd)
         os.close(fd)
         fd = -1
+        held = _hold()
         try:
             os.link(temp, name, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
         except FileExistsError:
-            raise Refused(f"{name} already exists (a file, directory or link): remove it deliberately first; "
-                          "nothing was replaced") from None
+            raise Refused(f"{name} already exists (a file, directory or link): remove it deliberately first") from None
+        state.setdefault("published", []).append(path or name)
         st = os.stat(name, dir_fd=dirfd, follow_symlinks=False)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or stat.S_IMODE(st.st_mode) != 0o600:
             raise Refused(f"{name} is not the root-only file just written")
     finally:
-        if fd >= 0:
-            os.close(fd)
         try:
-            os.unlink(temp, dir_fd=dirfd)
-        except FileNotFoundError:
-            pass
-        os.fsync(dirfd)
+            if fd >= 0:
+                os.close(fd)
+            try:
+                os.unlink(temp, dir_fd=dirfd)
+            except FileNotFoundError:
+                pass
+            os.fsync(dirfd)
+        finally:
+            _release(held)      # a held signal is delivered here: after publication is recorded and cleaned up
 
 
-def install(kind, dest, read, owner=0, group=0, anchor="/"):
+def install(kind, dest, read, owner=0, group=0, anchor="/", state=None, params=None):
+    state = {} if state is None else state
     dirfd, name = open_trusted_parent(dest, owner, anchor)
     try:
-        if kind not in KINDS and kind != ORIGINS:
+        if kind not in KINDS and kind not in (ORIGINS, POSTGRES_LOGIN):
             raise Refused(f"unknown kind {kind!r}")
-        try:
-            os.stat(name, dir_fd=dirfd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise Refused(f"{dest} already exists: remove it deliberately first")
+        if params and kind != POSTGRES_LOGIN:
+            raise Refused(f"{kind} takes no parameters")
+        names = [name, name + ".scram.sql"] if kind == POSTGRES_LOGIN else [name]
+        for each in names:
+            try:
+                os.stat(each, dir_fd=dirfd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise Refused(f"{dest.rsplit('/', 1)[0]}/{each} already exists: remove it deliberately first")
+        if kind == POSTGRES_LOGIN:
+            url, sql = postgres_login(params or {})
+            publish(dirfd, names[1], sql, owner, group, state, dest + ".scram.sql")
+            publish(dirfd, name, url, owner, group, state, dest)
+            return "a generated password, never shown; apply the verifier with psql, then delete the .scram.sql file"
         text, shown = content_for(kind, read)
-        publish(dirfd, name, text, owner, group)
+        publish(dirfd, name, text, owner, group, state, dest)
         return shown
     finally:
         os.close(dirfd)
+
+
+def outcome(problem, state):
+    """The final line for a run that did not finish: it always says whether anything was installed."""
+    published = state.get("published", [])
+    if not published:
+        return f"REFUSED: {problem}; nothing was written", 2
+    return (f"INCOMPLETE: {problem}, but {' and '.join(published)} WAS INSTALLED (root-only). Inspect it with "
+            "ls -l; keep it, or remove it deliberately", 3)
 
 
 def _interrupted(signum, frame):
     raise Interrupted(signum)
 
 
+def run(argv, read, is_root, has_terminal, state):
+    """(final line, exit code). Parameters (name=value) are accepted only for postgres-login; none is secret."""
+    if len(argv) < 3 or any("=" not in a for a in argv[3:]):
+        return "usage: install_credential.py <kind> <absolute destination> [name=value ...]", 2
+    params = dict(a.split("=", 1) for a in argv[3:])
+    try:
+        if not is_root:
+            raise Refused("run it with sudo")
+        if argv[1] != POSTGRES_LOGIN and not has_terminal:
+            raise Refused("needs an interactive terminal (a value is typed, never piped)")
+        shown = install(argv[1], argv[2], read, state=state, params=params)
+    except Refused as error:
+        return outcome(str(error), state)
+    except (Interrupted, KeyboardInterrupt, EOFError, getpass.GetPassWarning):
+        return outcome("interrupted", state)
+    return f"INSTALLED {argv[2]} (root:root 600, {shown})", 0
+
+
 def main(argv):
-    if len(argv) != 3:
-        print("usage: install_credential.py <kind> <absolute destination>")
-        return 2
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for signum in HELD:
         signal.signal(signum, _interrupted)
     # getpass falls back to an echoing prompt without a terminal: that fallback is an error here.
     warnings.simplefilter("error", getpass.GetPassWarning)
+    state = {}
     try:
-        if os.geteuid() != 0:
-            raise Refused("run it with sudo")
-        if not (sys.stdin.isatty() and os.path.exists("/dev/tty")):
-            raise Refused("needs an interactive terminal (a value is typed, never piped)")
-        shown = install(argv[1], argv[2], getpass.getpass)
-    except Refused as error:
-        print(f"REFUSED: {error}")
-        return 2
-    except (Interrupted, KeyboardInterrupt, EOFError, getpass.GetPassWarning):
-        print("\nREFUSED: interrupted; nothing was written")
-        return 2
-    print(f"INSTALLED {argv[2]} (root:root 600, {shown})")
-    return 0
+        line, code = run(argv, getpass.getpass, os.geteuid() == 0,
+                         sys.stdin.isatty() and os.path.exists("/dev/tty"), state)
+    except Interrupted:         # delivered after run() returned: whatever it published stays published
+        line, code = outcome("interrupted", state)
+    print(("\n" if code else "") + line)
+    return code
 
 
 if __name__ == "__main__":

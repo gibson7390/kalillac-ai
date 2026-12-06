@@ -145,6 +145,14 @@ staging_environment_ok() {
     for entry in $RUNTIME_CREDENTIALS; do
         [[ ${entry#*:} == "$STAGING_SECRETS"/* ]] || die "staging RUNTIME_CREDENTIALS must lie under $STAGING_SECRETS (got $entry)"
     done
+    # The launcher runs after systemd's start checks (the staging guard's provider_gate.py startcheck). On staging it
+    # may add no credential or setting at all: a billable key reaches the process only through the unit, where the
+    # financial admission sees it. Production's launcher-supplied key (LAUNCHER_ENV_VARS) is unaffected.
+    local launcher_name
+    for launcher_name in ${LAUNCHER_ENV_VARS-}; do
+        [[ ! $launcher_name =~ ^(KALILLAC_|OPENAI_|BRAVE_|TAVILY_|GROQ_|STRIPE_|RESEND_) ]] \
+            || die "staging LAUNCHER_ENV_VARS may not contain $launcher_name: on staging every credential comes from the unit"
+    done
     if [[ $DB_NAME == kalillac_dr_* ]]; then
         recovery_target_registered || die "staging DB_NAME $DB_NAME is not the database of the registered recovery target $RECOVERY_TARGET"
     fi
