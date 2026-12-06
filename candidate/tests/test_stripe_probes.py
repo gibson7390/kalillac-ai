@@ -278,6 +278,7 @@ def test_only_a_test_secret_key_is_accepted(tmp_path, content, code):
 def test_key_comes_from_the_credentials_directory_when_no_file_is_named(tmp_path):
     fake = FakeStripe()
     (tmp_path / "stripe_secret_key").write_text(KEY, encoding="ascii")
+    os.chmod(tmp_path / "stripe_secret_key", 0o600)  # as systemd mounts it; the tool refuses a group-readable key
     seen = []
     code = tool.main(["--expect-mode", "test", "--i-am-authorized", "--only", "P6d", "--customer", CUSTOMER,
                       "--evidence", str(tmp_path / "e.json"), "--stripe-version", "v"],

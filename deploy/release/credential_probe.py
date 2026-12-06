@@ -70,6 +70,7 @@ UNIT_RE = re.compile(r"^[A-Za-z0-9:_.@\\-]{1,255}\.service$")
 ROLE_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 PROC = Path("/proc")
 RUN_CREDENTIALS = Path("/run/credentials")
+ROOT_UID = 0  # the owner a root-only secret file must have; the unit tests point it at the unprivileged test user
 ENV_LINE = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 
 
@@ -462,7 +463,7 @@ def stripe_confirmed(evidence_path: str, fingerprint: str) -> None:
         raise Refused("the Stripe test-mode confirmation is not a regular file")
     if os.name == "posix":
         info = path.stat()
-        if info.st_uid != 0 or info.st_mode & 0o077:
+        if info.st_uid != ROOT_UID or info.st_mode & 0o077:
             raise Refused("the Stripe test-mode confirmation must be owned by root with mode 600 or 400")
     try:
         evidence = json.loads(path.read_text(encoding="utf-8"))
@@ -572,7 +573,7 @@ def cmd_env_secret(args: list[str]) -> str:
         info = file.lstat()
         if file.is_symlink() or not stat.S_ISREG(info.st_mode):
             raise Refused(f"{path}, which sets {name}, is not a regular file")
-        if os.name == "posix" and (info.st_uid != 0 or info.st_mode & 0o077):
+        if os.name == "posix" and (info.st_uid != ROOT_UID or info.st_mode & 0o077):
             raise Refused(f"{path}, which sets {name}, must be owned by root with mode 600 or 400")
         files += 1
     if not files:

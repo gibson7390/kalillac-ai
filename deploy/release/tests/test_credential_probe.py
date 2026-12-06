@@ -381,8 +381,16 @@ TEST_KEY = "sk_" + "test_TESTsecretNEVERprinted0123"
 HOOK = "whsec_" + "HOOKsecretNEVERprinted0123"
 
 
+def root_is_the_test_user(monkeypatch):
+    """The tests run unprivileged (the hosted runner is not root): the root-only checks are exercised against the
+    test user's uid, and test_a_secret_file_of_another_owner_is_refused shows the owner is still compared."""
+    if os.name == "posix":
+        monkeypatch.setattr(probe, "ROOT_UID", os.getuid())
+
+
 def stripe_world(monkeypatch, tmp_path, *, key=LIVE_KEY, hook=HOOK, copy_key=None, copy_hook=None, env=None,
                  load=None, **unit):
+    root_is_the_test_user(monkeypatch)
     sources = tmp_path / "etc"
     sources.mkdir()
     (sources / "stripe_secret_key").write_text(key + "\n")
@@ -516,6 +524,7 @@ RESEND = "re_" + "RESENDkeyNEVERprinted0123"
 
 
 def resend_world(monkeypatch, tmp_path, line="KALILLAC_RESEND_API_KEY=" + RESEND, **unit):
+    root_is_the_test_user(monkeypatch)
     env_file = tmp_path / "service.env"
     env_file.write_text("KALILLAC_EMAIL_PROVIDER=resend" + chr(10) + line + chr(10))
     if os.name == "posix":
@@ -547,6 +556,32 @@ def test_an_environment_file_readable_by_others_is_refused(monkeypatch, tmp_path
     env_file = resend_world(monkeypatch, tmp_path)
     env_file.chmod(0o644)
     assert "must be owned by root with mode 600 or 400" in refused("env-secret", UNIT, "KALILLAC_RESEND_API_KEY")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owners")
+def test_an_environment_file_of_another_owner_is_refused(monkeypatch, tmp_path):
+    resend_world(monkeypatch, tmp_path)
+    monkeypatch.setattr(probe, "ROOT_UID", os.getuid() + 1)
+    assert "must be owned by root with mode 600 or 400" in refused("env-secret", UNIT, "KALILLAC_RESEND_API_KEY")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owners")
+def test_a_confirmation_of_another_owner_is_refused(monkeypatch, tmp_path):
+    pid = stripe_world(monkeypatch, tmp_path, key=TEST_KEY)
+    evidence = confirmation(tmp_path)
+    monkeypatch.setattr(probe, "ROOT_UID", os.getuid() + 1)
+    assert "must be owned by root with mode 600 or 400" in refused(
+        "stripe-process", UNIT, pid, "--expect-mode", "test", "--confirmation", evidence)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+@pytest.mark.parametrize("mode", [0o640, 0o604, 0o644])
+def test_a_confirmation_readable_by_others_is_refused(monkeypatch, tmp_path, mode):
+    pid = stripe_world(monkeypatch, tmp_path, key=TEST_KEY)
+    evidence = confirmation(tmp_path)
+    Path(evidence).chmod(mode)
+    assert "must be owned by root with mode 600 or 400" in refused(
+        "stripe-process", UNIT, pid, "--expect-mode", "test", "--confirmation", evidence)
 
 
 def test_only_known_environment_secrets_are_probed(monkeypatch, tmp_path):
