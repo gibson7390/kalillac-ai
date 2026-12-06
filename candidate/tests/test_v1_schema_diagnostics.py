@@ -1,6 +1,7 @@
 """The V1 classifier's refusal names every unmet requirement (kalillac_accounts.v1_schema diagnostics), without
 PostgreSQL. What is accepted or refused is exactly as before: any unmet requirement is inconsistent_schema. Judging
-goes on after one is unmet, behind a savepoint rolled back before the refusal. The details are fixed identifiers of
+goes on after one is unmet, issuing nothing of its own (only the SET and SELECT reads the classifier always made:
+test_v1_schema_postgres.py asserts that set on PostgreSQL). The details are fixed identifiers of
 the classifier's own vocabulary, never a name or a value the database holds. The real requirements are driven here
 with scripted catalog rows (_rows); test_v1_schema_postgres.py runs them against PostgreSQL."""
 from __future__ import annotations
@@ -25,20 +26,17 @@ S, E, P, O = "kalillac_v1_service", "kalillac_v1_executor", "kalillac_v1_operato
 R, A = "kalillac_app", "kalillac_registration"
 SECRETS = ("hunter2", "customer@example.com", "postgresql://kalillac_app:hunter2@db.internal/kalillac",
            "sk_live_secretvalue")
-SAVEPOINT = ["SAVEPOINT kalillac_v1_diagnosis", "ROLLBACK TO SAVEPOINT kalillac_v1_diagnosis",
-             "RELEASE SAVEPOINT kalillac_v1_diagnosis"]
+NOTHING = []     # classify() issues no statement of its own around _classify: no savepoint, no rollback
 
 
 class Session:
-    """The statements classify() issues itself (its savepoint); refuse=True rejects them."""
+    """Records any statement classify() issues itself (none: _classify is replaced in these tests)."""
 
-    def __init__(self, refuse=False):
-        self.sql, self.refuse = [], refuse
+    def __init__(self):
+        self.sql = []
 
     def execute(self, statement, params=None):
         self.sql.append(str(statement))
-        if self.refuse:
-            raise RuntimeError("not supported")
 
 
 def classified(monkeypatch, body, session=None):
@@ -60,7 +58,7 @@ def test_a_catalog_meeting_every_requirement_is_classified_as_before_and_nothing
     assert (state, session.sql) == (ACTIVE, [])
 
 
-def test_every_unmet_requirement_is_named_once_and_the_savepoint_is_rolled_back(monkeypatch):
+def test_every_unmet_requirement_is_named_once_and_nothing_but_the_reads_is_issued(monkeypatch):
     def body():
         v1_schema._require(False, "catalog", "rules")
         v1_schema._require(True, "catalog", "bridges")
@@ -71,7 +69,7 @@ def test_every_unmet_requirement_is_named_once_and_the_savepoint_is_rolled_back(
     assert isinstance(refused, V1SchemaRefused) and (refused.reason, str(refused)) == (
         "inconsistent_schema", "inconsistent_schema")
     assert refused.details == ("catalog.rules", "principals.service.login")
-    assert session.sql == SAVEPOINT
+    assert session.sql == NOTHING
 
 
 def test_another_refusal_keeps_its_reason_only_when_nothing_was_unmet_before(monkeypatch):
@@ -85,7 +83,7 @@ def test_another_refusal_keeps_its_reason_only_when_nothing_was_unmet_before(mon
         unreadable()
     session, refused = classified(monkeypatch, unmet_then_unreadable)
     assert (refused.reason, refused.details) == ("inconsistent_schema", ("latch.active_before_head",))
-    assert session.sql == SAVEPOINT
+    assert session.sql == NOTHING
 
 
 def test_an_error_after_an_unmet_requirement_is_still_its_refusal(monkeypatch):
@@ -100,7 +98,7 @@ def test_an_error_after_an_unmet_requirement_is_still_its_refusal(monkeypatch):
         failing()
     session, refused = classified(monkeypatch, unmet_then_failing)
     assert (refused.reason, refused.details) == ("inconsistent_schema", ("anchor.column", "aborted"))
-    assert refused.__cause__ is None and refused.__suppress_context__ and session.sql == SAVEPOINT
+    assert refused.__cause__ is None and refused.__suppress_context__ and session.sql == NOTHING
 
 
 def test_a_requirement_after_which_nothing_can_be_read_stops_with_everything_found(monkeypatch):
@@ -109,18 +107,18 @@ def test_a_requirement_after_which_nothing_can_be_read_stops_with_everything_fou
         v1_schema._require(False, "schema", "tables")
         raise v1_schema._refusal("schema", "tables")
     session, refused = classified(monkeypatch, body)
-    assert refused.details == ("schema.user_columns", "schema.tables") and session.sql == SAVEPOINT
+    assert refused.details == ("schema.user_columns", "schema.tables") and session.sql == NOTHING
 
 
-def test_without_a_savepoint_the_first_unmet_requirement_refuses_at_once(monkeypatch):
-    reached = []
-
-    def body():
-        v1_schema._require(False, "catalog", "rules")
-        reached.append(True)
-        return ACTIVE
-    session, refused = classified(monkeypatch, body, Session(refuse=True))
-    assert (refused.reason, refused.details, reached) == ("inconsistent_schema", ("catalog.rules",), [])
+def test_classification_itself_issues_only_set_and_select():
+    """A (hosted run 47587973905): the read-only contract test_v1_schema_postgres.py asserts ({SET, SELECT}). No
+    statement other than a SET or a SELECT read appears in the classifier's source."""
+    diagnostics = "".join(inspect.getsource(f) for f in (v1_schema._Notes, v1_schema._require, v1_schema._refusal,
+                                                          v1_schema.classify))
+    assert "execute" not in diagnostics and "SAVEPOINT" not in inspect.getsource(v1_schema)
+    statements = re.findall(r'(?:text|_rows)\(\s*(?:session,\s*)?f?(?:"""|")\s*([A-Za-z]+)',
+                            inspect.getsource(v1_schema._classify))
+    assert statements and set(statements) <= {"SET", "SELECT"}, set(statements)
 
 
 def test_outside_classify_a_requirement_refuses_at_once():

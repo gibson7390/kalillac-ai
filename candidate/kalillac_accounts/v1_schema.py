@@ -327,10 +327,11 @@ def _rows(session, sql, **params):
 # classify() judges every requirement even after one is unmet, so a refusal names all of them together. It decides
 # nothing differently: any unmet requirement is inconsistent_schema, as before, and a refusal for another reason
 # keeps that reason only when every requirement judged before it was met (as when the first unmet one stopped
-# everything). The reads after the first unmet requirement follow a savepoint that is rolled back before the
-# refusal, so one that errors on an inconsistent catalog leaves the caller's transaction as a fail-fast refusal did.
+# everything). Classification issues only SET and SELECT, as it always did: no savepoint or other statement of its
+# own. A read that errors after an unmet requirement ends judging there: the refusal is inconsistent_schema with
+# everything found so far and `aborted` (fail-closed); the caller's transaction is then aborted, and every caller
+# ends it (startup, provisioning) or rolls back to a savepoint of its own (the rebind's _restored).
 _NOTES = __import__("contextvars").ContextVar("kalillac_v1_schema_notes", default=None)
-_SAVEPOINT = "kalillac_v1_diagnosis"
 DETAIL_LIMIT = 60
 ROLE_KINDS = ("service", "executor", "operator")
 ROLE_ATTRIBUTES = ("inherit", "superuser", "createdb", "createrole", "replication", "bypassrls")
@@ -397,29 +398,12 @@ def mismatches(refused, limit=DETAIL_LIMIT):
 class _Notes:
     """The unmet requirements of one classify() run, in order."""
 
-    def __init__(self, session):
-        self.session, self.failed, self.savepoint = session, [], False
+    def __init__(self):
+        self.failed = []
 
     def fail(self, detail):
-        if detail in self.failed:
-            return
-        self.failed.append(detail)
-        if len(self.failed) == 1:
-            from sqlalchemy import text
-            try:
-                self.session.execute(text("SAVEPOINT " + _SAVEPOINT))
-            except Exception:
-                raise V1SchemaRefused("inconsistent_schema", self.failed) from None   # judged no further
-            self.savepoint = True
-
-    def close(self):
-        if self.savepoint:
-            from sqlalchemy import text
-            try:
-                self.session.execute(text("ROLLBACK TO SAVEPOINT " + _SAVEPOINT))
-                self.session.execute(text("RELEASE SAVEPOINT " + _SAVEPOINT))
-            except Exception:
-                pass
+        if detail not in self.failed:
+            self.failed.append(detail)
 
 
 def _require(condition, *detail):
@@ -465,7 +449,7 @@ def _expected_index(table, unique, primary, keys):
 def classify(session) -> str:
     """Classify a fresh transaction's database; raises V1SchemaRefused. Every requirement is judged, and a refusal
     for unmet ones names them all (V1SchemaRefused.details); what is accepted or refused is exactly as before."""
-    notes = _Notes(session)
+    notes = _Notes()
     token = _NOTES.set(notes)
     try:
         state = _classify(session)
@@ -482,7 +466,6 @@ def classify(session) -> str:
         raise V1SchemaRefused("inconsistent_schema", (*notes.failed, "aborted")) from None
     finally:
         _NOTES.reset(token)
-        notes.close()
 
 
 def _classify(session) -> str:
