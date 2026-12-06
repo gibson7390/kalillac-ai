@@ -125,7 +125,7 @@ to repeat. The tool's own text (`provision_deployment.py`, the module docstring)
 ```
 sudo install -o root -g root -m 0644 REL/deploy/staging/settings.env.template DIR/settings.env
 sudoedit DIR/settings.env        # replace every <PLACEHOLDER>; KALILLAC_FILES_ROOT=/var/lib/UNIT/files
-sudo install -o root -g root -m 0600 /dev/stdin DIR/private/stripe_secret_key        # the sk_test_ key
+sudo install -o root -g root -m 0600 /dev/stdin DIR/private/stripe_secret_key        # the sk_test_ or rk_test_ key
 sudo install -o root -g root -m 0600 /dev/stdin DIR/private/stripe_webhook_secret    # the whsec_ secret
 sudo install -o root -g root -m 0600 /dev/stdin DIR/private/provider-keys.env
   OPENAI_API_KEY=...

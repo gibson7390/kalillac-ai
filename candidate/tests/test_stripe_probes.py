@@ -258,12 +258,13 @@ def test_refusals_before_any_call(argv, environ, code):
 
 @pytest.mark.parametrize("content, code", [
     ("sk_live_abcdefghijkl1234", "secret_not_test_mode"),
-    ("rk_test_abcdefghijkl1234", "secret_not_test_mode"),
+    ("rk_live_abcdefghijkl1234", "secret_not_test_mode"),
     ("pk_test_abcdefghijkl1234", "secret_not_test_mode"),
+    ("rk_test_short", "secret_not_test_mode"),
     ("sk_test_short", "secret_not_test_mode"),
     ("", "secret_not_test_mode"),
 ])
-def test_only_a_test_secret_key_is_accepted(tmp_path, content, code):
+def test_only_a_test_mode_secret_or_restricted_key_is_accepted(tmp_path, content, code):
     path = tmp_path / "key"
     path.write_text(content, encoding="ascii")
     os.chmod(path, 0o600)
@@ -355,6 +356,21 @@ def test_full_run_with_the_manual_follow_ups_passes(tmp_path, key_file):
     assert results["P2d"]["observed"] == {"before": "complete", "after": "complete",
                                           "expire": {"http_status": 400, "error_type": "invalid_request_error",
                                                      "error_code": "checkout_session_not_open", "error_param": None}}
+
+
+def test_a_restricted_test_key_runs_with_the_same_identification(tmp_path):
+    """rk_test_ is accepted like sk_test_: Stripe's livemode:false answer still identifies it, the evidence names its
+    prefix and binds its fingerprint, and the key itself is recorded nowhere."""
+    restricted = "rk_test_" + KEY[len("sk_test_"):]
+    path = tmp_path / "stripe_secret_key"
+    path.write_text(restricted + "\n", encoding="ascii")
+    os.chmod(path, 0o600)
+    code, lines, evidence, seen = run_tool(tmp_path, FakeStripe(), path)
+    assert seen == [(restricted, "2026-09-30.endive")] and code == 3
+    assert evidence["key"] == {"prefix": "rk_test_", "file_mode_checked": os.name == "posix",
+                               "fingerprint": tool.key_fingerprint(restricted)}
+    assert evidence["test_mode_identified"] is True and evidence["abort"] is None
+    assert restricted not in json.dumps(evidence) and restricted[8:] not in "\n".join(lines)
 
 
 def test_only_selects_dependencies(tmp_path, key_file):

@@ -4,7 +4,8 @@ Refuses, before any Stripe client or database connection exists, unless all of t
   * --i-am-authorized is given (the run was authorized for this test environment);
   * no CI marker is set (CI, GITHUB_ACTIONS, BUILDKITE, GITLAB_CI, JENKINS_URL);
   * billing is enabled and its configuration loads, KALILLAC_STRIPE_MODE is test, and the secret key
-    starts with sk_test_ (a restricted or live key is refused).
+    starts with sk_test_ or rk_test_ (a live or publishable key is refused). A restricted key needs the read
+    permissions in docs/STRIPE_TEST_MODE_SETUP.md; one it lacks makes that check FAIL, never PASS.
 
 Automatic checks (read-only against Stripe unless --exercise-account is given):
   price          the Checkout Price exists, is active and recurring; every allowed Price exists
@@ -88,7 +89,7 @@ def preflight(argv, environ):
         raise Refused("billing_config_invalid") from None
     if config.mode != "test" or config.livemode:
         raise Refused("not_test_mode")
-    if not config.secret_key.startswith("sk_test_"):
+    if not config.secret_key.startswith(("sk_test_", "rk_test_")):
         raise Refused("not_a_test_secret_key")
     return args, config
 

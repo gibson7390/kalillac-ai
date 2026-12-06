@@ -9,8 +9,9 @@ withheld until the probes are recorded.
 **Before running any probe:**
 
 - The owner must authorize the run.
-- Use a **test-mode** secret key (`sk_test_…`) on a test account with no customers of value. Never use
-  live mode.
+- Use a **test-mode** secret key (`sk_test_…`), or a test-mode restricted key (`rk_test_…`) with the
+  permissions in `docs/STRIPE_TEST_MODE_SETUP.md` section 1, on a test account with no customers of value.
+  Never use live mode.
 - Nothing in this repository runs these probes automatically. Hosted CI does not run them, and no CI
   secret holds a Stripe key.
 - Record each probe's answer:
@@ -24,7 +25,7 @@ the customer preparation and the expected outcomes are in `docs/STRIPE_TEST_MODE
 
 - It refuses before any call (exit 2) without `--expect-mode test`, with a CI marker set, or when the key
   file (`--key-file`, else `$CREDENTIALS_DIRECTORY/stripe_secret_key`) is not a regular, owner-only
-  (POSIX) file holding an `sk_test_` key. The key is never read from argv or the environment.
+  (POSIX) file holding an `sk_test_` or `rk_test_` key. The key is never read from argv or the environment.
 - Without `--i-am-authorized` it is a dry run: it prints this plan, reads no file and sends nothing.
 - The first call reads the Price (or the Customer) and must answer `livemode: false`. From then on, any
   returned object, or list item, whose `livemode` is not `false` aborts the run at once (exit 4).

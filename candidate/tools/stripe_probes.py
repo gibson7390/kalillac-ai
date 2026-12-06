@@ -9,7 +9,9 @@ Refuses (exit 2), before any Stripe call, unless all of these hold:
   * --i-am-authorized is given (without it the run is a dry run: the plan is printed, nothing is read or sent);
   * the secret key is read from a file (--key-file, else $CREDENTIALS_DIRECTORY/stripe_secret_key): a regular
     file, not a symbolic link, with no group or other permission bits (POSIX), whose content is a test-mode
-    secret key (sk_test_...). The key is never taken from argv or the environment and never printed or recorded;
+    secret key (sk_test_...) or a test-mode restricted key (rk_test_..., with the permissions listed in
+    ci/commercial/stripe_probes.md). The key is never taken from argv or the environment and never printed or
+    recorded;
   * --evidence names a file that does not exist yet, in an existing directory;
   * --price (price_...) for P1/P2/P3/P6b and --customer (cus_..., operator-prepared, see the md) for P5/P6.
 
@@ -107,7 +109,10 @@ PLAN = {
             "every item C's with a status; >=2 items; union = full"),
 }
 
-_KEY_RE = re.compile(r"sk_test_[0-9A-Za-z]{8,}")
+# A test-mode secret or restricted key: either prefix pins test mode before any call, and Stripe's own livemode:false
+# answer still has to identify it. A restricted key lacking a permission fails closed: its 403 matches no expected
+# answer (the first call's aborts the run), so it can never produce a PASS.
+_KEY_RE = re.compile(r"(?:sk|rk)_test_[0-9A-Za-z]{8,}")
 # A one-way fingerprint of the key, recorded with Stripe's test-mode identification so that the release tooling
 # (deploy/release/credential_probe.py stripe-process --confirmation) can bind that confirmation to the exact key a
 # staging service is handed. The same domain and hash there; never the key itself.
@@ -983,6 +988,7 @@ def main(argv=None, environ=None, *, transport_factory: Callable[[str, str], Tra
     factory = transport_factory or (lambda key, version: UrllibTransport(key, version))
     transport = factory(secret_key, api_version)
     fingerprint = key_fingerprint(secret_key)
+    key_prefix = secret_key[:len("sk_test_")]
     del secret_key
     stripe = GuardedStripe(transport, clock)
     nonce = secrets.token_hex(6)
@@ -994,7 +1000,7 @@ def main(argv=None, environ=None, *, transport_factory: Callable[[str, str], Tra
     evidence = {
         "schema": EVIDENCE_SCHEMA, "tool": "candidate/tools/stripe_probes.py", "tool_sha256": tool_sha256(),
         "started_at": started, "finished_at": utc_now_iso(), "expect_mode": "test",
-        "key": {"prefix": "sk_test_", "file_mode_checked": mode_checked, "fingerprint": fingerprint},
+        "key": {"prefix": key_prefix, "file_mode_checked": mode_checked, "fingerprint": fingerprint},
         "test_mode_identified": stripe.identified,
         "stripe_api_version": api_version, "clock_offset_seconds": stripe.clock_offset,
         "run_nonce": nonce, "selected": list(selected), "calls": stripe.calls,

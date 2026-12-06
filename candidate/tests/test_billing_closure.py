@@ -1195,7 +1195,12 @@ def test_the_test_mode_runner_refuses_before_touching_anything(monkeypatch, caps
     refused(["--i-am-authorized"], {**base, "KALILLAC_BILLING_ENABLED": ""}, "billing_disabled")
     refused(["--i-am-authorized"], {**base, "KALILLAC_STRIPE_MODE": "live",
                                     "KALILLAC_STRIPE_SECRET_KEY": "sk_live_abc123"}, "not_test_mode")
-    refused(["--i-am-authorized"], {**base, "KALILLAC_STRIPE_SECRET_KEY": "rk_test_abc123"}, "not_a_test_secret_key")
+    refused(["--i-am-authorized"], {**base, "KALILLAC_STRIPE_SECRET_KEY": "rk_live_abc123"}, "billing_config_invalid")
+    refused(["--i-am-authorized"], {**base, "KALILLAC_STRIPE_SECRET_KEY": "pk_test_abc123"}, "billing_config_invalid")
+    # A restricted test key is accepted like a test secret key: its mode is pinned by its prefix all the same.
+    for key, value in {**base, "KALILLAC_STRIPE_SECRET_KEY": "rk_test_abc123"}.items():
+        monkeypatch.setenv(key, value)
+    assert tool.preflight(["--i-am-authorized"], dict(os.environ))[1].secret_key == "rk_test_abc123"
     refused(["--i-am-authorized", "--exercise-account", "nope"], base, "invalid_account_id")
     for key, value in base.items():
         monkeypatch.setenv(key, value)

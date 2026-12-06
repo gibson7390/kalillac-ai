@@ -26,8 +26,24 @@ so the Checkout page looks as customers will see it.
    amount). Copy the Price id (`price_...`). Add an annual Price later the same way if wanted.
 3. **Settings > Billing > Customer portal**: allow cancelling subscriptions and updating payment
    methods; set the return link to the staging site.
-4. **Developers > API keys**: copy the test secret key (`sk_test_...`). Never copy a `sk_live_` key for
-   staging.
+4. **Developers > API keys**: a test-mode key of staging's own, never one installed anywhere else. Either the
+   test secret key (`sk_test_...`), or a new restricted key (`rk_test_...`, **Create restricted key**) with
+   exactly these permissions and **None** for every other resource:
+
+   | Permission | Level | Used by |
+   |---|---|---|
+   | Checkout Sessions | Write | the application (create, expire, list, retrieve); `stripe_probes.py` |
+   | Customer portal | Write | the application (portal sessions); `stripe_test_mode_verify.py` (configurations) |
+   | Subscriptions | Write | the application (schedule, resume, cancel, list, retrieve); `stripe_test_mode_verify.py --exercise-account`; `stripe_probes.py` (list) |
+   | Invoices, PaymentIntents | Read | the application and `stripe_probes.py` (the A3 customer listings) |
+   | Charges, Disputes | Read | the application (refund and dispute facts) |
+   | Customers, Prices, Products | Read | `stripe_probes.py` and `stripe_test_mode_verify.py` (preconditions), Checkout's line items |
+   | Webhook Endpoints | Read | `stripe_test_mode_verify.py` (the endpoint covers every event) |
+
+   Every tool and the application pin test mode by the prefix (`sk_test_` or `rk_test_`) and Stripe's own
+   `livemode: false` answer. A missing permission answers 403, which matches no expected answer: the check or
+   probe FAILs (or aborts), it never passes. Add the permission to the same key in place and run again. Never
+   copy a `sk_live_` or `rk_live_` key for staging.
 5. **Developers > Webhooks > Add endpoint**: `https://<staging host>/api/billing/stripe/webhook`, with
    exactly these events:
    `checkout.session.completed`, `checkout.session.expired`, `customer.subscription.created`, `customer.subscription.updated`,
@@ -46,7 +62,7 @@ are a development and test fallback only. One location per environment:
 
 | Environment | Secret files | Loaded by |
 |---|---|---|
-| Staging (test mode) | `DIR/private/stripe_secret_key` (the `sk_test_` key) and `DIR/private/stripe_webhook_secret` (the `whsec_` secret), each `root:root 0600`, written as in `deploy/staging/README.md` section 5 | the staging unit (`deploy/staging/kalillac-staging.service.template`): `LoadCredential=stripe_secret_key:DIR/private/stripe_secret_key` and `LoadCredential=stripe_webhook_secret:DIR/private/stripe_webhook_secret` |
+| Staging (test mode) | `DIR/private/stripe_secret_key` (the `sk_test_` or `rk_test_` key) and `DIR/private/stripe_webhook_secret` (the `whsec_` secret), each `root:root 0600`, written as in `deploy/staging/README.md` section 5 | the staging unit (`deploy/staging/kalillac-staging.service.template`): `LoadCredential=stripe_secret_key:DIR/private/stripe_secret_key` and `LoadCredential=stripe_webhook_secret:DIR/private/stripe_webhook_secret` |
 | Production (C3, live mode) | Two root-only files (mode 600 or 400), for example `/etc/kalillac/private/stripe_secret_key` and `/etc/kalillac/private/stripe_webhook_secret` | the service's drop-in: `LoadCredential=stripe_secret_key:<file>` and `LoadCredential=stripe_webhook_secret:<file>`, then `systemctl daemon-reload` (`deploy/release/profiles/C3-billing.env.template`). Neither environment name may appear in the service's EnvironmentFile: `reconfigure.sh` refuses C3 if it does (`stripe_credentials_ready`) |
 
 Ordinary settings in the staging environment (`deploy/staging/settings.env.template`):
@@ -86,7 +102,7 @@ verifies its closure guard. Start-up names any missing or invalid setting and re
 configuration read-only and, with `--exercise-account`, schedules and resumes the cancellation of that
 synthetic account's test subscription, comparing Kalillac's record with Stripe's after each step. It
 then prints the manual exercises above. It refuses unless the flag is given, `KALILLAC_STRIPE_MODE=test`,
-the key starts with `sk_test_`, and no CI marker is set; it is never run in CI. Its output names checks and
+the key starts with `sk_test_` or `rk_test_`, and no CI marker is set; it is never run in CI. Its output names checks and
 outcomes only.
 
 The Stripe CLI (`stripe listen --forward-to https://<staging host>/api/billing/stripe/webhook` and
@@ -124,7 +140,7 @@ What each probe sends and expects is in `ci/commercial/stripe_probes.md`. It nee
    The subscriptions leave at least 2 invoices and 2 PaymentIntents on the customer, which P6c/P6d need.
    P6b creates (and then expires) its own 2 open Checkout Sessions.
 2. Dry run (no file read, nothing sent): `VENV/bin/python3 -B tools/stripe_probes.py --expect-mode test`.
-3. The run, as root on the staging host (the key file is staging's own `sk_test_` credential):
+3. The run, as root on the staging host (the key file is staging's own `sk_test_` or `rk_test_` credential):
 
    ```
    E=/root/kalillac-c02 && sudo install -d -o root -g root -m 0700 $E
