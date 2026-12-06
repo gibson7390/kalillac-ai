@@ -250,6 +250,30 @@ only on PostgreSQL or real systemd and has been collected, not run.
 The manifest digest is now `42c59bb53cbaada5bd701047bc1f492d0391ce2091675056d4a8305126686463`; the only additions are
 identities, none removed.
 
+## 0i. Hosted V1 + V2 at `40b30cd9` and the three test corrections
+
+All five runs were pushes of `40b30cd9`, first attempt only, with no rerun. Runner time was 105 billed minutes; the
+evidence is kept outside the repository, with a sha256 record.
+
+| Run | Workflow | Result |
+| --- | --- | --- |
+| 47596448557 | ops-monitoring | success: 441/441 and 18/18 pinned identities |
+| 47596454381 | disaster-recovery | success: 14 tests, plus rehearsal receipts at 0039 |
+| 47596461875 | launch-schema | success: steps 1 to 8 completed; 6 restored renderings matched; 28 controls `ok`; catalog `head` after the restore |
+| 47596442999 | deploy-tooling | failure: 204/205 real-systemd checks (H and M refusals passed, `NeedDaemonReload=b true`); shellcheck passed; 550/550 unit tests passed (RH-2: 25 halt cases); preflight passed |
+| 47596468187 | commercial V2 | failure: 15 jobs ran, 23/24 suites accepted (11,059 cases, 0 skips, governed-static 71/71); admin-privileges 11/13 |
+
+Every A to M correction passed hosted. The three failures were in tests; each refused an unsafe state that the
+product also refuses:
+
+| Test | Cause (established) | Correction |
+| --- | --- | --- |
+| disposable-systemd: "the unit loads the second file under another name (typed)" | The check compared the probe's entries in one fixed order. systemd lists a unit's credentials in its own order. | `loads_exactly`: exactly these name:path entries, each once, in any order. Missing, duplicate, unexpected and re-pathed entries all fail. The output and status are kept (`load-credentials-two-names.txt`). The probe is unchanged. |
+| `test_support_and_administration_under_the_final_grants` | The fake gateway listed only subscriptions, so A3's customer-wide reading refused the closure (`customer_listing_unsupported`; reproduced in-process). `StripeGateway` implements all four listings. | The fake lists the customer's open sessions, invoices and PaymentIntents (none). The assertions are unchanged. |
+| `test_an_executable_dblink_is_refused` | dblink 1.2 (PostgreSQL 16) installs `dblink_connect_u` SECURITY DEFINER, revoked from PUBLIC. The test's re-grant of every routine included it, so the SECURITY DEFINER routine rule refused before the connections rule. | The re-grant restores the installed privileges, and the connections refusal is asserted as before. Granting `dblink_connect_u` to PUBLIC is now also asserted refused. |
+
+B had stopped both admin tests at their grants before. Test identities and the manifest digest are unchanged.
+
 ## 1. What was integrated
 
 | Commit | What | Notes |
@@ -510,8 +534,8 @@ otherwise.
 
 | Id | Blocker | Needs |
 | --- | --- | --- |
-| B-15 | No green hosted run of deploy-tooling or V2 at the corrected candidate (§0h). launch-schema is green at `62c22813`, and §0h does not touch it. | Owner authorization of deploy-tooling and V2 at the corrected candidate (§6), then V3 |
-| CB-1 | The §0h corrections marked *hosted* (B, C, D, E, I, J, K, L on PostgreSQL; H, M on real systemd), plus §0d/§0e's PostgreSQL and Linux-only cases, have been collected but not run at the corrected candidate. RH-2's 22 halt cases ran locally under bash; its POSIX-mode case runs hosted only. | The authorized deploy-tooling and V2 runs; their evidence (`need-daemon-reload.txt`, `credential-probe-refusals.txt`, per-suite JUnit) settles them in one wave |
+| B-15 | Gate G1 needs V1 and V2 green at one SHA. At `40b30cd9` ops, DR and launch-schema were green, and deploy-tooling and V2 failed only in the three tests corrected in §0i. | Owner authorization of V1 and V2 at the corrected candidate (§6), then V3 |
+| CB-1 | The three §0i corrections have not run hosted. All other §0h corrections passed hosted at `40b30cd9`. | The authorized V1 and V2 runs |
 | RH-1 | `restore-handoff.sh` (§0d B3, §0h RH-2) and C2/C3 have never run on a host: the live qualification and fence, the verified halt, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) |
 | RS-1 | The staging recovery exercise (§0d B5) has not run; C3 is refused without its attestation | Staging with the email provider; owner attestation |
 | C0 | Commercial acceptance (G2) | Hosted run, Stripe probes (owner key, outside the repository), Codex verdict |
