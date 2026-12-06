@@ -222,6 +222,28 @@ def test_a_wrong_current_password_changes_nothing(writes):
                     json={"current_password": "not the password", "new_password": NEW_PASSWORD})
     assert (response.status_code, response.json()) == (403, {"error": "invalid_current_password"})
     assert (account(w, user), sessions(w, user)) == before and w.recorded() == [] and events(w, user) == []
+    assert "set-cookie" not in response.headers
+
+
+def test_an_unchanged_password_is_refused_and_keeps_the_credential_and_every_session(writes):
+    w = writes
+    user, email = customer(w)
+    keep, other = signed_in(w, email), signed_in(w, email)
+    before = (account(w, user), sessions(w, user))
+    w.clear_writes()
+    response = post(w, "/api/account/password", keep,
+                    json={"current_password": PASSWORD, "new_password": PASSWORD})
+    assert (response.status_code, response.json()) == (422, {"error": "password_unchanged"})
+    assert "set-cookie" not in response.headers
+    assert (account(w, user), sessions(w, user)) == before and w.recorded() == [] and events(w, user) == []
+    assert me(w, keep) == 200 and me(w, other) == 200                    # No session ended.
+    with http(w) as client:
+        assert login(client, email).status_code == 200                  # The credential still works.
+    # Wrong current password with identical values: the authentication refusal, nothing changed.
+    response = post(w, "/api/account/password", keep,
+                    json={"current_password": "not the password", "new_password": "not the password"})
+    assert (response.status_code, response.json()) == (403, {"error": "invalid_current_password"})
+    assert account(w, user) == before[0] and "set-cookie" not in response.headers
 
 
 def test_a_change_racing_another_change_cannot_apply_a_stale_proof(writes):

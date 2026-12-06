@@ -235,6 +235,8 @@ async def _read_exact_body(request: Request, fields: set[str], *, subset: bool =
 
 
 _UNAVAILABLE = object()       # The credential read could not answer (None means "no such account").
+# A proven current password whose requested new password is the same credential.
+_PASSWORD_UNCHANGED = object()
 
 
 def _credential_shape(credential: Any) -> bool:
@@ -978,6 +980,8 @@ def build_account_router(
         def work():
             if not verify_password(stored, current):
                 return None
+            if new_password_field and new == current:
+                return _PASSWORD_UNCHANGED       # Nothing to hash: the new password is the stored credential.
             return hash_password(new) if new_password_field else stored
 
         try:
@@ -991,6 +995,11 @@ def build_account_router(
         if proven is None:
             limiter.record_failure(limit_keys)
             return _error(403, "invalid_current_password")
+        if proven is _PASSWORD_UNCHANGED:
+            # The current password is proven (not a failed guess), but nothing would change: no authority or
+            # closure runner is called, so the stored hash and every session stay as they are.
+            limiter.release(limit_keys)
+            return _error(422, "password_unchanged")
 
         arguments = {"operation_id": uuid.uuid4(), "session_id": identity.session_id,
                      "token_hash": identity.token_hash, "verified_password_hash": stored}
