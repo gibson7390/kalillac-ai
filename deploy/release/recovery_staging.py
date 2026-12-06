@@ -57,14 +57,22 @@ class Failed(Exception):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Every request carries a credential (the Access service token, a password, a session cookie or a reset token):
+    a redirect is never followed, so none of them is sent anywhere else. The 3xx comes back as an HTTPError."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 class Client:
-    """JSON over HTTPS with one cookie jar (the customer's browser)."""
+    """JSON over HTTPS with one cookie jar (the customer's browser). Redirects are refused, never followed."""
 
     def __init__(self, base_url, cookie=None, access=None):
         self.base = base_url.rstrip("/")
         self.access = access            # (client id, client secret) of a Cloudflare Access service token, or None
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar), _NoRedirect())
         self.cookie = cookie            # (name, value) restored from step 1, sent as a header
 
     def send(self, method, path, body=None, cookie=None):
@@ -78,12 +86,16 @@ class Client:
             request.add_header("Content-Type", "application/json")
         if cookie is not None:
             request.add_header("Cookie", f"{cookie[0]}={cookie[1]}")
-        opener = urllib.request.build_opener() if cookie is not None else self.opener
+        opener = urllib.request.build_opener(_NoRedirect()) if cookie is not None else self.opener
         try:
             with opener.open(request, timeout=30) as response:
-                return response.status, _json(response.read())
+                status, answer = response.status, _json(response.read())
         except urllib.error.HTTPError as error:
-            return error.code, _json(error.read())
+            status, answer = error.code, _json(error.read())
+        if 300 <= status < 400:
+            raise Failed(f"{method} {path} answered a redirect ({status}): refused, not followed (an Access login "
+                         "means the service token is missing or not allowed)")
+        return status, answer
 
     def session_cookie(self):
         cookies = [c for c in self.jar if c.value]

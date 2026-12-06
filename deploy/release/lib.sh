@@ -92,7 +92,8 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     ?RECOVERY_CUSTODY ?ENCRYPTED_PATHS ?RECOVERY_OPERATOR_SIGNERS ?REHEARSAL_RECEIPT ?REHEARSAL_MAX_AGE_DAYS
     ?RECOVERY_OS_USER ?BACKUP_SOURCE_PROFILE ?BACKUP_RECIPIENTS ?BACKUP_SIGNING_KEY ?BACKUP_FILES_ROOT ?BACKUP_RO_MOUNT
     ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR
-    ?POST_MIGRATION_LOGIN_ROLES ?RUNTIME_CREDENTIALS ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID)
+    ?POST_MIGRATION_LOGIN_ROLES ?RUNTIME_CREDENTIALS ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID
+    ?EDGE_ACCESS_CREDENTIAL)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -115,17 +116,24 @@ staging_environment_ok() {
     [[ ! $host =~ $PRODUCTION_HOSTS_RE ]] || die "staging PUBLIC_BASE must not be a production host ($host)"
     [[ $DB_NAME =~ ^kalillac_rehearsal[a-z0-9_]{0,40}$ ]] || die "staging DB_NAME must be its own kalillac_rehearsal* database"
     [[ $DEPLOYMENT_ID =~ ^rehearsal-[A-Za-z0-9._-]{1,54}$ ]] || die "staging DEPLOYMENT_ID must be its own rehearsal-* identifier"
-    for key in RELEASE_PARENT ROLLBACK_PARENT VENV WEBROOT OPS_STATE_DIR BACKUP_FILES_ROOT BACKUP_RO_MOUNT RECOVERY_COLLECTION                REHEARSAL_RECEIPT; do
+    for key in RELEASE_PARENT ROLLBACK_PARENT VENV WEBROOT OPS_STATE_DIR BACKUP_FILES_ROOT BACKUP_RO_MOUNT RECOVERY_COLLECTION \
+               REHEARSAL_RECEIPT; do
         value=${!key}
         [[ -z $value && $key != RELEASE_PARENT && $key != ROLLBACK_PARENT && $key != VENV && $key != WEBROOT ]] && continue
         [[ $value == "$STAGING_FILES"/* && $value != *..* ]] || die "staging $key must lie under $STAGING_FILES (got ${value:-nothing})"
     done
     # Its own recovery keys, signers and backup source: a staging recovery point can never be read or signed with
     # production's, and production's can never be restored here.
-    for key in MIGRATION_ENV_FILE V1_TRANSITION_ENV_FILE RECOVERY_IDENTITY RECOVERY_CUSTODY RECOVERY_ALLOWED_SIGNERS                RECOVERY_OPERATOR_SIGNERS BACKUP_SOURCE_PROFILE BACKUP_RECIPIENTS BACKUP_SIGNING_KEY BACKUP_ATTESTATION_KEY; do
+    for key in MIGRATION_ENV_FILE V1_TRANSITION_ENV_FILE RECOVERY_IDENTITY RECOVERY_CUSTODY RECOVERY_ALLOWED_SIGNERS \
+               RECOVERY_OPERATOR_SIGNERS BACKUP_SOURCE_PROFILE BACKUP_RECIPIENTS BACKUP_SIGNING_KEY BACKUP_ATTESTATION_KEY \
+               EDGE_ACCESS_CREDENTIAL; do
         value=${!key}
         [[ -z $value || ( $value == "$STAGING_SECRETS"/* && $value != *..* ) ]] || die "staging $key must lie under $STAGING_SECRETS"
     done
+    # Staging's origin answers only through Cloudflare Access: the public checks and the fence proof authenticate
+    # with an Access service token (never a public bypass), read by curl from this root-only file.
+    [[ -n $EDGE_ACCESS_CREDENTIAL ]] \
+        || die "staging requires EDGE_ACCESS_CREDENTIAL (its Access service token): the public checks never use a bypass"
     for entry in $RUNTIME_CREDENTIALS; do
         [[ ${entry#*:} == "$STAGING_SECRETS"/* ]] || die "staging RUNTIME_CREDENTIALS must lie under $STAGING_SECRETS (got $entry)"
     done
@@ -137,6 +145,27 @@ staging_host_isolated() {
     state=$(systemctl show -p LoadState --value -- "$PRODUCTION_SERVICE" 2>/dev/null) \
         || die "staging: cannot ask systemd whether $PRODUCTION_SERVICE is installed on this host"
     [[ $state == not-found ]] || die "staging must run on a server of its own: $PRODUCTION_SERVICE is $state on this host"
+}
+
+# One process with one worker: the request and recovery throttles and the file locks are in-process
+# (candidate/ACCOUNT_RECOVERY.md). The approved argv (PROCESS_ARGV) names `--workers 1` exactly once and nothing
+# that adds a worker or a reloader; every tool refuses any other, and the running process is compared with it
+# argument by argument (verify_running), so a second worker never starts or passes unnoticed.
+single_worker_argv_ok() {
+    local arg prev="" workers=0
+    for arg in "$@"; do
+        case $arg in
+            --workers) ;;
+            --workers=*|-w|-w*|--reload|--reload=*|--reload-*) die "PROCESS_ARGV must run one worker without reload (got $arg)" ;;
+        esac
+        if [[ $prev == --workers ]]; then
+            [[ $arg == 1 ]] || die "PROCESS_ARGV must run one worker (got --workers $arg)"
+            ((++workers))
+        fi
+        prev=$arg
+    done
+    [[ $prev != --workers ]] || die "PROCESS_ARGV ends with --workers and no count"
+    ((workers == 1)) || die "PROCESS_ARGV must name --workers 1 exactly once: production runs one process with one worker"
 }
 
 load_all_conf() {
@@ -156,7 +185,10 @@ load_all_conf() {
         [[ $ENVIRONMENT_KIND == production && $SERVICE == "$PRODUCTION_SERVICE" ]] || die "production.env is not the production environment"
         [[ $APP_PREFLIGHT == import && $DB_CHECK == psql-peer && -n $PUBLIC_BASE ]] \
             || die "production requires APP_PREFLIGHT=import, DB_CHECK=psql-peer and PUBLIC_BASE"
+        [[ -z $EDGE_ACCESS_CREDENTIAL ]] || die "production's public site is not behind Access: EDGE_ACCESS_CREDENTIAL must be empty"
     fi
+    [[ -z $EDGE_ACCESS_CREDENTIAL || ( $EDGE_ACCESS_CREDENTIAL =~ ^/[A-Za-z0-9._/-]+$ && $EDGE_ACCESS_CREDENTIAL != *..* ) ]] \
+        || die "EDGE_ACCESS_CREDENTIAL must be an absolute path"
     [[ $APP_PREFLIGHT == import || $APP_PREFLIGHT == skip ]] || die "APP_PREFLIGHT must be import or skip"
     [[ $DB_CHECK == psql-peer || $DB_CHECK == none ]] || die "DB_CHECK must be psql-peer or none"
     [[ $RELEASE_COMMIT =~ ^[0-9a-f]{40}$ && $PREVIOUS_COMMIT =~ ^[0-9a-f]{40}$ ]] || die "release commits must be full SHAs"
@@ -209,13 +241,15 @@ load_all_conf() {
     [[ " $PROCESS_ARGV " == *" --host $LISTEN_HOST "* && " $PROCESS_ARGV " == *" --port $LISTEN_PORT "* ]] \
         || die "PROCESS_ARGV must bind --host $LISTEN_HOST --port $LISTEN_PORT"
     [[ $PROCESS_ARGV != *"$RELEASE_PARENT/$RELEASE_PREFIX"* ]] || die "PROCESS_ARGV must not name a release directory (the release is the process cwd)"
+    single_worker_argv_ok "${argv[@]}"
     # Names the launcher may add or override (their values are not systemd's to compare). A flag,
     # ceiling, model or interpreter-control name can never be launcher-supplied: those must come
     # from systemd's configuration, where the next-start check can see them.
     local name pair
     for name in $LAUNCHER_ENV_VARS; do
         [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "LAUNCHER_ENV_VARS: invalid name $name"
-        [[ ! $name =~ ^(KALILLAC_|OPENAI_|PYTHON|LD_) && $name != PATH ]] || die "LAUNCHER_ENV_VARS may not contain $name"
+        [[ ! $name =~ ^(KALILLAC_|OPENAI_|PYTHON|LD_|UVICORN_) && $name != PATH && $name != WEB_CONCURRENCY ]] \
+            || die "LAUNCHER_ENV_VARS may not contain $name"
         for pair in $FLAGS_OFF $FLAGS_ON $FLAG_VALUES; do [[ ${pair%%=*} != "$name" ]] || die "LAUNCHER_ENV_VARS may not contain $name"; done
     done
     load_active_profile
@@ -702,17 +736,42 @@ verify_inactive_routes() {
     done
 }
 
-verify_public() {   # public health and /app/ through the edge (GET only, cache-busted)
+# edge_get <path>: one GET through the real public path (PUBLIC_BASE: the CDN, Cloudflare Access where it applies,
+# the local web server, then the service). Prints the body, a newline and the HTTP status (000 when no answer).
+# A redirect is never followed (--max-redirs 0) and is a failure for every caller: behind Access it is the login
+# page, never the service. Behind Access (staging) the request carries the service token as curl reads it from
+# EDGE_ACCESS_CREDENTIAL (`-H @file`), so its values are on no command line, in no log, message or state file;
+# curl's own diagnostics are discarded for the same reason.
+edge_get() {
+    local -a access=()
+    [[ -z $EDGE_ACCESS_CREDENTIAL ]] || access=(-H "@$EDGE_ACCESS_CREDENTIAL")
+    curl -sS --proto '=https' --max-redirs 0 --max-time 20 -H 'Cache-Control: no-cache' "${access[@]}" \
+         -w $'\n%{http_code}' "$PUBLIC_BASE$1" 2>/dev/null || true
+}
+# The Access credential file (preflight): root's alone, a regular file, exactly the two Access header lines.
+# Nothing of its content is printed.
+edge_access_ready() {
+    [[ -n $EDGE_ACCESS_CREDENTIAL ]] || return 0
+    local file=$EDGE_ACCESS_CREDENTIAL
+    [[ -f $file && ! -L $file && -s $file ]] || die "EDGE_ACCESS_CREDENTIAL $file is not a non-empty regular file"
+    [[ "$(stat -c '%U %a' -- "$file")" =~ ^root\ [46]00$ ]] || die "EDGE_ACCESS_CREDENTIAL $file must be owned by root with mode 600 or 400"
+    [[ "$(grep -c '' -- "$file")" == 2 && "$(grep -cxE 'CF-Access-Client-Id: [A-Za-z0-9._-]{8,200}' -- "$file")" == 1 \
+       && "$(grep -cxE 'CF-Access-Client-Secret: [A-Za-z0-9._-]{16,200}' -- "$file")" == 1 ]] \
+        || die "EDGE_ACCESS_CREDENTIAL $file must hold exactly the lines CF-Access-Client-Id: <id> and CF-Access-Client-Secret: <secret>"
+}
+
+verify_public() {   # public health and /app/ through the edge (GET only, cache-busted, no redirect)
     [[ -n $PUBLIC_BASE ]] || { log "public checks SKIPPED (disposable test environment)"; return 0; }
-    local bust body key
+    local bust out code key
     bust=kcv=$(date -u +%Y%m%dT%H%M%SZ)
-    body=$(curl -sS --proto '=https' --max-time 20 -H 'Cache-Control: no-cache' "$PUBLIC_BASE$HEALTH_PATH?$bust") || die "public health request failed"
-    [[ $body == "$HEALTH_BODY" ]] || die "public health body is not $HEALTH_BODY"
+    out=$(edge_get "$HEALTH_PATH?$bust"); code=${out##*$'\n'}
+    [[ $code == 200 ]] || die "public health answered HTTP ${code:-000} through the edge (a redirect is refused, never followed)"
+    [[ ${out%$'\n'*} == "$HEALTH_BODY" ]] || die "public health body is not $HEALTH_BODY"
     key=$(grep -m1 -oE 'app\.js\?v=[A-Za-z0-9._-]+' "$WEBROOT/app/index.html")
     [[ -n $key ]] || die "web root /app/index.html has no app.js cache key"
-    # Body captured first: piping curl into grep -q can fail under pipefail (SIGPIPE) after a match.
-    body=$(curl -sS --proto '=https' --max-time 20 -H 'Cache-Control: no-cache' "$PUBLIC_BASE/app/?$bust") || die "public /app/ request failed"
-    [[ $body == *"$key"* ]] || die "public /app/ does not reference $key"
+    out=$(edge_get "/app/?$bust"); code=${out##*$'\n'}
+    [[ $code == 200 ]] || die "public /app/ answered HTTP ${code:-000} through the edge (a redirect is refused, never followed)"
+    [[ ${out%$'\n'*} == *"$key"* ]] || die "public /app/ does not reference $key"
 }
 
 # ---------------------------------------------------------------- the next-start environment
@@ -1292,6 +1351,44 @@ traffic_fence_ready() {   # preflight: the edge user and nft exist, and no fence
     [[ "$(id -u "$EDGE_USER" 2>/dev/null)" =~ ^[1-9][0-9]*$ ]] || die "EDGE_USER $EDGE_USER is not an unprivileged OS user"
     ! nft list table inet "$TRAFFIC_TABLE" >/dev/null 2>&1 \
         || die "a traffic fence from an earlier run is in place ($TRAFFIC_TABLE): $SERVICE gets no edge traffic. Investigate that run; remove it with: nft delete table inet $TRAFFIC_TABLE"
+    if strict_environment; then
+        [[ -n $PUBLIC_BASE ]] || die "the traffic fence must be shown on the public path: PUBLIC_BASE is not set"
+        edge_access_ready
+    fi
+}
+# The fence rule's own counter: how many of EDGE_USER's packets to LISTEN_PORT it has refused.
+traffic_fence_count() {
+    nft list table inet "$TRAFFIC_TABLE" 2>/dev/null | grep -m1 -oE 'counter packets [0-9]+' | grep -oE '[0-9]+$'
+}
+# traffic_fence_proven [running]: the fence shown to act on the edge's real path, never inferred from an installed
+# rule or from a stopped service. A request through PUBLIC_BASE (the CDN, Access, the local web server) must fail
+# at the edge with a 5xx (never the service's answer, never a redirect), and the fence rule's own counter must have
+# counted the web server's refused connection during that request. With `running`, the service answers its health
+# locally before and after, so the edge's failure can only be the fence's. Up to 3 attempts (a transient edge
+# failure never counts as proof); each attempt's status and counter are logged, nothing else.
+traffic_fence_proven() {
+    local mode=${1:-} attempt before after out code
+    if [[ -z $EDGE_USER || -z $PUBLIC_BASE ]]; then
+        ! strict_environment || { log "traffic fence proof: impossible without EDGE_USER and PUBLIC_BASE"; return 1; }
+        log "traffic fence proof: SKIPPED (no edge in this $ENVIRONMENT_KIND environment)"; return 0
+    fi
+    for attempt in 1 2 3; do
+        traffic_fence_holds || { log "traffic fence proof: no reject rule in place"; return 1; }
+        if [[ $mode == running ]] && ! health_ok; then
+            log "traffic fence proof: $SERVICE does not answer locally, so a failing edge would prove nothing"; return 1
+        fi
+        before=$(traffic_fence_count)
+        out=$(edge_get "$HEALTH_PATH?kfence=$(date -u +%Y%m%dT%H%M%S)-$attempt"); code=${out##*$'\n'}
+        after=$(traffic_fence_count)
+        if [[ $code =~ ^5[0-9]{2}$ && $before =~ ^[0-9]+$ && $after =~ ^[0-9]+$ ]] && ((after > before)) \
+           && { [[ $mode != running ]] || health_ok; }; then
+            log "traffic fence proven: the public path answered HTTP $code, the fence refused $((after - before)) packet(s) of $EDGE_USER$([[ $mode == running ]] && echo ", and $SERVICE answers locally")"
+            return 0
+        fi
+        log "traffic fence proof attempt $attempt: public path HTTP ${code:-000}, fence counter ${before:-?} -> ${after:-?}"
+    done
+    log "traffic fence NOT shown effective on the public path"
+    return 1
 }
 traffic_fence_holds() {
     [[ -n $EDGE_USER ]] || return 0

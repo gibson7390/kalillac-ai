@@ -56,6 +56,7 @@ VALID = {
     "BACKUP_RECIPIENTS": "/etc/kalillac-rehearsal/recovery/recipients",
     "BACKUP_SIGNING_KEY": "/etc/kalillac-rehearsal/recovery/signing_key",
     "BACKUP_ATTESTATION_KEY": "/etc/kalillac-rehearsal/recovery/attestation_key",
+    "EDGE_ACCESS_CREDENTIAL": "/etc/kalillac-rehearsal/private/access-service-token",
     "MIGRATION_ENV_FILE": "/etc/kalillac-rehearsal/migration.env",
     "V1_TRANSITION_ENV_FILE": "/etc/kalillac-rehearsal/v1-transition.env",
     "RUNTIME_CREDENTIALS": "kalillac_app:/etc/kalillac-rehearsal/private/app kalillac_worker:/etc/kalillac-rehearsal/private/worker",
@@ -117,6 +118,8 @@ REFUSED = {
     "production-backup-recipients": ({"BACKUP_RECIPIENTS": "/etc/kalillac/recipients"}, "BACKUP_RECIPIENTS"),
     "production-backup-signing-key": ({"BACKUP_SIGNING_KEY": "/etc/kalillac/signing_key"}, "BACKUP_SIGNING_KEY"),
     "production-attestation-key": ({"BACKUP_ATTESTATION_KEY": "/etc/kalillac/attestation"}, "BACKUP_ATTESTATION_KEY"),
+    "no-access-credential": ({"EDGE_ACCESS_CREDENTIAL": ""}, "the public checks never use a bypass"),
+    "shared-access-credential": ({"EDGE_ACCESS_CREDENTIAL": "/etc/kalillac/access"}, "EDGE_ACCESS_CREDENTIAL must lie under"),
     "shared-credential": ({"RUNTIME_CREDENTIALS": "kalillac_app:/etc/kalillac/private/app"}, "RUNTIME_CREDENTIALS"),
 }
 

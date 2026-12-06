@@ -488,6 +488,7 @@ verify_inactive_routes
 verify_process_isolation "$NEW_PID" required
 db_check
 verify_release_tree "$OLD_RELEASE" "$PREVIOUS_COMMIT"
+traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
 traffic_fence_off || die "the traffic fence could not be lifted"
 verify_public
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the new release did not stay healthy"

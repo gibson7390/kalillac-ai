@@ -212,3 +212,28 @@ def test_half_an_access_service_token_is_refused_before_any_request(tmp_path, ca
     out = capsys.readouterr().out
     assert "set both KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET" in out
     assert "ACCESS_SECRET_NEVER_PRINTED" not in out
+
+
+@pytest.mark.parametrize("cookie", [None, ("kalillac_session", "s1")], ids=["jar", "restored-cookie"])
+def test_a_redirect_is_refused_not_followed_and_names_no_credential(monkeypatch, cookie):
+    import io
+    sent, built = [], []
+
+    class Opener:
+        def __init__(self, handlers):
+            built.append(handlers)
+
+        def open(self, request, timeout):
+            sent.append(request)
+            raise staging.urllib.error.HTTPError(request.full_url, 302, "Found",
+                                                 {"Location": "https://login.example/"}, io.BytesIO(b""))
+
+    monkeypatch.setattr(staging.urllib.request, "build_opener", lambda *handlers: Opener(handlers))
+    client = staging.Client("https://rehearsal.example.net", access=("0123abcd.access", "ACCESS_SECRET"))
+    with pytest.raises(staging.Failed) as refused:
+        client.send("POST", "/api/account/login", {"password": "PASSWORD_SECRET"}, cookie=cookie)
+    message = str(refused.value)
+    assert "redirect (302): refused, not followed" in message
+    assert "ACCESS_SECRET" not in message and "PASSWORD_SECRET" not in message and "s1" not in message
+    assert len(sent) == 1                                               # nothing was sent to the Location
+    assert all(any(isinstance(h, staging._NoRedirect) for h in handlers) for handlers in built)

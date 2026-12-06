@@ -167,7 +167,8 @@ restore_service() {
     if ((ok)) && (verify_running "$pid" "$LIVE_RELEASE" "$LIVE_COMMIT" "$LIVE_BLOB") \
         && [[ "$(config_hash "$pid")" == "$OLD_CONFIG_HASH" && "$(ceiling_hash "$pid")" == "$OLD_CEILING_HASH" ]] \
         && (verify_flags "$pid") && (verify_ceilings "$pid") && listener_owned_by "$pid" \
-        && { [[ ! -f $approved ]] || (env_check "$pid" "$approved"); } && (verify_process_isolation "$pid" required); then
+        && { [[ ! -f $approved ]] || (env_check "$pid" "$approved"); } && (verify_process_isolation "$pid" required) \
+        && { ((TRAFFIC_FENCED == 0)) || traffic_fence_proven running; }; then
         log "service verified as pid $pid: $LIVE_RELEASE at $LIVE_COMMIT, configuration, flags and ceilings unchanged"
         if ((TRAFFIC_FENCED)); then traffic_fence_off || { log "RESTORE: the traffic fence could not be lifted"; ok=0; }; fi
     else

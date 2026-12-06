@@ -622,6 +622,7 @@ if is_on PROFILE_POLICY_ "$RECOVERY_FLAG"; then
 fi
 db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
+traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
 if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     # From the moment the edge reaches this process, payment obligations can exist: the billing authority and
     # the profile are persisted first, and from here a failure never turns billing off (on_exit: exposed).

@@ -132,8 +132,8 @@ def test_after_the_migration_only_the_post_migration_roles_log_in_and_old_worker
     assert 'unfence_only $POST_MIGRATION_LOGIN_ROLES' in after
     assert "unfence_logins" not in after[:after.index("restore_previous") if "restore_previous" in after else None]
     ordered(after, ["old_release_processes", "traffic_fence_on", "unfence_only $POST_MIGRATION_LOGIN_ROLES",
-                    'verify_process_isolation "$NEW_PID" required', "traffic_fence_off", "verify_public",
-                    "writers_restart new"])
+                    'verify_process_isolation "$NEW_PID" required', "traffic_fence_proven running",
+                    "traffic_fence_off", "verify_public", "writers_restart new"])
     assert "writer_may_run_new" in source
 
 
@@ -160,7 +160,8 @@ def test_the_commercial_activation_order():
                    'e2 activate activate --release-sha "$RELEASE_COMMIT" --apply', "latch_is_bound",
                    "wait_healthy", 'env_check "$NEW_PID" "$ROLLBACK_DIR/env.approved"',
                    'verify_process_isolation "$NEW_PID" required', "verify_flags", "cc \"$SVC_USER\" app",
-                   "latch_is_bound", "record_billing_authority || die", "PHASE=exposed", "traffic_fence_off",
+                   "latch_is_bound", "traffic_fence_proven running", "record_billing_authority || die",
+                   "PHASE=exposed", "traffic_fence_off",
                    "verify_public", "start_writers", 'record_active_profile || die "the profile could not be recorded as active"',
                    'echo "KALILLAC_PROFILE_${PROFILE_NAME}_ACTIVE"'])
     assert body.count("KALILLAC_PROFILE_${PROFILE_NAME}_ACTIVE") == 1
@@ -376,6 +377,7 @@ def test_the_restore_handoff_order_fenced_until_verified():
         '[[ $(restore_identity) == "$IDENTITY" ]]',                     # still the qualified target
         'systemctl start "$SERVICE"', "wait_healthy", 'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID"',
         "verify_running", "verify_flags", "verify_process_isolation", "db_check",
+        "traffic_fence_proven running",                                  # the fence shown on the public path
         "traffic_fence_off",                                             # 6. exposure only after all of it
         "verify_public", "DONE=1", "KALILLAC_RESTORE_HANDOFF_COMPLETE"])
     assert body.count("traffic_fence_off") == 1 and body.count("KALILLAC_RESTORE_HANDOFF_COMPLETE") == 1
@@ -661,6 +663,7 @@ systemctl() {
 }
 traffic_fence_on() { echo "traffic_fence_on" >>"$CALLS"; return "${KD_EDGE_ON:-0}"; }
 traffic_fence_holds() { return "${KD_EDGE_HOLDS:-0}"; }
+traffic_fence_proven() { echo "traffic_fence_proven $*" >>"$CALLS"; return "${KD_EDGE_PATH:-0}"; }
 nft() { [[ ${KD_EDGE_HOLDS:-0} == 0 ]] || return 1
         printf 'table inet %s {\n\tchain output {\n' "$TRAFFIC_TABLE"
         printf '\t\tmeta skuid %s tcp dport %s counter packets 0 bytes 0 reject with tcp reset\n' \
@@ -766,6 +769,7 @@ UNVERIFIED_CASES = {
     "edge_rule_for_another_port": ({"KD_EDGE_RULE_PORT": 9000}, ["edge_fence"]),
     "edge_rule_for_another_user": ({"KD_EDGE_RULE_USER": "nobody"}, ["edge_fence"]),
     "no_edge_user": ({"KD_EDGE_USER": ""}, ["edge_fence"]),
+    "public_path_not_shown_refused": ({"KD_EDGE_PATH": 1}, ["edge_fence"]),
     "process_list_unreadable": ({"KD_PGREP_FAILS": 1}, ["application_processes"]),
     # complete failure: nothing answers
     "complete_failure": ({"KD_SYSTEMD_DOWN": 1, "KD_DB_DOWN": 1, "KD_EDGE_ON": 1, "KD_EDGE_HOLDS": 1,

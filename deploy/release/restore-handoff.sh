@@ -321,10 +321,13 @@ halt_fenced() {   # every failure before the exposure: fence, stop, refence, NOL
 
 halt_verify() {   # every condition read again, live: nothing the steps above reported is taken as evidence
     local state pid out n tries broken unit status left=""
-    # The edge: the reject rule itself, read from nft.
+    # The edge: the reject rule itself, read from nft, and shown to act on the real public path (a request through
+    # PUBLIC_BASE fails at the edge while the rule's own counter counts the web server's refused connection). An
+    # installed rule alone, or the stopped service, is not evidence that the edge is fenced.
     if [[ -z $EDGE_USER ]]; then halt_note check edge_fence unverified no_edge_user_configured
-    elif edge_fence_verified; then halt_note check edge_fence verified
-    else halt_note check edge_fence unverified reject_rule_absent; fi
+    elif ! edge_fence_verified; then halt_note check edge_fence unverified reject_rule_absent
+    elif traffic_fence_proven >/dev/null 2>&1; then halt_note check edge_fence verified
+    else halt_note check edge_fence unverified public_path_not_shown_refused; fi
     # The service: inactive, no main process.
     state=$(halt_unit_state "$SERVICE")
     pid=$(timeout -k 5 "$HALT_CHECK_SECONDS" systemctl show -p MainPID --value "$SERVICE" 2>/dev/null) || pid=""
@@ -566,6 +569,7 @@ verify_process_isolation "$NEW_PID" required
 db_check
 [[ $(v1_latch) == "active $DEPLOYMENT_ID $RELEASE_COMMIT" ]] || die "the V1 latch changed while the service started"
 listener_owned_by "$NEW_PID" || die "port $LISTEN_PORT is not held by $NEW_PID"
+traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
 
 # ================================================================ 6. public exposure
 PHASE=exposed
