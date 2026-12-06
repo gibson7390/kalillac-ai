@@ -1,0 +1,37 @@
+#cloud-config
+# First boot of the temporary Kalillac staging server (deploy/staging/digitalocean/README.md).
+# No secret belongs in this file: DigitalOcean keeps user data in the droplet's metadata.
+# It installs packages only. Users, encryption, PostgreSQL clusters, Nginx and cloudflared are set up by the
+# operator (README section 4, phase C), after the encrypted volumes exist.
+
+package_update: true
+package_upgrade: true
+
+write_files:
+  # The PostgreSQL cluster must be created later, on the encrypted /var/lib/postgresql (16/rehearsal), so the
+  # package must not create a default cluster on the plain disk.
+  - path: /etc/postgresql-common/createcluster.d/00-kalillac-no-main.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      create_main_cluster = false
+
+packages:
+  - postgresql-16
+  - postgresql-client-16
+  - nginx
+  - nftables
+  - cryptsetup
+  - age
+  - python3.12-venv
+  - git
+  - curl
+  - rsync
+  - acl
+
+runcmd:
+  # No public web listener: Nginx serves only the loopback site installed in phase C.
+  - [rm, -f, /etc/nginx/sites-enabled/default]
+  - [systemctl, reload-or-restart, nginx]
+  - [systemctl, enable, --now, nftables]
+  - [sh, -c, "echo KALILLAC_STAGING_CLOUD_INIT_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ) > /root/cloud-init-receipt.txt"]
