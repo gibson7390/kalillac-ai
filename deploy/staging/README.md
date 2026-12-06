@@ -83,10 +83,12 @@ The provisioning tool and the operator transition each need one administrative c
 sudo -u postgres psql        # on staging's cluster
   CREATE ROLE kalillac_staging_provisioner LOGIN SUPERUSER;
   \password kalillac_staging_provisioner       -- psql hashes it; nothing reaches a log or history
-sudo install -o root -g root -m 0600 /dev/stdin /root/kalillac-staging-admin-url
-  postgresql+psycopg://kalillac_staging_provisioner:<password>@127.0.0.1:<cluster port>/postgres
-  (Ctrl-D)
+sudo python3 -I REL/deploy/staging/digitalocean/install_credential.py secret-line /root/kalillac-staging-admin-url
+  # at the hidden prompt: postgresql+psycopg://kalillac_staging_provisioner:<password>@127.0.0.1:<cluster port>/postgres
 ```
+
+Every secret in this runbook is typed at `install_credential.py`'s hidden prompt: never echoed, so never in a
+terminal log (`script -f`), the shell history or argv; root:root 0600, published without replacing anything.
 
 Staging's roles have their own names. The tool refuses a role or database it did not create, so it
 cannot touch production's even on a shared cluster. Put these in `/root/kalillac-staging-roles.env`:
@@ -125,13 +127,9 @@ to repeat. The tool's own text (`provision_deployment.py`, the module docstring)
 ```
 sudo install -o root -g root -m 0644 REL/deploy/staging/settings.env.template DIR/settings.env
 sudoedit DIR/settings.env        # replace every <PLACEHOLDER>; KALILLAC_FILES_ROOT=/var/lib/UNIT/files
-sudo install -o root -g root -m 0600 /dev/stdin DIR/private/stripe_secret_key        # the sk_test_ or rk_test_ key
-sudo install -o root -g root -m 0600 /dev/stdin DIR/private/stripe_webhook_secret    # the whsec_ secret
-sudo install -o root -g root -m 0600 /dev/stdin DIR/private/provider-keys.env
-  OPENAI_API_KEY=...
-  BRAVE_API_KEY=...
-  TAVILY_API_KEY=...
-  KALILLAC_RESEND_API_KEY=...
+sudo python3 -I REL/deploy/staging/digitalocean/install_credential.py stripe-key DIR/private/stripe_secret_key          # the sk_test_ or rk_test_ key
+sudo python3 -I REL/deploy/staging/digitalocean/install_credential.py stripe-webhook DIR/private/stripe_webhook_secret  # the whsec_ secret
+sudo python3 -I REL/deploy/staging/digitalocean/install_credential.py provider-keys DIR/private/provider-keys.env       # OpenAI, Brave, Tavily, Resend: four hidden prompts
 ```
 
 `grep -c '<' DIR/settings.env` must print 0. Never a `sk_live_` key: the application refuses a key
@@ -150,9 +148,9 @@ logins, in one transaction, and binds the database to this deployment and releas
 service user, in the service's own context:
 
 ```
-sudo install -o root -g GROUP -m 0440 /dev/stdin DIR/protected/transition-admin-url
-  postgresql+psycopg://kalillac_staging_provisioner:<password>@127.0.0.1:<cluster port>/kalillac_staging_v1
-  (Ctrl-D)
+sudo python3 -I REL/deploy/staging/digitalocean/install_credential.py secret-line DIR/protected/transition-admin-url
+  # at the hidden prompt: postgresql+psycopg://kalillac_staging_provisioner:<password>@127.0.0.1:<cluster port>/kalillac_staging_v1
+sudo chgrp GROUP DIR/protected/transition-admin-url && sudo chmod 0440 DIR/protected/transition-admin-url
 T="systemd-run --wait --collect --pipe -p User=USER -p Group=GROUP -p WorkingDirectory=REL/candidate
    -p StateDirectory=UNIT -p EnvironmentFile=DIR/deployment.env -p EnvironmentFile=DIR/settings.env
    -p LoadCredential=kalillac_db_password:DIR/private/kalillac_db_password

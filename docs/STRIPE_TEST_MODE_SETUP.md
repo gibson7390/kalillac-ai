@@ -258,7 +258,7 @@ W6 confirms it on the deployed endpoint.
 
    ```
    sudo install -o root -g root -m 0600 DIR/private/stripe_webhook_secret /root/stripe_webhook_secret.previous
-   sudo install -o root -g root -m 0600 /dev/stdin DIR/private/stripe_webhook_secret.new     # paste, Ctrl-D
+   sudo python3 -I REL/deploy/staging/digitalocean/install_credential.py stripe-webhook DIR/private/stripe_webhook_secret.new   # hidden prompt
    sudo mv -T DIR/private/stripe_webhook_secret.new DIR/private/stripe_webhook_secret        # atomic rename
    ```
 

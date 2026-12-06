@@ -1,0 +1,20 @@
+# Installs the production isolation (staging_isolation.py load), then checks it. A oneshot that stays "active":
+# the application and cloudflared-staging.service require it and check the rules again before each start.
+# No ExecStop: stopping this unit leaves the rules in place. Restarting it replaces only table inet
+# staging_isolation; the release tooling's traffic fence is never touched (nftables.service, whose stop flushes the
+# whole ruleset, is masked by cloud-init.yaml).
+[Unit]
+Description=Staging isolation: production's public origin is unreachable from this server
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py load
+ExecStart=/usr/bin/python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check
+
+[Install]
+WantedBy=sysinit.target

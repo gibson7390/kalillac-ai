@@ -1,0 +1,26 @@
+# The Cloudflare Tunnel, with its token read from a root-only file: never on a command line (visible to every
+# user in /proc), in the unit, in the environment or in a log. Use this unit, never `cloudflared service install
+# <token>`, which puts the token in argv and in a unit file.
+# systemd copies /etc/cloudflared/tunnel-token into the unit's private credential directory (%d), readable only by
+# this unit's dynamic user. Requires cloudflared with --token-file (README step C4 checks it first).
+[Unit]
+Description=Cloudflare Tunnel for the temporary staging server
+Requires=staging-isolation.service
+After=staging-isolation.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=tunnel-token:/etc/cloudflared/tunnel-token
+ExecStartPre=+/usr/bin/python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run --token-file %d/tunnel-token
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,7 +1,7 @@
 #cloud-config
 # First boot of the temporary Kalillac staging server (deploy/staging/digitalocean/README.md).
 # No secret belongs in this file: DigitalOcean keeps user data in the droplet's metadata.
-# It installs packages only. Users, encryption, PostgreSQL clusters, Nginx and cloudflared are set up by the
+# It installs packages and the server's own fixed settings only. Users, encryption, PostgreSQL clusters, Nginx and cloudflared are set up by the
 # operator (README section 4, phase C), after the encrypted volumes exist.
 
 package_update: true
@@ -15,26 +15,59 @@ write_files:
     permissions: "0644"
     content: |
       create_main_cluster = false
-  # Production's public origin is never reachable from this server, on any port (owner, 2026-12-06). Its private
-  # network already is not (a VPC of its own), and the Cloud Firewall cannot refuse one destination. The address is
-  # not in this public file: the operator replaces <PRODUCTION_ORIGIN_IPV4> from the protected operator record when
-  # pasting this user data (DigitalOcean keeps user data private to the droplet); left unreplaced, nftables refuses
-  # the file, the table is absent and step C6 stops the rehearsal. Written after
-  # the package upgrade (defer) so no package replaces it; loaded by nftables at every boot. The table name has no
-  # "kalillac" in it: the rehearsal reads any such table as a leftover traffic fence (STAGING_REHEARSAL.md).
-  - path: /etc/nftables.conf
+  # IPv6 off (the droplet is created without it; this keeps it off). The isolation table also refuses any IPv6
+  # packet beyond loopback, and staging_isolation.py check refuses a start while either is not so.
+  - path: /etc/sysctl.d/60-staging-no-ipv6.conf
     owner: root:root
     permissions: "0644"
-    defer: true
     content: |
-      #!/usr/sbin/nft -f
-      flush ruleset
-      table inet staging_isolation {
-        chain output {
-          type filter hook output priority filter; policy accept;
-          ip daddr <PRODUCTION_ORIGIN_IPV4> counter reject comment "production origin"
-        }
-      }
+      net.ipv6.conf.all.disable_ipv6 = 1
+      net.ipv6.conf.default.disable_ipv6 = 1
+  # No forwarding of any kind into this server: an operator's agent (and production's key in it) is never offered,
+  # and no port or socket of the operator's machine is reachable from here. Ubuntu reads sshd_config.d first, and
+  # the first value wins.
+  - path: /etc/ssh/sshd_config.d/10-staging.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      AllowAgentForwarding no
+      AllowTcpForwarding no
+      AllowStreamLocalForwarding no
+      X11Forwarding no
+      PermitTunnel no
+      PasswordAuthentication no
+  # Containment at the deadline, independent of the rehearsal: from the first boot's time + 92 hours, every 10
+  # minutes, the tunnel and the application are stopped (no traffic, no provider spending). This is NOT
+  # destruction: the droplet bills until the owner destroys it (README phase G, teardown_check.py).
+  - path: /usr/local/sbin/staging-deadline
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/bin/sh
+      deadline=$(cat /etc/staging-deadline) || exit 1
+      [ "$(date -u +%s)" -ge "$deadline" ] || exit 0
+      systemctl stop cloudflared-staging.service kalillac-rehearsal-app.service 2>/dev/null
+      logger -t staging-deadline "deadline passed: tunnel and application stopped; DESTROY the droplet (it still bills)"
+  - path: /etc/systemd/system/staging-deadline.service
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Stop the staging services after the rental deadline (containment, not destruction)
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/staging-deadline
+  - path: /etc/systemd/system/staging-deadline.timer
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Check the staging rental deadline every 10 minutes
+      [Timer]
+      OnBootSec=1min
+      OnUnitActiveSec=10min
+      [Install]
+      WantedBy=timers.target
 
 packages:
   - postgresql-16
@@ -53,7 +86,13 @@ runcmd:
   # No public web listener: Nginx serves only the loopback site installed in phase C.
   - [rm, -f, /etc/nginx/sites-enabled/default]
   - [systemctl, reload-or-restart, nginx]
-  - [systemctl, enable, nftables]
-  - [systemctl, restart, nftables]
-  - [sh, -c, "nft list table inet staging_isolation > /root/staging-isolation.txt"]
+  # nftables.service is never used: its stop and restart flush the whole ruleset, which would also remove the
+  # release tooling's traffic fence. Isolation is staging-isolation.service (README step B3), which replaces only
+  # its own table.
+  - [systemctl, mask, nftables.service]
+  - [sysctl, --system]
+  - [systemctl, try-reload-or-restart, ssh.service]
+  - [sh, -c, "date -u -d '+92 hours' +%s > /etc/staging-deadline && chmod 0644 /etc/staging-deadline"]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, staging-deadline.timer]
   - [sh, -c, "echo KALILLAC_STAGING_CLOUD_INIT_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ) > /root/cloud-init-receipt.txt"]

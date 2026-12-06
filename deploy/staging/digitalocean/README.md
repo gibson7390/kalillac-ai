@@ -11,6 +11,13 @@ Files prepared here (no secret in any of them):
 | --- | --- |
 | `cloud-init.yaml` | First-boot setup: packages, no default PostgreSQL cluster, the default Nginx site removed |
 | `nginx-staging.conf` | The staging site, listening on loopback only for the Cloudflare Tunnel |
+| `install_credential.py` | Types each secret at a hidden prompt into a root-only file, published without replacing anything (steps B3, C4, C5) |
+| `staging_isolation.py`, `units/staging-isolation.service` | Production isolation from the protected inventory; checked before every start of the application and the tunnel; proven on the wire (C6) |
+| `units/cloudflared-staging.service` | The tunnel, its token read from a root-only file (never `cloudflared service install <token>`) |
+| `units/10-staging-guards.conf` | The application unit's drop-in: isolation and the billable-provider gate before every start |
+| `provider_gate.py` | Provider keys reach the application only under the approved Financial Safeguards (phase D, after C1b) |
+| `teardown_check.py` | The destroy schedule and the post-destroy verification (phase G) |
+| `tests/test_rehearsal_guards.py` | Their regression tests and negative controls (deploy-tooling-verification) |
 | `staging.env.draft` | Staging's own values for the release tooling's environment file. Completed on the server (section 4, step C5). Its 33 values are known keys, and the real `staging_environment_ok` accepts them (checked through `test_staging_environment.py`'s harness, 2026-12-06) |
 
 ## 1. Shape of the server and why it stays isolated
@@ -21,9 +28,9 @@ Files prepared here (no secret in any of them):
 | Region | Any region, but in a **new VPC** of its own (`kalillac-staging-temp`). Never production's VPC, so production's private network is unreachable |
 | Inbound | DigitalOcean Cloud Firewall (free): TCP 22 from the operator's current public address only. Nothing else, not even 80 or 443 |
 | Outbound | The same firewall: TCP 443, TCP 80 (packages; remove it after setup), TCP and UDP 53, UDP 123, TCP and UDP 7844 (Cloudflare Tunnel). Every other port is closed, so production's SSH (22) and database (5432) are unreachable |
-| Production's public address | Refused on every port by the server itself: `cloud-init.yaml` loads an nftables rule that rejects all traffic to production's origin address, supplied by the operator from the protected record, never written in this repository (the Cloud Firewall can only allow, not refuse one destination, and its outbound 443 is open to any address). IPv6 stays off, so there is no second path. Checked in step C6 |
+| Production's public address | Refused on every port by the server itself: `staging-isolation.service` loads table `inet staging_isolation` from the root-only inventory `/etc/staging-isolation/production-origins`, typed in step B3 from the protected record and never written in this repository or the droplet's user data (the Cloud Firewall can only allow, not refuse one destination). The application and the tunnel cannot start unless `staging_isolation.py check` finds every inventory address refused. Reloads replace only that table: `nftables.service`, whose stop flushes the whole ruleset (and with it the release tooling's traffic fence), is masked. IPv6: off at creation, off by sysctl, and refused by the table. Proven in step C6 |
 | Public access | A Cloudflare Tunnel: the server dials out to Cloudflare, so it has no public web port. `staging.kalillac.ai` reaches it only through Cloudflare Access |
-| Login | A new SSH key made only for this server. Never the production key |
+| Login | A new SSH key made only for this server, used without any agent: `ssh -a -o ForwardAgent=no -o IdentitiesOnly=yes -o IdentityAgent=none -i <new key>`. The server also refuses agent, TCP, socket and X11 forwarding (`cloud-init.yaml`), so production's key can never be offered through it |
 | Encryption | Two LUKS2 volumes on loop files on the droplet's own disk: `/srv/kalillac-rehearsal` (20 GiB) and `/var/lib/postgresql` (10 GiB). The release tooling's volume check accepts a crypt device on a loop file. The operator types the passphrase, and it is stored nowhere. No swap, which the check accepts. No paid Block Storage |
 | Data | Synthetic only. No production secret, file, database or customer record ever reaches it |
 
@@ -43,6 +50,10 @@ Cloudflare. Sections 1, 2 and 4 of that file apply unchanged.
 | Resend: a few test emails on the existing plan | $0 |
 | AI providers: capped by Kalillac's own Financial Safeguards on staging | $0.50 at most |
 | **Worst case** | **$3.93 plus any sales tax** |
+
+**Every billable resource:** the droplet only. Snapshots, backups, volumes, reserved IPs, load balancers,
+Spaces and managed databases are never created; `teardown_check.py verify` requires each kind to be checked empty.
+The VPC, Cloud Firewall, project and SSH key are free and are removed too.
 
 The $5 budget would allow about 126 hours ($4.50 of droplet time, after the $0.50 AI cap). The 96-hour deadline
 leaves about $0.57 for tax. The droplet bills while it exists, **even powered off**: only destroying it stops the
@@ -119,8 +130,28 @@ documentation as of 2026-12-06.
 2. The droplet from section 1, with `cloud-init.yaml` as user data (its `<PRODUCTION_ORIGIN_IPV4>` replaced from the
    protected operator record first), the new SSH key, monitoring on, backups off,
    **IPv6 off**, in the new VPC only, tag `kalillac-staging-temp`. Log in with `ssh -o IdentitiesOnly=yes -i <new key>`
-   and never with agent forwarding (`-A`): production's key must never be offered to this server.
-3. Log in, `cloud-init status --wait`, then remove the outbound TCP 80 rule once packages are installed.
+   and never with agent forwarding (`-A`): production's key must never be offered to this server. The exact
+   command: `ssh -a -o ForwardAgent=no -o IdentitiesOnly=yes -o IdentityAgent=none -i <new key> root@<droplet>`.
+   Record the creation time and run `python3 teardown_check.py schedule <created>` on the operator's machine:
+   it prints the planned destroy (72 hours) and the hard deadline (96 hours). The owner puts both in a calendar
+   with alarms; they hold whatever state the rehearsal is in.
+3. Log in, `cloud-init status --wait`, then remove the outbound TCP 80 rule once packages are installed. Check
+   `sshd -T | grep -E '^allow(agent|tcp)forwarding '` prints `no` twice and `echo "${SSH_AUTH_SOCK:-none}"`
+   prints `none`.
+4. **Isolation, before anything else is installed:**
+
+   ```
+   install -d -o root -g root -m 755 /usr/local/lib/kalillac-staging
+   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py /usr/local/lib/kalillac-staging/
+   install -o root -g root -m 644 units/staging-isolation.service units/cloudflared-staging.service /etc/systemd/system/
+   install -d -o root -g root -m 700 /etc/staging-isolation
+   python3 -I /usr/local/lib/kalillac-staging/install_credential.py production-origins /etc/staging-isolation/production-origins
+   systemctl daemon-reload && systemctl enable --now staging-isolation.service
+   python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check     # ISOLATION_ENFORCED
+   ```
+
+   The addresses are typed at hidden prompts from the protected operator record (every public address
+   production's origin has, IPv4 and IPv6), so they reach neither the terminal log nor the evidence.
 
 ### Phase C: build (`STAGING_REHEARSAL.md` sections 1 to 3)
 
@@ -134,38 +165,60 @@ documentation as of 2026-12-06.
 * **C2:** users, the `16/rehearsal` cluster on 5432, roles, the previous release, keys (section 3, steps 1 to 4).
 * **C3:** upload the `$V` package and web root from step A1 and check their sha256 sums. Install
   `nginx-staging.conf`.
-* **C4:** install `cloudflared` with the commands the tunnel's page shows for Ubuntu 24.04, but give it the tunnel
-  token from a root-only file, never on its command line:
-  `sudo bash install-credential.sh tunnel-token /etc/cloudflared/tunnel-token`.
+* **C4:** add Cloudflare's package repository and install the `cloudflared` package as the tunnel's page shows
+  for Ubuntu 24.04, but never run its `cloudflared service install <token>` line (it puts the token in argv and in a
+  unit file). Then:
+
+  ```
+  cloudflared tunnel run --help | grep -q -- '--token-file' || echo "STOP: this cloudflared cannot read a token file"
+  install -d -o root -g root -m 700 /etc/cloudflared
+  python3 -I /usr/local/lib/kalillac-staging/install_credential.py tunnel-token /etc/cloudflared/tunnel-token
+  systemctl enable --now cloudflared-staging.service
+  ```
+
+  The unit hands the token to cloudflared as a systemd credential (`--token-file %d/tunnel-token`), visible to
+  that unit only.
 * **C5:** complete `/etc/kalillac-rehearsal/staging.env` from `staging.env.draft`. The operator types each secret
-  into its root-only file at the terminal with `install-credential.sh` (a hidden prompt; the value is format-checked,
-  never echoed, never in argv, the shell history or a log; root:root 0600; an existing file is refused), one kind
-  at a time: `edge-access`, `stripe-key`, `stripe-webhook` (revealed in the Dashboard at that moment),
-  `provider-keys` (OpenAI, Brave, Tavily, Resend). The owner reads each value from the password manager or the
+  into its root-only file with `python3 -I /usr/local/lib/kalillac-staging/install_credential.py <kind> <file>`
+  (a hidden prompt; format-checked; never echoed, never in argv, the shell history or the terminal log; root:root
+  0600; the parent must be a root-only directory; an existing file, directory or link at the name is refused and
+  nothing is replaced; Ctrl-C leaves nothing behind), one kind at a time: `edge-access`, `stripe-key`,
+  `stripe-webhook` (revealed in the Dashboard at that moment), `provider-keys` (OpenAI, Brave, Tavily, Resend).
+  The provider key file is **not** named by the application unit: it is attached only after C1b (phase D).
+  Install `units/10-staging-guards.conf` as the drop-in `/etc/systemd/system/kalillac-rehearsal-app.service.d/`
+  before the application's first start. The owner reads each value from the password manager or the
   provider's page; nothing passes through chat, email, a file on another machine or the clipboard history.
-* **C6:** the isolation checks of section 3, step 6, and `bash check.sh`. Then prove production's public address is
-  unreachable (each line must print `refused`; any `REACHABLE` stops the rehearsal until it is explained):
+* **C6:** the isolation checks of section 3, step 6, and `bash check.sh`. Then prove production's public addresses
+  are unreachable, from the protected inventory (never from the rule under test):
 
   ```
-  nft list table inet staging_isolation                     # the reject rule and its counter; absent = stop
-  origin=$(nft list table inet staging_isolation | grep -oE 'ip daddr [0-9.]+' | cut -d' ' -f3)
-  [ -n "$origin" ] || echo "NO ISOLATION RULE (stop)"
-  for port in 22 80 443 5432; do
-    timeout 5 bash -c "exec 3<>/dev/tcp/$origin/$port" 2>/dev/null && echo "REACHABLE $port" || echo "refused $port"
-  done
-  ip -6 addr show scope global | grep -q inet6 && echo "IPv6 PRESENT (stop)" || echo "no IPv6"
+  python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py probe
   ```
 
-  Record the output and the counter (it rises by one per refused attempt) in the evidence, with the address
-  replaced by `<production origin>`: the evidence may be shared, the address is not.
+  For every inventory address and ports 22, 80, 443 and 5432, a connection must fail **and** that address's own
+  reject counter must rise (`refused by isolation`). A failure the counter does not explain is `UNEXPLAINED`, a
+  connection is `REACHABLE`: either stops the rehearsal. Two controls: a never-routed documentation address must
+  fail without moving any isolation counter (an unrelated failure is not counted as isolation), and an unrelated
+  public host must connect (the refusals are not a general outage). Only `ISOLATION_PROVEN` passes. The output
+  names `origin#1`, never an address, so it goes into the evidence as it is.
 
 ### Phase D: the rehearsal (`STAGING_REHEARSAL.md` sections 4 to 6)
+
+**No billable provider before C1b.** The previous release, N1 and any rollback to them run with no provider key
+(the guard drop-in refuses a start that has one without the safeguards). After C1b: `provider_gate.py enable`
+(reads the running process, requires the approved $0.50 global, provider and account ceilings), `reconfigure.sh
+apply` of the active C1 profile (the verified restart), then `provider_gate.py verify`, which must print
+`PROVIDERS_ENABLED_UNDER_SAFEGUARDS`. The image-token measurement and every other provider call come after it.
 
 The migration, backup and configuration-change windows with their forced failures; then real password recovery
 by email and Stripe billing in test mode (including the test-mode confirmation and the webhook rotation); then
 recovery from a point through the restore handoff, with its deliberate halt and the payable-Checkout control.
 
 ### Phase E: preserve the evidence (before anything is revoked or destroyed)
+
+Evidence is copied to the operator's machine at the end of **every** phase (C, each part of D), not only here, so
+destruction at the planned time never waits for the rehearsal to finish: whatever is copied by then is what the
+rehearsal shows, and an unfinished rehearsal is recorded as unfinished.
 
 1. Collect into `/srv/kalillac-rehearsal/evidence/` as `STAGING_REHEARSAL.md` section 7 lists. Search it for `sk_`,
    `whsec_`, `re_` and `password=`; nothing may match. Write `SHA256SUMS`.
@@ -185,12 +238,20 @@ recovery from a point through the restore handoff, with its deliberate halt and 
 * **Resend:** delete the staging key created for this rehearsal (2026-12-06); keep the older `kalillac-staging-email`.
 * **AI providers:** delete the staging keys or projects.
 
-### Phase G: destroy everything (before the deadline)
+### Phase G: destroy everything (at the planned time, 72 hours; never after the 96-hour deadline)
 
-1. Destroy the droplet, then the Cloud Firewall, the VPC, the `kalillac-staging-temp` project and the SSH key in
-   the DigitalOcean account.
-2. Confirm the account lists no resource tagged `kalillac-staging-temp`, and that production's droplet is untouched.
-3. Record the destroy time and the final charge from the billing page in the evidence record.
+The clock decides, not the rehearsal: at the planned time the owner destroys, finished or not. At the deadline the
+server itself stops the tunnel and the application (`staging-deadline.timer`), which contains spending and exposure
+but is **not** destruction: a stopped or powered-off droplet bills until destroyed, and a billing alert is only a
+notification. No DigitalOcean API token is created: the owner destroys from the dashboard, one action at a time.
+
+1. Destroy the droplet **by its recorded ID** (never by name or tag search), then the Cloud Firewall, the VPC, the
+   `kalillac-staging-temp` project and the SSH key. Nothing else in the account is touched.
+2. Fill the record `teardown_check.py` describes from what the dashboard shows: the droplet's ID lookup
+   (`not_found`), every billable kind (droplets, volumes, snapshots, backups, reserved IPs, load balancers, Spaces,
+   databases) checked empty of staging items, the free kinds removed, production's droplet unchanged.
+3. `python3 teardown_check.py verify record.json` must print `TEARDOWN_VERIFIED`. Record it, the destroy time and,
+   once the billing page shows it, the final charge (`invoice_usd`), in the evidence record.
 
 ## 5. Stripe: what the October 4 to 5 sandbox run gives us
 

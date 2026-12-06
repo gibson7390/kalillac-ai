@@ -76,7 +76,11 @@ rehearsal. Every outcome line below is evidence.
    migrations** (`PREVIOUS_COMMIT` in the release file), with synthetic data only.
 4. **Previous release:** the previous release runs as `kalillac-rehearsal-app.service`. Build the unit from the
    form in `deploy/staging/kalillac-staging.service.template`, with the rehearsal user, paths and credentials,
-   `LoadCredential=` for every runtime credential, and no Stripe or email secret yet.
+   `LoadCredential=` for every runtime credential, and no Stripe or email secret yet. **No provider key:** omit
+   the template's `EnvironmentFile=<DIR>/private/provider-keys.env` line. Install the guard drop-in
+   `deploy/staging/digitalocean/units/10-staging-guards.conf`: every start of this unit then requires the
+   production isolation, and refuses a billable provider key without the approved Financial Safeguards. Provider
+   keys are attached only after C1b, by `provider_gate.py enable` (section 4, after C1b).
 5. **Environment file:** `/etc/kalillac-rehearsal/staging.env` (root 600). Copy the structure of the reviewed
    `production.env`, then set every value in section 1 to the rehearsal's own. Set `ENVIRONMENT_KIND=staging`.
    Every recovery, backup and ops key must be set, because the staging kind refuses production's. For the
@@ -84,27 +88,30 @@ rehearsal. Every outcome line below is evidence.
    here, name its unit in `WRITER_UNITS` and `BACKUP_QUIET_UNITS` and its login in `DB_FENCE_ROLES`. Otherwise its
    database session makes every window refuse (fail closed). Production's inventory needs the same (D-8).
    Set `EDGE_ACCESS_CREDENTIAL=/etc/kalillac-rehearsal/private/access-service-token` and write that file, root 600,
-   from the owner's service token. Type the two lines at the terminal; never put them on a command line:
+   from the owner's service token. The Client ID and secret are typed at hidden prompts (never echoed, so never
+   in the `script -f` log; never on a command line); the installer writes the two header lines itself:
 
    ```bash
    install -d -o root -g root -m 700 /etc/kalillac-rehearsal/private
-   install -o root -g root -m 600 /dev/stdin /etc/kalillac-rehearsal/private/access-service-token
-   # CF-Access-Client-Id: <id>
-   # CF-Access-Client-Secret: <secret>
-   # then Ctrl-D
+   python3 -I install_credential.py edge-access /etc/kalillac-rehearsal/private/access-service-token
    ```
+
+   `install_credential.py` is `deploy/staging/digitalocean/install_credential.py`. Every other secret in this
+   rehearsal (Stripe key, webhook secrets, provider keys) is installed the same way, one kind at a time.
 6. **Check isolation and record it** (read-only). Each command must give the expected result:
 
    ```bash
    systemctl show -p LoadState --value kalillac-ai-fastapi-staging.service        # not-found
-   timeout 5 bash -c '</dev/tcp/<production host>/5432' && echo REACHABLE || echo blocked   # blocked
-   timeout 5 bash -c '</dev/tcp/<production host>/22'   && echo REACHABLE || echo blocked   # blocked
+   python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py check    # ISOLATION_ENFORCED (against the protected inventory)
+   python3 -I /usr/local/lib/kalillac-staging/staging_isolation.py probe    # ISOLATION_PROVEN: ports 22, 80, 443, 5432, with controls
    nft list ruleset | head -50                                                      # recorded
    curl -sI https://<staging host>/ | head -3                                       # Access login, not the app
    grep -rl 'sk_live_\|rk_live_' /etc/kalillac-rehearsal /srv/kalillac-rehearsal 2>/dev/null | wc -l   # 0
    ```
 
    The last command checks only for the presence of a live-mode key. It prints file names and never a value.
+   Production's addresses come from the root-only inventory (`deploy/staging/digitalocean/README.md`, step B3) and
+   are never typed here: the terminal log is evidence, and the probe prints `origin#1`, never an address.
 7. `export KALILLAC_DEPLOY_ENV=/etc/kalillac-rehearsal/staging.env` in the root shell. The first `bash check.sh`
    proves the staging kind is accepted. It must not print `a staging environment must ...`.
 
@@ -126,6 +133,13 @@ the success it protects, so the success is shown on a server that already surviv
 | B3 | `backup-window.sh --live release` | none | `BACKUP_VERIFIED <point>` |
 | C1a | `reconfigure.sh check profiles/C1-commercial.env`, then `apply`; kill the service while it is verified behind the fence (below) | the restarted process dies under the new configuration, after E2 committed | `RECONFIGURE_ROLLED_BACK`, latch `prepared`, the previous policy verified |
 | C1b | `reconfigure.sh apply profiles/C1-commercial.env` | none | `KALILLAC_PROFILE_<name>_ACTIVE` (the profile's `PROFILE_NAME`), latch `active rehearsal-… <V>` |
+
+**Billable providers after C1b.** The previous release, N1 and any rollback to them run without the Financial
+Safeguards, so they run without provider keys (no billable request is possible). Once C1b is active:
+`python3 -I provider_gate.py enable` (it reads the running process and requires the approved global, provider and
+account ceilings there), then `reconfigure.sh apply profiles/C1-commercial.env` again (the verified restart), then
+`python3 -I provider_gate.py verify`, which must print `PROVIDERS_ENABLED_UNDER_SAFEGUARDS`. From then on a
+restart without those ceilings refuses to start (`BILLABLE_PROVIDERS_REFUSED`), and the evidence records it.
 
 **The unfenced session (W3, B2).** Create a login outside `DB_FENCE_ROLES` that is not a member of any fenced
 role, with peer authentication only:
@@ -189,8 +203,9 @@ sudo -u postgres psql -d kalillac_rehearsal -Atc "SELECT usename, count(*) FROM 
    * `complete --no-email-for-closed-and-unverified-confirmed`. Expect `RECOVERY_STAGING_PASSED` and the
      attestation line. The owner writes that line to `$ROLLBACK_PARENT/recovery-staging.approved` (root 600).
 4. **Stripe credentials as systemd credentials:**
-   * the owner writes the test key and webhook secret to `/etc/kalillac-rehearsal/private/stripe_secret_key` and
-     `.../stripe_webhook_secret`, root 600;
+   * the owner types the test key and webhook secret at `install_credential.py stripe-key` and `stripe-webhook`
+     (hidden prompts) into `/etc/kalillac-rehearsal/private/stripe_secret_key` and `.../stripe_webhook_secret`,
+     root 600;
    * add `LoadCredential=stripe_secret_key:...` and `LoadCredential=stripe_webhook_secret:...` to the unit's
      drop-in, then run `systemctl daemon-reload`.
 
