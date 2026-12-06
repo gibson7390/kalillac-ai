@@ -320,6 +320,20 @@ removed tests belong to behaviour that the commercial corrections changed:
 | `test_billing_reconciliation.py::test_a_database_timeout_on_the_lock_is_busy_before_any_read_or_stripe_call[lock-timeout, statement-timeout]` | `df002dd` | `..._on_the_gate_is_busy_before_any_read_or_stripe_call[both]`, plus `..._on_the_account_row_at_commit_is_busy_and_keeps_nothing[both]` |
 | `test_billing_reconcile_tool.py::test_a_database_timeout_is_reconciliation_busy[lock-lock-timeout, lock-statement-timeout]` | `df002dd` | `[gate-*]` and `[account-row-at-commit-*]` |
 
+**Hosted at the corrected candidate `d0ff3dad`** (local tag `v3-corrections-d0ff3dad`). The owner authorized
+these three runs only. Each was one push of the exact commit, on its first attempt, with no rerun, and all met G1:
+
+| Run | Workflow | Result | Runner minutes (limit) |
+| --- | --- | --- | --- |
+| 47614621120 | code-structure | success: 2638 = 2609 passed + 29 allowed skips; 46/46 and 2/2 contract gates; all 20 steps ran | 55.85 (90) |
+| 47614627759 | file-generation | success: 1371/1371, 0 skipped | 6.17 (15) |
+| 47614634421 | subscription-foundation | success: every exact gate (1819, 113, 1083, 53, 96, 193, 117, 154, 973, 66, 27, 16), 0 skipped; all 45 steps ran | 28.04 (75) |
+
+That is 90.0 runner-minutes actual and 92 billed (limit 180). The evidence and its sha256 record are kept outside
+the repository. V3 is therefore green at `d0ff3dad`, with the five V3 workflows green at `38d9b844` and these
+three at its test-only correction. This is not acceptance of a later integrated candidate, which needs the full G1
+at its own SHA.
+
 ## 0k. Commercial operational readiness (operations checkpoint after `d0ff3dad`)
 
 This checkpoint is on `ops/commercial-readiness-20261206`, branched from the frozen verification candidate
