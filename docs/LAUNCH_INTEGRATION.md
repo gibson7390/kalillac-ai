@@ -354,7 +354,8 @@ evidence for `d0ff3dad` only. It does not cover this checkpoint.
 | Email | `candidate/EMAIL_DELIVERY.md`: the Resend domain, a sending-only key per environment, settings and the RS-1 exercise. `candidate/ACCOUNT_RECOVERY.md`: the in-memory throttles match production's topology (one process; `--workers 1` is enforced by the release tooling's argument check). `OPERATIONS_MONITORING.md` defines OPS-13 | n/a | EMAIL-1 (domain and sender), EMAIL-2 (DMARC), EMAIL-3 (bounce and complaint policy) |
 | Workflow | `deploy-tooling-verification.yml` adds the three release-tooling tests above and a `stripe-verification-tools` job | actionlint 1.7.12 clean | One authorized hosted run |
 
-Recorded and not changed here (engineering follow-ups, none blocks the procedures):
+Recorded and not changed here (engineering follow-ups, none blocks the procedures; the first, third and fifth are
+corrected in §0l):
 * the dashboard calls the ledger "authoritative" for provider cost, although it is an estimate from configured
   prices;
 * the revenue estimate applies one monthly price to every active subscription;
@@ -362,6 +363,28 @@ Recorded and not changed here (engineering follow-ups, none blocks the procedure
 * the admin server is stopped by the windows only when it is listed in `WRITER_UNITS` and `BACKUP_QUIET_UNITS`
   and its login in `DB_FENCE_ROLES` (D-8). Otherwise its session makes them refuse;
 * the Resend key reaches the service as an environment variable (C2), not as a systemd credential.
+
+## 0l. Staging readiness corrections (after `1d480134`)
+
+Same branch, the same limits as §0k: tooling, tests, workflows and documents, with no change to the application's
+request handling, AI behaviour or authentication. Nothing contacted Stripe, Cloudflare, an email provider, a
+staging server or production. The successor checkpoint and its hosted results are recorded at the end of this
+section.
+
+| Item | Correction | Commit |
+| --- | --- | --- |
+| 1. Staging edge | Every edge probe (`verify_public`, the fence proof) goes through `edge_get`: HTTPS only, `--max-redirs 0`, and on staging the Cloudflare Access service token from `EDGE_ACCESS_CREDENTIAL`, a root-only two-line header file passed as `curl -H @file` (never on a command line, in the environment, a log or evidence). Staging requires it; production refuses it, so there is no public bypass. A redirect (the Access login) fails the check and is never followed; `verify_public` requires 200. `recovery_staging.py` reads the same file through `--access-credential`, refuses the former environment variables and refuses every 3xx. **The fence is proven on the real proxy path**: `traffic_fence_proven` requires a request through the public path to answer an edge 5xx while the reject rule's own nft counter rises, and (when the service runs) a local answer before and after. An installed rule or a stopped service is not proof. `window.sh`, `reconfigure.sh`, `restore-handoff.sh` and `backup-window.sh` require it before lifting the fence; the restore halt records `edge_fence verified` only on that proof | `99c1371`, `a9d93e2` |
+| 2. Recovery rehearsal | Staging accepts the name deploy/recovery creates, `kalillac_dr_<16 hex>`, only with `RECOVERY_TARGET` (under the staging files) whose identity file registers exactly that database, device and inode (`restore_binding.py target`), and `RECOVERY_FILES_ROOT`. Every other name is refused as before; production refuses a staging recovery target. `restore-handoff.sh` binds the database and FileStore to one point: its preflight requires the receipt to be this point's complete restore into this target and the served FileStore to hold exactly the entries and bytes of `restore/files` (`restore_binding.py restored`); after the start, the process must use that very copy (device:inode). `STAGING_REHEARSAL.md` §5–§6: D's Checkout is expired and reconciled before the positive point; the intended startup failure is deterministic (the service left on the lost system's FileStore), giving `RESTORE_HANDOFF_HALTED in phase started` with the fence verified, then completion; a payable Checkout at a later point P2 (target T2) is the separate financial refusal control and must halt `in phase reconciliation` | `0c89f42` |
+| 3. Stripe credentials | `credential_probe.py stripe-unit` reads the effective unit: each secret from exactly one typed `LoadCredential=` with an absolute path; no `LoadCredentialEncrypted=`, `SetCredential*=` or `ImportCredential=` for either name; no fallback in `Environment=`, `PassEnvironment=` or any line of any `EnvironmentFile=` in any spelling. `reconfigure.sh` requires the typed view to name the same files it found. `stripe-process`, after the restart and before the billing authority is recorded and the fence lifted: the process is in the unit's cgroup, has no fallback in its environment, uses systemd's credential directory, runs `KALILLAC_STRIPE_MODE` and a key of the expected mode (staging test, production live), and the mounted copies equal their sources (digests, never printed). Staging requires positive test-mode confirmation: `stripe_probes.py` evidence (`test_mode_identified`, a domain-separated key fingerprint) root-only at `$ROLLBACK_PARENT/stripe-test-mode.json`, matched against the mounted key. Webhook rotation: `stripe_webhook_check.py --retired-secret-file`; W8 signs with the retired secret only and must be refused; `ROTATION: VERIFIED` requires W5 and W6 to accept the replacement and W8 to refuse the retired secret. The disposable systemd job exercises stripe-unit and stripe-process on real units with placeholder files | `9c9ae6a` |
+| 4. files_flag_isolation | The guard is recognized only by the application's enabled-value semantics: `os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower()` tested with `in` against the literal `{"1", "true", "yes", "on"}`. 12 refusal controls (disabled values, the empty default added, `not in`, without strip or lower, another variable, a non-literal set). The file-generation gate is 1383 | `ec230e8` |
+| 5. Operations | `/revenue` reports `authoritative.provider_cost = "provider_invoices"` (revenue: the Stripe Dashboard) and `estimated_from` (the ledger at configured prices; active subscriptions times the configured price); the dashboard header and documents say the same. Single worker: `load_all_conf` requires `PROCESS_ARGV` to carry exactly `--workers 1` and no other worker or reload setting, and refuses `UVICORN_*` and `WEB_CONCURRENCY` in the launcher's environment (the application itself still has no start-up refusal; a hand edit between tool runs is the remaining gap, `ACCOUNT_RECOVERY.md`). Resend: `credential_probe.py env-secret`, required by `reconfigure.sh` for every profile with recovery on in strict environments, refuses the key in `Environment=` or `PassEnvironment=` and requires every `EnvironmentFile=` naming it to be a root-owned 600/400 regular file (`EMAIL_DELIVERY.md`). Authentication is unchanged | `99c1371`, `00b32a9` |
+| 6. Workflows | deploy-tooling capped at 40 runner-minutes (18 + 12 + 10, from the measured `40b30cd9` durations) and runs `test_edge_fence.py` and `test_recovery_target.py`; file-generation stays at 15. actionlint 1.7.12 clean; `verify/deploy-tooling/**` and `verify/file-generation/**` each trigger only their own workflow | `acb9342` |
+
+Local verification (Windows, lightweight): `deploy/release/tests` 713 passed, 20 skipped (POSIX-only cases), and
+`test_volumecheck.py` cannot run here (its fixture directory `253:1` is not a valid Windows name; the file is
+unchanged since `d0ff3dad` and runs hosted); the Stripe tool tests 101 passed, 1 skipped; `test_file_worker.py` 65
+passed, 1 skipped; `bash -n` clean on every release script; the commercial manifest digest unchanged
+(`42c59bb5…6686463`).
 
 ## 1. What was integrated
 
@@ -624,9 +647,10 @@ otherwise.
 
 | Id | Blocker | Needs |
 | --- | --- | --- |
-| B-15 | Gate G1 needs V1 and V2 green at one SHA. At `40b30cd9` ops, DR and launch-schema were green, and deploy-tooling and V2 failed only in the three tests corrected in §0i. | Owner authorization of V1 and V2 at the corrected candidate (§6), then V3 |
-| CB-1 | The three §0i corrections have not run hosted. All other §0h corrections passed hosted at `40b30cd9`. | The authorized V1 and V2 runs |
-| RH-1 | `restore-handoff.sh` (§0d B3, §0h RH-2) and C2/C3 have never run on a host: the live qualification and fence, the verified halt, the Stripe `--apply`, the qualified startup under systemd and the email provider | Staging recovery rehearsal (owner authorization; test-mode Stripe) (procedure: `deploy/release/STAGING_REHEARSAL.md`) |
+| RH-1 | `restore-handoff.sh` (§0d B3, §0h RH-2) and C2/C3 have never run on a host: the live qualification and fence, the verified halt, the Stripe `--apply`, the qualified startup under systemd and the email provider. Since §0l it also binds a `kalillac_dr_*` target and its FileStore to one point, which has likewise only run against fixtures | Staging recovery rehearsal (owner authorization; test-mode Stripe) (procedure: `deploy/release/STAGING_REHEARSAL.md`) |
+| STG-1 | The staging edge (§0l item 1) has never met a real Access application: the Service Auth policy, its service token and the root-only `EDGE_ACCESS_CREDENTIAL` file do not exist, and the fence proof's edge 5xx has only run against fixtures | Owner: the Access policy and token (`deploy/staging/CLOUDFLARE-ACCESS.md`); operator: the file, then the rehearsal |
+| STG-2 | Staging billing refuses without the test-mode confirmation evidence (§0l item 3), which needs one owner-authorized `stripe_probes.py` run with the staging `sk_test_` key; the webhook rotation (`ROTATION: VERIFIED`) needs the staging endpoint and a rotated secret | Owner: key and authorization; operator: the run, the evidence file, the rotation |
+| WK-1 | Single worker is enforced by the release tooling only (§0l item 5); a hand edit of the unit between tool runs is not caught until the next run | Engineering follow-up (an application start-up refusal); not a launch blocker while the tools are the only deployment path |
 | RS-1 | The staging recovery exercise (§0d B5) has not run; C3 is refused without its attestation | Staging with the email provider; owner attestation (procedure: `deploy/release/STAGING_REHEARSAL.md`) |
 | C0 | Commercial acceptance (G2) | Hosted run, Stripe probes (owner key, outside the repository), Codex verdict |
 | E-1, E-2 | No encrypted volumes and no encrypted swap yet. Production now verifies the derived coverage, so `window.sh` refuses until they exist. | Operator maintenance window |
@@ -641,6 +665,8 @@ otherwise.
 | AI-1 | The file assistant (F1) is not part of the launch; its activation is a protected AI-behaviour decision | Owner, separately supervised |
 
 Closed with evidence:
+* B-15 and CB-1: V1 and V2 were accepted at `38d9b844`, and V3 is green at `d0ff3dad` (§0j). That evidence covers
+  `d0ff3dad` only; the §0k and §0l checkpoint is covered only by its own hosted runs (§0l).
 * LS-1 (the launch-schema timeout), LS-2 and LS-3 (the restored IN-list rendering and the restored commercial
   catalog): run 47587194873 at `62c22813` succeeded in 110 s, with every step 7 addition completing and the
   renderings and catalog as recorded in §0h.
