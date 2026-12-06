@@ -20,6 +20,12 @@ from test_route_navigation import Page
 
 ORIGIN = "https://kalillac.ai"
 ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use", "/faq": "FAQ"}
+LEGACY = "kalillac" + ".com"
+# A reference to the former hostname: its name not continued by further name characters. A hostname label
+# continues with a letter, digit or hyphen, and an identifier with an underscore, so the PostgreSQL routines of
+# schema kalillac whose names begin with "com" (kalillac.commercial_billing_closure_guard() and the like) are
+# not the domain, while the domain followed by a path, port, punctuation, a quote or the end of the text is.
+FORMER_DOMAIN = re.compile(r"kalillac[.]com(?![a-z0-9_-])", re.I)
 
 
 class Head(HTMLParser):
@@ -52,10 +58,10 @@ def test_former_domain_is_confined_to_exact_legacy_redirect_documentation():
         if b"\0" in data:
             continue
         for line in data.decode("utf-8", errors="replace").splitlines():
-            if re.search(r"kalillac[.]com", line, re.I):
+            if FORMER_DOMAIN.search(line):
                 found.append((name, line))
     # Each exception is an exact, reviewed deployment-contract sentence.
-    legacy = "kalillac" + ".com"
+    legacy = LEGACY
     expected_lines = [
         f"The legacy redirect domain is {legacy}; it remains operational until the final verified redirect cutover.",
         f"The future {legacy} redirect must preserve normal GET paths and query strings.",
@@ -63,6 +69,46 @@ def test_former_domain_is_confined_to_exact_legacy_redirect_documentation():
         "visitors receive a one-time new anonymous identity on the new domain.",
     ]
     assert found == [("site/DOMAIN-MIGRATION.md", line) for line in expected_lines], found
+
+
+@pytest.mark.parametrize("line", [
+    LEGACY,
+    LEGACY.upper(),
+    f"https://{LEGACY}",
+    f"https://{LEGACY}/privacy?ref=1",
+    f"https://www.{LEGACY}/",
+    f"http://app.{LEGACY}:8443/api",
+    f"support@{LEGACY}",
+    f"See {LEGACY}.",
+    f"See {LEGACY}, then kalillac.ai",
+    f'ORIGIN = "https://{LEGACY}"',
+    f"href='//{LEGACY}#top'",
+    f"({LEGACY})",
+    f"<{LEGACY}>",
+    f"[{LEGACY}]",
+    f"{LEGACY};",
+    f"`{LEGACY}`",
+    f"{LEGACY}\\path",
+])
+def test_the_former_domain_detector_finds_every_genuine_reference(line):
+    assert FORMER_DOMAIN.search(line), line
+
+
+@pytest.mark.parametrize("line", [
+    'GUARD_SIGNATURE = "kalillac.commercial_billing_closure_guard()"',
+    "SELECT kalillac.commercial_change_spending_hold(:paused, :revision, :now)",
+    "CREATE FUNCTION kalillac.commercial_billing_closure_guard() RETURNS trigger",
+    "kalillac.committed_rows",
+    "kalillac.com_settings",
+    "kalillac.com-archive",
+    "kalillac.comX",
+    "kalillac.ai",
+    "https://kalillac.ai/privacy",
+    "kalillac_com",
+    "kalillac com",
+])
+def test_the_former_domain_detector_ignores_identifiers_and_other_names(line):
+    assert not FORMER_DOMAIN.search(line), line
 
 
 @pytest.mark.parametrize("path", ROUTES)

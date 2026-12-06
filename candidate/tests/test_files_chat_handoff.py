@@ -171,3 +171,18 @@ def test_with_files_disabled_nothing_of_files_is_loaded():
         " any(p.startswith('/api/files') for p in a.api.openapi()['paths']))\n"))
     assert result.returncode == 0, result.stderr[-2000:]
     assert result.stdout.strip().splitlines()[-1] == "True False False"
+
+
+def test_with_files_disabled_the_plan_offers_no_files_and_no_file_route_exists():
+    """GET /api/plan is the one route that reads file capabilities outside the files block (behind
+    _file_chat_handoff): with files disabled it reports none and, having served, still loads nothing of
+    kalillac_files; no /api/files path answers."""
+    result = _run_app({"KALILLAC_SITE_ORIGIN": ORIGIN}, (
+        "import sys\nimport app_fastapi_candidate as a\nfrom fastapi.testclient import TestClient\n"
+        "client = TestClient(a.api, base_url='https://testserver')\n"
+        "plan = client.get('/api/plan')\n"
+        "routes = [client.get(path).status_code for path in ('/api/files', '/api/files/storage')]\n"
+        "print(plan.status_code, plan.json()['files'], any(m.startswith('kalillac_files') for m in sys.modules),"
+        " routes)\n"))
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert result.stdout.strip().splitlines()[-1] == "200 None False [404, 404]"

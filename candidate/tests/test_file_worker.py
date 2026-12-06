@@ -250,16 +250,71 @@ def test_memory_limit_stops_the_child():
 
 
 def test_the_application_reaches_files_only_behind_their_flag():
-    """Every reference the application makes to kalillac_files is inside the KALILLAC_FILES_ENABLED block
-    (test_files_chat_handoff.py proves that with the flag off nothing of it is even imported)."""
+    """Every reference the application makes to kalillac_files is inside the KALILLAC_FILES_ENABLED block, or
+    behind _file_chat_handoff, which only that block sets (test_files_chat_handoff.py proves that with the flag
+    off nothing of it is even imported, including by GET /api/plan)."""
     from pathlib import Path
+    from files_flag_isolation import references, violations
     candidate = Path(__file__).resolve().parents[1]
     source = (candidate / "app_fastapi_candidate.py").read_text(encoding="utf-8")
-    start = source.index('if os.getenv("KALILLAC_FILES_ENABLED"')
-    end = source.index('\n@api.get("/api/health")', start)
-    inside, outside = source[start:end], source[:start] + source[end:]
-    assert "from kalillac_files" in inside
-    assert "kalillac_files" not in outside.replace("nothing in kalillac_files is imported", "")
+    assert violations(source) == []
+    assert any(guard == "flag" for _line, guard in references(source))
+
+
+_ENABLED = 'os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}'
+_ISOLATED = f"""
+import os
+if os.getenv("KALILLAC_FILES_ENABLED", "").strip().lower() not in {{"1", "true", "yes", "on"}}:
+    storage = None
+_file_chat_handoff = None
+if {_ENABLED}:
+    from kalillac_files.router import build_files_router
+    _file_chat_handoff = build_files_router
+async def api_plan():
+    if _file_chat_handoff is not None:
+        from kalillac_files.assistant import CREATE_FORMATS
+"""
+
+
+@pytest.mark.parametrize("change", [
+    "import kalillac_files\n",
+    "from kalillac_files.router import FileService\n",
+    "import importlib\nrouter = importlib.import_module('kalillac_files.router')\n",
+    "def later():\n    from kalillac_files.intake import EXTENSIONS\n",
+    "if os.getenv('KALILLAC_FILES_ENABLED', '') not in {'1'}:\n    from kalillac_files.store import FileStore\n",
+    f"if {_ENABLED}:\n    pass\nelse:\n    from kalillac_files.store import FileStore\n",
+    "_file_chat_handoff = object()\n",
+    "def enable():\n    global _file_chat_handoff\n    _file_chat_handoff = object()\n",
+    "def local(_file_chat_handoff=1):\n    if _file_chat_handoff is not None:\n"
+    "        from kalillac_files.images import EXTENSIONS\n",
+    "def inner():\n    _file_chat_handoff = 1\n    if _file_chat_handoff is not None:\n"
+    "        import kalillac_files\n",
+], ids=["import", "from-import", "import-by-name", "in-a-function", "in-the-disabled-block",
+        "in-the-enabled-blocks-else", "handoff-set-outside", "handoff-set-by-a-function",
+        "handoff-argument", "handoff-local"])
+def test_the_flag_isolation_check_refuses_every_way_around_the_flag(change):
+    from files_flag_isolation import violations
+    assert violations(_ISOLATED) == []
+    assert violations(_ISOLATED + change), change
+
+
+def test_the_flag_isolation_check_requires_the_handoff_to_be_set_behind_the_flag():
+    from files_flag_isolation import violations
+    assert violations(_ISOLATED.replace("    _file_chat_handoff = build_files_router\n", "    pass\n"))
+
+
+@pytest.mark.parametrize("source, lines", [
+    ("import kalillac_files\n", [1]),
+    ("x = 1\nfrom kalillac_files.store import FileStore\n", [2]),
+    ("def f():\n    import kalillac_files.router as r\n", [2]),
+    ("import importlib\nimportlib.import_module('kalillac_files.store')\n", [2]),
+    ("NAME = 'kalillac_files'\n", [1]),
+    ('"""Served by the files package (kalillac_files.router)."""\n# kalillac_files.store reports this\n'
+     "def f():\n    '''kalillac_files.intake checks it.'''\n    return 1\n", []),
+], ids=["import", "from-import", "import-in-a-function", "import-by-name", "named-in-code", "documentation"])
+def test_the_package_check_finds_code_that_reaches_files_and_not_documentation(source, lines):
+    from files_flag_isolation import reaches
+    assert reaches(source) == lines
 
 
 # A child that reads its whole request, then never finishes on its own.

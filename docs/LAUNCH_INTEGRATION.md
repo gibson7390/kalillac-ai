@@ -274,6 +274,52 @@ product also refuses:
 
 B had stopped both admin tests at their grants before. Test identities and the manifest digest are unchanged.
 
+## 0j. V3 at `38d9b844` and the test-only corrections
+
+V1 and V2 were accepted at `38d9b844` (tag `accepted-v1v2-38d9b844`). All eight V3 runs were pushes of `38d9b844`,
+first attempt only, with no rerun. They used 138.1 actual and 142 billed runner-minutes. The evidence is kept outside the
+repository, with a sha256 record.
+
+| Run | Workflow | Result |
+| --- | --- | --- |
+| 47607693091 | safety-helpfulness | success: 820/820 passed, 0 skipped; 158 controls |
+| 47607721131 | encryption-foundation | success: 618/618, no skips |
+| 47607715461 | encryption-s2 | success: 290 + 220 + 23 + 23 cases, 0 skipped; boundary: 0 violations in 211 runtime files |
+| 47607727834 | encryption-s3 | success: 207/207 against the pinned list; 98/98 controls detected |
+| 47607734803 | spaces | success: 1274/1274 |
+| 47607684932 | code-structure | failure: 2610 collected (as expected), 1 failed; the steps after the focused suite were skipped |
+| 47607709517 | file-generation | failure: 1349 passed, 4 failed |
+| 47607700897 | subscription-foundation | failure: every test that ran passed; both jobs stopped at stale exact counts (1819 ran against 1803 pinned, 193 against 192), so 12 later steps were skipped |
+
+The causes were all in tests. The corrections change tests and workflows only:
+
+| Workflow | Cause | Correction |
+| --- | --- | --- |
+| code-structure | `kalillac[.]com` had no boundary and matched PostgreSQL routines of schema `kalillac` (`kalillac.commercial_billing_closure_guard()`, `kalillac.commercial_change_spending_hold(...)`). | `FORMER_DOMAIN` matches the domain only where no letter, digit, `_` or `-` follows it. It has 17 genuine-reference controls (URLs, subdomains, ports, mail, punctuation, quotes, upper case) and 11 identifier controls. The three reviewed DOMAIN-MIGRATION sentences are still the only matches. |
+| file-generation | The files-flag checks sliced the application text up to `/api/health`. Since `7880d597`, `/api/plan` imports `kalillac_files` behind `_file_chat_handoff`, which only the files block sets. The package checks also read comments and docstrings as references. | `tests/files_flag_isolation.py` reads the syntax tree. A reference is allowed only in the files-enabled block (not its `else`, and not the disabled `not in` block) or behind the module's own `_file_chat_handoff`, which must be bound once to None and set only in that block, with no function rebinding it. 11 controls show it refusing every way around the flag. Packages are refused any import, or any code string naming `kalillac_files`; 6 controls. With files disabled, `GET /api/plan` reports no files, loads nothing of `kalillac_files`, and `/api/files` paths return 404 (new test). |
+| file-generation | The ledger of `test_space_file_recovery` was a separate database with no users. Since `d96edf8` (0031), `finance_reservations.account_id` references `kalillac.users`, so a signed-in reservation failed its foreign key (`PROVIDER_CEILING_DATABASE_FAILED IntegrityError`, then 502; reproduced). | The ledger database holds the Space world's accounts. Foreign keys stay enforced, and both reservations are now asserted charged to the signed-in account. |
+| subscription-foundation | The exact counts were pinned at `6fbbcc37` and never updated. | Reconciled by collection at `6fbbcc37` (it reproduces every pinned count) and at the correction, identity by identity. The new counts are 1803 -> 1819, Slice 3 983 -> 1083 (+100 unsafe-request-guard cases), V1-02A 192 -> 193, and V1-02D 877 -> 973 (+96). The other counts are unchanged; the Linux-only files are unchanged since `6fbbcc37`. |
+
+Every step after a job's setup now runs even when an earlier count gate fails, and the job still fails, so one
+gate cannot hide other suites. These are `if: !cancelled() && <setup step> succeeded` conditions on the
+subscription-foundation `suites` (after install) and `billing-postgres` (after the migrations) jobs, on code-structure
+(after the browser check, which follows the site build) and on the file-generation gate. Exact counts remain;
+no minimum-count checks were introduced.
+
+The suites job removed no test without a reviewed successor. Random parameter ids (generated UUIDs and passwords)
+regenerate at every collection, and two transition refusal cases were renamed by their expected message. The 9
+removed tests belong to behaviour that the commercial corrections changed:
+
+| Removed (at `6fbbcc37`) | Commit | Successor |
+| --- | --- | --- |
+| `test_billing.py::test_scheduled_cancellation_is_paid_only_through_period_plus_grace` | `1d0e118` | `test_scheduled_cancellation_is_paid_only_through_period_end` |
+| `test_billing_reconciliation.py::test_billing_row_without_subscription_or_session_is_nothing_to_reconcile` | `1d0e118` | `test_billing_row_with_only_an_unknown_checkout_attempt_is_escalated_not_cleared` |
+| `test_billing_concurrency.py::test_reconciliation_locks_before_fetching_stripe_truth` | `df002dd` | `test_reconciliation_takes_the_gate_before_stripe_and_the_account_row_only_at_commit` |
+| `test_billing_reconciliation.py::test_reconcile_locks_the_account_before_reading_or_calling_stripe` | `df002dd` | `test_reconcile_takes_the_gate_before_reading_or_calling_stripe_and_the_row_lock_after` |
+| `test_billing_reconciliation.py::test_limits_precede_the_lock_and_the_lock_precedes_reads_stripe_and_writes` | `df002dd` | `test_limits_and_the_gate_precede_reads_and_stripe_and_the_row_lock_follows_stripe` |
+| `test_billing_reconciliation.py::test_a_database_timeout_on_the_lock_is_busy_before_any_read_or_stripe_call[lock-timeout, statement-timeout]` | `df002dd` | `..._on_the_gate_is_busy_before_any_read_or_stripe_call[both]`, plus `..._on_the_account_row_at_commit_is_busy_and_keeps_nothing[both]` |
+| `test_billing_reconcile_tool.py::test_a_database_timeout_is_reconciliation_busy[lock-lock-timeout, lock-statement-timeout]` | `df002dd` | `[gate-*]` and `[account-row-at-commit-*]` |
+
 ## 1. What was integrated
 
 | Commit | What | Notes |

@@ -415,8 +415,15 @@ def test_dispatched_provider_calls_stay_charged_when_the_reply_fails_and_a_retry
     import finance_test_support as f
     from kalillac_routing import provider_controls, provider_usage
     from test_finance_ledger import make
+    from kalillac_db.models import FinanceReservation, User
     (tmp_path / "ledger").mkdir()
     ledger = make(tmp_path / "ledger")
+    # A signed-in request's reservation names its account (finance_reservations.account_id references
+    # kalillac.users, enforced here as in PostgreSQL): the ledger's database holds the same accounts as the
+    # Space world, as one deployment database does.
+    with ledger.factory() as session, session.begin():
+        for key, user in files.world.users.items():
+            session.add(User(id=user, email=f"ledger-{key}@example.test", password_hash="synthetic-hash"))
     monkeypatch.setattr(provider_controls, "SERVICE", ledger.service)
     files.service.request_scope = app._file_request_scope             # The application's own provider controls.
     model = files.model
@@ -441,6 +448,8 @@ def test_dispatched_provider_calls_stay_charged_when_the_reply_fails_and_a_retry
     # Both dispatched calls are accounted for: settled and charged (the failed one at its full reservation, its
     # cost being unknown), never released because the reply around them failed.
     assert len(reserved) == 2 and all(r["state"] == "settled" and r["charged"] > 0 for r in reserved), reserved
+    with ledger.factory() as session:                                # Each charged to the signed-in account.
+        assert [r.account_id for r in session.query(FinanceReservation)] == [files.world.users["a"]] * 2
     settled_before = f.buckets(ledger.factory)
     assert all(values[1] > 0 for values in settled_before.values())
     retried = send(api, space_id, conversation_id, "Plan", request_id=key, file_format="docx")

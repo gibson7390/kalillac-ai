@@ -66,6 +66,7 @@ jobs:
       # test_account_storage.py's files-on storage-route case imports typst, docx, pptx and openpyxl and would
       # otherwise be skipped, which the completeness check below refuses. The same files as billing-postgres.
       - name: Install the repository's pinned dependencies
+        id: setup
         run: >-
           python -m pip install
           -r requirements-production-lock.txt
@@ -123,7 +124,12 @@ jobs:
           --junitxml="$RUNNER_TEMP/subscription-foundation.xml"
 
       # A green run must mean every test executed: exactly the expected
-      # number collected (1803, from `pytest --collect-only` over the files: 1723 before Phase 4C.3's 80, the account
+      # number collected (1819: the commercial billing corrections of 1d0e118 and df002dd removed 9 tests of the
+      # behaviour they changed and added 25, among them those tests' successors (paid only through the period end,
+      # not a grace period; the billing gate before Stripe and the account row only at commit instead of an
+      # account lock across Stripe; an unknown Checkout attempt escalated, not "nothing to reconcile"),
+      # 1803 -> 1819 (docs/LAUNCH_INTEGRATION.md §0j lists them);
+      # 1803, from `pytest --collect-only` over the files: 1723 before Phase 4C.3's 80, the account
       # allowance (26) and storage (18) reports of the accounting workstream, the account preferences (23) and the
       # chat's response length (13); 1699 before the 24 chat expected-account
       # tests of test_chat_expected_account.py (Phase 4C.2 chat account binding); 1680 before the 19 expected-account
@@ -135,6 +141,7 @@ jobs:
       # above), and none skipped, failed or errored. A missing stripe package
       # would skip the Stripe adapter tests, so it fails the run instead.
       - name: Require every test to have run
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/subscription-foundation.xml" <<'PY'
           import sys
@@ -143,13 +150,14 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1803, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1819, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the subscription foundation verification did not run completely")
           PY
 
       # These explicit modules also cover real launcher subprocesses using
       # host-file ownership, loopback sockets and SQLite; no PostgreSQL needed.
       - name: Run the Slice 2 password-work and launcher regressions
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -165,6 +173,7 @@ jobs:
       # a probe timeout and its late result, and the preview supervisor's record of the cause): 113.
       # No skip is expected, including for launcher subprocess coverage.
       - name: Require every Slice 2 security test to have run
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/slice-2-security.xml" <<'PY'
           import sys
@@ -178,6 +187,7 @@ jobs:
           PY
 
       - name: Run the Slice 3 registration security contracts
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -192,6 +202,7 @@ jobs:
       # case was removed or weakened. 950 (Phase 4C.2): the same parametrized cases for the one new account
       # mutation, PUT /api/account/profile (33). 983 (Phase 4C.3): the same cases for PUT /api/account/preferences (33).
       - name: Require every Slice 3 security test
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/slice-3-security.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -199,10 +210,12 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          assert totals == {"tests": 983, "skipped": 0, "failures": 0, "errors": 0}
+          # 983 -> 1083: test_unsafe_request_guard.py added 100 cases (none removed) after the last green run.
+          assert totals == {"tests": 1083, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       - name: Verify Linux protected registration files
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: |
           set -o pipefail
           sudo "$(command -v python)" -B candidate/tools/verify_registration_protected_files.py | tee "$RUNNER_TEMP/registration-protected-files.log"
@@ -312,6 +325,7 @@ jobs:
       # env.py assumes the owner role, so migrated objects are owner-owned
       # and the runtime role receives table DML only.
       - name: Apply the Alembic migrations
+        id: migrate
         working-directory: candidate
         env:
           KALILLAC_DB_ENABLED: "true"
@@ -322,6 +336,7 @@ jobs:
 
       # Round-trip only recovery in this job's disposable service container.
       - name: Verify PostgreSQL recovery downgrade and upgrade
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_DB_ENABLED: "true"
@@ -334,6 +349,7 @@ jobs:
 
       # Round-trip only email verification (0009) the same way.
       - name: Verify PostgreSQL email-verification downgrade and upgrade
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_DB_ENABLED: "true"
@@ -347,6 +363,7 @@ jobs:
       # The tool uses an in-process fake Stripe; it never contacts Stripe.
       # A green run requires its exit status 0 and every check passing.
       - name: Run the PostgreSQL billing verification
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_DB_USER: kalillac_staging_app
@@ -359,6 +376,7 @@ jobs:
 
       # Provider-neutral in-memory email only. No real delivery or Stripe call.
       - name: Run the PostgreSQL account-recovery verification
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_DB_USER: kalillac_staging_app
@@ -371,6 +389,7 @@ jobs:
 
       # Provider-neutral in-memory email only. No real delivery or Stripe call.
       - name: Run the PostgreSQL email-verification verification
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         env:
           KALILLAC_DB_USER: kalillac_staging_app
@@ -384,6 +403,7 @@ jobs:
 
       # Actual R/A connections and synthetic keys/email; no provider calls.
       - name: Run the real PostgreSQL registration contracts
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -393,6 +413,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/registration-postgres.xml"
 
       - name: Require every PostgreSQL registration test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/registration-postgres.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -404,6 +425,7 @@ jobs:
           PY
 
       - name: Verify protected production-style bootstrap and rotation
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           set -o pipefail
           sudo env KALILLAC_REGISTRATION_TEST_POSTGRES_URL="$KALILLAC_REGISTRATION_TEST_POSTGRES_URL" KALILLAC_REGISTRATION_REQUIRE_POSTGRES=true "$(command -v python)" -B candidate/tools/verify_registration_bootstrap.py | tee "$RUNNER_TEMP/registration-bootstrap.log"
@@ -417,6 +439,7 @@ jobs:
       # Actual collect-only result for the two explicit modules: 96 tests.
       # The existing disposable PostgreSQL requirement makes missing PG fail.
       - name: Run V1-01 original-session authorization contracts
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -426,6 +449,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/v1-01-security.xml"
 
       - name: Require every V1-01 authorization test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/v1-01-security.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -439,6 +463,7 @@ jobs:
       # Actual collect-only result for the two explicit modules: 192 tests
       # (65 unit/graph/DDL + 127 real PostgreSQL). Missing PG fails as above.
       - name: Run V1-02A account-security schema preparation contracts
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -448,6 +473,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/v1-02a-schema.xml"
 
       - name: Require every V1-02A schema preparation test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/v1-02a-schema.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -455,12 +481,14 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          assert totals == {"tests": 192, "skipped": 0, "failures": 0, "errors": 0}
+          # 192 -> 193: test_v1_schema.py's operator-only modules are never imported by the application.
+          assert totals == {"tests": 193, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Actual collect-only result for the two explicit modules: 117 tests
       # (13 unit/graph/DDL + 104 real PostgreSQL). Missing PG fails as above.
       - name: Run V1-02B private session-revocation authority contracts
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -470,6 +498,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/v1-02b-revocation.xml"
 
       - name: Require every V1-02B revocation authority test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/v1-02b-revocation.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -483,6 +512,7 @@ jobs:
       # Actual collect-only result for the two explicit modules: 154 tests
       # (18 unit/graph/DDL + 136 real PostgreSQL). Missing PG fails as above.
       - name: Run V1-02C private session issuance and epoch contracts
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -492,6 +522,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/v1-02c-issuance.xml"
 
       - name: Require every V1-02C issuance and epoch test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/v1-02c-issuance.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -522,6 +553,7 @@ jobs:
       # with its own credential in the
       # disposable database only. Missing PG fails as above.
       - name: Run V1-02D service connection, sign-out, password, quarantine and deletion-request authority contracts and the V1 account routes
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         working-directory: candidate
         run: >-
           python -m pytest
@@ -579,6 +611,7 @@ jobs:
           --junitxml="$RUNNER_TEMP/v1-02d-authority.xml"
 
       - name: Require every V1-02D service connection, sign-out, password, quarantine and deletion-request test
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           python - "$RUNNER_TEMP/v1-02d-authority.xml" <<'PY'
           import sys, xml.etree.ElementTree as ET
@@ -602,12 +635,16 @@ jobs:
           # 876 (Phase 4C.3): the accounting workstream's one-snapshot allowance and storage reports on PostgreSQL (12)
           # and the account preferences: migration 0029, its grants and the V1 catalog, V1-mode saves (10).
           # 877 (Phase 4C.3 refinement): a staging web root gets the approved favicon (test_staging_files.py +1).
-          assert totals == {"tests": 877, "skipped": 0, "failures": 0, "errors": 0}
+          # 877 -> 973: +96 from the closure, account-support and rebind/refence work (test_v1_account_routes.py 5,
+          # test_v1_account_support.py 10, test_v1_transition.py 52 and test_v1_transition_postgres.py 29); none
+          # removed (two refusal cases only renamed by their expected message).
+          assert totals == {"tests": 973, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an
       # ancestor owned by another user exchanged immediately before the delete. Disposable fixtures only.
       - name: Run the local staging reset and stop tests as root
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           echo "kernel $(uname -r)"
           sudo "$(command -v python)" -B -m pytest candidate/tests/test_local_reset.py candidate/tests/test_independent_final_f1.py --deselect candidate/tests/test_local_reset.py::test_pg_running_reads_a_real_pg_ctl_status -q -ra -p no:cacheprovider --junitxml="$RUNNER_TEMP/local-reset-root.xml"
@@ -626,6 +663,7 @@ jobs:
       # launcher from deploy/staging/settings.env.template, and check it over HTTP. Synthetic values
       # only; no provider is contacted.
       - name: Verify a provisioned deployment starts the application from the staging template
+        if: ${{ !cancelled() && steps.migrate.outcome == 'success' }}
         run: |
           set -o pipefail
           sudo env KALILLAC_REGISTRATION_TEST_POSTGRES_URL="$KALILLAC_REGISTRATION_TEST_POSTGRES_URL" "$(command -v python)" -B candidate/tools/verify_provisioned_boot.py | tee "$RUNNER_TEMP/provisioned-boot.log"
