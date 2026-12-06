@@ -85,7 +85,8 @@ documentation as of 2026-12-06.
   Then, off the server:
   `package.sh` for `$V`, and the web root built from `$V`'s `site/` (`npm ci && npm run build`, then
   `deploy/staging/build_webroot.py`), with sha256 sums of both.
-* **A2, owner, Stripe test mode:** section 5 below. About 15 minutes in the Dashboard.
+* **A2, owner, Stripe test mode:** section 5 below. **Done 2026-12-06** (the outcome column there); the object ids
+  are in the operator's private execution record, not in this repository.
 * **A3, owner, Cloudflare:**
   * turn on Zero Trust (free plan);
   * create a tunnel `kalillac-staging-temp`, with public hostname `staging.kalillac.ai` to `http://127.0.0.1:8080`
@@ -153,7 +154,8 @@ recovery from a point through the restore handoff, with its deliberate halt and 
   * remove the two Access applications, or keep them disabled for the next staging.
 * **Stripe (test mode):**
   * delete the staging webhook endpoint;
-  * roll the test secret key so the copy that was on the server is dead.
+  * delete the restricted key `kalillac-staging-temp`, so the copy that was on the server is dead (no shared key
+    was ever installed there, so none needs rolling).
 * **Resend:** delete the staging key only if it was created for this rehearsal (otherwise keep it).
 * **AI providers:** delete the staging keys or projects.
 
@@ -172,17 +174,17 @@ a $1 monthly test Price. Its webhook URL ended in `/api/billing/stripe/webhook-s
 the application, which has only ever served `/api/billing/stripe/webhook`, so it was a path mapping on the server of
 that time (most likely the earlier V31 staging on the production droplet's port 8002).
 
-| Stripe object | Decision | Why |
-| --- | --- | --- |
-| The sandbox account itself | **Reuse** | Test mode costs nothing and keeps the history |
-| The Premium product | **Reuse** | Name and description can be updated in place |
-| The $1 monthly Price | **Keep, archive** | Prices cannot change amount. Archived, it cannot start a new Checkout, and staging does not list it in `KALILLAC_STRIPE_ALLOWED_PRICE_IDS` |
-| A $14.99 monthly Price | **New, required** | The approved price. Set it as the product's default and as `KALILLAC_STRIPE_PRICE_ID` and the only allowed Price |
-| Customer Portal configuration | **Reuse, check** | Cancellation and payment-method updates allowed. If plan switching lists products, it must not offer the $1 Price. The return link is set per session by the application |
-| Test subscriptions left from October | **Check, cancel if any remain** | Renewals would send events about customers staging does not know |
-| The `/webhook-staging` endpoint | **Disable before the rehearsal** (keep it for history) | Wrong path for the new Nginx and Access rules, an older event list, and its signing secret may still sit on the production server |
-| A webhook endpoint at `https://staging.kalillac.ai/api/billing/stripe/webhook` | **New, required** | The 16 events in `docs/STRIPE_TEST_MODE_SETUP.md` section 1, including refunds, disputes and expired Checkouts that October did not cover. Its own signing secret exists nowhere else |
-| Test secret key (`sk_test_`) | **Reuse** only if it is in your own secret store and was never installed on the production droplet. **Otherwise roll it** | Staging credentials must be isolated. Rolling a test key costs nothing |
+| Stripe object | Decision | Why | Outcome (2026-12-06) |
+| --- | --- | --- | --- |
+| The sandbox account itself | **Reuse** | Test mode costs nothing and keeps the history | Reused |
+| The Premium product | **Reuse** | Name and description can be updated in place | Reused, unchanged (named as a staging test product; renaming is optional) |
+| The $1 monthly Price | **Keep, archive** | Prices cannot change amount. Archived, it cannot start a new Checkout, and staging does not list it in `KALILLAC_STRIPE_ALLOWED_PRICE_IDS` | Archived, after checking: no subscription, payment link or pricing table used it, and the portal does not offer it |
+| A $14.99 monthly Price | **New, required** | The approved price. Set it as the product's default and as `KALILLAC_STRIPE_PRICE_ID` and the only allowed Price | Created (USD, monthly) and set as the default |
+| Customer Portal configuration | **Reuse, check** | Cancellation and payment-method updates allowed. If plan switching lists products, it must not offer the $1 Price. The return link is set per session by the application | Unchanged: cancel at period end, payment-method updates, no plan switching |
+| Test subscriptions left from October | **Check, cancel if any remain** | Renewals would send events about customers staging does not know | None exist (no subscription and no test clock in the sandbox) |
+| The `/webhook-staging` endpoint | **Disable before the rehearsal** (keep it for history) | Wrong path for the new Nginx and Access rules, an older event list, and its signing secret may still sit on the production server | Disabled, kept. Its URL is on the former domain `kalillac.com`, so leaving it enabled would have sent rehearsal events toward that host |
+| A webhook endpoint at `https://staging.kalillac.ai/api/billing/stripe/webhook` | **New, required** | The 16 events in `docs/STRIPE_TEST_MODE_SETUP.md` section 1, including refunds, disputes and expired Checkouts that October did not cover. Its own signing secret exists nowhere else | Created: API version `2026-11-18.endive` (the endive line of the SDK's pinned `2026-09-30.endive`; monthly releases are backward-compatible), snapshot payloads, 16 events. Its secret is not yet revealed |
+| Test secret key (`sk_test_`) | **Reuse** only if it is in your own secret store and was never installed on the production droplet. **Otherwise roll it** | Staging credentials must be isolated. Rolling a test key costs nothing | Neither: the sandbox offers no new standard key, and rolling would change a shared key. A new **restricted** test key made only for staging, with the permissions in `docs/STRIPE_TEST_MODE_SETUP.md` section 1; revoke it in phase F. Existing keys unchanged |
 
 What October does not cover, and the rehearsal therefore must:
 * the billing code since `bf0d0f65` (the closure guard, reconciliation gates, customer-wide closure checks,
@@ -200,9 +202,9 @@ Price, portal and endpoint: test objects do not carry over.
 
 1. Decide whether the approved homepage `7719b4e` is in the rehearsed release (A1). Without it, the release is the
    accepted `3e5231ab` and nothing waits.
-2. Stripe test mode: create the $14.99 Price; archive the $1 Price; cancel any leftover test subscriptions; check
+2. ~~Stripe test mode: create the $14.99 Price; archive the $1 Price; cancel any leftover test subscriptions; check
    the portal; disable the `/webhook-staging` endpoint; add the new endpoint; decide whether to reuse or roll the
-   test key.
+   test key.~~ Done 2026-12-06 (section 5).
 3. Cloudflare: Zero Trust on, the tunnel, two Access applications, the Service Auth token.
 4. Resend: confirm the domain and the staging key (no new key unless a check fails).
 5. AI keys: staging-only, with the hard limits in section 3.
