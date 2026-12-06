@@ -12,7 +12,7 @@
        <html>. It stores nothing but that choice, and only when the customer makes one. -->
   <script src="appearance.js?v=20261204-nc4c3b"></script>
   <link rel="stylesheet" href="vendor/katex/katex.min.css?v=0.18.4">
-  <link rel="stylesheet" href="app.css?v=20261204-nc4c3b">
+  <link rel="stylesheet" href="app.css?v=20261205-sci2">
 </head>
 <body>
   <!-- The chat workspace at /app/: reached directly, or from the homepage's
@@ -24,11 +24,15 @@
          of the bar holds only what is true for every visitor now. -->
     <header class="app-header">
       <div class="app-header-inner">
+        <div class="app-header-start">
+        <!-- Phones and narrow windows, where Spaces may be used: opens the My Spaces drawer (#spaces-drawer). -->
+        <template id="nav-menu-template"><button type="button" class="nav-menu-btn" id="nav-menu-btn" aria-label="My Spaces" aria-haspopup="dialog" aria-controls="spaces-drawer"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h16"/></svg></button></template>
         <div class="brand has-logo">
           <!-- The production logo from the first frame, at its own aspect ratio;
                the wordmark replaces it only if it fails to load. -->
           <img src="/assets/kalillac-ai-logo-reversed.png?v=20261124-logo2" alt="Kalillac AI" class="brand-logo" id="brand-logo" width="172" height="64">
           <span class="brand-name" id="brand-name">Kalillac AI</span>
+        </div>
         </div>
         <div class="app-header-end">
           <!-- Where Spaces are on and this browser's account may use them, the button that opens them. -->
@@ -47,16 +51,30 @@
       </div>
     </header>
 
+    <div class="app-body">
+    <!-- My Spaces beside the conversation, on wide screens, for an account that may use Spaces (app.js shows it).
+         Not a dialog: the conversation and the message box stay usable beside it. Hiding it only hides it. Every
+         name in it comes from the account's own data and is only ever set as text. -->
+    <aside class="spaces-side" id="spaces-side" aria-label="My Spaces" hidden>
+      <button type="button" class="side-toggle" id="spaces-side-toggle" aria-expanded="true" aria-controls="spaces-side-panel" title="Hide My Spaces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m15 18-6-6 6-6"/></svg><span class="sr-only" id="spaces-side-toggle-text">Hide My Spaces</span></button>
+      <div class="side-panel" id="spaces-side-panel">
+        <h2 class="side-title">My Spaces</h2>
+        <button type="button" class="nav-new" id="spaces-side-new" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="M12 5v14"/></svg>New Space</button>
+        <p class="nav-status" id="spaces-side-status" role="status" aria-live="polite"></p>
+        <ul class="nav-tree" id="spaces-side-tree" aria-label="Spaces and conversations"></ul>
+      </div>
+    </aside>
+    <div class="app-main">
     <!-- Shown only while a conversation from a Space is open: where it is (the Space and the conversation)
          and its save status, which app.js sets only from what the server has confirmed. -->
     <div class="space-bar" id="space-bar" hidden>
       <div class="space-bar-inner">
-        <span class="space-bar-label"><svg class="space-bar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/><path d="M8 13h8"/><path d="M8 16h5"/></svg><span class="sr-only">Space: </span><strong id="space-bar-name"></strong><span class="space-bar-title" id="space-bar-title"></span></span>
+        <span class="space-bar-label"><button type="button" class="space-crumb" id="space-bar-space" aria-haspopup="dialog"><svg class="space-bar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg><span class="sr-only">Space: </span><strong id="space-bar-name"></strong></button><span class="space-crumb-rest" id="space-bar-rest"><svg class="space-crumb-sep" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg><span class="sr-only" id="space-bar-sep-text"></span><span class="space-bar-title" id="space-bar-title"></span></span></span>
         <span class="space-save" id="space-save" role="status" aria-live="polite" data-state="auto"><svg class="space-save-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="space-save-check" d="M5 12.5l4.5 4.5L19 7.5"/><circle class="space-save-dot" cx="12" cy="12" r="4"/><path class="space-save-alert" d="M12 7v6M12 16.5v.5"/></svg><span id="space-save-text">Saves automatically</span></span>
         <span class="space-bar-actions">
-          <button type="button" class="space-leave space-bar-action" id="space-conversations" aria-haspopup="dialog">Conversations</button>
-          <button type="button" class="space-leave space-bar-action" id="space-new">New conversation</button>
-          <button type="button" class="space-leave space-exit" id="space-leave"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 16l-4-4 4-4"/><path d="M6 12h10"/></svg>Exit Space</button>
+          <button type="button" class="space-leave space-bar-action" id="space-conversations" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>Conversations</button>
+          <button type="button" class="space-leave space-bar-action" id="space-new"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="M12 5v14"/></svg><span>New<span class="space-new-more"> conversation</span></span></button>
+          <button type="button" class="space-leave space-exit" id="space-leave"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M14 4h4a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><path d="M10 16l-4-4 4-4"/><path d="M6 12h10"/></svg><span>Exit<span class="space-exit-more"> Space</span></span></button>
         </span>
       </div>
     </div>
@@ -127,6 +145,11 @@
              account: a Premium account may use them; anyone else sees why not, and nothing is uploaded. -->
         <template id="file-menu-template">
           <div class="file-menu" id="file-menu" hidden>
+            <!-- On a phone the menu is a sheet from the bottom of the screen, with its own Close. -->
+            <div class="file-menu-sheet-head" id="file-menu-sheet-head" hidden>
+              <span class="file-menu-handle" aria-hidden="true"></span>
+              <button type="button" class="file-menu-close" id="file-menu-close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg><span class="sr-only">Close</span></button>
+            </div>
             <div class="file-menu-note" id="file-menu-note" hidden>
               <p class="file-menu-note-text" id="file-menu-note-text"></p>
               <p class="file-menu-note-actions" id="file-menu-note-actions"></p>
@@ -244,7 +267,57 @@
         <button type="button" class="app-footer-button" id="appearance-btn" aria-haspopup="dialog">Appearance</button>
       </footer>
     </div>
+    </div>
+    </div>
   </div>
+
+  <!-- My Spaces on phones and narrow windows: the same list as the wide screen's side panel, in a native modal dialog
+       (focus stays inside, Escape closes it, focus returns to the menu button). Closing it only closes it. -->
+  <dialog class="spaces-drawer" id="spaces-drawer" aria-labelledby="spaces-drawer-title">
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <span class="drawer-brand" id="spaces-drawer-brand" aria-hidden="true"></span>
+        <button type="button" class="drawer-close" id="spaces-drawer-close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg><span class="sr-only">Close My Spaces</span></button>
+      </div>
+      <div class="drawer-body">
+        <button type="button" class="nav-new" id="spaces-drawer-new" aria-haspopup="dialog"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12h14"/><path d="M12 5v14"/></svg>New Space</button>
+        <h2 class="drawer-title" id="spaces-drawer-title">My Spaces</h2>
+        <p class="nav-status" id="spaces-drawer-status" role="status" aria-live="polite"></p>
+        <ul class="nav-tree" id="spaces-drawer-tree" aria-label="Spaces and conversations"></ul>
+        <!-- Fixed copy. -->
+        <div class="drawer-card">
+          <p class="drawer-card-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>About Spaces</p>
+          <p class="drawer-card-text">Keep conversations organized by project. Each Space can have its own instructions.</p>
+        </div>
+        <!-- The plan, only as the server stated it (app.js showPlan); hidden until then. -->
+        <div class="drawer-card drawer-plan" id="spaces-drawer-plan" hidden>
+          <p class="drawer-plan-line"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span id="spaces-drawer-plan-text"></span></p>
+          <a class="drawer-plan-link" id="spaces-drawer-upgrade" href="/account/premium" target="_blank" rel="noopener" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/><path d="M5 21h14"/></svg>Upgrade to Premium</a>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Renaming or deleting a Space or a conversation (from the Spaces dialog's menus): a small native modal dialog
+       over it. The words and the request are app.js's; Cancel and Escape change nothing. -->
+  <dialog class="space-ask" id="space-ask" aria-labelledby="space-ask-title" aria-describedby="space-ask-text">
+    <form class="space-ask-panel" id="space-ask-form" autocomplete="off" novalidate>
+      <div class="space-ask-head">
+        <h2 class="space-ask-title" id="space-ask-title"><svg class="space-ask-danger-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/></svg><span id="space-ask-title-text"></span></h2>
+        <button type="button" class="space-ask-x" id="space-ask-x"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg><span class="sr-only">Cancel</span></button>
+      </div>
+      <p class="space-ask-text" id="space-ask-text"></p>
+      <div class="space-ask-field" id="space-ask-field" hidden>
+        <label class="space-ask-label" for="space-ask-input" id="space-ask-label"></label>
+        <input type="text" class="space-ask-input" id="space-ask-input" spellcheck="false">
+      </div>
+      <p class="space-ask-error" id="space-ask-error" role="alert"></p>
+      <div class="space-ask-actions">
+        <button type="button" class="space-ask-cancel" id="space-ask-cancel">Cancel</button>
+        <button type="submit" class="space-ask-confirm" id="space-ask-confirm"></button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- The anonymous daily-limit notice. Fixed copy only; app.js opens it as a
        native modal dialog for the anonymous_daily_limit_reached response. -->
@@ -307,7 +380,19 @@
     <div class="spaces-dialog-panel" id="spaces-dialog-panel">
       <!-- Always in view: the title, the search (once there are enough Spaces to need one) and the status. -->
       <div class="spaces-dialog-head">
-        <h2 class="spaces-dialog-title" id="spaces-dialog-title" tabindex="-1" autofocus>Spaces</h2>
+        <div class="spaces-dialog-top">
+          <button type="button" class="spaces-back" id="spaces-back" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m15 18-6-6 6-6"/></svg><span class="sr-only">All Spaces</span></button>
+          <svg class="spaces-title-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+          <h2 class="spaces-dialog-title" id="spaces-dialog-title" tabindex="-1" autofocus>My Spaces</h2>
+          <!-- The open Space's own actions: rename it, delete it (each confirmed in #space-ask). -->
+          <div class="spaces-menu-wrap" id="spaces-space-menu-wrap" hidden>
+            <button type="button" class="spaces-more-btn" id="spaces-space-menu-btn" aria-expanded="false" aria-controls="spaces-space-menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg><span class="sr-only">Space options</span></button>
+            <div class="spaces-menu" id="spaces-space-menu" hidden>
+              <button type="button" class="spaces-menu-item" id="spaces-space-rename">Rename</button>
+              <button type="button" class="spaces-menu-item spaces-danger" id="spaces-space-delete">Delete Space</button>
+            </div>
+          </div>
+        </div>
         <!-- What a Space is, in plain words, with the difference from the temporary chat. Fixed copy. -->
         <div class="spaces-dialog-hint" id="spaces-dialog-hint">
           <p class="spaces-intro-lead">Spaces keep a project’s conversations together and save them to your account. Each Space can have its own instructions.</p>
@@ -324,10 +409,17 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg>
           <input type="search" id="spaces-search-input" placeholder="Search Spaces…" autocomplete="off" spellcheck="false" enterkeyhint="search" aria-controls="spaces-list">
         </div>
+        <!-- One Space: its conversations, or its instructions. -->
+        <div class="spaces-tabs" id="spaces-tabs" role="tablist" aria-label="This Space" hidden>
+          <button type="button" class="spaces-tab" role="tab" id="spaces-tab-conversations" aria-selected="true" aria-controls="spaces-dialog-body"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>Conversations</button>
+          <button type="button" class="spaces-tab" role="tab" id="spaces-tab-instructions" aria-selected="false" aria-controls="spaces-dialog-body" tabindex="-1"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></svg>Instructions</button>
+        </div>
         <p class="spaces-status" id="spaces-status" role="status" aria-live="polite"></p>
       </div>
       <!-- The only part that scrolls: managing the open Space, then the list. -->
       <div class="spaces-dialog-body" id="spaces-dialog-body">
+        <!-- In a Space: New conversation (the form below moves here), above its conversations. -->
+        <div class="spaces-new-slot" id="spaces-new-slot"></div>
         <div class="spaces-group" id="spaces-manage-group" hidden>
           <h3 class="spaces-group-label" id="spaces-manage-label">Manage this Space</h3>
           <div class="spaces-manage" id="spaces-manage"></div>
@@ -347,7 +439,6 @@
           <button type="submit" class="spaces-new-submit spaces-primary" id="spaces-new-submit">Create</button>
         </form>
         <div class="spaces-dialog-actions">
-          <button type="button" class="spaces-secondary" id="spaces-back" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 6l-6 6 6 6"/></svg>All Spaces</button>
           <button type="button" class="spaces-secondary spaces-close" id="spaces-close">Close</button>
         </div>
       </div>
@@ -387,6 +478,6 @@
   <script src="vendor/katex/katex.min.js?v=0.18.4"></script>
   <script src="vendor/katex/contrib/auto-render.min.js?v=0.18.4"></script>
   <script src="vendor/highlight/highlight.min.js?v=11.12.0"></script>
-  <script src="app.js?v=20261204-nc4c3b"></script>
+  <script src="app.js?v=20261206-sci7"></script>
 </body>
 </html>

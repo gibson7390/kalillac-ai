@@ -303,6 +303,8 @@ class FakeAccountApi:
                     return 400, {"error": "invalid_body"}, {}
                 if body["current_password"] != self.password:
                     return 403, {"error": "invalid_current_password"}, {}
+                if body["new_password"] == body["current_password"]:
+                    return 422, {"error": "password_unchanged"}, {}
                 self.password = body["new_password"]
                 self.sessions = {session}
                 return 200, {"ok": True}, {}
@@ -1846,6 +1848,825 @@ def test_unverified_free_account_is_asked_to_verify_before_upgrading(page):
     assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]');") is None
 
 
+def test_plan_and_billing_offers_the_verification_email_beside_the_upgrade_it_unlocks(page):
+    """2026-12-05: the same request as the overview's (POST email-verification/request), its answer shown here. The
+    upgrade stays withheld until the server reports the address verified."""
+    page.site.api.reset(signed_in=True, verification=False, billing=dict(FREE_BILLING))
+    page.open("/account/billing")
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')?.offsetParent")
+    page.click_selector("[data-testid='button-billing-request-verification']")
+    page.wait_for("document.querySelector('[data-testid=\"billing-section\"] [data-testid=\"account-notice\"]')")
+    assert [c["body"] for c in api_calls(page, "/api/account/email-verification/request")] == [{}]
+    assert page.text("[data-testid='billing-section'] [data-testid='account-notice']").startswith("Verification email requested")
+    assert page.active() == "account-notice"
+    assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]');") is None
+    assert page.eval("return location.pathname;") == "/account/billing"
+
+
+BILLING_NOTICES = "[...document.querySelectorAll('[data-testid=\"billing-section\"] [data-testid=\"account-notice\"]')]"
+
+
+def refuse_checkout_for_an_unverified_address(page, reported):
+    """The page last read the address as verified (or the server reported nothing), and the server refuses checkout:
+    email_verification_required, as Codex reproduced on 2026-12-05."""
+    page.site.api.reset(signed_in=True, verification=reported, billing=dict(FREE_BILLING))
+    page.site.api.override("POST", "/api/account/billing/checkout", 403, {"error": "email_verification_required"})
+    page.open("/account/billing")
+    page.wait_for("document.querySelector('[data-testid=\"button-upgrade\"]')?.offsetParent")
+    press_enter_on(page, "button-upgrade")
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')?.offsetParent")
+
+
+@pytest.mark.parametrize("reported", [True, None])
+def test_a_checkout_refused_for_an_unverified_address_offers_the_verification_email_in_its_place(page, reported):
+    refuse_checkout_for_an_unverified_address(page, reported)
+    page.wait_for(f"{BILLING_NOTICES}.length === 1")
+    notice = page.text("[data-testid='billing-section'] [data-testid='account-notice']")
+    assert notice.startswith("Verify your email first\n")
+    assert "isn’t verified yet" in notice and "Send a verification email" in notice
+    assert "above" not in notice and "below" not in notice
+    assert page.active() == "account-notice"
+    # The refusal comes first and the action it names follows it; the upgrade is withdrawn, never tried again.
+    assert page.eval("""const n = document.querySelector('[data-testid="billing-section"] [data-testid="account-notice"]'),
+      b = document.querySelector('[data-testid="button-billing-request-verification"]');
+      return !!(n.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);""")
+    assert page.eval("return document.querySelector('[data-testid=\"button-upgrade\"]');") is None
+    time.sleep(0.4)
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+    assert "email_verification_required" not in page.text("body")
+    # The whole page now says what the server said: the overview no longer calls the address verified.
+    overview = page.eval("return document.querySelector('[data-testid=\"account-panel-overview\"]').textContent;")
+    assert "Email verified" not in overview and "Not verified yet" in overview
+    assert page.eval("return !!document.querySelector('[data-testid=\"button-request-verification\"]');")
+
+
+def test_after_a_refused_checkout_one_verification_request_is_sent_however_often_it_is_asked_for(page):
+    refuse_checkout_for_an_unverified_address(page, True)
+    gate = page.site.api.hold("POST", "/api/account/email-verification/request")
+    press_enter_on(page, "button-billing-request-verification")
+    assert gate.arrived.wait(10)
+    page.key("Enter", "Enter", 13, text="\r")                # Again, while the first is on its way,
+    page.click_selector("[data-testid='button-billing-request-verification']")
+    page.click_selector("[data-testid='button-request-verification']")   # and from the overview's own button.
+    assert page.eval("return document.querySelector('[data-testid=\"button-billing-request-verification\"]')"
+                     ".getAttribute('aria-disabled');") == "true"
+    gate.release()
+    page.wait_for(f"{BILLING_NOTICES}.some(n => n.textContent.startsWith('Verification email requested'))")
+    time.sleep(0.4)
+    assert [c["body"] for c in api_calls(page, "/api/account/email-verification/request")] == [{}]
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+    assert page.active() == "account-notice"
+
+
+def test_a_refused_checkout_holds_for_its_account_context_and_a_fresh_account_read_decides_after(page):
+    """The refusal belongs to the account context it was given in. Once the page is shown again (the person verified
+    the address elsewhere and came back), the account is read again and the server's answer stands; checkout is still
+    only started by the person."""
+    refuse_checkout_for_an_unverified_address(page, True)
+    reads = len(api_calls(page, "/api/account/me"))
+    page.eval("""let state = 'hidden';
+      Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => state});
+      document.dispatchEvent(new Event('visibilitychange'));
+      state = 'visible';
+      document.dispatchEvent(new Event('visibilitychange'));
+      return true;""")
+    page.wait_for("document.querySelector('[data-testid=\"button-upgrade\"]')?.offsetParent")
+    assert len(api_calls(page, "/api/account/me")) == reads + 1
+    assert page.eval("return document.querySelector('[data-testid=\"button-billing-request-verification\"]');") is None
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+# The account check is over (the page's own marker on <html>) and Plan & billing is shown.
+ACCOUNT_SETTLED = ("document.documentElement.getAttribute('data-account-check') !== 'pending' && "
+                   "!!document.querySelector('[data-testid=\"billing-section\"]')")
+
+
+def read_the_account_again(page):
+    """The account is confirmed again (the page restored from the back/forward cache): /me is read once more and the
+    page's sections are read again for the new context."""
+    reads = len(api_calls(page, "/api/account/me"))
+    billing_reads = len(api_calls(page, "/api/account/billing"))
+    page.eval(RESTORE)
+    deadline = time.monotonic() + 10                         # The new check's /me, then its context's billing read.
+    while (len(api_calls(page, "/api/account/me")) <= reads
+           or len(api_calls(page, "/api/account/billing")) <= billing_reads) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(api_calls(page, "/api/account/me")) > reads
+    assert len(api_calls(page, "/api/account/billing")) > billing_reads
+    page.wait_for(ACCOUNT_SETTLED)
+    time.sleep(0.4)
+
+
+def verification_shown(page):
+    return page.eval("""const q = (t) => document.querySelector(`[data-testid="${t}"]`);
+      const overview = q('account-panel-overview').textContent;
+      return {upgrade: !!q('button-upgrade'), offer: !!q('button-billing-request-verification'),
+              overviewVerified: overview.includes('Email verified'), overviewAsks: overview.includes('Not verified yet')};""")
+
+
+UNVERIFIED_SHOWN = {"upgrade": False, "offer": True, "overviewVerified": False, "overviewAsks": True}
+
+
+@pytest.mark.parametrize("reported", [True, None])
+def test_a_known_refusal_survives_a_fresh_read_that_says_nothing_about_verification(page, reported):
+    """Codex 2026-12-05 (NEEDS CORRECTION): a later read of the same account that omits email_verified doesn't clear
+    the server's refusal: the verification email stays offered and the upgrade stays withdrawn."""
+    refuse_checkout_for_an_unverified_address(page, reported)
+    page.site.api.verified = None                            # /me now says nothing about verification.
+    read_the_account_again(page)
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')")
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    read_the_account_again(page)                             # And again: still known.
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+def test_a_fresh_read_saying_not_verified_keeps_the_verification_offer(page):
+    refuse_checkout_for_an_unverified_address(page, True)
+    page.site.api.verified = False
+    read_the_account_again(page)
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')")
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+@pytest.mark.parametrize("reported", [True, None])
+def test_a_fresh_read_saying_verified_restores_the_verified_account(page, reported):
+    """Explicitly verified: the upgrade comes back and the refusal is over; a still later read that says nothing
+    doesn't bring it back."""
+    refuse_checkout_for_an_unverified_address(page, reported)
+    page.site.api.verified = True
+    read_the_account_again(page)
+    page.wait_for("document.querySelector('[data-testid=\"button-upgrade\"]')")
+    assert verification_shown(page) == {"upgrade": True, "offer": False, "overviewVerified": True, "overviewAsks": False}
+    assert "Verify your email first" not in page.text("[data-testid='billing-section']")
+    page.site.api.verified = None
+    read_the_account_again(page)
+    page.wait_for("document.querySelector('[data-testid=\"button-upgrade\"]')")
+    assert verification_shown(page)["upgrade"] is True and verification_shown(page)["offer"] is False
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+def test_a_late_answer_from_an_earlier_check_cannot_end_the_refusal(page):
+    """Two checks overlap: the earlier one's answer (verified) arrives after the later one's (nothing said). Only the
+    latest check counts, so the refusal stays known."""
+    refuse_checkout_for_an_unverified_address(page, None)
+    stale = page.site.api.user()
+    stale["user"]["email_verified"] = True
+    gate = page.site.api.hold("GET", "/api/account/me", (200, stale, {}))
+    page.eval(RESTORE)                                       # Check 1: its answer (verified) is held.
+    assert gate.arrived.wait(10)
+    page.site.api.verified = None
+    read_the_account_again(page)                             # Check 2: answers first, says nothing.
+    gate.release()
+    time.sleep(0.6)
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')")
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+@pytest.mark.parametrize("verified", [None, True, False])
+def test_a_refusal_for_one_account_never_reaches_another(page, verified):
+    """This browser's session moves to another account: the refusal stays with the account it was given for, and the
+    other account shows what the server says about its own address (nothing, verified, or not verified)."""
+    refuse_checkout_for_an_unverified_address(page, True)
+    become_another_account(page, verified)
+    page.eval(RESTORE)
+    page.wait_for("document.querySelector('[data-testid=\"account-email\"]')?.textContent === 'other@example.test' && "
+                  "document.querySelector('[data-testid=\"billing-section\"]')")
+    time.sleep(0.4)
+    shown = verification_shown(page)
+    assert shown["upgrade"] is (verified is not False) and shown["offer"] is (verified is False)
+    assert shown["overviewVerified"] is (verified is True) and shown["overviewAsks"] is (verified is False)
+    assert "Verify your email first" not in page.text("[data-testid='billing-section']")
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+# --- the refusal across the account-state lifecycle (2026-12-05 billing-state lifecycle correction) -------------------
+# Codex: the refusal was kept by the dashboard, which another window's sign-in or sign-out notice replaces with the
+# page's neutral state while the account is confirmed again; the refusal vanished with it. It is now kept by the account
+# page (useVerificationRefusal), which outlives the dashboard.
+
+UNCERTAIN = """const q = (t) => !!document.querySelector(`[data-testid="${t}"]`);
+  return {dashboard: q('account-panel-overview'), email: q('account-email'), billing: q('billing-section'),
+          upgrade: q('button-upgrade'), offer: q('button-billing-request-verification'),
+          refusal: document.body.textContent.includes('Verify your email first')};"""
+NOTHING_SHOWN = {"dashboard": False, "email": False, "billing": False, "upgrade": False, "offer": False, "refusal": False}
+
+
+def me_saying(page, verified, user=None):
+    """A /me answer for this page's account whose email_verified is `verified`: 'missing' (no field), or the value as
+    given (an unknown value such as null or a string is not a boolean, and the page treats it as missing)."""
+    answer = page.site.api.user()
+    if user is not None:
+        answer["user"] = dict(user)
+    answer["user"].pop("email_verified", None)
+    if verified != "missing":
+        answer["user"]["email_verified"] = verified
+    return 200, answer, {}
+
+
+def post_auth_notice(page, times=1):
+    page.eval("const c = new BroadcastChannel('kalillac-account');"
+              f"for (let i = 0; i < {times}; i++) c.postMessage('auth-changed'); c.close(); return true;")
+
+
+def notice_from_another_window(page, answer=None, times=1, settle=True):
+    """Another window signed in or out (auth-signal.ts): this page replaces its dashboard with the neutral state at once
+    and asks /me again. The new /me (answered with `answer`, or the fake's default) is held until it is seen that the
+    dashboard is gone and nothing about the account is shown; then the page settles on the new answer."""
+    reads = len(api_calls(page, "/api/account/me"))
+    billing_reads = len(api_calls(page, "/api/account/billing"))
+    gate = page.site.api.hold("GET", "/api/account/me", answer)
+    post_auth_notice(page, times)
+    assert gate.arrived.wait(10)
+    assert page.eval(UNCERTAIN) == NOTHING_SHOWN             # Unmounted: identity uncertain, nothing shown.
+    gate.release()
+    if not settle:
+        return
+    deadline = time.monotonic() + 10
+    while len(api_calls(page, "/api/account/billing")) <= billing_reads and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(api_calls(page, "/api/account/me")) == reads + 1   # A burst of notices asks once.
+    page.wait_for(ACCOUNT_SETTLED)
+    time.sleep(0.4)
+
+
+@pytest.mark.parametrize("said", ["missing", None, "yes", False])
+def test_a_known_refusal_survives_another_windows_notice_that_replaces_the_dashboard(page, said):
+    """The reported defect: the refusal stands after the dashboard is replaced and shown again for the same account,
+    when /me then says nothing, something unknown, or false."""
+    refuse_checkout_for_an_unverified_address(page, True)
+    notice_from_another_window(page, me_saying(page, said))
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')")
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1     # Never tried again.
+
+
+def test_repeated_notices_and_rereads_keep_the_refusal(page):
+    refuse_checkout_for_an_unverified_address(page, True)
+    page.site.api.verified = None
+    notice_from_another_window(page, times=5)                # A burst: one check.
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    notice_from_another_window(page)                         # Again, later: its own check.
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    read_the_account_again(page)                             # An ordinary re-read (no dashboard replacement).
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    page.site.api.verified = False
+    notice_from_another_window(page)
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+def test_after_another_windows_notice_only_an_explicit_verified_ends_the_refusal(page):
+    refuse_checkout_for_an_unverified_address(page, None)
+    notice_from_another_window(page, me_saying(page, True))
+    page.wait_for("document.querySelector('[data-testid=\"button-upgrade\"]')")
+    assert verification_shown(page) == {"upgrade": True, "offer": False, "overviewVerified": True, "overviewAsks": False}
+    assert "Verify your email first" not in page.text("[data-testid='billing-section']")
+    # Over: a later notice whose /me says nothing doesn't bring it back.
+    notice_from_another_window(page, me_saying(page, "missing"))
+    assert verification_shown(page)["upgrade"] is True and verification_shown(page)["offer"] is False
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+@pytest.mark.parametrize("overtaken_by", ["notice", "restore"])
+def test_a_delayed_verified_answer_overtaken_by_a_newer_check_cannot_end_the_refusal(page, overtaken_by):
+    """Two checks overlap across a dashboard replacement: the earlier one's /me (verified) is held and arrives after a
+    newer check's answer (nothing said). Only the latest check counts."""
+    refuse_checkout_for_an_unverified_address(page, None)
+    stale = page.site.api.hold("GET", "/api/account/me", me_saying(page, True))
+    if overtaken_by == "notice":
+        post_auth_notice(page)                               # Check 1 (a notice): its answer is held.
+    else:
+        page.eval(RESTORE)                                   # Check 1 (a return to the page): held.
+    assert stale.arrived.wait(10)
+    notice_from_another_window(page, me_saying(page, "missing"))   # Check 2 answers first.
+    stale.release()
+    time.sleep(0.8)
+    assert page.eval(f"return {ACCOUNT_SETTLED};")
+    assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+@pytest.mark.parametrize("verified", [None, True, False])
+def test_another_windows_sign_in_as_another_account_replaces_the_refusal(page, verified):
+    """The browser's session now belongs to another account: that account shows only what the server says about its
+    own address, and the refusal ended with the account it was given for (shown again, that account is as read)."""
+    refuse_checkout_for_an_unverified_address(page, True)
+    become_another_account(page, verified)
+    notice_from_another_window(page)
+    assert page.text("[data-testid='account-email']") == "other@example.test"
+    shown = verification_shown(page)
+    assert shown["upgrade"] is (verified is not False) and shown["offer"] is (verified is False)
+    assert shown["overviewVerified"] is (verified is True) and shown["overviewAsks"] is (verified is False)
+    assert "Verify your email first" not in page.text("[data-testid='billing-section']")
+    # The first account again (its /me says nothing about verification): the refusal was replaced with the account.
+    api = page.site.api
+    with api.lock:
+        api.overrides.pop(("GET", "/api/account/me"), None)
+        for session in list(api.sessions):
+            api.owners[session] = USER_ID
+    api.verified = None
+    notice_from_another_window(page)
+    assert page.text("[data-testid='account-email']") == EMAIL
+    assert verification_shown(page) == {"upgrade": True, "offer": False, "overviewVerified": False, "overviewAsks": False}
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+def test_a_confirmed_sign_out_ends_the_refusal(page):
+    """Another window signed out: /me answers 401, the page goes to sign-in. Signing in again in this same document
+    reads the account afresh: no refusal is carried over."""
+    refuse_checkout_for_an_unverified_address(page, True)
+    page.site.api.sessions.clear()
+    notice_from_another_window(page, settle=False)
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    assert page.eval(UNCERTAIN) == NOTHING_SHOWN
+    page.site.api.verified = None
+    page.type_into("#email", EMAIL)
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("location.pathname.startsWith('/account') && location.pathname !== '/account/sign-in' && "
+                  "document.querySelector('[data-testid=\"button-upgrade\"]')")
+    assert verification_shown(page) == {"upgrade": True, "offer": False, "overviewVerified": False, "overviewAsks": False}
+    assert "Verify your email first" not in page.text("body")
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+@pytest.mark.parametrize("who", ["same", "other"])
+def test_a_verification_request_pending_across_an_account_transition(page, who):
+    """The verification email is asked for after the refusal, and another window's notice arrives while the request is
+    on its way. The same account keeps both the refusal and its request (2026-12-05 verification request lifecycle):
+    asked again before the answer, nothing more is sent. The answer, superseded by the check, only releases the guard.
+    Another account never sees either."""
+    refuse_checkout_for_an_unverified_address(page, True)
+    gate = page.site.api.hold("POST", "/api/account/email-verification/request")
+    press_enter_on(page, "button-billing-request-verification")
+    assert gate.arrived.wait(10)
+    if who == "other":
+        become_another_account(page, None)
+    page.site.api.verified = None
+    notice_from_another_window(page)
+    if who == "other":
+        gate.release()
+        time.sleep(0.6)
+        assert page.eval(f"return {BILLING_NOTICES}.length;") == 0      # The first account's answer: not shown here.
+        assert page.text("[data-testid='account-email']") == "other@example.test"
+        assert verification_shown(page) == {"upgrade": True, "offer": False, "overviewVerified": False,
+                                            "overviewAsks": False}
+        assert len(api_calls(page, "/api/account/email-verification/request")) == 1
+    else:
+        assert verification_shown(page) == UNVERIFIED_SHOWN
+        assert verification_pending(page) == {"overview": True, "billing": True}
+        press_enter_on(page, "button-billing-request-verification")    # Still on its way: nothing more is sent.
+        page.click_selector("[data-testid='button-request-verification']")
+        time.sleep(0.4)
+        assert len(api_calls(page, "/api/account/email-verification/request")) == 1
+        gate.release()
+        released_without_a_word(page)
+        again = page.site.api.hold("POST", "/api/account/email-verification/request")
+        press_enter_on(page, "button-billing-request-verification")
+        assert again.arrived.wait(10)
+        page.key("Enter", "Enter", 13, text="\r")            # Asked again while it is on its way: not sent again.
+        page.click_selector("[data-testid='button-request-verification']")
+        again.release()
+        time.sleep(0.6)
+        assert len(api_calls(page, "/api/account/email-verification/request")) == 2
+        assert verification_shown(page) == UNVERIFIED_SHOWN
+    assert len(api_calls(page, "/api/account/billing/checkout")) == 1
+
+
+# --- the verification request across the account-state lifecycle (2026-12-05 verification request lifecycle) ---------
+# Codex: the refusal survived the dashboard's replacement, but the request's one-at-a-time guard didn't: with the first
+# request still on its way, another window's notice rebuilt the dashboard for the same account and a second request
+# could be sent. The request is now kept by the account page (useVerificationRequest); its answer is still used only in
+# the context it was asked in (accountCall), so an answer overtaken by a check only releases its guard.
+
+VERIFY_BUTTONS = {"overview": "button-request-verification", "billing": "button-billing-request-verification"}
+VERIFY_PANELS = {"overview": "overview", "billing": "subscription"}
+VERIFY_REQUESTS = "/api/account/email-verification/request"
+REQUESTED = "Verification email requested"
+
+
+def verification_pending(page):
+    """Whether each of the two Send verification email buttons says a request is on its way."""
+    return page.eval("""const p = (t) => document.querySelector(`[data-testid="${t}"]`)?.getAttribute('aria-disabled') === 'true';
+      return {overview: p('button-request-verification'), billing: p('button-billing-request-verification')};""")
+
+
+def verification_answers(page):
+    """The notices shown with the overview's callout and in Plan & billing (title and text)."""
+    return page.eval("""const t = (sel) => [...document.querySelectorAll(sel)].map(n => n.textContent);
+      return {overview: t('[data-testid="account-verification"] ~ [data-testid="account-notice"]'),
+              billing: t('[data-testid="billing-section"] [data-testid="account-notice"]')};""")
+
+
+def unverified_free_account(page, where):
+    page.site.api.reset(signed_in=True, verification=False, billing=dict(FREE_BILLING))
+    page.open("/account" if where == "overview" else "/account/billing")
+    page.wait_for(f"document.querySelector('[data-testid=\"{VERIFY_BUTTONS[where]}\"]')?.offsetParent")
+
+
+def ask_for_verification(page, where, how, times=1):
+    """A person asks for the verification email `times` times, from the overview or Plan & billing (shown first if it
+    isn't), by keyboard (focus, then native Enter) or pointer (real presses at the button)."""
+    testid = VERIFY_BUTTONS[where]
+    if not page.eval(f"return !!document.querySelector('[data-testid=\"{testid}\"]')?.offsetParent;"):
+        open_tab(page, VERIFY_PANELS[where])
+    for _ in range(times):
+        if how == "keyboard":
+            press_enter_on(page, testid)
+        else:
+            presses(page, at(page, f"[data-testid='{testid}']"))
+
+
+def released_without_a_word(page):
+    """The request on its way has ended, its answer superseded by a check: both buttons are free again and nothing is
+    shown about it (accountCall: only the context a request was asked in may use its answer)."""
+    page.wait_for("!['button-request-verification', 'button-billing-request-verification']"
+                  ".some(t => document.querySelector(`[data-testid=\"${t}\"]`)?.getAttribute('aria-disabled') === 'true')")
+    time.sleep(0.3)
+    assert verification_answers(page) == {"overview": [], "billing": []}
+
+
+def answered_in(page, where, title=REQUESTED):
+    page.wait_for(f"""(() => {{ const t = (sel) => [...document.querySelectorAll(sel)].map(n => n.textContent);
+      return {{overview: t('[data-testid="account-verification"] ~ [data-testid="account-notice"]'),
+              billing: t('[data-testid="billing-section"] [data-testid="account-notice"]')}}; }})()
+      .{where}.some(n => n.startsWith({json.dumps(title)}))""")
+
+
+@pytest.mark.parametrize("how", ["keyboard", "pointer"])
+@pytest.mark.parametrize("where", ["overview", "billing"])
+def test_a_request_on_its_way_is_kept_when_the_dashboard_is_rebuilt_for_the_same_account(page, where, how):
+    """Codex's finding, exactly: the first request is held, another window's notice replaces the dashboard, the same
+    account is confirmed again, and the person asks again from both places before the first answer arrives."""
+    unverified_free_account(page, where)
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, where, how)
+    assert first.arrived.wait(10)
+    notice_from_another_window(page)                         # Rebuilt; the same account, still not verified.
+    ask_for_verification(page, where, how, times=2)
+    ask_for_verification(page, "billing" if where == "overview" else "overview", how)
+    time.sleep(0.5)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 1        # The first is still on its way: nothing more is sent.
+    assert verification_pending(page) == {"overview": True, "billing": True}
+    first.release()
+    released_without_a_word(page)                            # Its end frees the guard; its answer was superseded.
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 1
+    second = page.site.api.hold("POST", VERIFY_REQUESTS)     # Released: one new request may go, and only one.
+    ask_for_verification(page, where, how)
+    assert second.arrived.wait(10)
+    ask_for_verification(page, where, how, times=2)
+    second.release()
+    answered_in(page, where)                                 # A current answer, where it was asked for.
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert api_calls(page, "/api/account/billing/checkout") == []
+
+
+@pytest.mark.parametrize("reconfirmed_by", ["burst", "notices", "restore", "visibility"])
+def test_repeated_reconfirmation_never_resets_a_request_on_its_way(page, reconfirmed_by):
+    unverified_free_account(page, "overview")
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "overview", "keyboard")
+    assert first.arrived.wait(10)
+    if reconfirmed_by == "burst":
+        notice_from_another_window(page, times=6)
+    elif reconfirmed_by == "notices":
+        for _ in range(3):
+            notice_from_another_window(page)
+            ask_for_verification(page, "overview", "pointer")
+    elif reconfirmed_by == "restore":
+        read_the_account_again(page)
+        read_the_account_again(page)
+    else:
+        page.eval("""let state = 'hidden';
+          Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => state});
+          document.dispatchEvent(new Event('visibilitychange'));
+          state = 'visible';
+          document.dispatchEvent(new Event('visibilitychange'));
+          return true;""")
+        time.sleep(0.6)
+        page.wait_for(ACCOUNT_SETTLED)
+    assert verification_pending(page) == {"overview": True, "billing": True}
+    ask_for_verification(page, "overview", "keyboard", times=2)
+    ask_for_verification(page, "billing", "pointer")
+    time.sleep(0.4)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 1
+    first.release()
+    released_without_a_word(page)
+
+
+@pytest.mark.parametrize("answer,title", [
+    ((202, {"ok": True}, {}), REQUESTED),
+    ((503, {"error": "unavailable"}, {}), "Kalillac couldn’t be reached"),
+    ((429, {"error": "rate_limited"}, {"Retry-After": "120"}), "Too many requests"),
+])
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_a_request_releases_its_own_guard_when_it_succeeds_or_fails(page, answer, title, rebuilt):
+    """Success or failure, the request's end releases its guard (the next press sends one request). Still current, its
+    answer is shown where it was asked for, with focus; superseded by a rebuild, it only releases its guard."""
+    unverified_free_account(page, "billing")
+    first = page.site.api.hold("POST", VERIFY_REQUESTS, answer)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    if rebuilt:
+        notice_from_another_window(page)
+    first.release()
+    if rebuilt:
+        released_without_a_word(page)
+    else:
+        answered_in(page, "billing", title)
+        assert page.active() == "account-notice"
+        assert verification_answers(page)["overview"] == []
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    ask_for_verification(page, "overview", "pointer")
+    answered_in(page, "overview")
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert page.active() == "account-notice"                 # A current answer takes focus, as before.
+
+
+def test_moving_between_sections_keeps_one_request_for_both_places(page):
+    unverified_free_account(page, "overview")
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "overview", "pointer")
+    assert first.arrived.wait(10)
+    open_tab(page, "subscription")
+    assert verification_pending(page) == {"overview": True, "billing": True}
+    ask_for_verification(page, "billing", "keyboard", times=2)
+    ask_for_verification(page, "billing", "pointer")
+    open_tab(page, "security")
+    open_tab(page, "overview")
+    ask_for_verification(page, "overview", "keyboard")
+    time.sleep(0.4)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 1
+    first.release()
+    answered_in(page, "overview")
+    assert verification_answers(page)["billing"] == []       # Shown where it was asked for, only there.
+    open_tab(page, "subscription")
+    ask_for_verification(page, "billing", "keyboard")
+    answered_in(page, "billing")
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+
+
+def back_to_the_first_account(page, verified=False):
+    api = page.site.api
+    with api.lock:
+        api.overrides.pop(("GET", "/api/account/me"), None)
+        for session in list(api.sessions):
+            api.owners[session] = USER_ID
+    api.verified = verified
+    notice_from_another_window(page)
+    assert page.text("[data-testid='account-email']") == EMAIL
+
+
+def test_each_account_has_its_own_request_and_an_older_answer_never_frees_a_newer_one(page):
+    """The first account's request is on its way when the session moves to another account: that account has its own
+    request (one at a time), the first account's answer is never shown to it and doesn't free its guard; back on the
+    first account, its own request has ended and its answer, which arrived meanwhile, is not carried over."""
+    unverified_free_account(page, "billing")
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    become_another_account(page, False)
+    notice_from_another_window(page)
+    assert page.text("[data-testid='account-email']") == "other@example.test"
+    assert verification_pending(page) == {"overview": False, "billing": False}      # Not the first account's request.
+    second = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "pointer")
+    assert second.arrived.wait(10)
+    ask_for_verification(page, "billing", "keyboard", times=2)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    first.release()                                          # The older request ends: the newer one's guard stays.
+    time.sleep(0.6)
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    assert verification_pending(page) == {"overview": True, "billing": True}
+    ask_for_verification(page, "overview", "pointer")
+    time.sleep(0.3)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    second.release()
+    answered_in(page, "billing")
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    back_to_the_first_account(page)
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    assert verification_pending(page) == {"overview": False, "billing": False}
+
+
+def test_returning_to_an_account_whose_request_is_still_on_its_way_keeps_it(page):
+    unverified_free_account(page, "overview")
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "overview", "keyboard")
+    assert first.arrived.wait(10)
+    become_another_account(page, False)
+    notice_from_another_window(page)
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    back_to_the_first_account(page)
+    assert verification_pending(page) == {"overview": True, "billing": True}
+    ask_for_verification(page, "overview", "pointer", times=2)
+    ask_for_verification(page, "billing", "keyboard")
+    time.sleep(0.4)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 1
+    first.release()
+    released_without_a_word(page)
+
+
+def test_a_request_on_its_way_at_a_confirmed_sign_out_changes_nothing_after_it(page):
+    """Another window signs out while the request is on its way: the page goes to sign-in, the late answer (refused
+    now, 401) changes nothing there, and signing in again starts a fresh account page with no request on its way."""
+    unverified_free_account(page, "billing")
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    page.site.api.sessions.clear()
+    notice_from_another_window(page, settle=False)
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    first.release()
+    time.sleep(0.6)
+    assert page.eval("return location.pathname;") == "/account/sign-in"
+    assert REQUESTED not in page.text("body") and "Kalillac couldn’t be reached" not in page.text("body")
+    page.type_into("#email", EMAIL)
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')?.offsetParent")
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    ask_for_verification(page, "billing", "keyboard")
+    answered_in(page, "billing")
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+
+
+def test_nothing_is_sent_while_the_account_is_being_confirmed(page):
+    """A check is under way (its /me held): the page is covered, and a press on either button sends nothing."""
+    unverified_free_account(page, "overview")
+    check = page.site.api.hold("GET", "/api/account/me")
+    page.eval(RESTORE)
+    assert check.arrived.wait(10)
+    page.wait_for("document.documentElement.getAttribute('data-account-check') === 'pending'")
+    page.eval("""for (const t of ['button-request-verification', 'button-billing-request-verification'])
+      document.querySelector(`[data-testid="${t}"]`)?.click(); return true;""")
+    time.sleep(0.4)
+    assert api_calls(page, VERIFY_REQUESTS) == []
+    check.release()
+    page.wait_for(ACCOUNT_SETTLED)
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert api_calls(page, VERIFY_REQUESTS) == []
+
+
+# --- an unexpected exception from the client (2026-12-05 verification exception cleanup) ------------------------------
+# Codex: an exception escaping accountCall left the request's guard registered for good (the buttons stayed "Requesting…"
+# and nothing more could be sent) and surfaced as an unhandled rejection. The guard is now released in a finally block.
+
+UNCONFIRMED = "Your request couldn’t be confirmed"
+
+
+def fail_reading_verification_answers(page):
+    """Fault injection, synthetic: each verification request still reaches the server, but reading its answer throws
+    inside the account client (the response's headers can't be read). Lasts for this document only."""
+    page.eval("""const real = window.fetch;
+      window.fetch = (input, init) => String(input).includes('/api/account/email-verification/request')
+        ? real(input, init).then((r) => ({ status: r.status, ok: r.ok, json: () => r.json(),
+                                          headers: { get() { throw new Error('synthetic read failure'); } } }))
+        : real(input, init);
+      return true;""")
+
+
+def page_exceptions(page, since=0):
+    """Exceptions the page left uncaught (an unhandled rejection included), after the first `since` events."""
+    return [e["params"]["exceptionDetails"] for e in page.dt.events[since:]
+            if e.get("method") == "Runtime.exceptionThrown"]
+
+
+def unconfirmed_once_in(page, where):
+    answered_in(page, where, UNCONFIRMED)
+    text = page.text("main")
+    assert "synthetic" not in text                               # Fixed wording only; nothing from the exception.
+    assert "Kalillac couldn’t be reached" not in text            # Not said to be unsent: its outcome is unknown.
+    [shown] = verification_answers(page)[where]
+    assert shown.startswith(UNCONFIRMED) and "may already be on its way" in shown
+
+
+@pytest.mark.parametrize("where", ["overview", "billing"])
+def test_an_exception_reading_the_answer_releases_the_guard_and_says_the_outcome_is_unknown(page, where):
+    unverified_free_account(page, where)
+    fail_reading_verification_answers(page)
+    since = len(page.dt.events)
+    ask_for_verification(page, where, "keyboard")
+    deadline = time.monotonic() + 10
+    while not api_calls(page, VERIFY_REQUESTS) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.8)
+    # The request reached the server and its answer couldn't be read: the guard is released, not left stuck.
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    unconfirmed_once_in(page, where)
+    assert page.active() == "account-notice"                 # Current: the notice takes focus, as answers do.
+    assert page_exceptions(page, since) == []                # Caught: no unhandled rejection.
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 1        # Never tried again by itself.
+    ask_for_verification(page, where, "pointer")             # Released: the person may ask again, once.
+    time.sleep(0.8)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    unconfirmed_once_in(page, where)
+    assert page_exceptions(page, since) == []
+    assert api_calls(page, "/api/account/billing/checkout") == []
+
+
+def test_an_exception_after_the_dashboard_is_rebuilt_releases_the_guard_and_shows_nothing(page):
+    unverified_free_account(page, "billing")
+    fail_reading_verification_answers(page)
+    since = len(page.dt.events)
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    notice_from_another_window(page)                         # The same account, confirmed again.
+    page.eval("document.querySelector('[data-testid=\"account-tab-security\"]').focus(); return true;")
+    first.release()
+    released_without_a_word(page)                            # Superseded: no notice, and focus stays where it was.
+    assert page.active() == "account-tab-security"
+    assert page_exceptions(page, since) == []
+    ask_for_verification(page, "billing", "keyboard")
+    unconfirmed_once_in(page, "billing")                     # The new request is current: its outcome is said.
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert page_exceptions(page, since) == []
+
+
+def test_an_exception_after_switching_accounts_reaches_neither_account(page):
+    unverified_free_account(page, "billing")
+    fail_reading_verification_answers(page)
+    since = len(page.dt.events)
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    become_another_account(page, False)
+    notice_from_another_window(page)
+    assert page.text("[data-testid='account-email']") == "other@example.test"
+    first.release()
+    time.sleep(0.6)
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert page_exceptions(page, since) == []
+    back_to_the_first_account(page)                          # The first account's guard was released too.
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    ask_for_verification(page, "billing", "pointer")
+    unconfirmed_once_in(page, "billing")
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert page_exceptions(page, since) == []
+
+
+def test_an_older_requests_exception_never_frees_another_accounts_request(page):
+    unverified_free_account(page, "billing")
+    fail_reading_verification_answers(page)
+    since = len(page.dt.events)
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    become_another_account(page, False)
+    notice_from_another_window(page)
+    second = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")        # The other account's own request, on its way.
+    assert second.arrived.wait(10)
+    first.release()                                          # The first account's request ends in an exception.
+    time.sleep(0.6)
+    assert verification_pending(page) == {"overview": True, "billing": True}
+    ask_for_verification(page, "billing", "pointer", times=2)
+    ask_for_verification(page, "overview", "keyboard")
+    time.sleep(0.4)
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    second.release()                                         # Then its own: current, so its outcome is said.
+    unconfirmed_once_in(page, "billing")
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert page_exceptions(page, since) == []
+
+
+def test_an_exception_after_a_confirmed_sign_out_changes_nothing(page):
+    unverified_free_account(page, "billing")
+    fail_reading_verification_answers(page)
+    since = len(page.dt.events)
+    first = page.site.api.hold("POST", VERIFY_REQUESTS)
+    ask_for_verification(page, "billing", "keyboard")
+    assert first.arrived.wait(10)
+    page.site.api.sessions.clear()
+    notice_from_another_window(page, settle=False)
+    page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
+    first.release()
+    time.sleep(0.6)
+    assert page.eval("return location.pathname;") == "/account/sign-in"
+    assert UNCONFIRMED not in page.text("body")
+    assert page_exceptions(page, since) == []
+    page.type_into("#email", EMAIL)                          # Signed in again in this same document.
+    page.type_into("#password", PASSWORD)
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("document.querySelector('[data-testid=\"button-billing-request-verification\"]')?.offsetParent")
+    assert verification_pending(page) == {"overview": False, "billing": False}
+    assert verification_answers(page) == {"overview": [], "billing": []}
+    ask_for_verification(page, "billing", "keyboard")
+    unconfirmed_once_in(page, "billing")
+    assert len(api_calls(page, VERIFY_REQUESTS)) == 2
+    assert page_exceptions(page, since) == []
+
+
 def test_paid_plan_period_cancellation_and_portal(page):
     billing = {"subscription_status": "active", "cancel_at_period_end": True,
                "current_period_end": "2026-12-01T00:00:00+00:00", "portal_available": True}
@@ -2005,6 +2826,224 @@ def test_security_sections_appear_only_where_the_server_offers_them(page):
     assert page.eval("return document.querySelector('[data-testid=\"deletion-subscription-note\"]');") is None
 
 
+def test_security_settings_not_offered_are_explained_not_silently_missing(page):
+    page.site.api.reset(signed_in=True)                      # The security route is not mounted (404).
+    page.open("/account/security")
+    page.wait_for("document.querySelector('[data-testid=\"security-capability-unavailable\"]')")
+    assert page.text("[data-testid='security-capability-unavailable']") == (
+        "Password and sessions\nChanging your password and signing out other sessions aren’t available here right now.")
+    for section in SECURITY_SECTIONS:
+        assert page.eval(f"return document.querySelector('[data-testid=\"{section}\"]');") is None
+    assert page.eval("return document.querySelector('[data-testid=\"button-retry-security-capability\"]');") is None
+
+
+def test_a_failed_security_read_says_so_and_can_be_tried_again(page):
+    page.site.api.reset(signed_in=True, security=True)
+    page.site.api.override("GET", "/api/account/security", 503, {"error": "security_unavailable"})
+    page.open("/account/security")
+    page.wait_for("document.querySelector('[data-testid=\"security-capability-error\"]')")
+    assert page.text("[data-testid='security-capability-error']") == (
+        "Your password and session settings couldn’t be loaded. They aren’t shown until they can be checked.")
+    for section in SECURITY_SECTIONS:                        # Nothing is offered that the server hasn't confirmed.
+        assert page.eval(f"return document.querySelector('[data-testid=\"{section}\"]');") is None
+    assert "couldn’t be loaded" in page.text("[data-testid='summary-security-meta']")
+    page.click_selector("[data-testid='button-retry-security-capability']")
+    page.wait_for("document.querySelector('[data-testid=\"sessions-section\"]') && document.querySelector('[data-testid=\"password-section\"]')")
+    assert [c["method"] for c in api_calls(page, "/api/account/security")] == ["GET", "GET"]
+    assert page.eval("return document.querySelector('[data-testid=\"security-capability-error\"]');") is None
+
+
+SECURITY_UNAVAILABLE_503 = (503, {"error": "security_unavailable"}, {})
+
+
+def press_enter_on(page, testid):
+    """A person's key press on a control: focused first, then a native Enter (Input.dispatchKeyEvent)."""
+    page.eval(f"document.querySelector('[data-testid=\"{testid}\"]').focus(); return true;")
+    assert page.active() == testid
+    page.key("Enter", "Enter", 13, text="\r")
+
+
+@pytest.mark.parametrize("where,heading,offered", [
+    ("security", "acct-security-heading", ("sessions-section", "password-section")),
+    ("privacy", "acct-privacy-heading", ("deletion-section",)),
+])
+def test_try_again_by_keyboard_keeps_focus_through_loading_and_recovery(page, where, heading, offered):
+    """Codex 2026-12-05: Try again leaves with the failure it belongs to. Focus rests on the section's heading while the
+    read is under way and once it succeeds (never on the page body), nothing protected is offered before the server's
+    answer, and Tab continues within the section."""
+    page.site.files_mark = where == "privacy"            # Privacy & data stands on its own on a files deployment.
+    page.site.api.reset(signed_in=True, security=True)
+    page.site.api.override("GET", "/api/account/security", 503, {"error": "security_unavailable"})
+    page.open(f"/account/{where}")
+    page.wait_for(f"document.querySelector('[data-testid=\"button-retry-{where}-capability\"]')?.offsetParent")
+    gate = page.site.api.hold("GET", "/api/account/security")
+    press_enter_on(page, f"button-retry-{where}-capability")
+    assert gate.arrived.wait(10)
+    page.wait_for(f"document.querySelector('[data-testid=\"{where}-capability-loading\"]')")
+    page.wait_for(f"document.activeElement?.id === '{heading}'")
+    for section in SECURITY_SECTIONS:                        # Nothing offered before the server's answer.
+        assert page.eval(f"return document.querySelector('[data-testid=\"{section}\"]');") is None
+    gate.release()
+    page.wait_for(" && ".join(f"document.querySelector('[data-testid=\"{s}\"]')" for s in offered))
+    assert page.active() == heading
+    assert page.eval("return document.activeElement.closest('.dash-panel')?.hidden;") is False
+    page.key("Tab", "Tab", 9)                                # Keyboard navigation continues inside the section.
+    assert page.eval("const a = document.activeElement; return a !== document.body && a.id !== "
+                     f"'{heading}' && !!a.closest('[data-testid=\"account-panel-{where}\"]');")
+    assert [c["method"] for c in api_calls(page, "/api/account/security")] == ["GET", "GET"]
+
+
+@pytest.mark.parametrize("where,heading", [("security", "acct-security-heading"), ("privacy", "acct-privacy-heading")])
+def test_a_retry_that_fails_again_puts_focus_on_the_new_try_again(page, where, heading):
+    page.site.files_mark = where == "privacy"
+    page.site.api.reset(signed_in=True, security=True)
+    page.site.api.override("GET", "/api/account/security", 503, {"error": "security_unavailable"})
+    page.open(f"/account/{where}")
+    page.wait_for(f"document.querySelector('[data-testid=\"button-retry-{where}-capability\"]')?.offsetParent")
+    gate = page.site.api.hold("GET", "/api/account/security", SECURITY_UNAVAILABLE_503)
+    press_enter_on(page, f"button-retry-{where}-capability")
+    assert gate.arrived.wait(10)
+    page.wait_for(f"document.activeElement?.id === '{heading}'")
+    gate.release()
+    page.wait_for(f"document.activeElement?.dataset.testid === 'button-retry-{where}-capability'")
+    assert page.text(f"[data-testid='{where}-capability-error']").endswith("They aren’t shown until they can be checked.")
+    for section in SECURITY_SECTIONS:
+        assert page.eval(f"return document.querySelector('[data-testid=\"{section}\"]');") is None
+    # A third attempt, again by keyboard, succeeds: focus returns to the heading and the section offers its settings.
+    page.key("Enter", "Enter", 13, text="\r")
+    page.wait_for("document.querySelector('[data-testid=\"deletion-section\"]')")
+    page.wait_for(f"document.activeElement?.id === '{heading}'")
+    assert [c["method"] for c in api_calls(page, "/api/account/security")] == ["GET", "GET", "GET"]
+
+
+def test_a_retry_does_not_take_focus_from_where_the_person_moved_it(page):
+    page.site.api.reset(signed_in=True, security=True)
+    page.site.api.override("GET", "/api/account/security", 503, {"error": "security_unavailable"})
+    page.open("/account/security")
+    page.wait_for("document.querySelector('[data-testid=\"button-retry-security-capability\"]')?.offsetParent")
+    gate = page.site.api.hold("GET", "/api/account/security")
+    press_enter_on(page, "button-retry-security-capability")
+    assert gate.arrived.wait(10)
+    page.wait_for("document.activeElement?.id === 'acct-security-heading'")
+    page.eval("document.querySelector('[data-testid=\"account-tab-overview\"]').focus(); return true;")
+    gate.release()
+    page.wait_for("document.querySelector('[data-testid=\"sessions-section\"]')")
+    time.sleep(0.3)
+    assert page.active() == "account-tab-overview"
+
+
+SECURITY_OFFERED_200 = (200, {"security": {"sessions": True, "password_change": True, "deletion_request": True}}, {})
+OTHER_ACCOUNT_ID = str(uuid.UUID(int=0xB0B0B0B0B0B0B0B0B0B0B0B0B0B0B0B0))
+SECTION_HEADING_IDS = {"security": "acct-security-heading", "privacy": "acct-privacy-heading"}
+
+
+def become_another_account(page, verified=None):
+    """This browser's session now belongs to another account (B): /me names B, and the server accepts only requests
+    made for B. Synthetic: no real account."""
+    api = page.site.api
+    with api.lock:
+        for session in list(api.sessions):
+            api.owners[session] = OTHER_ACCOUNT_ID
+    user = {"id": OTHER_ACCOUNT_ID, "email": "other@example.test", "created_at": CREATED_AT}
+    if verified is not None:
+        user["email_verified"] = verified
+    for _ in range(4):
+        api.override("GET", "/api/account/me", 200, {"user": user})
+
+
+def start_a_pending_retry(page, where, answer):
+    """A failed read, then Try again pressed from the keyboard; its answer (`answer`) is held. Returns the gate once
+    focus rests on the section's heading."""
+    page.site.files_mark = where == "privacy"
+    page.site.api.reset(signed_in=True, security=True)
+    page.site.api.override("GET", "/api/account/security", 503, {"error": "security_unavailable"})
+    page.open(f"/account/{where}")
+    page.wait_for(f"document.querySelector('[data-testid=\"button-retry-{where}-capability\"]')?.offsetParent")
+    gate = page.site.api.hold("GET", "/api/account/security", answer)
+    press_enter_on(page, f"button-retry-{where}-capability")
+    assert gate.arrived.wait(10)
+    page.wait_for(f"document.activeElement?.id === '{SECTION_HEADING_IDS[where]}'")
+    return gate
+
+
+def settled(page, where, outcome):
+    if outcome == "recovers":
+        page.wait_for("document.querySelector('[data-testid=\"deletion-section\"]')")
+    else:
+        page.wait_for(f"document.querySelector('[data-testid=\"{where}-capability-error\"]')")
+    time.sleep(0.4)
+
+
+@pytest.mark.parametrize("outcome", ["recovers", "fails again"])
+@pytest.mark.parametrize("move", ["Tab within the section", "Shift+Tab out of it"])
+@pytest.mark.parametrize("where", ["security", "privacy"])
+def test_focus_moved_during_a_retry_stays_where_the_person_put_it(page, where, move, outcome):
+    """Codex 2026-12-05 (NEEDS CORRECTION): once focus leaves the retry's heading, inside the section or out of it, the
+    retry's answer never takes it back, whether the read succeeds or fails again."""
+    gate = start_a_pending_retry(page, where, SECURITY_OFFERED_200 if outcome == "recovers" else SECURITY_UNAVAILABLE_503)
+    page.key("Tab", "Tab", 9, shift=move.startswith("Shift"))
+    moved = page.active()
+    inside = page.eval(f"return !!document.activeElement.closest('[data-testid=\"account-panel-{where}\"]');")
+    assert moved != SECTION_HEADING_IDS[where] and page.eval("return document.activeElement !== document.body;")
+    assert inside is (move == "Tab within the section"), (moved, inside)
+    gate.release()
+    settled(page, where, outcome)
+    assert page.active() == moved
+    if outcome == "fails again":
+        for section in SECURITY_SECTIONS:
+            assert page.eval(f"return document.querySelector('[data-testid=\"{section}\"]');") is None
+
+
+@pytest.mark.parametrize("outcome", ["recovers", "fails again"])
+def test_leaving_the_section_during_a_retry_keeps_focus_with_the_section_chosen(page, outcome):
+    gate = start_a_pending_retry(page, "security", SECURITY_OFFERED_200 if outcome == "recovers" else SECURITY_UNAVAILABLE_503)
+    press_enter_on(page, "account-tab-overview")             # Navigation away, by keyboard.
+    page.wait_for("location.pathname === '/account' && document.activeElement?.id === 'acct-overview-heading'")
+    gate.release()
+    if outcome == "recovers":
+        page.wait_for("document.querySelector('[data-testid=\"sessions-section\"]')")
+    else:
+        page.wait_for("document.querySelector('[data-testid=\"button-retry-security-capability\"]')")
+    time.sleep(0.4)
+    assert page.active() == "acct-overview-heading"
+    assert page.eval("return location.pathname;") == "/account"
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["same account", "another account"])
+def test_an_account_transition_during_a_retry_ends_its_hold_on_focus_and_its_answer(page, other):
+    """The account is confirmed again (the page restored from the back/forward cache) while the retry's answer is on
+    its way: that answer, a success, is dropped, nothing protected appears from it, and the new context's own read
+    (here a failure) never pulls focus to its Try again."""
+    gate = start_a_pending_retry(page, "security", SECURITY_OFFERED_200)
+    if other:
+        become_another_account(page)
+    page.site.api.override("GET", "/api/account/security", 503, {"error": "security_unavailable"})
+    page.eval(RESTORE)
+    page.wait_for("document.querySelector('[data-testid=\"security-capability-error\"]') && "
+                  "!document.querySelector('[data-account-pending]')")
+    focus = page.active()
+    gate.release()                                           # The earlier context's success arrives late.
+    time.sleep(0.6)
+    for section in SECURITY_SECTIONS:
+        assert page.eval(f"return document.querySelector('[data-testid=\"{section}\"]');") is None
+    assert page.active() == focus != "button-retry-security-capability"
+    if other:
+        assert page.text("[data-testid='account-email']") == "other@example.test"
+
+
+def test_security_settings_say_they_are_loading_until_the_server_answers(page):
+    page.site.api.reset(signed_in=True, security=True)
+    gate = page.site.api.hold("GET", "/api/account/security")
+    page.open("/account/security")
+    assert gate.arrived.wait(10)
+    page.wait_for("document.querySelector('[data-testid=\"security-capability-loading\"] [role=status]')")
+    assert page.text("[data-testid='security-capability-loading']") == "Loading your password and session settings…"
+    assert page.eval("return document.querySelector('[data-testid=\"sessions-section\"]');") is None
+    gate.release()
+    page.wait_for("document.querySelector('[data-testid=\"sessions-section\"]')")
+    assert page.eval("return document.querySelector('[data-testid=\"security-capability-loading\"]');") is None
+
+
 def test_sign_out_other_sessions_keeps_this_browser_signed_in(page):
     open_security(page)
     page.site.api.sessions.add("another-device")
@@ -2016,12 +3055,56 @@ def test_sign_out_other_sessions_keeps_this_browser_signed_in(page):
     assert page.eval("return location.pathname;") == "/account/security"
 
 
+def open_revoke_all_dialog(page):
+    # Focused first, as a person's click or key press leaves it (a scripted click() moves no focus), so the dialog
+    # has its opener to return focus to.
+    page.eval("document.querySelector('[data-testid=\"button-revoke-all\"]').focus();")
+    page.click_selector("[data-testid='button-revoke-all']")
+    page.wait_for("document.querySelector('[data-testid=\"dialog-revoke-all\"]')?.open")
+
+
 def test_sign_out_everywhere_returns_to_sign_in(page):
     open_security(page)
-    page.click_selector("[data-testid='button-revoke-all']")
+    open_revoke_all_dialog(page)
+    assert api_calls(page, "/api/account/sessions/revoke-all") == []      # Asked first: nothing is sent yet.
+    page.click_selector("[data-testid='button-confirm-revoke-all']")
     page.wait_for("location.pathname === '/account/sign-in' && document.querySelector('[data-testid=\"account-notice\"]')")
     assert page.text("[data-testid='account-notice']") == "You’re signed out everywhere\nSign in again to continue."
     assert api_calls(page, "/api/account/sessions/revoke-all")[0]["body"] == {} and page.site.api.sessions == set()
+
+
+def test_sign_out_everywhere_asks_first_and_cancelling_sends_nothing(page):
+    """The button only opens the confirmation (2026-12-05): it says every session ends, this one included. Cancel and
+    Escape close it without a request, and focus returns to the button."""
+    open_security(page)
+    open_revoke_all_dialog(page)
+    assert page.eval("return document.querySelector('[data-testid=\"button-revoke-all\"]').getAttribute('aria-haspopup');") == "dialog"
+    text = page.text("[data-testid='dialog-revoke-all']")
+    assert text.startswith("Sign out everywhere?") and "including this one" in text and "sign in again" in text
+    assert page.eval("return !!document.activeElement.closest('dialog[open]');")
+    page.click_selector("[data-testid='button-cancel-revoke-all']")
+    page.wait_for("!document.querySelector('[data-testid=\"dialog-revoke-all\"]').open")
+    page.wait_for("document.activeElement?.dataset.testid === 'button-revoke-all'")
+    open_revoke_all_dialog(page)
+    page.key("Escape", "Escape", 27)
+    page.wait_for("!document.querySelector('[data-testid=\"dialog-revoke-all\"]').open")
+    page.wait_for("document.activeElement?.dataset.testid === 'button-revoke-all'")
+    time.sleep(0.4)
+    assert api_calls(page, "/api/account/sessions/revoke-all") == [] and page.site.api.sessions
+    assert page.eval("return location.pathname;") == "/account/security"
+
+
+def test_a_failed_sign_out_everywhere_is_explained_in_its_dialog(page):
+    open_security(page)
+    page.site.api.override("POST", "/api/account/sessions/revoke-all", 503, {"error": "security_unavailable"})
+    open_revoke_all_dialog(page)
+    page.click_selector("[data-testid='button-confirm-revoke-all']")
+    page.wait_for("document.querySelector('[data-testid=\"dialog-revoke-all-error\"]')")
+    assert page.text("[data-testid='dialog-revoke-all-error']").startswith("That couldn’t be completed right now")
+    assert page.eval("return document.querySelector('[data-testid=\"dialog-revoke-all\"]').open;")
+    assert page.eval("return location.pathname;") == "/account/security"
+    page.click_selector("[data-testid='button-cancel-revoke-all']")
+    page.wait_for("document.activeElement?.dataset.testid === 'button-revoke-all'")
 
 
 def test_password_change_sends_exactly_both_passwords_and_handles_a_wrong_one(page):
@@ -2607,6 +3690,11 @@ def test_a_deletion_that_fails_stays_in_the_dialog_and_says_so(page):
     assert delete_dialog(page)["error"] is None
 
 
+# What the vocabulary test inspects after its reload (the list it reads below).
+VOCABULARY_SECTIONS = ['account-email', 'billing-section', 'files-section', 'password-section', 'button-sign-out',
+                       'deletion-section', 'appearance-section', 'name-section']
+
+
 def test_the_account_sections_are_addresses_with_one_vocabulary(page):
     """UX-06: each section is a link to its own address, marked as the current page; a change of section moves focus
     to its heading (AX-08's destination focus); Back, Forward and reload return to the section; nothing is lost or
@@ -2649,7 +3737,10 @@ def test_the_account_sections_are_addresses_with_one_vocabulary(page):
     page.eval("history.forward();")
     page.wait_for("location.pathname === '/account/security' && document.activeElement?.id === 'acct-security-heading'")
     page.dt.call("Page.reload", {}, page.session)
-    page.wait_for("document.querySelector('[data-testid=\"button-sign-out\"]')?.offsetParent")
+    # Ready once every section inspected below is there: the password and deletion sections follow the security
+    # capability read, which answers after Sign out is shown.
+    page.wait_for(f"document.querySelector('[data-testid=\"button-sign-out\"]')?.offsetParent && "
+                  f"{json.dumps(VOCABULARY_SECTIONS)}.every(t => document.querySelector(`[data-testid=\"${{t}}\"]`))")
     assert dashboard_state(page)["path"] == "/account/security"
     # Pressing the section already shown adds no history entry.
     length = page.eval("return history.length;")
@@ -3432,6 +4523,168 @@ def test_the_document_preview_on_a_phone_turns_pages_without_selecting(page, pat
         page.resize(DESKTOP, False)
 
 
+# --- The preview holds still while a page loads (owner report, 2026-12-04) ---------------------------------------------
+
+VIEWER_FRAMES = """window.__frames = []; cancelAnimationFrame(window.__recording || 0);
+  const box = e => { const b = e.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height)]; };
+  const tick = () => { const d = document.querySelector('[data-testid="sample-dialog"]');
+    if (d && d.open) { const v = d.querySelector('.m-dialog-view'), i = d.querySelector('[data-testid="sample-dialog-image"]');
+      window.__frames.push({ dialog: box(d), view: box(v), overflow: v.scrollHeight - v.clientHeight, image: box(i), loading: !i.complete,
+        next: box(d.querySelector('.m-dialog-next')), strip: box(d.querySelector('.m-dialog-pages')),
+        page: d.querySelector('[data-testid="sample-dialog-page"]').textContent }); }
+    window.__recording = requestAnimationFrame(tick); }; tick();"""
+
+
+def page_shown(n):
+    return ("(() => { const i = document.querySelector('[data-testid=\"sample-dialog-image\"]');"
+            f" return !!i && i.complete && i.naturalWidth > 0 && i.alt.includes('(page {n} of'); }})()")
+
+
+def slow_fresh_images(page, on):
+    """Nothing cached and every response a quarter of a second late: each new page is still loading when it is shown."""
+    page.dt.call("Network.setCacheDisabled", {"cacheDisabled": on}, page.session)
+    page.dt.call("Network.emulateNetworkConditions", {"offline": False, "latency": 250 if on else 0,
+                                                      "downloadThroughput": -1, "uploadThroughput": -1}, page.session)
+
+
+def turn(page, n, act):
+    """Record every frame while `act` shows page `n` and the page finishes loading; returns the frames."""
+    page.eval(VIEWER_FRAMES)
+    act()
+    page.wait_for(page_shown(n))
+    time.sleep(0.25)
+    return page.eval("cancelAnimationFrame(window.__recording); return window.__frames;")
+
+
+def holds_still(frames, what):
+    """The dialog, its page area, its arrows and its thumbnails never move or resize, and the area never scrolls."""
+    assert frames, what
+    for part in ("dialog", "view", "next", "strip"):
+        assert len({tuple(f[part]) for f in frames}) == 1, (what, part, sorted({tuple(f[part]) for f in frames}))
+    assert max(f["overflow"] for f in frames) <= 0, (what, "the page area scrolls")
+    for f in frames:
+        x, y, w, h = f["image"]
+        vx, vy, vw, vh = f["view"]
+        assert w > 0 and h > 0 and vx <= x and x + w <= vx + vw and vy <= y and y + h <= vy + vh, (what, f)
+
+
+def fresh_gallery(page, path):
+    slow_fresh_images(page, True)
+    page.site.accounts_mark = True
+    page.site.files_mark = True
+    page.site.api.reset()
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    page.open(path, ready="document.querySelector('[data-testid=\"sample-gallery\"]')")
+
+
+@pytest.mark.parametrize("path", ["/", "/account/premium"])
+@pytest.mark.parametrize("sample", ["word", "excel", "powerpoint", "pdf"])
+def test_the_document_preview_holds_still_while_a_page_loads(page, path, sample):
+    """The owner's report: the first press of the right arrow made the preview jump. The new page's image had no size
+    until it loaded, so the dialog (sized by its content and centred) collapsed and re-centred, then grew back, and a
+    spreadsheet's sheets of different shapes resized it on every page. From a fresh load with nothing cached, on both
+    pages: opening, the first right, the first left and repeated turns leave the dialog, its page area, its arrows and
+    its thumbnails exactly where they were, every frame, while each page is still loading."""
+    try:
+        fresh_gallery(page, path)
+        frames = turn(page, 1, lambda: presses(page, at(page, f"[data-testid='sample-preview-{sample}']")))
+        holds_still(frames, "open")
+        assert preview(page)["count"] >= 3
+        forward, back = at(page, ".m-dialog-next"), at(page, ".m-dialog-prev")
+        for label, target, point in [("first right", 2, forward), ("first left", 1, back), ("right", 2, forward),
+                                     ("right", 3, forward), ("left", 2, back), ("right", 3, forward)]:
+            step = turn(page, target, lambda: presses(page, point))
+            if label == "first right":
+                assert any(f["loading"] for f in step), "the page was not loading when shown: the test would prove nothing"
+            holds_still(step, label)
+            frames += step
+            state = preview(page)
+            assert (state["page"], state["imagePage"], state["thumb"]) == (target, target, target), (label, state)
+        holds_still(frames, "the whole visit")              # ...and in the same place from opening to the last turn.
+        page.key("Escape", "Escape", 27)
+        page.wait_for("!document.querySelector('[data-testid=\"sample-dialog\"]').open")
+        assert preview(page)["active"] == f"sample-preview-{sample}"
+    finally:
+        slow_fresh_images(page, False)
+
+
+@pytest.mark.parametrize("path", ["/", "/account/premium"])
+@pytest.mark.parametrize("sample", ["word", "excel"])
+def test_the_document_preview_on_a_phone_holds_still_while_a_page_loads(page, path, sample):
+    """On a phone the thumbnails and the keys turn the page; the dialog stays where it opened while each page loads.
+    A phone shows each page from the same file as its thumbnail, so a page is only still loading while the strip is:
+    the first turn is made at once after opening, as a visitor who opens and swipes on does."""
+    page.resize(PHONE, True)
+    try:
+        fresh_gallery(page, path)
+        button = at(page, f"[data-testid='sample-preview-{sample}']")
+        frames = turn(page, 2, lambda: (presses(page, button), page.key("ArrowRight", "ArrowRight", 39)))
+        assert any(f["loading"] for f in frames), "the page was not loading when shown: the test would prove nothing"
+        frames += turn(page, 3, lambda: presses(page, at(page, ".m-dialog-thumb", 2)))
+        page.eval("document.querySelector('.m-dialog-thumb[aria-current]').focus();")
+        frames += turn(page, 2, lambda: page.key("ArrowLeft", "ArrowLeft", 37))
+        frames += turn(page, 1, lambda: page.key("ArrowLeft", "ArrowLeft", 37))
+        holds_still(frames, "phone")
+        state = preview(page)
+        assert (state["page"], state["imagePage"], state["thumb"]) == (1, 1, 1), state
+        assert page.eval("return document.documentElement.scrollWidth <= innerWidth;") is True
+        page.key("Escape", "Escape", 27)
+        page.wait_for("!document.querySelector('[data-testid=\"sample-dialog\"]').open")
+        assert preview(page)["active"] == f"sample-preview-{sample}"
+    finally:
+        slow_fresh_images(page, False)
+        page.resize(DESKTOP, False)
+
+
+THUMBS = """const strip = document.querySelector('.m-dialog-pages'), sr = strip.getBoundingClientRect();
+  const thumbs = [...strip.querySelectorAll('.m-dialog-thumb')].map(t => {
+    const b = t.getBoundingClientRect(), cs = getComputedStyle(t), img = t.querySelector('img'), i = img.getBoundingClientRect();
+    const inset = side => parseFloat(cs['border' + side + 'Width']) + parseFloat(cs['padding' + side]);
+    return { button: [b.width, b.height], left: b.left, right: b.right,
+      inner: [b.left + inset('Left'), b.top + inset('Top'), b.right - inset('Right'), b.bottom - inset('Bottom')],
+      image: [i.left, i.top, i.right, i.bottom], shape: [i.width / i.height, img.naturalWidth / img.naturalHeight] }; });
+  const sel = strip.querySelector('.m-dialog-thumb[aria-current]'), s = getComputedStyle(sel), sb = sel.getBoundingClientRect();
+  return { thumbs, scroll: [strip.scrollWidth, strip.clientWidth, getComputedStyle(strip).overflowX],
+    border: ['Top', 'Right', 'Bottom', 'Left'].map(side => [s['border' + side + 'Width'], s['border' + side + 'Color']]),
+    selectedInView: sb.left >= sr.left - 1 && sb.right <= sr.right + 1 };"""
+
+
+@pytest.mark.parametrize("size", [DESKTOP, PHONE, NARROW], ids=["desktop", "390", "320"])
+@pytest.mark.parametrize("path", ["/", "/account/premium"])
+@pytest.mark.parametrize("sample", ["word", "excel", "powerpoint", "pdf"])
+def test_every_preview_thumbnail_stays_inside_its_button(page, sample, path, size):
+    """Codex (2026-12-04): the Word and PDF thumbnails, portrait pages, hung 7.8 px below their 64 x 64 buttons. The
+    button's grid had an implicit row that grew to the image, so the image's max-height: 100% held nothing. Every page's
+    image now sits inside the button's 50 x 50 inside, in its own shape; the buttons stay 64 x 64 and apart; the chosen
+    one's border shows on all four sides; and where the pages do not fit, the strip scrolls and keeps the chosen one in view."""
+    page.resize(size, size != DESKTOP)
+    try:
+        open_preview(page, path, "light", sample)
+        page.wait_for("[...document.querySelectorAll('.m-dialog-thumb img')].every(i => i.complete && i.naturalWidth > 0)")
+        count = preview(page)["count"]
+        for turn_ in range(count):
+            state = page.eval(THUMBS)
+            for k, t in enumerate(state["thumbs"]):
+                left, top, right, bottom = t["inner"]
+                x0, y0, x1, y1 = t["image"]
+                assert t["button"] == [64, 64] and (right - left, bottom - top) == (50, 50), (k, t)
+                assert left - .5 <= x0 and x1 <= right + .5 and top - .5 <= y0 and y1 <= bottom + .5, ("outside its button", k, t)
+                assert abs(t["shape"][0] - t["shape"][1]) < .03, ("distorted", k, t)
+                assert k == 0 or state["thumbs"][k - 1]["right"] <= t["left"], ("overlap", k)
+            assert len({tuple(side) for side in state["border"]}) == 1 and state["border"][0][0] == "2px", state["border"]
+            assert state["selectedInView"], (turn_, state["scroll"])
+            if state["scroll"][0] > state["scroll"][1]:
+                assert state["scroll"][2] == "auto", state["scroll"]
+            page.eval("document.querySelector('.m-dialog-thumb[aria-current]').focus();")
+            page.key("ArrowRight", "ArrowRight", 39)
+            time.sleep(0.15)
+        assert preview(page)["page"] == count
+        page.key("Escape", "Escape", 27)
+        page.wait_for("!document.querySelector('[data-testid=\"sample-dialog\"]').open")
+    finally:
+        page.resize(DESKTOP, False)
+
+
 # --- Phase 4C.2: the greeting and Update your profile ------------------------------------------------------------
 
 GREETING_READY = "document.querySelector('[data-testid=\"account-greeting\"]')"
@@ -3877,3 +5130,632 @@ def test_the_dialog_states_the_privacy_of_the_name_accurately(page):
     assert "Only you see it" not in page.eval("return document.body.textContent;")
     page.key("Escape", "Escape", 27)
     page.wait_for(PROFILE_CLOSED)
+
+
+# --- Password change correctness (2026-12-06) -------------------------------------------------------------------------
+# Codex NEEDS CORRECTION on the live ebb5c9cc8b04 (/account/security): a corrected field kept its error and its invalid
+# styling until the next submission, and a late server answer could mark a field corrected meanwhile. Synthetic values.
+
+CURRENT_FIELD, NEW_FIELD = "#security-current-password", "#security-new-password"
+PASSWORD_SUBMIT = "[data-testid='password-section'] button[type=submit]"
+LENGTH_PROBLEM = "Use 12–256 characters."
+WRONG_CURRENT = "That isn’t your current password."
+NOT_CHANGED = "Your password wasn’t changed"
+ERROR_BORDERS = ("rgb(196, 49, 75)", "rgb(255, 122, 110)")     # account.css input[aria-invalid='true']: light #c4314b, dark #ff7a6e.
+
+
+def password_form(page):
+    """Both fields' validation state as assistive technology and the styling see it (aria-invalid drives the red
+    border), the form's announcement, its notice and where focus is. Lengths in characters (code points)."""
+    return page.eval("""const f = id => { const i = document.getElementById(id);
+        return { invalid: i.getAttribute('aria-invalid'), error: document.getElementById(id + '-error').textContent,
+                 described: (i.getAttribute('aria-describedby') || '').split(' ').filter(Boolean), type: i.type,
+                 length: [...i.value].length, attr: i.getAttribute('value'), border: getComputedStyle(i).borderTopColor }; };
+      const s = document.querySelector('[data-testid="password-section"]');
+      const say = s.querySelector('[data-testid="password-announcement"]');
+      const regions = !say ? [] : say.hasAttribute('role') ? [say] : [...say.querySelectorAll('[role]')];
+      const notice = s.querySelector('[data-testid="account-notice"]');
+      return { current: f('security-current-password'), next: f('security-new-password'),
+               said: say ? say.textContent.replace(/\\s+/g, ' ').trim() : null,
+               sayRole: regions.length && regions.every(r => r.getAttribute('role') === 'status') ? 'status' : null,
+               sayLive: regions.length && regions.every(r => (r.getAttribute('aria-live') || (r.getAttribute('role') === 'status' ? 'polite' : null)) === 'polite') ? 'polite' : null,
+               notice: notice ? notice.innerText.replace(/\\s+/g, ' ').trim() : null,
+               active: document.activeElement.id || document.activeElement.textContent.trim() };""")
+
+
+def valid_field(state):
+    return state["invalid"] is None and state["error"] == ""
+
+
+def type_at_end(page, selector, text):
+    """Typing at the end of the field (one input event per call, as a keyboard or an IME delivers it)."""
+    page.eval("const i = document.querySelector(" + json.dumps(selector) + "); i.focus();"
+              " i.setSelectionRange(i.value.length, i.value.length);")
+    page.dt.call("Input.insertText", {"text": text}, page.session)
+
+
+def backspace(page, selector, times=1):
+    page.eval("const i = document.querySelector(" + json.dumps(selector) + "); i.focus();"
+              " i.setSelectionRange(i.value.length, i.value.length);")
+    for _ in range(times):
+        page.key("Backspace", "Backspace", 8)
+
+
+def replace_value(page, selector, value, how):
+    """The whole value replaced as the browser does it: a paste into the focused field (one input event of type
+    insertFromPaste), or a password manager's autofill (the value set without focus, then input and change)."""
+    page.eval("""const i = document.querySelector(SELECTOR), value = VALUE, how = HOW;
+      if (how === 'paste') { i.focus(); i.select(); }
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(i, value);
+      if (how === 'paste') i.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }));
+      else { i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new Event('change', { bubbles: true })); }"""
+              .replace("SELECTOR", json.dumps(selector)).replace("VALUE", json.dumps(value)).replace("HOW", json.dumps(how)))
+
+
+def enter(page, selector, value, how):
+    if how == "typing":
+        page.eval("document.querySelector(" + json.dumps(selector) + ").value = '';")
+        type_at_end(page, selector, value)
+    else:
+        replace_value(page, selector, value, how)
+
+
+def submit_password_change(page):
+    page.click_selector(PASSWORD_SUBMIT)
+
+
+def settle(page):
+    """One task and one frame: whatever an input event or an answer caused has rendered."""
+    page.eval("await new Promise(r => setTimeout(() => requestAnimationFrame(() => setTimeout(r, 0)), 0));")
+
+
+def a_length_problem_shown(page, short="nine char"):
+    """The new password refused at submission (too short): the starting point of every revalidation below. Reduced
+    motion is emulated so the field's border colour is read without a transition in progress."""
+    page.dt.call("Emulation.setEmulatedMedia", {"features": [
+        {"name": "prefers-reduced-motion", "value": "reduce"}]}, page.session)
+    open_security(page)
+    type_at_end(page, CURRENT_FIELD, PASSWORD)
+    type_at_end(page, NEW_FIELD, short)
+    submit_password_change(page)
+    page.wait_for("document.querySelector('#security-new-password-error').textContent")
+    state = password_form(page)
+    assert state["next"]["error"] == LENGTH_PROBLEM and state["next"]["invalid"] == "true"
+    assert state["next"]["border"] in ERROR_BORDERS
+    assert valid_field(state["current"]) and api_calls(page, "/api/account/password") == []
+    return state
+
+
+@pytest.mark.parametrize("how", ["typing", "paste", "autofill"])
+def test_a_corrected_new_password_loses_its_error_and_invalid_state_at_once(page, how):
+    refused = a_length_problem_shown(page)
+    if how == "typing":
+        type_at_end(page, NEW_FIELD, "abc")                     # 9 + 3 = 12 characters.
+    else:
+        replace_value(page, NEW_FIELD, NEW_PASSWORD, how)
+    settle(page)
+    state = password_form(page)
+    assert valid_field(state["next"]), state["next"]
+    # The invalid styling went with it (the border no longer has the error colour).
+    assert refused["next"]["border"] in ERROR_BORDERS and state["next"]["border"] not in ERROR_BORDERS
+    assert api_calls(page, "/api/account/password") == []      # Revalidating never submits.
+    submit_password_change(page)
+    page.wait_for("document.querySelector('[data-testid=\"password-section\"] [data-testid=\"account-notice\"]')")
+    expected = "nine charabc" if how == "typing" else NEW_PASSWORD
+    assert api_calls(page, "/api/account/password")[-1]["body"] == {"current_password": PASSWORD, "new_password": expected}
+    assert password_form(page)["notice"].startswith("Your password was changed")
+
+
+@pytest.mark.parametrize("char", ["a", "😀"], ids=["ascii", "astral"])
+@pytest.mark.parametrize("length", [11, 12, 13, 256, 257])
+def test_the_new_password_is_revalidated_at_each_length_boundary_in_characters(page, length, char):
+    a_length_problem_shown(page)
+    value = char * length                                       # 😀 is one character and two UTF-16 units.
+    replace_value(page, NEW_FIELD, value, "paste")
+    settle(page)
+    state = password_form(page)
+    allowed = 12 <= length <= 256
+    assert state["next"]["length"] == length
+    if allowed:
+        assert valid_field(state["next"]), state["next"]
+    else:
+        assert state["next"]["invalid"] == "true" and state["next"]["error"] == LENGTH_PROBLEM
+    submit_password_change(page)
+    if allowed:
+        page.wait_for("document.querySelector('[data-testid=\"password-section\"] [data-testid=\"account-notice\"]')")
+        assert api_calls(page, "/api/account/password")[-1]["body"] == {"current_password": PASSWORD, "new_password": value}
+        assert page.site.api.password == value
+    else:
+        settle(page)
+        state = password_form(page)
+        assert api_calls(page, "/api/account/password") == [] and page.site.api.password == PASSWORD
+        assert state["next"]["error"] == LENGTH_PROBLEM and state["active"] == "security-new-password"
+
+
+def test_the_new_password_is_revalidated_while_edited_in_both_directions(page):
+    a_length_problem_shown(page, short="eleven char")           # 11 characters.
+    type_at_end(page, NEW_FIELD, "s")                            # 12: allowed.
+    settle(page)
+    assert valid_field(password_form(page)["next"])
+    backspace(page, NEW_FIELD)                                   # 11 again: refused again, and said.
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["invalid"] == "true" and state["next"]["error"] == LENGTH_PROBLEM
+    assert state["said"] == "New password: " + LENGTH_PROBLEM
+    backspace(page, NEW_FIELD, 11)                               # Empty.
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["invalid"] == "true" and state["next"]["error"] == "Enter a password."
+    assert state["said"] == "New password: Enter a password."
+    assert api_calls(page, "/api/account/password") == []
+
+
+def test_editing_the_current_password_clears_its_error_and_only_its_own(page):
+    open_security(page)
+    submit_password_change(page)                                 # Both empty.
+    page.wait_for("document.querySelector('#security-current-password-error').textContent")
+    state = password_form(page)
+    assert state["current"]["error"] == "Enter your current password." and state["current"]["invalid"] == "true"
+    assert state["next"]["error"] == "Enter a password." and state["next"]["invalid"] == "true"
+    type_at_end(page, CURRENT_FIELD, "n")
+    settle(page)
+    state = password_form(page)
+    assert valid_field(state["current"]), state["current"]
+    assert state["next"]["error"] == "Enter a password." and state["next"]["invalid"] == "true"   # Untouched: kept.
+    # A wrong current password, reported by the server, is cleared by editing that field too.
+    type_at_end(page, CURRENT_FIELD, "ot the password")
+    type_at_end(page, NEW_FIELD, NEW_PASSWORD)
+    submit_password_change(page)
+    page.wait_for("document.querySelector('#security-current-password-error').textContent === " + json.dumps(WRONG_CURRENT))
+    assert password_form(page)["current"]["invalid"] == "true"
+    replace_value(page, CURRENT_FIELD, PASSWORD, "autofill")
+    settle(page)
+    assert valid_field(password_form(page)["current"])
+    submit_password_change(page)
+    page.wait_for("document.querySelector('[data-testid=\"password-section\"] [data-testid=\"account-notice\"]')")
+    assert api_calls(page, "/api/account/password")[-1]["body"] == {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+
+
+def held_password_change(page, answer, current=PASSWORD + " typo", new=NEW_PASSWORD):
+    open_security(page)
+    gate = page.site.api.hold("POST", "/api/account/password", answer)
+    type_at_end(page, CURRENT_FIELD, current)
+    type_at_end(page, NEW_FIELD, new)
+    submit_password_change(page)
+    assert gate.arrived.wait(5)
+    page.wait_for("document.querySelector(" + json.dumps(PASSWORD_SUBMIT) + ").getAttribute('aria-disabled') === 'true'")
+    return gate
+
+
+def release_password_change(page, gate):
+    reads = page.json_reads()
+    gate.release()
+    page.after_json_reads(reads + 1)
+    page.wait_for("document.querySelector(" + json.dumps(PASSWORD_SUBMIT) + ").getAttribute('aria-disabled') === null")
+    settle(page)
+
+
+WRONG_ANSWER = (403, {"error": "invalid_current_password"}, {})
+LENGTH_ANSWER = (422, {"error": "password_length"}, {})
+
+
+def test_a_late_wrong_password_answer_never_marks_a_current_password_corrected_meanwhile(page):
+    gate = held_password_change(page, WRONG_ANSWER)
+    backspace(page, CURRENT_FIELD, 5)                            # " typo" removed while the answer is pending.
+    release_password_change(page, gate)
+    state = password_form(page)
+    assert valid_field(state["current"]), state["current"]
+    # Not silently dropped: the change did not happen, and that is said without taking the field from the customer.
+    assert state["notice"] and state["notice"].startswith(NOT_CHANGED), state["notice"]
+    assert state["active"] == "security-current-password"
+    assert state["said"] and state["said"].startswith(NOT_CHANGED)
+    assert page.site.api.password == PASSWORD
+    submit_password_change(page)                                 # The corrected value is the one sent next.
+    page.wait_for("document.querySelector('[data-testid=\"password-section\"] [data-testid=\"account-notice\"]')"
+                  ".textContent.startsWith('Your password was changed')")
+    assert api_calls(page, "/api/account/password")[-1]["body"] == {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+
+
+def test_a_late_wrong_password_answer_still_marks_the_current_password_when_only_the_new_one_was_edited(page):
+    gate = held_password_change(page, WRONG_ANSWER)
+    type_at_end(page, NEW_FIELD, " and more")                    # An independent edit of the other field.
+    release_password_change(page, gate)
+    state = password_form(page)
+    assert state["current"]["invalid"] == "true" and state["current"]["error"] == WRONG_CURRENT
+    assert valid_field(state["next"]) and state["notice"] is None
+    assert state["active"] == "security-current-password"
+
+
+def test_a_late_length_answer_never_marks_a_new_password_edited_meanwhile(page):
+    gate = held_password_change(page, LENGTH_ANSWER, current=PASSWORD)
+    type_at_end(page, NEW_FIELD, "!")
+    release_password_change(page, gate)
+    state = password_form(page)
+    assert valid_field(state["next"]) and valid_field(state["current"]), state
+    assert state["notice"] and state["notice"].startswith(NOT_CHANGED), state["notice"]
+    assert state["active"] == "security-new-password"
+
+
+def test_a_late_length_answer_marks_an_unedited_new_password(page):
+    gate = held_password_change(page, LENGTH_ANSWER, current=PASSWORD)
+    page.eval("document.querySelector('#security-current-password').focus();")   # Focus elsewhere; nothing edited.
+    release_password_change(page, gate)
+    state = password_form(page)
+    assert state["next"]["invalid"] == "true" and state["next"]["error"] == LENGTH_PROBLEM
+    assert valid_field(state["current"]) and state["notice"] is None and state["active"] == "security-new-password"
+
+
+def test_new_validation_errors_are_announced_once_where_focus_does_not_read_them(page):
+    open_security(page)
+    state = password_form(page)
+    # One polite status region, present (and empty) before anything is said; each error stays tied to its field.
+    assert state["sayRole"] == "status" and state["sayLive"] == "polite" and state["said"] == ""
+    for field in ("current", "next"):
+        assert state[field]["described"][-1] == "security-" + ("current" if field == "current" else "new") + "-password-error"
+    # Both empty: focus goes to the first, whose error it reads; the second one's is announced.
+    submit_password_change(page)
+    page.wait_for("document.querySelector('#security-current-password-error').textContent")
+    state = password_form(page)
+    assert state["active"] == "security-current-password"
+    assert state["said"] == "New password: Enter a password."
+    # Submitted with Enter from the current password field, which keeps focus: the server's refusal is announced.
+    type_at_end(page, CURRENT_FIELD, "not the password")
+    type_at_end(page, NEW_FIELD, NEW_PASSWORD)
+    page.eval("document.querySelector('#security-current-password').focus();")
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("document.querySelector('#security-current-password-error').textContent === " + json.dumps(WRONG_CURRENT))
+    settle(page)
+    state = password_form(page)
+    assert state["active"] == "security-current-password"
+    assert state["said"] == "Current password: " + WRONG_CURRENT
+
+
+def test_show_and_hide_stay_independent_and_each_value_is_sent_as_its_own_field(page):
+    open_security(page)
+    type_at_end(page, CURRENT_FIELD, PASSWORD)
+    type_at_end(page, NEW_FIELD, NEW_PASSWORD)
+    reveal = "document.querySelector('[aria-controls=\"ID\"]')"
+    def toggle(field_id):
+        page.eval(reveal.replace("ID", field_id) + ".click();")
+        settle(page)
+    toggle("security-current-password")
+    assert page.eval("return [document.getElementById('security-current-password').type, document.getElementById('security-new-password').type];") == ["text", "password"]
+    toggle("security-new-password")
+    toggle("security-current-password")
+    assert page.eval("return [document.getElementById('security-current-password').type, document.getElementById('security-new-password').type];") == ["password", "text"]
+    assert page.eval("return [...document.querySelectorAll('[data-testid=\"password-section\"] .acct-reveal')].map(b => b.getAttribute('aria-pressed'));") == ["false", "true"]
+    state = password_form(page)
+    assert state["current"]["length"] == len(PASSWORD) and state["next"]["length"] == len(NEW_PASSWORD)
+    assert state["current"]["attr"] is None and state["next"]["attr"] is None
+    submit_password_change(page)
+    page.wait_for("document.querySelector('[data-testid=\"password-section\"] [data-testid=\"account-notice\"]')")
+    assert api_calls(page, "/api/account/password")[-1]["body"] == {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+    assert page.site.api.password == NEW_PASSWORD
+
+
+# --- Password acceptance corrections (2026-12-06) ---------------------------------------------------------------------
+# Codex NEEDS CORRECTION on 1c5e981: focus was moved to an invalid field before React had rendered its error, so at the
+# moment of focus (when assistive technology reads the field) its description held no error and aria-invalid was unset.
+# These tests record each field's state AT FOCUS TIME (a capturing focusin listener), not after rendering. They verify
+# the DOM that assistive technology reads; they are not a screen-reader test.
+
+FOCUS_RECORDER = """window.__focusLog = [];
+document.addEventListener('focusin', e => {
+  const t = e.target;
+  if (!t.id || !t.id.startsWith('security-')) return;
+  const say = document.querySelector('[data-testid="password-announcement"]');
+  window.__focusLog.push({ id: t.id, invalid: t.getAttribute('aria-invalid'),
+    description: (t.getAttribute('aria-describedby') || '').split(' ').filter(Boolean)
+      .map(i => (document.getElementById(i) || {}).textContent || '').join(' | '),
+    said: say ? say.textContent.replace(/\\s+/g, ' ').trim() : null });
+}, true);"""
+
+
+def record_focus(page):
+    page.eval(FOCUS_RECORDER)
+
+
+def focused_as(page, field_id):
+    """The last time `field_id` received focus: its aria-invalid and its description (hint | error) at that instant."""
+    page.wait_for("window.__focusLog.some(f => f.id === " + json.dumps(field_id) + ")")
+    return [f for f in page.eval("return window.__focusLog;") if f["id"] == field_id][-1]
+
+
+def focus_button(page):
+    page.eval("document.querySelector(" + json.dumps(PASSWORD_SUBMIT) + ").focus();")
+
+
+@pytest.mark.parametrize("case", ["both-empty", "new-too-short", "server-wrong-current", "server-length"])
+def test_an_invalid_field_already_describes_its_error_when_focus_reaches_it(page, case):
+    open_security(page)
+    if case == "server-length":
+        page.site.api.override("POST", "/api/account/password", *LENGTH_ANSWER)
+    if case in ("new-too-short", "server-length"):
+        type_at_end(page, CURRENT_FIELD, PASSWORD)
+        type_at_end(page, NEW_FIELD, "nine char" if case == "new-too-short" else NEW_PASSWORD)
+    if case == "server-wrong-current":
+        type_at_end(page, CURRENT_FIELD, "not the password")
+        type_at_end(page, NEW_FIELD, NEW_PASSWORD)
+    record_focus(page)
+    if case == "server-wrong-current":
+        page.eval("document.querySelector('#security-new-password').focus();")   # Enter from the other field.
+        page.key("Enter", "Enter", 13, "\r")
+    else:
+        focus_button(page)
+        page.key("Enter", "Enter", 13, "\r")
+    field, message = {
+        "both-empty": ("security-current-password", "Enter your current password."),
+        "new-too-short": ("security-new-password", LENGTH_PROBLEM),
+        "server-wrong-current": ("security-current-password", WRONG_CURRENT),
+        "server-length": ("security-new-password", LENGTH_PROBLEM),
+    }[case]
+    at_focus = focused_as(page, field)
+    assert at_focus["invalid"] == "true", at_focus
+    assert message in at_focus["description"], at_focus
+    settle(page)
+    state = password_form(page)
+    assert state["active"] == field
+    # Read once: through focus, so never also in the status region.
+    assert message not in (state["said"] or ""), state["said"]
+    if case == "both-empty":
+        assert state["said"] == "New password: Enter a password."
+
+
+def test_the_status_region_drops_an_error_once_it_is_resolved(page):
+    a_length_problem_shown(page)                                 # Focus stayed in the field: the region said it.
+    assert password_form(page)["said"] == "New password: " + LENGTH_PROBLEM
+    type_at_end(page, NEW_FIELD, "abc")                          # 12 characters: resolved.
+    settle(page)
+    state = password_form(page)
+    assert valid_field(state["next"]) and state["said"] == "", state["said"]
+
+
+# --- Password accessibility corrections (2026-12-06) ------------------------------------------------------------------
+# Codex NEEDS CORRECTION on c191255: the form had one role="status" region. A status region is aria-atomic by default,
+# so when one field's error changed, assistive technology was given the whole region, the other field's unchanged error
+# included. These tests record what each live region would announce, from the DOM mutations a browser exposes to
+# assistive technology: a region with added nodes or text announces its whole text when atomic, otherwise only what was
+# added; removals alone announce nothing (aria-relevant defaults to "additions text"). This models the ARIA semantics in
+# the DOM; it is not a screen-reader test.
+
+ANNOUNCE_RECORDER = """const section = document.querySelector('[data-testid="password-section"]');
+const liveOf = n => { const e = n.nodeType === 1 ? n : n.parentElement;
+  const r = e && e.closest('[aria-live], [role="status"], [role="alert"], [role="log"]');
+  return r && section.contains(r) ? r : null; };
+const atomicOf = r => r.hasAttribute('aria-atomic') ? r.getAttribute('aria-atomic') === 'true'
+  : ['status', 'alert'].includes(r.getAttribute('role'));
+const politenessOf = r => r.getAttribute('aria-live') || ({ status: 'polite', alert: 'assertive', log: 'polite' })[r.getAttribute('role')] || 'off';
+window.__announcements = [];
+if (window.__announceObserver) window.__announceObserver.disconnect();
+window.__announceObserver = new MutationObserver(records => {
+  const changed = new Map();
+  for (const m of records) {
+    const r = liveOf(m.target);
+    if (!r || politenessOf(r) === 'off') continue;
+    let added = '';
+    if (m.type === 'characterData') added = m.target.textContent;
+    else for (const n of m.addedNodes) added += n.textContent;
+    if (!added.trim()) continue;
+    changed.set(r, (changed.get(r) || '') + added);
+  }
+  for (const [r, added] of changed) {
+    window.__announcements.push({ region: r.getAttribute('data-testid'), atomic: atomicOf(r), politeness: politenessOf(r),
+      text: (atomicOf(r) ? r.textContent : added).replace(/\\s+/g, ' ').trim() });
+  }
+});
+window.__announceObserver.observe(section, { subtree: true, childList: true, characterData: true });"""
+
+CURRENT_EMPTY = "Current password: Enter your current password."
+NEXT_EMPTY = "New password: Enter a password."
+
+
+def listen(page):
+    page.eval(ANNOUNCE_RECORDER)
+
+
+def announced(page):
+    """What the live regions announced since the last call, in order: [(region, text)]."""
+    settle(page)
+    got = page.eval("const a = window.__announcements; window.__announcements = []; return a;")
+    for a in got:
+        assert a["politeness"] == "polite", a
+    return [(a["region"], a["text"]) for a in got]
+
+
+def live_regions(page):
+    return page.eval("""return [...document.querySelectorAll('[data-testid="password-section"] [role="status"], [data-testid="password-section"] [aria-live]')]
+        .filter(r => !r.closest('[data-testid="account-notice"]'))
+        .map(r => ({ id: r.getAttribute('data-testid'), role: r.getAttribute('role'), live: r.getAttribute('aria-live'),
+                     atomic: r.getAttribute('aria-atomic'), text: r.textContent.replace(/\\s+/g, ' ').trim() }));""")
+
+
+def both_empty_from_the_current_field(page):
+    open_security(page)
+    page.eval("document.querySelector('#security-current-password').focus();")
+    page.key("Enter", "Enter", 13, "\r")                         # Both empty; focus is already in the first field.
+    page.wait_for("document.querySelector('#security-current-password-error').textContent")
+
+
+def test_each_password_field_is_announced_in_its_own_live_region(page):
+    open_security(page)
+    regions = live_regions(page)
+    assert [r["id"] for r in regions] == ["password-announcement-current", "password-announcement-next",
+                                          "password-announcement-notice"], regions
+    for r in regions:
+        assert r["role"] == "status" and r["live"] in (None, "polite") and r["atomic"] in (None, "true"), r
+        assert r["text"] == "", r                                  # Present and empty before anything is said.
+
+
+def test_two_errors_said_together_are_two_separate_announcements(page):
+    open_security(page)
+    listen(page)
+    page.eval("document.querySelector('#security-current-password').focus();")
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("document.querySelector('#security-current-password-error').textContent")
+    assert announced(page) == [("password-announcement-current", CURRENT_EMPTY),
+                               ("password-announcement-next", NEXT_EMPTY)]
+
+
+def test_a_changed_error_is_announced_without_the_other_fields_error(page):
+    both_empty_from_the_current_field(page)
+    settle(page)
+    listen(page)
+    type_at_end(page, NEW_FIELD, "a")                            # "Enter a password." becomes the length problem.
+    assert announced(page) == [("password-announcement-next", "New password: " + LENGTH_PROBLEM)]
+    type_at_end(page, NEW_FIELD, "b")                            # Still too short: the same error, nothing new to say.
+    assert announced(page) == []
+    state = password_form(page)
+    assert state["current"]["error"] == "Enter your current password." and state["current"]["invalid"] == "true"
+
+
+def test_a_resolved_error_is_removed_and_not_announced(page):
+    both_empty_from_the_current_field(page)
+    settle(page)
+    listen(page)
+    type_at_end(page, CURRENT_FIELD, "n")                        # The current password's error resolves.
+    assert announced(page) == []
+    regions = {r["id"]: r["text"] for r in live_regions(page)}
+    assert regions == {"password-announcement-current": "", "password-announcement-next": NEXT_EMPTY,
+                       "password-announcement-notice": ""}, regions
+    type_at_end(page, NEW_FIELD, "twelve chars")                 # 12 characters: the new password's error resolves.
+    assert announced(page) == []
+    assert all(r["text"] == "" for r in live_regions(page))
+    state = password_form(page)
+    assert valid_field(state["current"]) and valid_field(state["next"])
+
+
+def test_the_same_error_said_again_after_a_submission_is_announced_again(page):
+    both_empty_from_the_current_field(page)
+    settle(page)
+    listen(page)
+    page.key("Enter", "Enter", 13, "\r")                         # Submitted again unchanged: both said once more.
+    assert announced(page) == [("password-announcement-current", CURRENT_EMPTY),
+                               ("password-announcement-next", NEXT_EMPTY)]
+
+
+# --- An unchanged password (owner, 2026-12-06) -------------------------------------------------------------------------
+# A new password identical to the current one was accepted. Synthetic values throughout.
+
+UNCHANGED = "Your new password must be different from your current password."
+UNCHANGED_SAID = "New password: " + UNCHANGED
+UNCHANGED_ANSWER = (422, {"error": "password_unchanged"}, {})
+
+
+def a_matching_password_shown(page, how="typing"):
+    open_security(page)
+    type_at_end(page, CURRENT_FIELD, PASSWORD)
+    listen(page)
+    enter(page, NEW_FIELD, PASSWORD, how)
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["invalid"] == "true" and state["next"]["error"] == UNCHANGED, state["next"]
+    assert valid_field(state["current"]), state["current"]
+    assert announced(page) == [("password-announcement-next", UNCHANGED_SAID)]
+    return state
+
+
+@pytest.mark.parametrize("how", ["typing", "paste", "autofill"])
+def test_matching_passwords_are_refused_while_editing_and_never_submitted(page, how):
+    state = a_matching_password_shown(page, how)
+    assert state["next"]["described"][-1] == "security-new-password-error" and state["next"]["type"] == "password"
+    assert state["next"]["attr"] is None                         # The value never becomes an attribute.
+    submit_password_change(page)
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["error"] == UNCHANGED and state["active"] == "security-new-password"
+    assert api_calls(page, "/api/account/password") == [] and page.site.api.password == PASSWORD
+
+
+def test_no_matching_error_until_both_fields_hold_values(page):
+    open_security(page)
+    listen(page)
+    type_at_end(page, NEW_FIELD, PASSWORD)                       # The current password is still empty.
+    settle(page)
+    state = password_form(page)
+    assert valid_field(state["next"]) and valid_field(state["current"]) and announced(page) == []
+    type_at_end(page, CURRENT_FIELD, PASSWORD)                   # Now both hold the same value.
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["error"] == UNCHANGED and valid_field(state["current"])
+    assert state["active"] == "security-current-password"        # Focus stays where the customer types.
+    assert announced(page) == [("password-announcement-next", UNCHANGED_SAID)]
+
+
+def test_correcting_the_new_password_clears_the_matching_error_and_the_change_succeeds(page):
+    a_matching_password_shown(page)
+    type_at_end(page, NEW_FIELD, " but longer")
+    settle(page)
+    state = password_form(page)
+    assert valid_field(state["next"]) and valid_field(state["current"]), state
+    assert announced(page) == []                                 # A resolved error is removed, not announced.
+    backspace(page, NEW_FIELD, len(" but longer"))               # Matching again: refused and said again.
+    settle(page)
+    assert password_form(page)["next"]["error"] == UNCHANGED
+    assert announced(page) == [("password-announcement-next", UNCHANGED_SAID)]
+    replace_value(page, NEW_FIELD, NEW_PASSWORD, "paste")
+    settle(page)
+    assert valid_field(password_form(page)["next"])
+    submit_password_change(page)
+    page.wait_for("document.querySelector('[data-testid=\"password-section\"] [data-testid=\"account-notice\"]')"
+                  ".textContent.startsWith('Your password was changed')")
+    assert api_calls(page, "/api/account/password")[-1]["body"] == {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+    assert page.site.api.password == NEW_PASSWORD
+
+
+def test_correcting_the_current_password_clears_the_matching_error(page):
+    a_matching_password_shown(page)
+    backspace(page, CURRENT_FIELD)
+    settle(page)
+    state = password_form(page)
+    assert valid_field(state["next"]) and valid_field(state["current"]), state
+    assert announced(page) == []
+    type_at_end(page, CURRENT_FIELD, PASSWORD[-1])               # Matching again.
+    settle(page)
+    assert password_form(page)["next"]["error"] == UNCHANGED
+    assert announced(page) == [("password-announcement-next", UNCHANGED_SAID)]
+    assert api_calls(page, "/api/account/password") == []
+
+
+def test_clearing_the_match_keeps_the_length_rule_once_it_applies(page):
+    a_length_problem_shown(page)                                 # Current = PASSWORD; the length is now rechecked.
+    replace_value(page, NEW_FIELD, PASSWORD, "paste")
+    settle(page)
+    assert password_form(page)["next"]["error"] == UNCHANGED
+    replace_value(page, NEW_FIELD, "nine char", "paste")         # Different, but too short: the length rule applies.
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["error"] == LENGTH_PROBLEM and state["next"]["invalid"] == "true"
+    replace_value(page, NEW_FIELD, NEW_PASSWORD, "paste")
+    settle(page)
+    assert valid_field(password_form(page)["next"])
+    assert api_calls(page, "/api/account/password") == []
+
+
+def test_the_servers_unchanged_answer_marks_the_new_password(page):
+    open_security(page)
+    page.site.api.override("POST", "/api/account/password", *UNCHANGED_ANSWER)
+    type_at_end(page, CURRENT_FIELD, PASSWORD)
+    type_at_end(page, NEW_FIELD, NEW_PASSWORD)
+    page.eval("document.querySelector('#security-current-password').focus();")
+    page.key("Enter", "Enter", 13, "\r")
+    page.wait_for("document.querySelector('#security-new-password-error').textContent === " + json.dumps(UNCHANGED))
+    settle(page)
+    state = password_form(page)
+    assert state["next"]["invalid"] == "true" and valid_field(state["current"]) and state["notice"] is None
+    assert state["active"] == "security-new-password"            # Focus moves to the field, which reads its error.
+    assert page.site.api.password == PASSWORD
+    type_at_end(page, NEW_FIELD, "!")                            # Editing clears it like any other error.
+    settle(page)
+    assert valid_field(password_form(page)["next"])
+
+
+@pytest.mark.parametrize("edited", [CURRENT_FIELD, NEW_FIELD])
+def test_a_late_unchanged_answer_never_marks_a_field_edited_meanwhile(page, edited):
+    gate = held_password_change(page, UNCHANGED_ANSWER, current=PASSWORD)
+    type_at_end(page, edited, "!")
+    release_password_change(page, gate)
+    state = password_form(page)
+    assert valid_field(state["next"]) and valid_field(state["current"]), state
+    assert state["notice"] and state["notice"].startswith(NOT_CHANGED) and UNCHANGED in state["notice"], state["notice"]
+    assert state["active"] == edited.lstrip("#")
+    assert page.site.api.password == PASSWORD

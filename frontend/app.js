@@ -929,7 +929,9 @@
       actionBtn.disabled = true;
       return;
     }
-    actionBtn.disabled = limitHeld || input.value.trim().length === 0;
+    // A new Space conversation still being created: nothing can be sent until it is confirmed and on screen.
+    actionBtn.disabled = limitHeld || creationHolds() || input.value.trim().length === 0;
+    if (spaceDestinationGone()) actionBtn.disabled = true;      // A deleted conversation is never a destination.
   }
 
   // ---- history payload -----------------------------------------------------
@@ -1517,8 +1519,14 @@
   var PLAN_LABELS = { free: "Free · adults 18+", paid: "Kalillac Premium · adults 18+" };
   if (ACCOUNTS_OFFERED && appPlan) appPlan.textContent = "Adults 18+";
 
+  var PLAN_TIER = null;    // The plan the server stated (free or paid), for My Spaces' plan card.
+
   function showPlan(tier) {
     if (appPlan && Object.prototype.hasOwnProperty.call(PLAN_LABELS, tier)) appPlan.textContent = PLAN_LABELS[tier];
+    if (tier === "free" || tier === "paid") {
+      PLAN_TIER = tier;
+      renderDrawerPlan();
+    }
   }
 
   function loadAccountPlan() {
@@ -1788,7 +1796,9 @@
   // it is made for (unbound: the account question itself; before the first answer it waits), and a current answer
   // that the account is no longer this browser's (409 account_changed, or 401 to a request that named an account)
   // starts the account check instead of reaching the caller.
-  function accountRequest(url, init, as, unbound) {
+  // settled (optional): told when the server has answered (its status) or the request failed (null), whether or not the
+  // answer still reaches the caller (a conversation creation's request guard needs to know).
+  function accountRequest(url, init, as, unbound, settled) {
     // Nothing that changes anything is sent while the account is being confirmed (covered, or withheld), however
     // it was triggered: the controls that lead here are closed or hidden then, and this rule does not rest on that.
     // Reading goes on (the question itself, and reading a saved conversation again for the same account).
@@ -1798,7 +1808,7 @@
     if (!unbound && accountUnresolved()) {
       // Not yet established: a read waits for the first answer and then goes out naming it (never unnamed).
       return new Promise(function (resolve, reject) {
-        accountWaiting.push(function () { accountRequest(url, init, as, unbound).then(resolve, reject); });
+        accountWaiting.push(function () { accountRequest(url, init, as, unbound, settled).then(resolve, reject); });
       });
     }
     var expected = unbound ? null : expectedAccount();
@@ -1813,7 +1823,11 @@
     var asked = authGeneration;
     var question = accountAsked;
     var current = function () { return asked === authGeneration; };
-    return fetch(url, init).then(function (res) {
+    var response = fetch(url, init);
+    if (typeof settled === "function") {
+      response.then(function (res) { settled(res.status); }, function () { settled(null); });
+    }
+    return response.then(function (res) {
       if (!current()) return never();
       var type = (res.headers.get("Content-Type") || "").toLowerCase();
       if (boundAccountRefused(res.status, expected) && question === accountAsked) {
@@ -1981,6 +1995,8 @@
     if (leaveDialog && leaveDialog.open && typeof leaveDialog.close === "function") leaveDialog.close();
     if (eraseDialog && eraseDialog.open && typeof eraseDialog.close === "function") eraseDialog.close();
     if (spacesDialog) closeSpacesDialog();
+    abandonTransition();
+    closeDrawer(false);
     closeFileMenu(false);
     input.readOnly = true;
     syncSendEnabled();
@@ -1998,8 +2014,11 @@
     accountCoverStatus = null;
     document.documentElement.removeAttribute("data-account-check");
     if (!accountHeld) hideAccountCheck();
+    navAfterCheck();
     input.readOnly = inFlight || !hasAuthority() || !!accountHeld;
     syncSendEnabled();
+    resumeParkedCreation();          // A creation answered during the check: decided now, for the same account.
+    leaveGoneConversation();         // A conversation deleted during the check is left now (the same account).
   }
 
   function accountWithheld() {
@@ -2033,9 +2052,23 @@
     if (leaveDialog && leaveDialog.open && typeof leaveDialog.close === "function") leaveDialog.close();
     if (eraseDialog && eraseDialog.open && typeof eraseDialog.close === "function") eraseDialog.close();
     if (spacesDialog) closeSpacesDialog();
+    abandonTransition();
+    closeDrawer(false);
+    navReset();                                      // My Spaces forgets every name it showed.
     closeFileMenu(false);
     if (attachBtn) attachBtn.disabled = false;       // An upload's answer is dropped with the rest.
-    if (spaceNew) spaceNew.disabled = false;         // So is a new Space conversation's.
+    // So is a new Space conversation's: its answer never reaches this page now (accountRequest). The wait on screen
+    // ends here; the request stays this account's until it ends (an answer the server already gave, unread, is
+    // uncertain now), so the same account, back on this page, makes no second one meanwhile. What this page created
+    // for the account is forgotten with the rest.
+    for (var owner in CREATIONS) {
+      if (!Object.prototype.hasOwnProperty.call(CREATIONS, owner)) continue;
+      if (CREATIONS[owner].outcome === null && CREATIONS[owner].responded) settleCreation(CREATIONS[owner], "uncertain");
+    }
+    if (creating) abandonCreation(creating);
+    CREATED = [];
+    DELETED = [];
+    creationNotice = null;
 
     // The composer's selections and the draft.
     held.draft = input.value;
@@ -2054,9 +2087,7 @@
       var restore = SPACE.restore;
       SPACE = null;
       spaceBar.hidden = true;
-      spaceBarName.textContent = "";
-      spaceBarTitle.textContent = "";
-      spaceBarLabel.title = "";
+      showSpaceBarNames();
       setSaveState("auto");
       if (sessionStatus) sessionStatus.hidden = false;
       if (eraseBtn) eraseBtn.hidden = false;
@@ -2079,6 +2110,8 @@
     uncoverAccountContent();                         // Off the page now, so no longer merely covered.
     showEmptyState();                                // Neutral: no greeting while the account is confirmed.
     if (ACCOUNTS_OFFERED && appPlan) appPlan.textContent = "Adults 18+";
+    PLAN_TIER = null;
+    renderDrawerPlan();
     syncAccountLinks();
     setBusy(false);
     autoGrow();
@@ -2126,8 +2159,9 @@
       if (accountHeld !== held || question !== accountAsked || accountReplacing) return;
       var fresh = s && s.status === 200 && s.data && s.data.space;
       var saved = c && c.status === 200 && c.data;
+      // Never one deleted since (its 204 may have come while the account was being confirmed, after this read).
       if (fresh && fresh.id === space.id && validName(fresh.name, SPACE_NAME_MAX) && saved &&
-          Array.isArray(saved.messages)) {
+          Array.isArray(saved.messages) && !destinationGone(space.id, conversation.id)) {
         var now = saved.conversation;
         accountHeld = null;
         enterSpace({ id: space.id, name: fresh.name },
@@ -2136,6 +2170,8 @@
                    saved.messages, earlierCursor(saved.next_before_seq));
       }
       giveBack(held, data, asked);
+      // Not entered because it was deleted: said beside the message box, as when it is left (leaveGoneConversation).
+      if (!SPACE && destinationGone(space.id, conversation.id)) showHandoffNotice(COPY_CONVERSATION_GONE);
     };
     spacesRequest("GET", spaceUrl(space.id)).then(function (s) {
       if (s.status !== 200) return reopened(s, null);
@@ -2165,6 +2201,7 @@
     if (accountSignedIn) loadAccountPlan();
     else if (ACCOUNTS_OFFERED && accountOwner === ACCOUNT_SIGNED_OUT) showPlan("free");
     if (askSpacesAccess && !spacesAnswered && spacesAskedIn !== authGeneration) askSpacesAccess();
+    navAfterCheck();
     if (askFileAccess && FILE_ACCESS === "unknown" && fileAccessAskedIn !== authGeneration) askFileAccess();
     if (REASONING_OFFERED && modePicker && !modesKnown && modesAskedIn !== authGeneration) askAllowedModes(0);
     handoffCheckpoint();            // The same account confirmed again: a pending homepage message is decided afresh.
@@ -2713,13 +2750,55 @@
   function onFileMenuOutside(event) {
     if (!fileMenu || fileMenu.hidden) return;
     if (fileMenu.contains(event.target) || attachBtn.contains(event.target)) return;
+    if (fileMenuBackdrop && event.target === fileMenuBackdrop) return;    // Its own click closes it (focus to the +).
     closeFileMenu(false);
+  }
+
+  /* On a phone (Phase 5) the menu is a bottom sheet: the full width of the screen, over a dimmed page, with its own
+     Close. It is never taller than what is visible (the keyboard included): it starts above the keyboard, and it
+     scrolls -- its only scrolling part -- when its actions do not fit. */
+  var FILE_SHEET = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 720px)") : null;
+  var fileSheetHead = fileMenu ? fileMenu.querySelector("#file-menu-sheet-head") : null;
+  var fileMenuCloseBtn = fileMenu ? fileMenu.querySelector("#file-menu-close") : null;
+  var fileMenuBackdrop = null;
+  if (fileMenu) {
+    fileMenuBackdrop = document.createElement("div");
+    fileMenuBackdrop.className = "file-menu-backdrop";
+    fileMenuBackdrop.hidden = true;
+    fileMenu.parentNode.insertBefore(fileMenuBackdrop, fileMenu);
+  }
+
+  function placeFileSheet() {
+    if (!fileMenu || fileMenu.hidden || !fileMenu.classList.contains("is-sheet")) return;
+    var vv = window.visualViewport;
+    var full = window.innerHeight || document.documentElement.clientHeight;
+    var visible = vv ? vv.height : full;
+    var below = vv ? Math.max(0, full - (vv.offsetTop + vv.height)) : 0;
+    fileMenu.style.top = "auto";
+    fileMenu.style.bottom = Math.round(below) + "px";
+    fileMenu.style.maxHeight = Math.round(Math.max(160, Math.min(visible - 56, visible * 0.86))) + "px";
   }
 
   function openFileMenu() {
     if (!fileMenu || !fileMenu.hidden || accountWithheld()) return;
     renderFileMenu();
+    var sheet = !!FILE_SHEET && FILE_SHEET.matches;
+    fileMenu.classList.toggle("is-sheet", sheet);
+    if (fileSheetHead) fileSheetHead.hidden = !sheet;
+    if (fileMenuBackdrop) fileMenuBackdrop.hidden = !sheet;
     fileMenu.hidden = false;
+    if (sheet) {
+      fileMenu.style.left = "";
+      placeFileSheet();
+      fileMenu.scrollTop = 0;
+      attachBtn.setAttribute("aria-expanded", "true");
+      document.addEventListener("mousedown", onFileMenuOutside, true);
+      document.addEventListener("touchstart", onFileMenuOutside, true);
+      var firstAction = fileMenuState() === "ready" ? fileMenuItems[0] : fileMenu.querySelector("#file-menu-note-actions a, " +
+        "#file-menu-note-actions button");
+      if (firstAction) firstAction.focus();
+      return;
+    }
     // Just above the composer's box, starting at the +, and always inside the composer's column.
     var form = fileMenu.parentNode.getBoundingClientRect();
     var box = document.getElementById("composer-shell").getBoundingClientRect();
@@ -2752,6 +2831,9 @@
   function closeFileMenu(returnFocus) {
     if (!fileMenu || fileMenu.hidden) return;
     fileMenu.hidden = true;
+    fileMenu.classList.remove("is-sheet");
+    if (fileSheetHead) fileSheetHead.hidden = true;
+    if (fileMenuBackdrop) fileMenuBackdrop.hidden = true;
     attachBtn.setAttribute("aria-expanded", "false");
     document.removeEventListener("mousedown", onFileMenuOutside, true);
     document.removeEventListener("touchstart", onFileMenuOutside, true);
@@ -2872,9 +2954,21 @@
       });
       fileMenu.addEventListener("focusout", function (event) {
         var to = event.relatedTarget;
-        if (to && (fileMenu.contains(to) || to === attachBtn)) return;
+        if (to && (fileMenu.contains(to) || to === attachBtn || to === fileMenuBackdrop)) return;
         if (to) closeFileMenu(false);
       });
+      if (fileMenuCloseBtn) fileMenuCloseBtn.addEventListener("click", function () { closeFileMenu(true); });
+      if (fileMenuBackdrop) fileMenuBackdrop.addEventListener("click", function () { closeFileMenu(true); });
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", placeFileSheet);
+        window.visualViewport.addEventListener("scroll", placeFileSheet);
+      }
+      // Crossing between phone and wider layouts closes it: it opens again in the layout that fits.
+      if (FILE_SHEET) {
+        var onSheetChange = function () { closeFileMenu(false); };
+        if (typeof FILE_SHEET.addEventListener === "function") FILE_SHEET.addEventListener("change", onSheetChange);
+        else if (typeof FILE_SHEET.addListener === "function") FILE_SHEET.addListener(onSheetChange);
+      }
       var removeFormat = document.getElementById("file-format-remove");
       if (removeFormat) removeFormat.addEventListener("click", function () {
         setFileFormat(null);
@@ -3019,6 +3113,7 @@
   function requestReply(exchange) {
     if (!hasAuthority()) return Promise.resolve();   // never a request without authority
     if (accountWithheld()) return Promise.resolve(); // nor while the signed-in account is being confirmed
+    if (spaceDestinationGone()) return Promise.resolve();   // nor to a conversation deleted (GONE)
     if (SPACE) return requestSpaceReply(exchange);
     exchange.epoch = conversationEpoch;
     activeExchange = exchange;
@@ -3135,10 +3230,18 @@
       if (fixed) pendingConfirmation = null;
       return;
     }
-    if (fixed && (inFlight || limitHeld)) pendingConfirmation = null;   // Never left for a later message.
-    // Paused by the daily limit: Enter, Send and touch all end here.
-    if (!text || inFlight || limitHeld) return;
+    if (spaceDestinationGone()) {      // Nor to a deleted conversation: the draft stays in the box, unsent anywhere.
+      if (fixed) pendingConfirmation = null;
+      leaveGoneConversation();
+      return;
+    }
+    if (fixed && (inFlight || limitHeld || creationHolds())) pendingConfirmation = null;   // Never left for a later message.
+    // Paused by the daily limit: Enter, Send and touch all end here. So do they while a new Space conversation is
+    // being created: the message would otherwise go to the conversation it replaces. The draft stays in the box.
+    if (!text || inFlight || limitHeld || creationHolds()) return;
 
+    // A conversation chosen in My Spaces and still opening is dropped: this message belongs to the one on screen.
+    abandonTransition();
     // A deliberate new message replaces any failed exchange still on screen.
     discardFailedExchange();
     dismissSettledEraseReceipt();
@@ -3170,7 +3273,9 @@
      history and the same rows. Nothing new is added to the thread. */
   function retryExchange(exchange) {
     if (!hasAuthority()) return;
-    if (inFlight || limitHeld || failedExchange !== exchange) return;
+    if (spaceDestinationGone()) { leaveGoneConversation(); return; }     // Deleted: never retried there.
+    if (inFlight || limitHeld || creationHolds() || failedExchange !== exchange) return;
+    abandonTransition();               // As for a new message: a choice still opening in My Spaces is dropped.
 
     /* Ownership is not renewed here: the exchange may restore its text again
        only if this reclaim emptied the composer itself, which leaves the
@@ -3189,7 +3294,8 @@
      buildHistory() stays exactly in step with what is on screen. */
   function retryTurn(index) {
     if (!hasAuthority()) return;
-    if (inFlight || limitHeld) return;
+    if (spaceDestinationGone()) { leaveGoneConversation(); return; }     // Deleted: never regenerated there.
+    if (inFlight || limitHeld || creationHolds()) return;
     var turn = TURNS[index];
     if (!turn || !turn.userRow) return;
 
@@ -3265,7 +3371,6 @@
      twice. Leaving returns to a new temporary conversation. Names and messages from the server are
      only ever set as text, or rendered through the same sanitizer as any reply. */
   var SPACES_OFFERED = document.documentElement.getAttribute("data-kalillac-spaces") === "on";
-  var DEFAULT_TITLE = "New conversation";   // The server's title for a conversation not yet named.
   var SPACE = null;            // {space: {id, name}, conversation: {id, title}, restore} while one is open
   var SPACE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   var SPACE_NAME_MAX = 80;
@@ -3274,8 +3379,12 @@
   var SPACE_MESSAGES_MAX = 100;
   var COPY_SPACES_FAILED = "Kalillac couldn't load your Spaces. Please try again.";
   var COPY_SPACES_CREATE_FAILED = "Kalillac couldn't create that. Please check the name and try again.";
+  // A new conversation whose creation this page cannot confirm either way (no answer, or an answer it cannot read).
+  var COPY_SPACES_CREATE_UNCERTAIN = "Kalillac couldn't confirm that the new conversation was created. " +
+    "Check this Space's conversations before you create another.";
+  var COPY_CREATING_CONVERSATION = "Creating conversation…";
   var COPY_SPACES_EMPTY = "Create your first Space: give it a name below.";
-  var COPY_CONVERSATIONS_EMPTY = "Start this Space’s first conversation below.";
+  var COPY_CONVERSATIONS_EMPTY = "No conversations yet. Choose New conversation to start one.";
   var spacesBtn = null;
   var spacesTemplate = document.getElementById("spaces-button-template");
   var spacesDialog = document.getElementById("spaces-dialog");
@@ -3293,6 +3402,8 @@
   var spaceBarName = document.getElementById("space-bar-name");
   var spaceBarTitle = document.getElementById("space-bar-title");
   var spaceBarLabel = spaceBar ? spaceBar.querySelector(".space-bar-label") : null;   // Its tooltip: the full names.
+  var spaceBarRest = document.getElementById("space-bar-rest");   // The separator and the conversation's title.
+  var spaceBarSpace = document.getElementById("space-bar-space");  // The Space's name: opens that Space.
   var spaceLeave = document.getElementById("space-leave");
   var spaceConversations = document.getElementById("space-conversations");
   var spaceNew = document.getElementById("space-new");
@@ -3325,6 +3436,8 @@
             title: "Each exchange is saved to your account as soon as Kalillac answers. There is nothing to save by hand." },
     working: { text: "Generating…",
                title: "Kalillac is answering. The exchange is saved when the answer is complete." },
+    creating: { text: "Creating conversation…",
+                title: "Kalillac is creating a new conversation in this Space. You can send once it opens." },
     saved: { text: "Saved to your account",
              title: "Every message shown here is saved to your account." },
     unsaved: { text: "Last message not saved",
@@ -3333,8 +3446,26 @@
                title: "Kalillac couldn’t confirm that your last message was saved. Retry to check: a message is never saved twice." }
   };
 
+  // The Space bar's names (the Space, then the conversation), always as the open conversation has them now.
+  function showSpaceBarNames() {
+    if (!spaceBarName || !spaceBarTitle) return;
+    var open = SPACE;
+    spaceBarName.textContent = open ? open.space.name : "";
+    spaceBarTitle.textContent = open && open.conversation.title ? open.conversation.title : "";
+    if (spaceBarRest) spaceBarRest.hidden = !spaceBarTitle.textContent;
+    var spoken = document.getElementById("space-bar-sep-text");
+    if (spoken) spoken.textContent = spaceBarTitle.textContent ? ", conversation: " : "";
+    if (spaceBarLabel) {
+      spaceBarLabel.title = open ? spaceBarName.textContent +
+        (spaceBarTitle.textContent ? " · " + spaceBarTitle.textContent : "") : "";
+    }
+  }
+
   function setSaveState(state) {
     if (!spaceSave || !spaceSaveText || !Object.prototype.hasOwnProperty.call(SAVE_STATES, state)) return;
+    // Nothing is claimed for a deleted conversation still on screen (a late answer there never says Saved): it is left
+    // as soon as nothing holds it (leaveGoneConversation), which shows the new conversation's own state.
+    if (state !== "auto" && spaceDestinationGone()) return;
     spaceSave.setAttribute("data-state", state);
     spaceSaveText.textContent = SAVE_STATES[state].text;
     spaceSave.title = SAVE_STATES[state].title;
@@ -3386,13 +3517,17 @@
     return h.slice(0, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16) + "-" + h.slice(16, 20) + "-" + h.slice(20);
   }
 
-  function spacesRequest(method, url, body) {
+  // priority "low": My Spaces' background reads of its list (fetch priority hints), never anything the customer waits on.
+  // signal: aborts the request (a creation's bounded wait); settled: as for accountRequest.
+  function spacesRequest(method, url, body, priority, signal, settled) {
     var init = { method: method };
+    if (priority) init.priority = priority;
+    if (signal) init.signal = signal;
     if (body !== undefined) {
       init.headers = { "Content-Type": "application/json" };
       init.body = JSON.stringify(body);
     }
-    return accountRequest(url, init, "text").then(function (r) {
+    return accountRequest(url, init, "text", false, settled).then(function (r) {
       return { status: r.status, ok: r.ok, data: parseJson(r.body) };
     });
   }
@@ -3408,8 +3543,9 @@
   // A failure (one of the fixed failure messages) is marked so it reads as a problem.
   function setSpacesStatus(text) {
     spacesStatus.textContent = text || "";
-    var problem = text === COPY_SPACES_FAILED || text === COPY_SPACES_CREATE_FAILED
-      || text === COPY_SPACE_SAVE_FAILED || text === COPY_SPACE_CHANGED;
+    var problem = text === COPY_SPACES_FAILED || text === COPY_SPACES_CREATE_FAILED || text === COPY_SPACES_CREATE_UNCERTAIN
+      || text === COPY_SPACE_SAVE_FAILED || text === COPY_SPACE_CHANGED || text === COPY_SPACE_DELETE_UNCERTAIN
+      || (typeof text === "string" && text.slice(-COPY_SPACES_FAILED.length - 1) === " " + COPY_SPACES_FAILED);
     if (problem) spacesStatus.setAttribute("data-tone", "problem");
     else spacesStatus.removeAttribute("data-tone");
   }
@@ -3418,11 +3554,34 @@
     while (spacesList.firstChild) spacesList.removeChild(spacesList.firstChild);
   }
 
-  function addSpacesItem(name, detail, onChoose) {
+  // Line icons for the Spaces controls: fixed markup only (never anything from the server).
+  var SPACE_ICONS = {
+    chevron: '<path d="m9 18 6-6-6-6"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    chat: '<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
+    plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+    more: '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+    manage: '<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>'
+  };
+
+  var iconParser = document.createElement("span");
+
+  function spaceIcon(name, className) {
+    iconParser.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' +
+      (name === "more" ? "2.4" : "2") + '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ' +
+      'focusable="false">' + (SPACE_ICONS[name] || "") + "</svg>";
+    var svg = iconParser.firstChild;
+    iconParser.removeChild(svg);
+    if (className) svg.setAttribute("class", className);
+    return svg;
+  }
+
+  function addSpacesItem(name, detail, onChoose, icon) {
     var item = document.createElement("li");
     var button = document.createElement("button");
     button.type = "button";
     button.className = "spaces-item";
+    if (icon) button.appendChild(spaceIcon(icon, "spaces-item-icon"));
     var label = document.createElement("span");
     label.className = "spaces-item-name";
     label.textContent = name;
@@ -3446,7 +3605,7 @@
     var badge = document.createElement("span");
     badge.className = "spaces-item-open";
     badge.textContent = "Open now";
-    button.insertBefore(badge, button.children[1] || null);
+    button.insertBefore(badge, button.querySelector(".spaces-item-detail"));
   }
 
   function countLabel(count, one, many) {
@@ -3484,7 +3643,8 @@
      the first page is all of them; any cursor the server still returns is followed, so the list, and the
      search over it, is never a silent part of the whole. */
   function loadSpaces(view, cursor, found, pages) {
-    return spacesRequest("GET", "/api/spaces?limit=" + SPACE_PAGE_MAX + (cursor ? "&cursor=" + cursor : ""))
+    return spacesRequest("GET", "/api/spaces?limit=" + SPACE_PAGE_MAX + (cursor ? "&cursor=" + cursor : ""), undefined,
+                         view.priority)
       .then(function (r) {
         if (r.status !== 200 || !r.data || !Array.isArray(r.data.spaces)) return null;
         r.data.spaces.forEach(function (space) {
@@ -3517,7 +3677,7 @@
       if (needle && space.name.toLowerCase().indexOf(needle) === -1) return;
       shown += 1;
       var item = addSpacesItem(space.name, countLabel(space.conversation_count, "conversation", "conversations"),
-        function () { showSpace({ id: space.id, name: space.name }); });
+        function () { showSpace({ id: space.id, name: space.name }); }, "folder");
       if (SPACE && SPACE.space.id === space.id) markOpen(item);
     });
     // No Spaces yet: the create field is the one thing to do, so the dialog marks it (CSS) as the main action.
@@ -3527,19 +3687,66 @@
     else setSpacesStatus("");
   }
 
+  /* The Space page's parts (Phase 5 navigation): the back button, the Space's options menu and the two tabs are shown
+     only in a Space; the new-conversation button sits above its conversations; in the list, the create field is in
+     the dialog's foot, where it always was. */
+  var spacesFoot = spacesDialog ? spacesDialog.querySelector(".spaces-dialog-foot") : null;
+  var spacesFootActions = spacesDialog ? spacesDialog.querySelector(".spaces-dialog-actions") : null;
+  var spacesNewSlot = document.getElementById("spaces-new-slot");
+  var spacesTabs = document.getElementById("spaces-tabs");
+  var spacesTabConversations = document.getElementById("spaces-tab-conversations");
+  var spacesTabInstructions = document.getElementById("spaces-tab-instructions");
+  var spacesBody = document.getElementById("spaces-dialog-body");
+  var spaceMenuWrap = document.getElementById("spaces-space-menu-wrap");
+  var spaceMenuBtn = document.getElementById("spaces-space-menu-btn");
+  var spaceMenu = document.getElementById("spaces-space-menu");
+
+  function placeSpacesNew(inSpace) {
+    if (!spacesNew) return;
+    if (inSpace && spacesNewSlot) spacesNewSlot.appendChild(spacesNew);
+    else if (spacesFoot) spacesFoot.insertBefore(spacesNew, spacesFootActions);
+    while (spacesNewSubmit.firstChild) spacesNewSubmit.removeChild(spacesNewSubmit.firstChild);
+    if (inSpace) spacesNewSubmit.appendChild(spaceIcon("plus", "spaces-new-icon"));
+    spacesNewSubmit.appendChild(document.createTextNode(inSpace ? "New conversation" : "Create"));
+  }
+
+  // Which tab of a Space is shown: "conversations", "instructions", or none (the list of Spaces).
+  function selectSpacesTab(tab) {
+    if (spacesTabs) spacesTabs.hidden = !tab;
+    if (spaceMenuWrap) spaceMenuWrap.hidden = !tab;
+    closeSpacesMenus();
+    [[spacesTabConversations, "conversations"], [spacesTabInstructions, "instructions"]].forEach(function (pair) {
+      if (!pair[0]) return;
+      var on = pair[1] === tab;
+      pair[0].setAttribute("aria-selected", on ? "true" : "false");
+      pair[0].tabIndex = on || !tab ? 0 : -1;
+    });
+    if (spacesBody) {
+      if (tab) {
+        spacesBody.setAttribute("role", "tabpanel");
+        spacesBody.setAttribute("aria-labelledby", tab === "instructions" ? "spaces-tab-instructions"
+                                                                           : "spaces-tab-conversations");
+      } else {
+        spacesBody.removeAttribute("role");
+        spacesBody.removeAttribute("aria-labelledby");
+      }
+    }
+  }
+
   function showSpacesList() {
     var view = spacesView = { kind: "spaces" };
-    spacesTitle.textContent = "Spaces";
+    spacesTitle.textContent = "My Spaces";
     spacesBack.hidden = true;
     hideManage();
     setSpacesMode("list");
+    selectSpacesTab(null);
+    placeSpacesNew(false);
     if (spacesListHead) spacesListHead.hidden = true;
     if (spacesNewHeading) spacesNewHeading.hidden = true;
     if (spacesSearch) spacesSearch.hidden = true;
     spacesNewLabel.textContent = "Name a new Space";
     spacesNewName.placeholder = "Name a new Space";
     spacesNewName.maxLength = SPACE_NAME_MAX;
-    spacesNewSubmit.textContent = "Create";
     // The introduction or the search, whichever this account needs, is shown once its Spaces are known
     // (never one and then the other).
     spacesHint.hidden = true;
@@ -3565,12 +3772,13 @@
     });
   }
 
-  // One page of the open Space's conversations, added to the view; the cursor for the next, if any.
+  // One page of the open Space's conversations, added to the view; the cursor for the next, if any. A conversation
+  // this page has deleted is left out (a page read before its deletion was confirmed can still list it).
   function readConversations(view, r) {
     if (r.status !== 200 || !r.data || !Array.isArray(r.data.conversations)) return false;
     if (!view.conversations) view.conversations = [];
     r.data.conversations.forEach(function (c) {
-      if (!c || !SPACE_ID_RE.test(c.id)) return;
+      if (!c || !SPACE_ID_RE.test(c.id) || wasDeleted(c.id)) return;
       if (view.conversations.some(function (known) { return known.id === c.id; })) return;
       view.conversations.push({ id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null,
                                 message_count: c.message_count });
@@ -3585,29 +3793,69 @@
     spacesTitle.textContent = space.name;
     spacesBack.hidden = false;
     if (spacesSearch) spacesSearch.hidden = true;
-    if (spacesListHead) spacesListHead.hidden = false;
-    if (spacesNewHeading) spacesNewHeading.hidden = false;
-    if (spacesEditToggle) spacesEditToggle.hidden = true;        // Until there is a conversation to edit.
+    if (spacesListHead) spacesListHead.hidden = true;
+    if (spacesNewHeading) spacesNewHeading.hidden = true;
+    if (spacesEditToggle) spacesEditToggle.hidden = true;
+    // New conversation: an optional title (left blank, the conversation is named by its first exchange), then the button.
     spacesNewLabel.textContent = "New conversation title (optional)";
-    spacesNewName.placeholder = "Conversation title (optional)";   // Fits a 360 px phone in full.
+    spacesNewName.placeholder = "Conversation title (optional)";
     spacesNewName.maxLength = SPACE_TITLE_MAX;
-    spacesNewSubmit.textContent = "Start";
+    placeSpacesNew(true);
     spacesHint.hidden = true;
     spacesNewName.value = "";
     clearSpacesList();
     manageBar(view);
     focusSpacesTitle();
-    setSpacesStatus("Loading…");
-    return spacesRequest("GET", spaceUrl(space.id, "/conversations?limit=" + SPACE_PAGE_MAX)).then(function (r) {
+    setSpacesStatus(creationNoticeFor(view) || deletionNoticeFor(view) || "Loading…");
+    var asked = createdSeq;
+    var read = spacesRequest("GET", spaceUrl(space.id, "/conversations?limit=" + SPACE_PAGE_MAX));
+    reconcileDeletionsIn(space.id);       // Each read of this list also reads any unknown deletion's conversation.
+    return read.then(function (r) {
       if (spacesView !== view) return;
       if (!readConversations(view, r)) {
-        setSpacesStatus(COPY_SPACES_FAILED);
+        // A Space the server no longer has holds no conversation: nothing is left to reconcile there.
+        if (r.status === 404 && r.data && r.data.error === "not_found") reconcileCreation(space.id, asked);
+        conversationsFailed(view, true);
         return;
       }
+      reconcileCreation(space.id, asked);    // Shown: an uncertain creation here can now be seen in it, or not.
+      withCreated(space.id, asked, view.conversations);
       renderConversations(view);
     }, function () {
-      if (spacesView === view) setSpacesStatus(COPY_SPACES_FAILED);
+      if (spacesView === view) conversationsFailed(view, true);
     });
+  }
+
+  // The creation notice that applies to this Space's list: the last creation's failure said there, or else this
+  // account's uncertain creation there that is not reconciled yet (its guard holds until a list of it is shown).
+  function creationWarningFor(view) {
+    if (!view || view.kind !== "space") return null;
+    if (creationNotice && creationNotice.spaceId === view.space.id) return creationNotice.text;
+    var earlier = earlierCreation();
+    return earlier && earlier.outcome === "uncertain" && earlier.space.id === view.space.id ? COPY_SPACES_CREATE_UNCERTAIN
+      : null;
+  }
+
+  /* A list of the open Space's conversations could not be read. A creation's warning for this Space stays said beside
+     the failure (an uncertain one is still not reconciled, so no other creation is made), and, on the first page,
+     Try again reads the list again (only the list: the creation is never sent again). */
+  function conversationsFailed(view, firstPage) {
+    var warning = creationWarningFor(view) || deletionNoticeFor(view);
+    setSpacesStatus(warning ? warning + " " + COPY_SPACES_FAILED : COPY_SPACES_FAILED);
+    if (!warning || !firstPage) return;
+    addListRetry(view);
+  }
+
+  // Try again for this Space's list: read again, with any unknown deletion's conversation (nothing is sent again).
+  function addListRetry(view) {
+    var row = document.createElement("li");
+    row.className = "spaces-more-row";
+    var again = spacesButton("Try again", "spaces-earlier", function () {
+      if (spacesView === view) showCreationSpace(view.space);
+    });
+    again.setAttribute("aria-describedby", "spaces-status");
+    row.appendChild(again);
+    spacesList.appendChild(row);
   }
 
   /* A Space can hold more conversations than one page (50). The rest are never silently left out: the list
@@ -3621,7 +3869,7 @@
         var before = view.conversations.length;
         if (!readConversations(view, r)) {
           button.disabled = false;
-          setSpacesStatus(COPY_SPACES_FAILED);
+          conversationsFailed(view, false);     // Show more conversations stays: it is the way to try again.
           return;
         }
         renderConversations(view);
@@ -3633,7 +3881,7 @@
       }, function () {
         if (spacesView !== view) return;
         button.disabled = false;
-        setSpacesStatus(COPY_SPACES_FAILED);
+        conversationsFailed(view, false);
       });
   }
 
@@ -3643,6 +3891,10 @@
   var SPACE_INSTRUCTIONS_MAX = 8000;
   var COPY_SPACE_SAVE_FAILED = "Kalillac couldn't save that. Please try again.";
   var COPY_SPACE_CHANGED = "This Space was changed somewhere else. Open it again to see the latest.";
+  // A conversation deletion this page cannot confirm either way (an error answer, or none): never sent again; the
+  // conversation is read to find out, and its Space's count is not shown meanwhile.
+  var COPY_SPACE_DELETE_UNCERTAIN = "Kalillac couldn't confirm that the conversation was deleted.";
+  var COPY_CONVERSATION_GONE = "This conversation was deleted. Anything you hadn’t sent is still in the message box.";
   var spacesManage = document.getElementById("spaces-manage");
 
   function spacesButton(label, className, onClick) {
@@ -3664,53 +3916,116 @@
     if (spacesManageGroup) spacesManageGroup.hidden = true;
   }
 
-  /* The Space view's three parts, each under its own quiet label: Manage this Space (rename, instructions,
-     delete), Conversations (with Edit conversations beside the label) and Start a conversation. */
+  /* A Space's Conversations tab (Phase 5 navigation): the conversations, each with its own options menu (Rename,
+     Delete), above them New conversation; the Space's own menu (Rename, Delete Space) beside its name; its
+     instructions in the second tab. Every change is the same request as before, confirmed the same way. */
   function manageBar(view) {
     clearManage();
-    if (spacesManageGroup) spacesManageGroup.hidden = false;
-    setSpacesMode(view.editing ? "conversations-edit" : "space");
-    if (spacesEditToggle) spacesEditToggle.textContent = view.editing ? "Done" : "Edit conversations";
-    spacesManage.appendChild(spacesButton("Rename", "spaces-manage-btn", function () { editSpace(view, "name"); }));
-    spacesManage.appendChild(spacesButton("Instructions", "spaces-manage-btn",
-      function () { editSpace(view, "instructions"); }));
-    spacesManage.appendChild(spacesButton("Delete", "spaces-manage-btn spaces-danger",
-      function () { confirmDeleteSpace(view); }));
+    if (spacesManageGroup) spacesManageGroup.hidden = true;
+    setSpacesMode("space");
+    selectSpacesTab("conversations");
   }
 
-  function toggleConversationEditing() {
-    var view = spacesView;
-    if (!view || view.kind !== "space" || !view.conversations) return;
-    view.editing = !view.editing;
-    manageBar(view);
-    renderConversations(view);
-    if (spacesEditToggle) spacesEditToggle.focus();
+  // ---- the small options menus (the Space's, and each conversation's) ----
+  function closeSpacesMenus(except) {
+    if (!spacesDialog) return;
+    Array.prototype.forEach.call(spacesDialog.querySelectorAll(".spaces-menu"), function (menu) {
+      if (menu === except || menu.hidden) return;
+      menu.hidden = true;
+      var opener = menu.parentNode && menu.parentNode.querySelector(".spaces-more-btn");
+      if (opener) opener.setAttribute("aria-expanded", "false");
+    });
   }
 
-  /* The open Space's conversations: opened by a click, or, while editing, renamed or deleted in place.
-     A rename reads the conversation first and sends the version it read, like a Space rename. */
+  function menuItems(menu) {
+    return Array.prototype.slice.call(menu.querySelectorAll("button")).filter(function (b) { return !b.disabled; });
+  }
+
+  // A menu button and its menu: opened by click (focus to its first item), closed by Escape (focus back to the
+  // button, the dialog stays), by a click elsewhere or by focus leaving it; Up and Down move through it.
+  function wireSpacesMenu(button, menu) {
+    button.addEventListener("click", function () {
+      var open = menu.hidden;
+      closeSpacesMenus();
+      menu.hidden = !open;
+      button.setAttribute("aria-expanded", open ? "true" : "false");
+      if (open && menuItems(menu)[0]) menuItems(menu)[0].focus();
+    });
+    menu.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeSpacesMenus();
+        button.focus();
+        return;
+      }
+      var step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+      if (!step) return;
+      event.preventDefault();
+      var all = menuItems(menu);
+      var at = all.indexOf(document.activeElement);
+      if (all.length) all[(at + step + all.length) % all.length].focus();
+    });
+    menu.parentNode.addEventListener("focusout", function (event) {
+      var to = event.relatedTarget;
+      if (to && !menu.parentNode.contains(to)) closeSpacesMenus();
+    });
+  }
+
+  if (spacesDialog) {
+    spacesDialog.addEventListener("mousedown", function (event) {
+      var wrap = event.target && event.target.closest ? event.target.closest(".spaces-menu-wrap") : null;
+      closeSpacesMenus(wrap ? wrap.querySelector(".spaces-menu") : null);
+    });
+  }
+
+  function addConversationMenu(view, c, item) {
+    var row = item.parentNode;
+    row.classList.add("spaces-conv-row");
+    var wrap = document.createElement("div");
+    wrap.className = "spaces-menu-wrap";
+    var button = document.createElement("button");
+    button.type = "button";
+    button.className = "spaces-more-btn";
+    button.setAttribute("aria-expanded", "false");
+    button.setAttribute("data-conversation", c.id);
+    button.appendChild(spaceIcon("more"));
+    var label = document.createElement("span");
+    label.className = "sr-only";
+    label.textContent = "Options for " + (c.title || "Untitled conversation");
+    button.appendChild(label);
+    var menu = document.createElement("div");
+    menu.className = "spaces-menu";
+    menu.hidden = true;
+    menu.id = "spaces-conversation-menu-" + c.id;
+    button.setAttribute("aria-controls", menu.id);
+    menu.appendChild(spacesButton("Rename", "spaces-menu-item", function () {
+      closeSpacesMenus();
+      renameConversation(view, c, button);
+    }));
+    menu.appendChild(spacesButton("Delete", "spaces-menu-item spaces-danger", function () {
+      closeSpacesMenus();
+      confirmDeleteConversation(view, c, button);
+    }));
+    wrap.appendChild(button);
+    wrap.appendChild(menu);
+    row.appendChild(wrap);
+    wireSpacesMenu(button, menu);
+  }
+
+  /* The open Space's conversations: each opened by a click, renamed or deleted from its menu. A rename reads the
+     conversation first and sends the version it read, like a Space rename. */
   function renderConversations(view) {
     if (spacesView !== view || !view.conversations) return;
     clearSpacesList();
     view.conversations.forEach(function (c) {
-      if (!view.editing) {
-        var open = SPACE && SPACE.space.id === view.space.id && SPACE.conversation.id === c.id;
-        // The conversation already on screen: choosing it goes back to it as it is (an unsent draft stays).
-        var item = addSpacesItem(c.title || "Untitled conversation", countLabel(c.message_count, "message", "messages"),
-          open ? closeSpacesDialog : function () { openSpaceConversation(view.space, { id: c.id, title: c.title }, true); });
-        if (open) markOpen(item);
-        return;
-      }
-      var item = document.createElement("li");
-      item.className = "spaces-edit-row";
-      var name = document.createElement("span");
-      name.className = "spaces-item-name";
-      name.textContent = c.title || "Untitled conversation";
-      item.appendChild(name);
-      item.appendChild(spacesButton("Rename", "spaces-manage-btn", function () { renameConversation(view, c, item); }));
-      item.appendChild(spacesButton("Delete", "spaces-manage-btn spaces-danger",
-        function () { confirmDeleteConversation(view, c, item); }));
-      spacesList.appendChild(item);
+      var open = SPACE && SPACE.space.id === view.space.id && SPACE.conversation.id === c.id;
+      // The conversation already on screen: choosing it goes back to it as it is (an unsent draft stays).
+      var item = addSpacesItem(c.title || "Untitled conversation", countLabel(c.message_count, "message", "messages"),
+        open ? backToOpenConversation : function () { openSpaceConversation(view.space, { id: c.id, title: c.title }, true); },
+        "chat");
+      if (open) markOpen(item);
+      addConversationMenu(view, c, item);
     });
     if (view.nextCursor) {
       var more = document.createElement("li");
@@ -3721,107 +4036,198 @@
       more.appendChild(moreButton);
       spacesList.appendChild(more);
     }
-    // Nothing to edit in an empty Space; while editing, Done stays even after the last one is deleted.
-    if (spacesEditToggle) spacesEditToggle.hidden = !view.conversations.length && !view.editing;
-    setSpacesStatus(view.conversations.length ? "" : COPY_CONVERSATIONS_EMPTY);
+    if (spacesEditToggle) spacesEditToggle.hidden = true;
+    // A creation pending, or the last one's failure in this Space, stays said through the list's refreshes; so does
+    // a deletion not known to have been made (with Try again once its conversation could not be read).
+    setSpacesStatus(creationNoticeFor(view) || deletionNoticeFor(view) ||
+                    (view.conversations.length ? "" : COPY_CONVERSATIONS_EMPTY));
+    if (deletionCheckFailedIn(view.space.id)) addListRetry(view);
   }
 
   function conversationUrl(view, c) {
     return spaceUrl(view.space.id, "/conversations/" + c.id);
   }
 
-  function renameConversation(view, c, item) {
-    while (item.firstChild) item.removeChild(item.firstChild);
-    var form = document.createElement("form");
-    form.className = "spaces-edit spaces-edit-inline";
-    var label = document.createElement("label");
-    label.className = "sr-only";
-    label.htmlFor = "spaces-rename-conversation";
-    label.textContent = "Conversation title";
-    var box = document.createElement("input");
-    box.id = "spaces-rename-conversation";
-    box.className = "spaces-edit-field";
-    box.maxLength = SPACE_TITLE_MAX;
-    box.value = c.title || "";
-    var actions = document.createElement("div");
-    actions.className = "spaces-edit-actions";
-    var save = document.createElement("button");
-    save.type = "submit";
-    save.className = "spaces-manage-btn spaces-primary";
-    save.textContent = "Save";
-    actions.appendChild(save);
-    actions.appendChild(spacesButton("Cancel", "spaces-manage-btn", function () { renderConversations(view); }));
-    form.appendChild(label);
-    form.appendChild(box);
-    form.appendChild(actions);
-    form.addEventListener("submit", function (event) {
-      event.preventDefault();
-      var title = box.value.trim();
-      if (!title) { box.focus(); return; }
-      save.disabled = true;
-      setSpacesStatus("Saving…");
-      spacesRequest("GET", conversationUrl(view, c) + "?limit=1").then(function (r) {
-        var current = r.data && r.data.conversation;
-        if (spacesView !== view) return null;
-        if (r.status !== 200 || !current || current.id !== c.id || typeof current.version !== "number") {
-          throw new Error("read");
-        }
-        return spacesRequest("PATCH", conversationUrl(view, c), { title: title, expected_version: current.version });
-      }).then(function (r) {
-        if (!r || spacesView !== view) return;
-        var saved = r.data && r.data.conversation;
-        if (r.status === 200 && saved && saved.id === c.id && validName(saved.title, SPACE_TITLE_MAX)) {
-          c.title = saved.title;
-          if (SPACE && SPACE.conversation.id === c.id) {
-            SPACE.conversation.title = saved.title;
-            spaceBarTitle.textContent = " · " + saved.title;
-            spaceBarLabel.title = spaceBarName.textContent + spaceBarTitle.textContent;
-          }
-          renderConversations(view);
-          setSpacesStatus("Renamed.");
-          return;
-        }
-        save.disabled = false;
-        setSpacesStatus(r.data && r.data.error === "version_conflict" ? COPY_SPACE_CHANGED : COPY_SPACE_SAVE_FAILED);
-      }).then(null, function () {
-        if (spacesView !== view) return;
-        save.disabled = false;
-        setSpacesStatus(COPY_SPACE_SAVE_FAILED);
-      });
-    });
-    item.appendChild(form);
-    box.focus();
+  /* ---- the confirmation dialog (#space-ask): renaming or deleting a Space or a conversation ----
+     A small native modal dialog over the Spaces dialog. The request and every word are this page's; nothing is sent
+     until its button is pressed, and Cancel, the close button and Escape change nothing (a request already sent
+     still settles, and the Spaces dialog's status says how). A failure keeps it open and says why. Focus goes back
+     to the control that opened it, or, when that control is gone, to what the success named. */
+  var spaceAsk = document.getElementById("space-ask");
+  var spaceAskForm = document.getElementById("space-ask-form");
+  var spaceAskTitle = document.getElementById("space-ask-title-text");
+  var spaceAskText = document.getElementById("space-ask-text");
+  var spaceAskField = document.getElementById("space-ask-field");
+  var spaceAskLabel = document.getElementById("space-ask-label");
+  var spaceAskInput = document.getElementById("space-ask-input");
+  var spaceAskError = document.getElementById("space-ask-error");
+  var spaceAskConfirm = document.getElementById("space-ask-confirm");
+  var spaceAskCancel = document.getElementById("space-ask-cancel");
+  var spaceAskX = document.getElementById("space-ask-x");
+  var asking = null;     // {submit, returnTo, busy} for the question open now
+
+  function shownElement(el) {
+    return !!el && el.isConnected !== false && document.documentElement.contains(el) && el.getClientRects().length > 0;
   }
 
-  function confirmDeleteConversation(view, c, item) {
-    while (item.firstChild) item.removeChild(item.firstChild);
-    var note = document.createElement("span");
-    note.className = "spaces-confirm";
-    note.textContent = "Delete “" + (c.title || "Untitled conversation") + "”? This can’t be undone.";
-    item.appendChild(note);
-    var remove = spacesButton("Delete conversation", "spaces-manage-btn spaces-danger", function () {
-      if (inFlight) return;
-      remove.disabled = true;
-      setSpacesStatus("Deleting…");
-      spacesRequest("DELETE", conversationUrl(view, c)).then(function (r) {
-        if (spacesView !== view) return;
-        if (r.status !== 204) {
-          remove.disabled = false;
-          setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+  function openAsk(options) {
+    if (!spaceAsk || !spaceAskForm || typeof spaceAsk.showModal !== "function" || !spacesDialog.open) return false;
+    if (spaceAsk.open) spaceAsk.close();
+    spaceAskTitle.textContent = options.title;
+    spaceAsk.setAttribute("data-tone", options.danger ? "danger" : "normal");
+    spaceAskText.textContent = options.text || "";
+    spaceAskText.hidden = !options.text;
+    spaceAskField.hidden = !options.label;
+    if (options.label) {
+      spaceAskLabel.textContent = options.label;
+      spaceAskInput.maxLength = options.max;
+      spaceAskInput.value = options.value || "";
+    }
+    spaceAskError.textContent = "";
+    spaceAskConfirm.textContent = options.confirm;
+    spaceAskConfirm.disabled = false;
+    asking = { submit: options.submit, returnTo: options.returnTo || null, busy: false, label: !!options.label,
+               subject: options.subject || null };
+    spaceAsk.showModal();
+    if (options.label) {
+      spaceAskInput.focus();
+      spaceAskInput.select();
+    } else {
+      spaceAskCancel.focus();         // The safe choice has focus first.
+    }
+    return true;
+  }
+
+  function focusAfterAsk(question) {
+    if (!question || !spacesDialog.open) return;
+    var back = typeof question.returnTo === "function" ? question.returnTo() : question.returnTo;
+    if (shownElement(back)) back.focus();
+    else focusSpacesTitle();
+  }
+
+  // Closes the question; focus goes at once to `then` (a control the success left in place) or back to its opener.
+  function closeAsk(then) {
+    var question = asking;
+    if (question && then) question.returnTo = then;
+    asking = null;
+    if (spaceAsk && spaceAsk.open) spaceAsk.close();
+    focusAfterAsk(question);
+  }
+
+  if (spaceAsk && spaceAskForm) {
+    spaceAskForm.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var question = asking;
+      if (!question || question.busy || !spaceAsk.open) return;
+      var value = question.label ? spaceAskInput.value : null;
+      if (question.label && !value.trim()) { spaceAskInput.focus(); return; }
+      question.busy = true;
+      spaceAskConfirm.disabled = true;
+      spaceAskError.textContent = "";
+      Promise.resolve(question.submit(value)).then(function (outcome) {
+        question.busy = false;
+        if (asking !== question || !spaceAsk.open) return;
+        if (outcome && outcome.error) {
+          spaceAskConfirm.disabled = false;
+          spaceAskError.textContent = outcome.error;
+          if (question.label) spaceAskInput.focus();
           return;
         }
-        if (SPACE && SPACE.conversation.id === c.id) leaveSpace();
-        view.conversations = view.conversations.filter(function (other) { return other !== c; });
-        renderConversations(view);
-        setSpacesStatus("Conversation deleted.");
-      }, function () {
-        if (spacesView !== view) return;
-        remove.disabled = false;
-        setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+        closeAsk(outcome && outcome.focus);
       });
     });
-    item.appendChild(remove);
-    item.appendChild(spacesButton("Cancel", "spaces-manage-btn", function () { renderConversations(view); }));
+    var cancelAsk = function () { closeAsk(null); };
+    spaceAskCancel.addEventListener("click", cancelAsk);
+    spaceAskX.addEventListener("click", cancelAsk);
+    // Escape (or any other way it closes by itself): Cancel, focus back to its opener.
+    spaceAsk.addEventListener("close", function () {
+      if (spaceAsk.open) return;        // Opened again meanwhile: this late event belongs to the earlier question.
+      var question = asking;
+      asking = null;
+      focusAfterAsk(question);
+    });
+  }
+
+  // The conversation's options button once the list is drawn again (the earlier one is gone).
+  function conversationMenuButton(id) {
+    return function () {
+      return spacesList.querySelector('.spaces-more-btn[data-conversation="' + id + '"]') || spacesTitle;
+    };
+  }
+
+  function renameConversation(view, c, opener) {
+    openAsk({
+      title: "Rename conversation", label: "Conversation title", value: c.title || "", max: SPACE_TITLE_MAX,
+      confirm: "Rename", returnTo: opener,
+      submit: function (value) {
+        var title = value.trim();
+        setSpacesStatus("Saving…");
+        return spacesRequest("GET", conversationUrl(view, c) + "?limit=1").then(function (r) {
+          var current = r.data && r.data.conversation;
+          if (spacesView !== view) return null;
+          if (r.status !== 200 || !current || current.id !== c.id || typeof current.version !== "number") {
+            throw new Error("read");
+          }
+          return spacesRequest("PATCH", conversationUrl(view, c), { title: title, expected_version: current.version });
+        }).then(function (r) {
+          if (!r || spacesView !== view) return {};
+          var saved = r.data && r.data.conversation;
+          if (r.status === 200 && saved && saved.id === c.id && validName(saved.title, SPACE_TITLE_MAX)) {
+            c.title = saved.title;
+            if (SPACE && SPACE.conversation.id === c.id) {
+              SPACE.conversation.title = saved.title;
+              showSpaceBarNames();
+            }
+            navRenameConversation(view.space.id, c.id, saved.title);
+            renderConversations(view);
+            setSpacesStatus("Renamed.");
+            return { focus: conversationMenuButton(c.id) };
+          }
+          var problem = r.data && r.data.error === "version_conflict" ? COPY_SPACE_CHANGED : COPY_SPACE_SAVE_FAILED;
+          setSpacesStatus(problem);
+          return { error: problem };
+        }).then(null, function () {
+          if (spacesView !== view) return {};
+          setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+          return { error: COPY_SPACE_SAVE_FAILED };
+        });
+      }
+    });
+  }
+
+  function confirmDeleteConversation(view, c, opener) {
+    openAsk({
+      title: "Delete conversation", danger: true, confirm: "Delete conversation", returnTo: opener, subject: c.id,
+      text: "Delete “" + (c.title || "Untitled conversation") + "”? This can’t be undone.",
+      submit: function () {
+        if (inFlight) return {};
+        setSpacesStatus("Deleting…");
+        var gone = noteDeleting(view.space.id, c.id);
+        // Its outcome is recorded whatever the dialog shows now (conversationGone: the lists, the screen, the count),
+        // and its 204 bars the conversation as a destination even when that answer reaches nothing else (settled: also
+        // while the account's content is withheld).
+        var confirmed = function (status) {
+          if (status !== 204) return;
+          noteGone(gone.owner, gone.spaceId, gone.id);
+          leaveGoneConversation();
+        };
+        return spacesRequest("DELETE", conversationUrl(view, c), undefined, undefined, undefined, confirmed).then(function (r) {
+          deletionEnded(gone, r.status === 204);
+          if (spacesView !== view) return {};
+          if (r.status !== 204) {
+            setSpacesStatus(COPY_SPACE_DELETE_UNCERTAIN);
+            return { error: COPY_SPACE_DELETE_UNCERTAIN };
+          }
+          setSpacesStatus("Conversation deleted.");
+          return { focus: function () { return spacesList.querySelector(".spaces-item") || spacesNewSubmit; } };
+        }, function () {
+          deletionEnded(gone, false);
+          if (spacesView !== view) return {};
+          setSpacesStatus(COPY_SPACE_DELETE_UNCERTAIN);
+          return { error: COPY_SPACE_DELETE_UNCERTAIN };
+        });
+      }
+    });
   }
 
   // The Space as the server has it now (name, instructions, version), or null.
@@ -3834,37 +4240,87 @@
     }, function () { return null; });
   }
 
-  function editSpace(view, field) {
+  // A Space's name as the server saved it: the dialog's title, the Space bar and My Spaces follow.
+  function applySpaceName(view, saved) {
+    view.space.name = saved.name;
+    spacesTitle.textContent = saved.name;
+    if (SPACE && SPACE.space.id === saved.id) {
+      SPACE.space.name = saved.name;
+      showSpaceBarNames();
+    }
+    navRenameSpace(saved.id, saved.name);
+  }
+
+  // Rename: the Space is read first (its current name and version), then renamed with that version.
+  function renameSpace(view) {
     setSpacesStatus("Loading…");
     readSpace(view).then(function (s) {
       if (spacesView !== view) return;
       if (!s) { setSpacesStatus(COPY_SPACES_FAILED); return; }
       setSpacesStatus("");
+      openAsk({
+        title: "Rename Space", label: "Space name", value: s.name, max: SPACE_NAME_MAX, confirm: "Rename",
+        returnTo: spaceMenuBtn,
+        submit: function (value) {
+          setSpacesStatus("Saving…");
+          return spacesRequest("PATCH", spaceUrl(view.space.id), { name: value.trim(), expected_version: s.version })
+            .then(function (r) {
+              if (spacesView !== view) return {};
+              var saved = r.data && r.data.space;
+              if (r.status === 200 && saved && saved.id === view.space.id && validName(saved.name, SPACE_NAME_MAX)) {
+                applySpaceName(view, saved);
+                setSpacesStatus("Renamed.");
+                return {};
+              }
+              var problem = r.data && r.data.error === "version_conflict" ? COPY_SPACE_CHANGED : COPY_SPACE_SAVE_FAILED;
+              setSpacesStatus(problem);
+              return { error: problem };
+            }, function () {
+              if (spacesView !== view) return {};
+              setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+              return { error: COPY_SPACE_SAVE_FAILED };
+            });
+        }
+      });
+    });
+  }
+
+  /* The Instructions tab: the instructions as the server holds them now (read when the tab is chosen), saved with the
+     version read; a change made elsewhere meanwhile is refused (version_conflict) and reported, never overwritten.
+     Cancel, or the Conversations tab, leaves them as they were. */
+  function editSpace(view, field) {
+    if (field === "name") { renameSpace(view); return; }
+    selectSpacesTab("instructions");
+    clearManage();
+    setSpacesMode("space-edit");          // The conversation list steps aside while the tab is open.
+    setSpacesStatus("Loading…");
+    readSpace(view).then(function (s) {
+      if (spacesView !== view || !spacesTabInstructions ||
+          spacesTabInstructions.getAttribute("aria-selected") !== "true") return;
+      if (!s) { setSpacesStatus(COPY_SPACES_FAILED); return; }
+      setSpacesStatus("");
       clearManage();
-      setSpacesMode("space-edit");        // One thing at a time: the conversation controls step aside.
+      if (spacesManageGroup) spacesManageGroup.hidden = false;
       var form = document.createElement("form");
       form.className = "spaces-edit";
       var label = document.createElement("label");
       label.className = "spaces-edit-label";
       label.htmlFor = "spaces-edit-field";
-      label.textContent = field === "name" ? "Space name" : "Instructions for this Space";
-      var box = document.createElement(field === "name" ? "input" : "textarea");
+      label.textContent = "Space instructions";
+      var box = document.createElement("textarea");
       box.id = "spaces-edit-field";
-      var help = null;
-      if (field !== "name") {
-        // What instructions do, plainly: they travel with every message in this Space and nowhere else.
-        help = document.createElement("p");
-        help.className = "spaces-edit-help";
-        help.id = "spaces-edit-help";
-        help.textContent = "Sent with every message in this Space, and only this Space: for example your role, " +
-          "the tone you prefer, or background to keep in mind. Leave empty for none.";
-        box.setAttribute("aria-describedby", "spaces-edit-help");
-        box.placeholder = "For example: I’m preparing a product launch. Keep answers short and practical.";
-      }
+      // What instructions do, plainly: they travel with every message in this Space and nowhere else.
+      var help = document.createElement("p");
+      help.className = "spaces-edit-help";
+      help.id = "spaces-edit-help";
+      help.textContent = "Sent with every message in this Space, and only this Space: for example your role, " +
+        "the tone you prefer, or background to keep in mind. Leave empty for none.";
+      box.setAttribute("aria-describedby", "spaces-edit-help");
+      box.placeholder = "For example: I’m preparing a product launch. Keep answers short and practical.";
       box.className = "spaces-edit-field";
-      box.maxLength = field === "name" ? SPACE_NAME_MAX : SPACE_INSTRUCTIONS_MAX;
-      box.value = field === "name" ? s.name : s.instructions;
-      if (field !== "name") box.rows = 6;
+      box.maxLength = SPACE_INSTRUCTIONS_MAX;
+      box.value = s.instructions;
+      box.rows = 6;
       var actions = document.createElement("div");
       actions.className = "spaces-edit-actions";
       var save = document.createElement("button");
@@ -3872,43 +4328,39 @@
       save.className = "spaces-manage-btn spaces-primary";
       save.setAttribute("data-kind", "primary");
       save.textContent = "Save";
+      actions.appendChild(spacesButton("Cancel", "spaces-manage-btn", function () {
+        manageBar(view);
+        renderConversations(view);
+        if (spacesTabConversations) spacesTabConversations.focus();
+      }));
       actions.appendChild(save);
-      actions.appendChild(spacesButton("Cancel", "spaces-manage-btn", function () { manageBar(view); }));
       form.appendChild(label);
-      if (help) form.appendChild(help);
+      form.appendChild(help);
       form.appendChild(box);
       form.appendChild(actions);
       form.addEventListener("submit", function (event) {
         event.preventDefault();
-        var value = field === "name" ? box.value.trim() : box.value;
-        if (field === "name" && !value) { box.focus(); return; }
         save.disabled = true;
         setSpacesStatus("Saving…");
-        var request = field === "name"
-          ? spacesRequest("PATCH", spaceUrl(view.space.id), { name: value, expected_version: s.version })
-          : spacesRequest("PUT", spaceUrl(view.space.id, "/instructions"),
-                          { instructions: value, expected_version: s.version });
-        request.then(function (r) {
-          if (spacesView !== view) return;
-          var saved = r.data && r.data.space;
-          if (r.status === 200 && saved && saved.id === view.space.id && validName(saved.name, SPACE_NAME_MAX)) {
-            view.space.name = saved.name;
-            spacesTitle.textContent = saved.name;
-            if (SPACE && SPACE.space.id === saved.id) {
-              SPACE.space.name = saved.name;
-              spaceBarName.textContent = saved.name;
+        spacesRequest("PUT", spaceUrl(view.space.id, "/instructions"), { instructions: box.value, expected_version: s.version })
+          .then(function (r) {
+            if (spacesView !== view) return;
+            var saved = r.data && r.data.space;
+            if (r.status === 200 && saved && saved.id === view.space.id && validName(saved.name, SPACE_NAME_MAX)) {
+              applySpaceName(view, saved);
+              manageBar(view);
+              renderConversations(view);
+              setSpacesStatus("Instructions saved.");
+              if (spacesTabInstructions) spacesTabInstructions.focus();
+              return;
             }
-            manageBar(view);
-            setSpacesStatus(field === "name" ? "Renamed." : "Instructions saved.");
-            return;
-          }
-          save.disabled = false;
-          setSpacesStatus(r.data && r.data.error === "version_conflict" ? COPY_SPACE_CHANGED : COPY_SPACE_SAVE_FAILED);
-        }, function () {
-          if (spacesView !== view) return;
-          save.disabled = false;
-          setSpacesStatus(COPY_SPACE_SAVE_FAILED);
-        });
+            save.disabled = false;
+            setSpacesStatus(r.data && r.data.error === "version_conflict" ? COPY_SPACE_CHANGED : COPY_SPACE_SAVE_FAILED);
+          }, function () {
+            if (spacesView !== view) return;
+            save.disabled = false;
+            setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+          });
       });
       spacesManage.appendChild(form);
       box.focus();
@@ -3916,33 +4368,37 @@
   }
 
   function confirmDeleteSpace(view) {
-    clearManage();
-    setSpacesMode("space-edit");
-    var note = document.createElement("p");
-    note.className = "spaces-confirm";
-    note.textContent = "Delete this Space and all its conversations? This can’t be undone.";
-    spacesManage.appendChild(note);
-    var remove = spacesButton("Delete Space", "spaces-manage-btn spaces-danger", function () {
-      if (inFlight) return;
-      remove.disabled = true;
-      setSpacesStatus("Deleting…");
-      spacesRequest("DELETE", spaceUrl(view.space.id)).then(function (r) {
-        if (spacesView !== view) return;
-        if (r.status !== 204) {
-          remove.disabled = false;
+    openAsk({
+      title: "Delete Space", danger: true, confirm: "Delete Space", returnTo: spaceMenuBtn,
+      text: "Delete “" + view.space.name + "”? This will remove the Space and all of its conversations. " +
+            "This action cannot be undone.",
+      submit: function () {
+        if (inFlight) return {};
+        setSpacesStatus("Deleting…");
+        var owner = accountOwner;
+        // Every conversation in it is gone: never a destination again, whatever the dialog shows when this answers.
+        var confirmed = function (status) {
+          if (status !== 204) return;
+          noteGone(owner, view.space.id, null);
+          leaveGoneConversation();
+        };
+        return spacesRequest("DELETE", spaceUrl(view.space.id), undefined, undefined, undefined, confirmed).then(function (r) {
+          if (spacesView !== view) return {};
+          if (r.status !== 204) {
+            setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+            return { error: COPY_SPACE_SAVE_FAILED };
+          }
+          if (SPACE && SPACE.space.id === view.space.id) leaveSpace();
+          navRemoveSpace(view.space.id);
+          showSpacesList().then(function () { setSpacesStatus("Space deleted."); });
+          return { focus: spacesTitle };
+        }, function () {
+          if (spacesView !== view) return {};
           setSpacesStatus(COPY_SPACE_SAVE_FAILED);
-          return;
-        }
-        if (SPACE && SPACE.space.id === view.space.id) leaveSpace();
-        showSpacesList().then(function () { setSpacesStatus("Space deleted."); });
-      }, function () {
-        if (spacesView !== view) return;
-        remove.disabled = false;
-        setSpacesStatus(COPY_SPACE_SAVE_FAILED);
-      });
+          return { error: COPY_SPACE_SAVE_FAILED };
+        });
+      }
     });
-    spacesManage.appendChild(remove);
-    spacesManage.appendChild(spacesButton("Cancel", "spaces-manage-btn", function () { manageBar(view); }));
   }
 
   function createInSpaces(event) {
@@ -3961,6 +4417,7 @@
           return;
         }
         spacesNewName.value = "";
+        navAddSpace({ id: space.id, name: space.name });
         showSpace({ id: space.id, name: space.name });
       }, function () {
         if (spacesView === view) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
@@ -3968,41 +4425,17 @@
       return;
     }
     // Replacing a temporary conversation on screen is confirmed first (confirmLeavingTemporary), before the
-    // server creates or reuses anything: Cancel leaves the screen, the draft and the Space exactly as they were.
-    // While a transition is pending, Start is refused (no second request, no second confirmation).
+    // server creates anything: Cancel leaves the screen, the draft and the Space exactly as they were.
+    // While a transition or a creation is pending, New conversation is refused (no second request, no second
+    // confirmation); the title typed here stays in the field.
     if (transition) return;
+    if (creating) { setSpacesStatus(COPY_CREATING_CONVERSATION); return; }
+    var earlier = earlierCreation();
+    if (earlier) { creationRefusedFor(earlier); return; }
     confirmLeavingTemporary(function () {
-      if (spacesView !== view || transition) return;
-      if (!value && view.conversations) {
-        var empty = view.conversations.filter(function (c) {
-          return c.message_count === 0 && (!c.title || c.title === DEFAULT_TITLE);
-        })[0];
-        if (empty) {
-          // It was empty when this list was read. It may not be now (another tab, another device): it is
-          // opened like any existing conversation, with what the server holds. Only a conversation this page
-          // has just created is entered without a read.
-          openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true, true);
-          return;
-        }
-      }
-      var op = beginTransition();
-      if (!op) return;
-      setSpacesStatus("Creating…");
-      spacesRequest("POST", spaceUrl(view.space.id, "/conversations"), value ? { title: value } : {}).then(function (r) {
-        // Abandoned (the dialog closed): nothing is entered; a conversation the server created stays in its Space.
-        if (!endTransition(op) || inFlight || !spacesDialog.open) return;
-        var c = r.data && r.data.conversation;
-        if (r.status !== 201 || !c || !SPACE_ID_RE.test(c.id)) {
-          setSpacesStatus(COPY_SPACES_CREATE_FAILED);
-          return;
-        }
-        spacesNewName.value = "";
-        // A new conversation has no messages: it opens without another request.
-        enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, [], null, true);
-      }, function () {
-        if (endTransition(op)) setSpacesStatus(COPY_SPACES_CREATE_FAILED);
-      });
-  
+      if (spacesView !== view || transition || creating) return;
+      // Always a new conversation: an empty one already in the Space is never reused, emptied or replaced.
+      createConversation(view.space, value, "dialog");
     });
   }
 
@@ -4014,15 +4447,532 @@
      abandons it, so its answer, whenever it comes, changes nothing. A conversation the server has already created
      stays in that Space's list (a request cannot be taken back). A failed answer ends the operation with the failure
      message and leaves the temporary conversation, the draft and the composer's selections as they were. This guards
-     this page only; it is not a promise that the server creates each conversation exactly once. */
+     this page only; it is not a promise that the server creates each conversation exactly once.
+
+     Phase 5 navigation: a conversation can also be chosen in My Spaces (the wide screen's side panel, or the phone's
+     drawer). The operation remembers where it was chosen (its origin: "dialog", "side" or "drawer") and is abandoned
+     when that place is dismissed (the dialog or the drawer closed, the side panel hidden), when a message is sent or
+     retried, when the Space is exited, when the Spaces dialog is opened, and whenever the account is being confirmed
+     or its content is withheld. So a late answer never reopens what was dismissed, and never replaces the
+     conversation once a message has been sent. */
   var transition = null;
   var transitionSeq = 0;
+
+  /* Creating a conversation (Spaces conversation integrity, 2026-12-05; lifecycle completion). The Space bar's New
+     conversation and the Conversations dialog's New conversation are one creation, `createConversation`. Two things
+     are kept apart:
+       * the request, owned by the account it was made for (CREATIONS[account]), from the moment it is made until its
+         outcome is known: a confirmed creation, a confirmed refusal, or, when the outcome cannot be known, until a list
+         of that Space's conversations read after it has been shown (reconciled). Nothing on the screen owns it: an
+         account check, the account switched away from and back to, Exit Space or a closed dialog leave it in place,
+         and while it is there no other creation request is made for that account on this page;
+       * the wait on screen (`creating`), from the request until its outcome, unless the customer moves on first
+         (Exit Space, dismissing the dialog it was asked in, or the account's content withheld). While it lasts nothing
+         is sent (Enter, Send, the form, both retries; the draft stays in the box), no other conversation can be opened,
+         and the Space bar's status and the dialog's status read "Creating conversation…".
+     The wait is bounded (CREATE_TIMEOUT_MS): then the request is aborted and the outcome is uncertain, because the
+     server may have created the conversation all the same. Every New conversation creates a distinct conversation;
+     an empty one already in the Space is never reused, emptied or replaced.
+     Outcomes. A 201 naming a conversation is a confirmed creation: entered when the customer is still waiting where
+     it was asked (the same open conversation, or the same temporary one, for the same account, nothing being answered);
+     otherwise only listed. During an account check it waits for the same account to be confirmed, and is then entered
+     (or listed). Only the refusals POST /api/spaces/{id}/conversations makes before it writes anything (CREATE_REFUSALS:
+     the request guard, authentication, the body, a missing Space, the conversation limit) are confirmed refusals.
+     Anything else (another 4xx, a 5xx, no answer, the wait ended, an unreadable or unexpected answer, an exception) is
+     uncertain: said as such, never retried, and the Space's list is read again and shown before another creation is
+     made. A late confirmation, after the wait ended, lists the conversation and never opens it.
+     A conversation the server confirms is remembered (CREATED), so a list read before it was confirmed and answered
+     after it can never hide it, and My Spaces counts it exactly once (navCount: a count read before its request
+     was sent is one short of it; one read after its confirmation includes it; one that overlapped it is read again).
+     A failure stays said in the Space's list (creationNotice) through its refreshes until the dialog is dismissed,
+     also when that list itself cannot be read (said beside the failure, with Try again for the list only); the
+     conversation on screen, its save status, the draft and the typed title are kept.
+     Every step runs through creationStep: whatever it throws, its creation ends and releases only its own guards (each
+     is checked against the creation that holds it), never a newer one's. The server has no idempotency key for this
+     request: the guard is this page's alone, and an aborted request may still be completed by the server. */
+  var CREATE_TIMEOUT_MS = 25000;
+  // The refusals POST /api/spaces/{id}/conversations answers before any write (kalillac_spaces/router.py,
+  // kalillac_accounts/request_guard.py, expected_account.py): status and the server's own error code, both exact.
+  var CREATE_REFUSALS = {
+    401: ["not_authenticated"],
+    403: ["origin_rejected", "email_verification_required", "account_unavailable"],
+    404: ["not_found"],
+    409: ["conversation_limit_reached", "account_changed"],
+    413: ["body_too_large"],
+    415: ["json_required"],
+    422: ["invalid_request"]
+  };
+  var creating = null;         // The creation the customer is waiting for on screen (holds sends and transitions).
+  var CREATIONS = {};          // Per account: its creation request not yet known to have ended (or to be reconciled).
+  var creationSeq = 0;
+  var creationNotice = null;   // {spaceId, text}: the last creation's failure, said in that Space's list
+  var CREATED = [];            // [{spaceId, id, title, seq, sent, confirmed}]: conversations this page created, as the
+                               // server confirmed them (sent, confirmed: their places on countClock)
+  var createdSeq = 0;          // Counts confirmations and uncertain outcomes: a list asked later is newer than them.
+  var DELETED = [];            // [{spaceId, id, sent, ended, deleted}]: conversation deletions this page asked for
+                               // (sent, ended: their places on countClock; deleted: the server confirmed it, 204)
+  // Orders, for My Spaces' conversation counts, each Spaces read (asked, answered) against each creation and deletion
+  // request (sent, then confirmed or ended): a count read before a request was sent cannot include it; one read after
+  // it ended does; one whose read overlapped the request may or may not, and is not shown until the Spaces are read
+  // again (navCount). A deletion that ended without confirmation (an error or no answer) may or may not have been made:
+  // the counts are read again before one is shown.
+  var countClock = 0;
+
+  function creationAccount() {
+    var expected = expectedAccount();
+    return expected === null ? "" : expected;
+  }
+
+  // A creation the customer is still waiting for: it holds sends and other transitions.
+  function creationHolds() {
+    return !!creating;
+  }
+
+  // This account's creation request that has not ended, or whose uncertain outcome is not yet reconciled.
+  function earlierCreation() {
+    var account = creationAccount();
+    return Object.prototype.hasOwnProperty.call(CREATIONS, account) ? CREATIONS[account] : null;
+  }
+
+  function creationNoticeFor(view) {
+    if (creating) return COPY_CREATING_CONVERSATION;
+    var earlier = earlierCreation();
+    var inSpace = !!view && view.kind === "space";
+    if (earlier && earlier.outcome === null && inSpace && view.space.id === earlier.space.id) {
+      return COPY_CREATING_CONVERSATION;
+    }
+    if (creationNotice && inSpace && view.space.id === creationNotice.spaceId) return creationNotice.text;
+    return null;
+  }
+
+  function dialogShowsSpace(spaceId) {
+    return spacesDialog.open && !!spacesView && spacesView.kind === "space" && spacesView.space.id === spaceId;
+  }
+
+  function noteCreated(op, conversation) {
+    var made = { spaceId: op.space.id, id: conversation.id, title: conversation.title, seq: ++createdSeq,
+                 sent: op.sent, confirmed: ++countClock };
+    CREATED.push(made);
+    navCountChanged(made.spaceId, made.sent, true);
+    renderNav();
+  }
+
+  /* A conversation deletion about to be sent: its place on countClock. Its state (deleted): null while it is not known
+     whether it was made (pending: ended 0; unknown: ended, by an error answer or none); true once confirmed (its 204,
+     or the conversation read as not found since); false if it was not made (the conversation read as existing, or
+     another deletion of it confirmed: the server confirms one deletion of a conversation at most). */
+  function noteDeleting(spaceId, id) {
+    var gone = { spaceId: spaceId, id: id, sent: ++countClock, ended: 0, deleted: null, checking: null,
+                 checkFailed: false, owner: accountOwner };
+    DELETED.push(gone);
+    return gone;
+  }
+
+  // A deletion's request ended: confirmed (204), or not known to have been made. Only a confirmed deletion leaves the
+  // lists; its count is derived (navCount), never lowered here. One not known to have been made is never sent again:
+  // until the conversation itself is read (reconcileDeletion), its Space's count is not shown, even from a whole list,
+  // and its lists are read again.
+  function deletionEnded(gone, deleted) {
+    if (gone.ended || DELETED.indexOf(gone) < 0) return;    // Forgotten since (the account or its Space is gone).
+    gone.ended = ++countClock;
+    if (deleted) { deletionSettled(gone, true); return; }
+    if (wasDeleted(gone.id)) { gone.deleted = false; return; }   // Another deletion of it was confirmed: not this one.
+    navRefreshSpace(gone.spaceId);
+    renderNav();
+    reconcileDeletion(gone);
+    deletionShown(gone.spaceId);
+  }
+
+  // The deletion's outcome, now known (ended: when it became known). A confirmed one is counted once: any other
+  // deletion of the same conversation then changed nothing. The conversation leaves the lists and the screen.
+  function deletionSettled(gone, deleted) {
+    gone.checking = null;
+    gone.checkFailed = false;
+    if (deleted) noteGone(gone.owner, gone.spaceId, gone.id);
+    if (deleted && wasDeleted(gone.id)) deleted = false;
+    gone.deleted = deleted;
+    if (deleted) {
+      DELETED.forEach(function (other) {
+        if (other !== gone && other.id === gone.id && deletionUnknown(other)) {
+          other.deleted = false;
+          other.checking = null;
+        }
+      });
+      conversationGone(gone.spaceId, gone.id);       // Shown there (with "Conversation deleted.").
+      navCountChanged(gone.spaceId, gone.sent, true);
+    } else {
+      deletionShown(gone.spaceId);
+      if (dialogShowsSpace(gone.spaceId) && !creationNoticeFor(spacesView)) setSpacesStatus(COPY_SPACE_SAVE_FAILED);
+    }
+    renderNav();
+  }
+
+  function deletionUnknown(gone) {
+    return gone.ended > 0 && gone.deleted === null;
+  }
+
+  function deletionUnknownIn(spaceId) {
+    return DELETED.some(function (gone) { return gone.spaceId === spaceId && deletionUnknown(gone); });
+  }
+
+  // A deletion not known to have been made whose conversation could not be read: Try again reads it again.
+  function deletionCheckFailedIn(spaceId) {
+    return DELETED.some(function (gone) {
+      return gone.spaceId === spaceId && deletionUnknown(gone) && !gone.checking && gone.checkFailed;
+    });
+  }
+
+  function wasDeleted(id) {
+    return DELETED.some(function (gone) { return gone.deleted === true && gone.id === id; });
+  }
+
+  // Deleted here, or being deleted, or not known whether it was: an older answer never opens, lists or chooses it.
+  function deletionAsked(id) {
+    return DELETED.some(function (gone) { return gone.id === id && gone.deleted !== false; });
+  }
+
+  /* Conversations confirmed deleted for an account (their 204, or read as not found since), and Spaces (id null: every
+     conversation in them). Kept apart from DELETED, which is forgotten when the account's content is withheld, and
+     recorded whether or not the conversation on screen can be left at that moment: a deleted conversation is never a
+     destination again (requestReply and every way into it), only for the account it was deleted for. */
+  var GONE = [];               // [{owner, spaceId, id}]
+
+  function noteGone(owner, spaceId, id) {
+    var known = GONE.some(function (g) { return g.owner === owner && g.spaceId === spaceId && g.id === id; });
+    if (!known) GONE.push({ owner: owner, spaceId: spaceId, id: id });
+  }
+
+  function destinationGone(spaceId, id) {
+    return GONE.some(function (g) {
+      return g.owner === accountOwner && g.spaceId === spaceId && (g.id === null || g.id === id);
+    });
+  }
+
+  function spaceDestinationGone() {
+    return !!SPACE && destinationGone(SPACE.space.id, SPACE.conversation.id);
+  }
+
+  /* The conversation on screen, deleted: left (leaveSpace: its draft stays in the box, unsent) as soon as nothing holds
+     it there: at once, when the message being answered there ends, or when the same account is confirmed again.
+     Decided from what is on screen then, so it never leaves a conversation entered since. */
+  function leaveGoneConversation() {
+    if (!spaceDestinationGone()) return;
+    leaveSpace();
+    // Said beside the message box (never a silent change of destination); gone with the next message, or once another
+    // conversation is entered.
+    if (!SPACE) showHandoffNotice(COPY_CONVERSATION_GONE);
+  }
+
+  /* An unknown deletion's reconciliation: the conversation itself is read (a read only, never the deletion again).
+     Not found: it was deleted (before now); found: it was not. Any other answer, or none, leaves it unknown, said with
+     Try again. One read at a time; an answer for a deletion settled or forgotten since changes nothing. */
+  function reconcileDeletion(gone) {
+    if (!deletionUnknown(gone) || gone.checking || DELETED.indexOf(gone) < 0) return;
+    var check = gone.checking = {};
+    gone.checkFailed = false;
+    var done = function (deleted) {
+      if (gone.checking !== check || DELETED.indexOf(gone) < 0 || !deletionUnknown(gone)) return;
+      if (deleted === null) {
+        gone.checking = null;
+        gone.checkFailed = true;
+        renderNav();
+        deletionShown(gone.spaceId);
+        return;
+      }
+      gone.ended = ++countClock;
+      deletionSettled(gone, deleted);
+    };
+    spacesRequest("GET", spaceUrl(gone.spaceId, "/conversations/" + gone.id + "?limit=1"), undefined, "low")
+      .then(function (r) {
+        var c = r.data && typeof r.data === "object" ? r.data.conversation : null;
+        if (r.status === 404 && r.data && r.data.error === "not_found") done(true);
+        else if (r.status === 200 && c && typeof c === "object" && c.id === gone.id) done(false);
+        else done(null);
+      }, function () { done(null); });
+  }
+
+  function reconcileDeletionsIn(spaceId) {
+    DELETED.forEach(function (gone) { if (gone.spaceId === spaceId) reconcileDeletion(gone); });
+    renderNav();
+  }
+
+  // A conversation the server confirms deleted: out of My Spaces and the dialog's list, and left if it is on screen
+  // (nothing is sent to it again); a question about deleting it is closed.
+  function conversationGone(spaceId, id) {
+    navRemoveConversation(spaceId, id);
+    // Never mid-send, nor while the account is being confirmed: left when that ends (leaveGoneConversation).
+    leaveGoneConversation();
+    if (asking && asking.subject === id && !asking.busy) closeAsk();     // Not the deletion being answered now.
+    var view = spacesView;
+    if (view && view.kind === "space" && view.space.id === spaceId && view.conversations) {
+      view.conversations = view.conversations.filter(function (c) { return c.id !== id; });
+      renderConversations(view);
+      if (spacesDialog.open) setSpacesStatus("Conversation deleted.");
+    }
+  }
+
+  // The dialog's list of this Space, when shown, says the deletions' state again.
+  function deletionShown(spaceId) {
+    if (dialogShowsSpace(spaceId) && spacesView.conversations) renderConversations(spacesView);
+  }
+
+  function deletionNoticeFor(view) {
+    return view && view.kind === "space" && deletionUnknownIn(view.space.id) ? COPY_SPACE_DELETE_UNCERTAIN : null;
+  }
+
+  // A list of a Space's conversations asked for when createdSeq was `asked`: every conversation created since then and
+  // missing from it is added at the top (the list was read before the server confirmed it).
+  function withCreated(spaceId, asked, list) {
+    CREATED.forEach(function (made) {
+      if (made.spaceId !== spaceId || made.seq <= asked || deletionAsked(made.id)) return;
+      if (list.some(function (c) { return c.id === made.id; })) return;
+      list.unshift({ id: made.id, title: made.title, message_count: null });
+    });
+    return list;
+  }
+
+  // The Conversations dialog's list of a Space, read now (opening the dialog when it is closed); the title typed for it
+  // is kept.
+  function showCreationSpace(space, title) {
+    var typed = dialogShowsSpace(space.id) ? spacesNewName.value : "";
+    if (spacesDialog.open) showSpace(space);
+    else if (!openSpacesDialog(space)) return;
+    if (title || typed) spacesNewName.value = title || typed;
+  }
+
+  // A list of this Space's conversations, asked when createdSeq was `asked`, was shown: an uncertain creation there
+  // that ended before it was asked is reconciled (the customer can see whether it exists).
+  function reconcileCreation(spaceId, asked) {
+    var op = earlierCreation();
+    if (op && op.outcome === "uncertain" && op.space.id === spaceId && asked >= op.reconcileAfter) {
+      delete CREATIONS[op.account];
+    }
+  }
+
+  // origin: "bar" (the Space bar) or "dialog" (the Conversations dialog). title: the optional title typed there.
+  function createConversation(space, title, origin) {
+    if (creating || transition || inFlight || accountWithheld()) return false;
+    var earlier = earlierCreation();
+    if (earlier) {
+      creationRefusedFor(earlier);
+      return false;
+    }
+    var op = creating = CREATIONS[creationAccount()] = {
+      token: ++creationSeq, account: creationAccount(), space: space, title: title || "", origin: origin, from: SPACE,
+      generation: authGeneration, outcome: null, responded: false, parked: null, reconcileAfter: 0, timer: null, sent: 0,
+      controller: typeof AbortController === "function" ? new AbortController() : null,
+      saveState: SPACE && spaceSave ? spaceSave.getAttribute("data-state") : null
+    };
+    creationNotice = null;
+    setTransitionBusy(true);            // The lists are marked busy, as for any pending operation.
+    if (spaceNew) spaceNew.disabled = true;
+    if (SPACE) setSaveState("creating");
+    if (spacesDialog.open) setSpacesStatus(COPY_CREATING_CONVERSATION);
+    syncSendEnabled();
+    creationStep(op, function () {
+      op.timer = setTimeout(function () { creationStep(op, function () { creationTimedOut(op); }); }, CREATE_TIMEOUT_MS);
+      var request;
+      op.sent = ++countClock;
+      try {
+        request = spacesRequest("POST", spaceUrl(space.id, "/conversations"), title ? { title: title } : {}, undefined,
+                                op.controller ? op.controller.signal : undefined,
+                                function (status) { creationStep(op, function () { creationResponded(op, status); }); });
+      } catch (e) {
+        request = Promise.reject(e);
+      }
+      request.then(function (r) { creationStep(op, function () { creationAnswered(op, r); }); },
+                   function () { creationStep(op, function () { creationAnswered(op, null); }); });
+    });
+    return true;
+  }
+
+  /* One step of the creation `op`. Whatever it throws, `op` ends (uncertain, if nothing decided it) and its own
+     guards are released: the wait on screen only if `op` still holds it, the request's only if `op` still owns it. */
+  function creationStep(op, work) {
+    var failed = false;
+    try {
+      work();
+    } catch (e) {
+      failed = true;
+    } finally {
+      if (failed) settleCreation(op, "uncertain");
+      if (op.outcome !== null && !op.parked) releaseCreation(op);
+    }
+  }
+
+  // Decides the outcome of `op` once (it cannot be changed afterwards): its timer stops; a confirmed outcome ends the
+  // request's ownership, an uncertain one keeps it until a list read after now is shown (reconcileCreation).
+  function settleCreation(op, outcome) {
+    if (op.outcome !== null) return false;
+    op.outcome = outcome;
+    if (op.timer !== null) clearTimeout(op.timer);
+    op.timer = null;
+    if (outcome === "uncertain") op.reconcileAfter = ++createdSeq;
+    else if (CREATIONS[op.account] === op) delete CREATIONS[op.account];
+    renderNav();                      // A count that waited for this outcome (navCount) is derived again.
+    return true;
+  }
+
+  // The server answered (any status), or the request failed: known whether or not the answer still reaches this page.
+  function creationResponded(op, status) {
+    op.responded = true;
+    if (op.outcome !== null || op.generation === authGeneration) return;   // Its answer is read next (creationAnswered).
+    // Answered after the account's content was withheld: never read here, so uncertain. Said if this same account is
+    // back on the page (another account would have replaced it).
+    if (settleCreation(op, "uncertain")) presentCreation(op, "uncertain", null);
+  }
+
+  // The wait ended: the request is aborted, and the outcome is uncertain (the server may have created it all the same).
+  function creationTimedOut(op) {
+    op.timer = null;
+    if (!settleCreation(op, "uncertain")) return;
+    if (op.controller) {
+      try { op.controller.abort(); } catch (e) { /* already settled */ }
+    }
+    presentCreation(op, "uncertain", null);
+  }
+
+  // The conversation a 201 names, or null.
+  function createdIn(r) {
+    var c = r && r.status === 201 && r.data && typeof r.data === "object" ? r.data.conversation : null;
+    if (!c || typeof c !== "object" || !SPACE_ID_RE.test(c.id)) return null;
+    return { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null };
+  }
+
+  function confirmedRefusal(r) {
+    var codes = r && Object.prototype.hasOwnProperty.call(CREATE_REFUSALS, r.status) ? CREATE_REFUSALS[r.status] : null;
+    var code = codes && r.data && typeof r.data === "object" ? r.data.error : null;
+    return typeof code === "string" && codes.indexOf(code) !== -1;
+  }
+
+  // r: the answer ({status, data}), or null when there was none (a lost or aborted request, an unreadable answer).
+  function creationAnswered(op, r) {
+    var conversation = createdIn(r);
+    if (op.outcome !== null) {
+      if (conversation) createdLate(op, conversation);
+      return;
+    }
+    var outcome = conversation ? "created" : confirmedRefusal(r) ? "refused" : "uncertain";
+    settleCreation(op, outcome);
+    if (conversation) noteCreated(op, conversation);
+    presentCreation(op, outcome, conversation);
+  }
+
+  // The server confirms, after the wait ended, a conversation this page created: listed (never opened), and no longer
+  // uncertain. Only for the same account's content: an answer from before it was withheld is never shown.
+  function createdLate(op, conversation) {
+    if (op.generation !== authGeneration) return;
+    noteCreated(op, conversation);
+    if (CREATIONS[op.account] === op) delete CREATIONS[op.account];
+    if (creationNotice && creationNotice.op === op) creationNotice = null;
+    if (deletionAsked(conversation.id)) return;    // Deleted here since: counted (navCount), never listed.
+    navCreated(op.space, conversation);
+    if (dialogShowsSpace(op.space.id) && spacesView.conversations) {
+      withCreated(op.space.id, createdSeq - 1, spacesView.conversations);
+      renderConversations(spacesView);
+    }
+  }
+
+  // What the outcome changes on screen. During an account check, the customer's own wait is decided once the same
+  // account is confirmed (uncoverAccountContent); after the account's content was withheld, nothing.
+  function presentCreation(op, outcome, conversation) {
+    if (creating === op && accountCovered && !accountHeld) {
+      op.parked = { outcome: outcome, conversation: conversation };
+      return;
+    }
+    var here = creating === op && SPACE === op.from && op.generation === authGeneration && !inFlight &&
+      !accountWithheld();
+    releaseCreation(op);
+    if (accountHeld || accountReplacing) return;     // Nothing of the account is on the page now.
+    // Created, then deleted here (or being deleted) before this answer arrived: counted once each way (navCount), but
+    // never opened, listed or chosen; the conversation on screen, its draft and its sends stay where they were.
+    if (outcome === "created" && deletionAsked(conversation.id)) return;
+    if (outcome === "created") {
+      if (here) {
+        if (op.origin === "dialog") spacesNewName.value = "";
+        // A new conversation has no messages: it opens without another request.
+        enterSpace(op.space, conversation, [], null, true);
+        return;
+      }
+      navCreated(op.space, conversation);   // Not entered (the customer moved on), but it exists: listed.
+      if (dialogShowsSpace(op.space.id) && spacesView.conversations) {
+        withCreated(op.space.id, createdSeq - 1, spacesView.conversations);
+        renderConversations(spacesView);
+      }
+      return;
+    }
+    if (outcome === "uncertain") navRefreshSpace(op.space.id);
+    creationNotice = { spaceId: op.space.id, op: op,
+                       text: outcome === "refused" ? COPY_SPACES_CREATE_FAILED : COPY_SPACES_CREATE_UNCERTAIN };
+    if (!here) {
+      if (dialogShowsSpace(op.space.id)) setSpacesStatus(creationNotice.text);
+      return;
+    }
+    // Said in the Space's list. An uncertain outcome reads that list again now (never the creation itself), so the
+    // customer sees what it holds before creating another; the title typed for it is kept.
+    if (!spacesDialog.open || outcome === "uncertain") showCreationSpace(op.space, op.title);
+    else if (dialogShowsSpace(op.space.id)) setSpacesStatus(creationNotice.text);
+  }
+
+  // A New conversation while this account's earlier creation has not ended, or ended uncertain and is not reconciled:
+  // nothing is created; that Space's list says so (and, for an uncertain one, is read again: the reconciliation).
+  function creationRefusedFor(earlier) {
+    if (earlier.outcome === null) {
+      if (spacesDialog.open && !dialogShowsSpace(earlier.space.id)) showCreationSpace(earlier.space);
+      else if (spacesDialog.open) setSpacesStatus(COPY_CREATING_CONVERSATION);
+      else showCreationSpace(earlier.space);
+      return;
+    }
+    creationNotice = { spaceId: earlier.space.id, op: earlier, text: COPY_SPACES_CREATE_UNCERTAIN };
+    showCreationSpace(earlier.space);
+  }
+
+  // Ends the wait on screen for `op` (only if `op` holds it): both controls are available again, and the open
+  // conversation's save status is what it was before (when nothing else changed it meanwhile).
+  function releaseCreation(op) {
+    if (!op || creating !== op) return false;
+    creating = null;
+    op.parked = null;
+    if (!transition) setTransitionBusy(false);
+    if (spaceNew) spaceNew.disabled = false;
+    if (SPACE && SPACE === op.from && spaceSave && spaceSave.getAttribute("data-state") === "creating") {
+      setSaveState(op.saveState || "auto");
+    }
+    if (spacesDialog.open && spacesStatus.textContent === COPY_CREATING_CONVERSATION) {
+      var listed = spacesView && spacesView.kind === "space" && spacesView.conversations;
+      setSpacesStatus(creationNoticeFor(spacesView) || (listed && !listed.length ? COPY_CONVERSATIONS_EMPTY : ""));
+    }
+    syncSendEnabled();
+    return true;
+  }
+
+  // The customer moved on (Exit Space, the dialog it was asked in dismissed, the account's content withheld): the
+  // wait ends now and its outcome will never change the screen. The request stays this account's until it ends.
+  function abandonCreation(op) {
+    releaseCreation(op);
+  }
+
+  // A creation's outcome that arrived during an account check, now that the same account is confirmed.
+  function resumeParkedCreation() {
+    var op = creating;
+    if (!op || !op.parked) return;
+    var parked = op.parked;
+    op.parked = null;
+    creationStep(op, function () { presentCreation(op, parked.outcome, parked.conversation); });
+  }
 
   function setTransitionBusy(on) {
     if (on) spacesDialog.setAttribute("aria-busy", "true");
     else spacesDialog.removeAttribute("aria-busy");
     // Marked, not disabled, so a focused control keeps its focus; the operation itself refuses a second request.
-    Array.prototype.forEach.call(spacesList.querySelectorAll(".spaces-item"), function (item) {
+    var marked = Array.prototype.slice.call(spacesList.querySelectorAll(".spaces-item"));
+    [sideTreeEl(), drawerTreeEl()].forEach(function (tree) {
+      if (!tree) return;
+      if (on) tree.setAttribute("aria-busy", "true");
+      else tree.removeAttribute("aria-busy");
+      marked = marked.concat(Array.prototype.slice.call(tree.querySelectorAll(".nav-conv")));
+    });
+    marked.forEach(function (item) {
       if (on) item.setAttribute("aria-disabled", "true");
       else item.removeAttribute("aria-disabled");
     });
@@ -4030,9 +4980,9 @@
     else spacesNewSubmit.removeAttribute("aria-disabled");
   }
 
-  function beginTransition() {
-    if (transition) return null;
-    transition = { id: ++transitionSeq };
+  function beginTransition(origin) {
+    if (transition || creationHolds()) return null;     // One at a time, a creation included.
+    transition = { id: ++transitionSeq, origin: origin || "dialog" };
     setTransitionBusy(true);
     return transition;
   }
@@ -4048,35 +4998,55 @@
     return true;
   }
 
-  function abandonTransition() {
-    if (!transition) return;
+  // Abandons the pending operation: any, or only one chosen in `origin`.
+  function abandonTransition(origin) {
+    if (!transition || (typeof origin === "string" && transition.origin !== origin)) return;
+    var was = transition.origin;
     transition = null;
     setTransitionBusy(false);
+    if (was !== "dialog") setNavStatus("");
+  }
+
+  // Whether the place a conversation was chosen in is still open.
+  function originOpen(origin) {
+    if (origin === "side") return sideShown();
+    if (origin === "drawer") return drawerIsOpen();
+    return spacesDialog.open;
+  }
+
+  // What a transition says, where it was chosen.
+  function transitionStatus(origin, text) {
+    if (origin === "dialog") setSpacesStatus(text);
+    else setNavStatus(text);
   }
 
   // fresh: opened as a new conversation (an empty one reused); it starts with the account's default reasoning only if
-  // the server still holds no message in it.
-  function openSpaceConversation(space, conversation, load, confirmed, fresh) {
-    if (inFlight || transition) return;
+  // the server still holds no message in it. origin: where it was chosen ("dialog" when not given).
+  function openSpaceConversation(space, conversation, load, confirmed, fresh, origin) {
+    origin = origin || "dialog";
+    if (inFlight || transition || creationHolds() || !originOpen(origin)) return;
     if (!confirmed) {
-      confirmLeavingTemporary(function () { openSpaceConversation(space, conversation, load, true, fresh); });
+      confirmLeavingTemporary(function () { openSpaceConversation(space, conversation, load, true, fresh, origin); });
       return;
     }
-    var op = beginTransition();
+    var op = beginTransition(origin);
     if (!op) return;
     if (!load) {
       endTransition(op);
       enterSpace(space, conversation, [], null, fresh);
       return;
     }
-    setSpacesStatus("Opening…");
+    transitionStatus(origin, "Opening…");
     spacesRequest("GET", spaceUrl(space.id, "/conversations/" + conversation.id + "?limit=" + SPACE_MESSAGES_MAX))
       .then(function (r) {
         // An answer for an operation that is no longer the pending one (abandoned, or ended), or that arrives once the
-        // Spaces dialog has closed by any route, changes nothing.
-        if (!endTransition(op) || inFlight || !spacesDialog.open) return;
+        // place it was chosen in has closed by any route, changes nothing.
+        if (!endTransition(op) || inFlight || !originOpen(origin)) return;
+        // Deleted here (or being deleted) since it was asked for: an older answer never opens it (said already).
+        if (deletionAsked(conversation.id)) return;
+        if (destinationGone(space.id, conversation.id)) return;     // Confirmed deleted for this account (GONE).
         if (r.status !== 200 || !r.data || !Array.isArray(r.data.messages)) {
-          setSpacesStatus(COPY_SPACES_FAILED);
+          transitionStatus(origin, origin === "dialog" ? COPY_SPACES_FAILED : COPY_NAV_OPEN_FAILED);
           return;
         }
         // The title as the server has it now (the list this came from may be older than its automatic title).
@@ -4084,33 +5054,62 @@
         if (current && current.id === conversation.id && validName(current.title, SPACE_TITLE_MAX)) {
           conversation = { id: conversation.id, title: current.title };
         }
+        if (origin !== "dialog") setNavStatus("");
         enterSpace(space, conversation, r.data.messages, earlierCursor(r.data.next_before_seq), fresh);
       }, function () {
-        if (endTransition(op)) setSpacesStatus(COPY_SPACES_FAILED);
+        if (endTransition(op)) transitionStatus(origin, origin === "dialog" ? COPY_SPACES_FAILED : COPY_NAV_OPEN_FAILED);
       });
   }
 
+  /* Where focus goes when the Spaces dialog is dismissed (Close, Escape): back to the control that opened it, when it
+     is still on screen. Entering a conversation clears it (focus goes to the message box), so the dialog's late close
+     event never takes focus away from there. */
+  var spacesReturnFocus = null;
+
   function closeSpacesDialog() {
-    abandonTransition();
+    abandonTransition("dialog");
     spacesView = null;
+    closeSpacesMenus();
+    if (spaceAsk && spaceAsk.open) spaceAsk.close();
     if (spacesDialog.open) {
       if (typeof spacesDialog.close === "function") spacesDialog.close();
       else spacesDialog.removeAttribute("open");
     }
   }
 
-  function openSpacesDialog(space) {
-    if (inFlight || accountWithheld()) return;
+  // Dismissed by the customer (Close, Escape): a conversation being created from it is no longer waited for (it is
+  // listed when confirmed, never opened), as a conversation still opening from it is abandoned.
+  function dismissSpacesDialog() {
+    if (creating && creating.origin === "dialog") abandonCreation(creating);
+    closeSpacesDialog();
+  }
+
+  // Choosing the conversation already on screen: back to it as it is (an unsent draft stays), focus in the message box.
+  function backToOpenConversation() {
+    spacesReturnFocus = input;
+    closeSpacesDialog();
+    input.focus();
+  }
+
+  // options: {returnFocus: the control to focus when the dialog is dismissed, create: start at the new-Space field}
+  function openSpacesDialog(space, options) {
+    if (inFlight || accountWithheld()) return false;
+    options = options || {};
+    abandonTransition();                 // A conversation chosen elsewhere and still opening: the customer moved on.
     if (spacesSearchInput) spacesSearchInput.value = "";     // Each opening starts with every Space listed.
     // While a temporary conversation is on screen, the dialog says plainly that opening a Space conversation
     // replaces it (and does not save it): nothing on this screen is moved into a Space.
     var switchNote = document.getElementById("spaces-switch-note");
     if (switchNote) switchNote.hidden = !!SPACE || TURNS.length === 0;
     closeFileMenu(false);
+    var active = document.activeElement;
+    spacesReturnFocus = options.returnFocus || (active && active !== document.body ? active : spacesBtn);
     if (typeof spacesDialog.showModal === "function") spacesDialog.showModal();
     else spacesDialog.setAttribute("open", "");
     if (space && space.id) showSpace(space);
     else showSpacesList();
+    if (options.create && !(space && space.id)) spacesNewName.focus();
+    return true;
   }
 
   /* The search field: typing filters the list at once (no request). Escape clears a search before it closes
@@ -4153,33 +5152,13 @@
   }
 
   /* A new conversation in the open Space, in one step (the Space bar's New conversation). It has no
-     title yet; the Space's conversation list can name it. A failure opens the Space's list and says so. */
+     title yet; the Space's conversation list can name it. Always a distinct conversation, whether or not the open one
+     has messages. The same creation as the Conversations dialog's (createConversation): a failure opens the Space's
+     list and says so there. */
   function newConversationInSpace() {
     var open = SPACE;
-    if (!open || inFlight || spaceNew.disabled || accountWithheld()) return;
-    // The open conversation is still empty: it already is a new conversation.
-    if (TURNS.length === 0 && !failedExchange && !thread.querySelector(".msg")) {
-      input.focus();
-      return;
-    }
-    spaceNew.disabled = true;
-    spacesRequest("POST", spaceUrl(open.space.id, "/conversations"), {}).then(function (r) {
-      spaceNew.disabled = false;
-      if (SPACE !== open || inFlight) return;
-      var c = r.data && r.data.conversation;
-      if (r.status !== 201 || !c || !SPACE_ID_RE.test(c.id)) {
-        openSpacesDialog(open.space);
-        setSpacesStatus(COPY_SPACES_CREATE_FAILED);
-        return;
-      }
-      enterSpace(open.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, [], null, true);
-    }, function () {
-      spaceNew.disabled = false;
-      if (SPACE === open) {
-        openSpacesDialog(open.space);
-        setSpacesStatus(COPY_SPACES_CREATE_FAILED);
-      }
-    });
+    if (!open || inFlight || transition || creating || accountWithheld()) return;
+    createConversation(open.space, "", "bar");
   }
 
   /* ---- coming back from the account pages -------------------------------------------------------------
@@ -4481,9 +5460,11 @@
     if (fresh && !(messages && messages.length)) conversationModeFromAccount();
     else keepConversationMode();
     SPACE = { space: space, conversation: conversation, restore: restore, earlier: earlier || null };
-    spaceBarName.textContent = space.name;
-    spaceBarTitle.textContent = conversation.title ? " · " + conversation.title : "";
-    spaceBarLabel.title = spaceBarName.textContent + spaceBarTitle.textContent;
+    // A deleted conversation's notice (leaveGoneConversation) no longer speaks of what is on screen.
+    if (handoffNotice && !handoffNotice.hidden && handoffNoticeText.textContent === COPY_CONVERSATION_GONE) {
+      hideHandoffNotice();
+    }
+    showSpaceBarNames();
     spaceBar.hidden = false;
     if (sessionStatus) sessionStatus.hidden = true;
     if (eraseBtn) eraseBtn.hidden = true;
@@ -4497,7 +5478,11 @@
     // What is on screen came from the server: saved. An empty conversation has nothing to save yet.
     setSaveState(TURNS.length ? "saved" : "auto");
     showEarlierControl();
+    // Focus goes to the message box: neither the Spaces dialog's nor the drawer's late close event takes it back.
+    spacesReturnFocus = null;
     closeSpacesDialog();
+    closeDrawer(false);
+    navEnter(space, conversation, !!fresh && !(messages && messages.length));
     syncAccountLinks();
     stickToBottom = true;
     scrollToBottom(true);
@@ -4506,12 +5491,12 @@
 
   function leaveSpace() {
     if (!SPACE || inFlight || accountWithheld()) return;   // Nothing changes while the account is being confirmed.
+    abandonTransition();             // A conversation chosen in My Spaces and still opening is not entered afterwards.
+    if (creating) abandonCreation(creating);   // Nor is one still being created (it stays in its Space).
     var restore = SPACE.restore;
     SPACE = null;
     spaceBar.hidden = true;
-    spaceBarName.textContent = "";
-    spaceBarTitle.textContent = "";
-    spaceBarLabel.title = spaceBarName.textContent + spaceBarTitle.textContent;
+    showSpaceBarNames();
     setSaveState("auto");
     if (sessionStatus) sessionStatus.hidden = false;
     if (eraseBtn) eraseBtn.hidden = false;
@@ -4522,6 +5507,7 @@
     startNewConversation();
     conversationModeFromAccount();     // A new temporary conversation.
     syncAccountLinks();
+    renderNav();
   }
 
   function requestSpaceReply(exchange) {
@@ -4587,8 +5573,8 @@
           if (named && named.id === open.conversation.id && validName(named.title, SPACE_TITLE_MAX) &&
               named.title !== open.conversation.title) {
             open.conversation.title = named.title;
-            spaceBarTitle.textContent = " · " + named.title;
-            spaceBarLabel.title = spaceBarName.textContent + spaceBarTitle.textContent;
+            showSpaceBarNames();
+            navRenameConversation(open.space.id, open.conversation.id, named.title);
           }
           if ((data && typeof data.error === "string") || !reply.trim()) {
             setSaveState(unconfirmedSaveState(exchange, null, null));
@@ -4625,7 +5611,641 @@
         controller = null;
         setBusy(false);
         autoGrow();
+        leaveGoneConversation();     // Deleted while it was being answered: left now that the request has ended.
       });
+  }
+
+  /* ---- My Spaces: the wide screen's side panel and the phone's drawer (Phase 5 navigation) ----------------------
+     Shown only to an account that may use Spaces (the Spaces question's answer). It lists the account's Spaces and,
+     under each one opened, its conversations. Choosing a conversation opens it exactly as the Spaces dialog does
+     (openSpaceConversation: the same confirmation over a temporary conversation, the same one-at-a-time transition,
+     the same read); Manage Space and New Space open the Spaces dialog, where every change is made as before.
+       * It reads only while it is on screen: the side panel on a wide screen while it is shown, the drawer while it is
+         open. (Nothing is read for a page that never shows it.)
+       * Everything in it is the account's content: hidden while the account is being confirmed (app.css), and
+         forgotten (navReset) whenever the page withholds the account's content; read again for the same account.
+       * Hiding the panel, or closing the drawer, only hides it: the Space, the conversation, the draft, the
+         attachments, the chosen format, the reasoning mode and the reading position all stay as they are. A
+         conversation still opening from it is abandoned instead (abandonTransition).
+     Names are only ever set as text. */
+  var spacesSide = document.getElementById("spaces-side");
+  var sideToggle = document.getElementById("spaces-side-toggle");
+  var sideToggleText = document.getElementById("spaces-side-toggle-text");
+  var sidePanel = document.getElementById("spaces-side-panel");
+  var sideStatus = document.getElementById("spaces-side-status");
+  var sideNew = document.getElementById("spaces-side-new");
+  var spacesDrawer = document.getElementById("spaces-drawer");
+  var drawerCloseBtn = document.getElementById("spaces-drawer-close");
+  var drawerStatus = document.getElementById("spaces-drawer-status");
+  var drawerNew = document.getElementById("spaces-drawer-new");
+  var drawerPlan = document.getElementById("spaces-drawer-plan");
+  var drawerPlanText = document.getElementById("spaces-drawer-plan-text");
+  var drawerUpgrade = document.getElementById("spaces-drawer-upgrade");
+  var navMenuTemplate = document.getElementById("nav-menu-template");
+  var navMenuBtn = null;
+  var NAV_WIDE = typeof window.matchMedia === "function" ? window.matchMedia("(min-width: 1024px)") : null;
+  var navOn = false;          // This account may use Spaces.
+  var sideOpen = true;        // The side panel is shown (wide screens); not remembered across pages.
+  var NAV = null;             // {spaces, loading, failed, expanded: {id: true}, convs: {id: {list, next, loading, failed, stale}}}
+  var drawerFocusBack = false;
+  var COPY_NAV_OPEN_FAILED = "Kalillac couldn't open that conversation. Please try again.";
+  var COPY_NAV_LOAD_FAILED = "Kalillac couldn't load your Spaces.";
+  var COPY_NAV_BUSY = "Available once Kalillac has finished answering.";
+  var COPY_NAV_EMPTY = "No Spaces yet. Choose New Space to create your first one.";
+
+  function sideTreeEl() { return document.getElementById("spaces-side-tree"); }
+  function drawerTreeEl() { return document.getElementById("spaces-drawer-tree"); }
+  function navWide() { return !NAV_WIDE || NAV_WIDE.matches; }
+  function drawerIsOpen() { return !!spacesDrawer && spacesDrawer.open; }
+  function sideShown() { return navOn && !!spacesSide && navWide() && sideOpen && !accountWithheld(); }
+  function navShown() { return sideShown() || drawerIsOpen(); }
+
+  function setNavStatus(text, retry) {
+    [sideStatus, drawerStatus].forEach(function (el) {
+      if (!el) return;
+      while (el.firstChild) el.removeChild(el.firstChild);
+      if (!text) return;
+      el.appendChild(document.createTextNode(text));
+      if (retry) {
+        el.appendChild(document.createTextNode(" "));
+        el.appendChild(spacesButton("Try again", "nav-retry", function () { navLoad(true); }));
+      }
+    });
+  }
+
+  // Everything My Spaces knew is forgotten, and any answer still on its way is dropped.
+  function navReset() {
+    NAV = null;
+    setNavStatus("");
+    renderNav();
+  }
+
+  function navModel() {
+    if (!NAV) NAV = { spaces: null, loading: false, failed: false, expanded: {}, convs: {} };
+    return NAV;
+  }
+
+  // The account's Spaces (force: read again even when known). Only while My Spaces is on screen.
+  function navLoad(force) {
+    if (!navOn || accountWithheld() || !navShown()) return;
+    var model = navModel();
+    if (model.loading || (model.spaces && !force && !navCountsUnsure(model))) return;
+    model.loading = true;
+    model.failed = false;
+    if (!model.spaces) setNavStatus("Loading…");
+    var asked = createdSeq;
+    var countAsked = ++countClock;
+    loadSpaces({ priority: "low" }, null, [], 0).then(function (found) {
+      if (NAV !== model) return;
+      model.loading = false;
+      var countAnswered = ++countClock;
+      if (found) found.forEach(function (s) { s.counted = { asked: countAsked, answered: countAnswered, unsure: false }; });
+      // Read before a conversation this page created was confirmed, or a deletion it asked for ended: its counts may
+      // or may not include it, so they are not applied; they are read again (each request ends once, so this ends).
+      var endedSince = DELETED.some(function (gone) { return gone.ended > countAsked; });
+      if (found && (createdSeq !== asked || endedSince)) {
+        navLoad(true);
+        if (model.loading) return;
+      }
+      if (!found) {
+        model.failed = true;
+        setNavStatus(COPY_NAV_LOAD_FAILED, true);
+        renderNav();
+        return;
+      }
+      model.spaces = found;
+      var known = {};
+      found.forEach(function (s) { known[s.id] = true; });
+      Object.keys(model.expanded).forEach(function (id) { if (!known[id]) delete model.expanded[id]; });
+      Object.keys(model.convs).forEach(function (id) {
+        if (!known[id]) delete model.convs[id];
+        else model.convs[id].stale = true;
+      });
+      if (SPACE && known[SPACE.space.id]) model.expanded[SPACE.space.id] = true;
+      setNavStatus(found.length ? "" : COPY_NAV_EMPTY);
+      Object.keys(model.expanded).forEach(function (id) { navLoadConversations(id, false); });
+      renderNav();
+    }, function () {
+      if (NAV !== model) return;
+      model.loading = false;
+      model.failed = true;
+      setNavStatus(COPY_NAV_LOAD_FAILED, true);
+      renderNav();
+    });
+  }
+
+  // One Space's conversations (more: the next page, after those shown). Only while My Spaces is on screen.
+  function navLoadConversations(spaceId, more) {
+    var model = NAV;
+    if (!model || !navShown() || accountWithheld()) return;
+    var entry = model.convs[spaceId];
+    if (!entry) entry = model.convs[spaceId] = { list: null, next: null, loading: false, failed: false, stale: false };
+    if (entry.loading || (more && !entry.next) || (!more && entry.list && !entry.stale)) return;
+    entry.loading = true;
+    entry.failed = false;
+    var url = spaceUrl(spaceId, "/conversations?limit=" + SPACE_PAGE_MAX + (more ? "&cursor=" + entry.next : ""));
+    var asked = createdSeq;
+    spacesRequest("GET", url, undefined, "low").then(function (r) {
+      if (NAV !== model || model.convs[spaceId] !== entry) return;
+      entry.loading = false;
+      var page = { conversations: more && entry.list ? entry.list.slice() : [] };
+      if (!readConversations(page, r)) {
+        entry.failed = true;
+        renderNav();
+        return;
+      }
+      // Read before a conversation this page created was confirmed: it is still listed (the list is older than it).
+      entry.list = more ? page.conversations : withCreated(spaceId, asked, page.conversations);
+      entry.next = page.nextCursor;
+      entry.stale = false;
+      renderNav();
+    }, function () {
+      if (NAV !== model || model.convs[spaceId] !== entry) return;
+      entry.loading = false;
+      entry.failed = true;
+      renderNav();
+    });
+    renderNav();
+  }
+
+  function navSpace(id) {
+    return NAV && NAV.spaces ? NAV.spaces.filter(function (s) { return s.id === id; })[0] || null : null;
+  }
+
+  /* A Space's conversation count: the length of its list once the whole list is read; otherwise the count the
+     Spaces read gave (the server's total then), plus every conversation this page created, less every one it deleted,
+     whose request was sent after that read was answered (so not in it). A request that ended before the read was
+     asked is in it already. A count whose read overlapped a confirmed request, or that a deletion not known to have
+     been made may have changed, may or may not include it: it is not shown (null) until the Spaces are read again,
+     never guessed. A conversation created and then deleted here is added once and taken away once. */
+  function navCount(space) {
+    if (deletionUnknownIn(space.id)) return null;     // Not known whether a deletion was made: no count, whole list or not.
+    var entry = NAV && NAV.convs[space.id];
+    if (entry && entry.list && !entry.next && !entry.stale) return entry.list.length;
+    var n = space.conversation_count;
+    if (!(typeof n === "number" && n >= 0 && Math.floor(n) === n)) return null;
+    var counted = space.counted;
+    if (!counted) return n;
+    var unsure = counted.unsure;
+    CREATED.forEach(function (made) {
+      if (made.spaceId !== space.id) return;
+      if (made.sent > counted.answered) n += 1;
+      else if (made.confirmed > counted.asked) unsure = true;
+    });
+    // This account's creation not yet confirmed either way, sent after the read: a deletion since may be of the
+    // conversation it creates (found in a list before its answer), so that deletion's count waits for its answer.
+    var awaited = earlierCreation();
+    awaited = !!awaited && awaited.space.id === space.id && awaited.sent > counted.answered;
+    DELETED.forEach(function (gone) {
+      if (gone.spaceId !== space.id || !gone.ended || gone.deleted !== true) return;
+      if (gone.ended < counted.asked) return;
+      if (awaited) unsure = true;
+      if (gone.deleted && gone.sent > counted.answered) n -= 1;
+      else unsure = true;
+    });
+    if (n < 0) unsure = true;
+    return unsure ? null : n;
+  }
+
+  // A creation confirmed or a deletion ended now (certain: it was made, and confirmed). A count read after its request
+  // was sent may or may not include it, and one a deletion not known to have been made may have changed may be out of
+  // date: the Spaces are read again (now, if My Spaces is shown, or the next time it is).
+  function navCountChanged(spaceId, sent, certain) {
+    var s = navSpace(spaceId);
+    if (!s || !s.counted || (certain && sent > s.counted.answered)) return;
+    s.counted.unsure = true;
+    navLoad(true);
+    renderNav();                      // Hidden at once, not only when something else redraws My Spaces.
+  }
+
+  function navCountsUnsure(model) {
+    return !!model.spaces && model.spaces.some(function (s) { return !!s.counted && s.counted.unsure; });
+  }
+
+  // ---- what this page changed itself, shown at once (no request) ----
+  function navAddSpace(space) {
+    if (!NAV || !NAV.spaces || navSpace(space.id)) return;
+    var now = ++countClock;           // Created just now: none of its conversations exists yet.
+    NAV.spaces.unshift({ id: space.id, name: space.name, conversation_count: 0,
+                         counted: { asked: now, answered: now, unsure: false } });
+    NAV.convs[space.id] = { list: [], next: null, loading: false, failed: false, stale: false };
+    setNavStatus("");
+    renderNav();
+  }
+
+  function navRenameSpace(id, name) {
+    var s = navSpace(id);
+    if (!s) return;
+    s.name = name;
+    renderNav();
+  }
+
+  function navRemoveSpace(id) {
+    CREATED = CREATED.filter(function (made) { return made.spaceId !== id; });
+    DELETED = DELETED.filter(function (gone) { return gone.spaceId !== id; });
+    var uncertain = earlierCreation();
+    if (uncertain && uncertain.outcome === "uncertain" && uncertain.space.id === id) delete CREATIONS[uncertain.account];
+    if (!NAV || !NAV.spaces) return;
+    NAV.spaces = NAV.spaces.filter(function (s) { return s.id !== id; });
+    delete NAV.expanded[id];
+    delete NAV.convs[id];
+    if (!NAV.spaces.length) setNavStatus(COPY_NAV_EMPTY);
+    renderNav();
+  }
+
+  function navRenameConversation(spaceId, id, title) {
+    CREATED.forEach(function (made) { if (made.id === id) made.title = title; });
+    var entry = NAV && NAV.convs[spaceId];
+    if (!entry || !entry.list) return;
+    entry.list.forEach(function (c) { if (c.id === id) c.title = title; });
+    renderNav();
+  }
+
+  // A deletion the server confirmed: the conversation leaves its Space's list. Its count is derived (navCount, from
+  // DELETED), never lowered here: a count read after the deletion already left it out.
+  function navRemoveConversation(spaceId, id) {
+    var entry = NAV && NAV.convs[spaceId];
+    if (entry && entry.list) entry.list = entry.list.filter(function (c) { return c.id !== id; });
+    renderNav();
+  }
+
+  // A conversation entered (from anywhere): its Space opens in the list, and it is marked as the one on screen.
+  function navEnter(space, conversation, created) {
+    if (!NAV || !NAV.spaces) { renderNav(); return; }
+    var s = navSpace(space.id);
+    if (!s) {
+      s = { id: space.id, name: space.name, conversation_count: null };
+      NAV.spaces.unshift(s);
+      setNavStatus("");
+    }
+    s.name = space.name;
+    NAV.expanded[space.id] = true;
+    var entry = NAV.convs[space.id];
+    if (entry && entry.list) {
+      var listed = entry.list.some(function (c) { return c.id === conversation.id; });
+      // A conversation created here is counted from CREATED (navCount), whether or not its list was read yet.
+      if (!listed) entry.list.unshift({ id: conversation.id, title: conversation.title, message_count: created ? 0 : null });
+    } else {
+      navLoadConversations(space.id, false);
+    }
+    renderNav();
+  }
+
+  // A conversation this page created but did not enter (the customer moved on): listed in its Space, not marked.
+  function navCreated(space, conversation) {
+    var entry = NAV && NAV.convs[space.id];
+    if (entry && entry.list && !entry.list.some(function (c) { return c.id === conversation.id; })) {
+      entry.list.unshift({ id: conversation.id, title: conversation.title, message_count: 0 });   // Counted: navCount.
+    }
+    renderNav();
+  }
+
+  // A creation whose outcome is uncertain: the Space's conversations are read again (when shown), to list it if it exists.
+  function navRefreshSpace(spaceId) {
+    var entry = NAV && NAV.convs[spaceId];
+    if (!entry || entry.loading) return;
+    entry.stale = true;
+    navLoadConversations(spaceId, false);
+  }
+
+  // ---- drawing ----
+  function navNote(text, retry) {
+    var li = document.createElement("li");
+    li.className = "nav-note";
+    li.appendChild(document.createTextNode(text));
+    if (retry) {
+      li.appendChild(document.createTextNode(" "));
+      li.appendChild(retry);
+    }
+    return li;
+  }
+
+  function navSpaceItem(space, where) {
+    var li = document.createElement("li");
+    li.className = "nav-space";
+    var expanded = !!NAV.expanded[space.id];
+    var current = !!SPACE && SPACE.space.id === space.id;
+    var toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "nav-space-toggle" + (current ? " is-current" : "");
+    toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
+    var groupId = "nav-" + where + "-" + space.id;
+    toggle.setAttribute("aria-controls", groupId);
+    toggle.setAttribute("data-nav-key", "s:" + space.id);
+    toggle.appendChild(spaceIcon("chevron", "nav-chevron"));
+    toggle.appendChild(spaceIcon("folder", "nav-folder"));
+    var name = document.createElement("span");
+    name.className = "nav-name";
+    name.textContent = space.name;
+    toggle.appendChild(name);
+    var count = navCount(space);
+    if (count !== null) {
+      var badge = document.createElement("span");
+      badge.className = "nav-count";
+      badge.setAttribute("aria-hidden", "true");
+      badge.textContent = String(count);
+      toggle.appendChild(badge);
+      var countText = document.createElement("span");
+      countText.className = "sr-only";
+      countText.textContent = ", " + countLabel(count, "conversation", "conversations");
+      toggle.appendChild(countText);
+    }
+    if (current) {
+      var currentText = document.createElement("span");
+      currentText.className = "sr-only";
+      currentText.textContent = ", open now";
+      toggle.appendChild(currentText);
+    }
+    toggle.addEventListener("click", function () { navToggleSpace(space.id); });
+    li.appendChild(toggle);
+
+    var group = document.createElement("ul");
+    group.className = "nav-convs";
+    group.id = groupId;
+    group.hidden = !expanded;
+    if (expanded) {
+      var entry = NAV.convs[space.id];
+      if (!entry || (!entry.list && !entry.failed)) {
+        group.appendChild(navNote("Loading…"));
+      } else if (!entry.list) {
+        var retry = spacesButton("Try again", "nav-retry", function () { navLoadConversations(space.id, false); });
+        retry.setAttribute("data-nav-key", "r:" + space.id);
+        group.appendChild(navNote("Couldn’t load its conversations.", retry));
+      } else {
+        if (!entry.list.length) group.appendChild(navNote("No conversations yet."));
+        entry.list.forEach(function (c) {
+          var row = document.createElement("li");
+          var button = document.createElement("button");
+          button.type = "button";
+          var on = current && SPACE.conversation.id === c.id;
+          button.className = "nav-conv" + (on ? " is-current" : "");
+          if (on) button.setAttribute("aria-current", "true");
+          if (transition) button.setAttribute("aria-disabled", "true");
+          button.setAttribute("data-nav-key", "c:" + space.id + ":" + c.id);
+          button.appendChild(spaceIcon("chat", "nav-chat"));
+          var title = document.createElement("span");
+          title.className = "nav-name";
+          title.textContent = c.title || "Untitled conversation";
+          button.appendChild(title);
+          button.addEventListener("click", function () { navChoose(space, c, where); });
+          row.appendChild(button);
+          group.appendChild(row);
+        });
+        if (entry.next) {
+          var moreRow = document.createElement("li");
+          var more = spacesButton(entry.loading ? "Loading…" : "Show more conversations", "nav-more", function () {
+            navLoadConversations(space.id, true);
+          });
+          more.disabled = entry.loading;
+          more.setAttribute("data-nav-key", "m:" + space.id);
+          moreRow.appendChild(more);
+          group.appendChild(moreRow);
+        }
+        if (entry.failed) {
+          var again = spacesButton("Try again", "nav-retry", function () { navLoadConversations(space.id, !!entry.next); });
+          again.setAttribute("data-nav-key", "r:" + space.id);
+          group.appendChild(navNote("Couldn’t load more conversations.", again));
+        }
+      }
+      // A deletion not known to have been made, whose conversation could not be read: Try again reads it and this
+      // list again (never the deletion); the count stays hidden meanwhile.
+      if (deletionCheckFailedIn(space.id)) {
+        var check = spacesButton("Try again", "nav-retry", function () {
+          reconcileDeletionsIn(space.id);
+          navRefreshSpace(space.id);
+        });
+        check.setAttribute("data-nav-key", "d:" + space.id);
+        group.appendChild(navNote("Couldn’t confirm a deletion.", check));
+      }
+      var manageRow = document.createElement("li");
+      var manage = document.createElement("button");
+      manage.type = "button";
+      manage.className = "nav-manage";
+      manage.setAttribute("aria-haspopup", "dialog");
+      manage.setAttribute("data-nav-key", "g:" + space.id);
+      manage.appendChild(spaceIcon("manage", "nav-manage-icon"));
+      manage.appendChild(document.createTextNode("Manage Space"));
+      var manageName = document.createElement("span");
+      manageName.className = "sr-only";
+      manageName.textContent = ": " + space.name;
+      manage.appendChild(manageName);
+      manage.addEventListener("click", function () { navManage(space, where, manage); });
+      manageRow.appendChild(manage);
+      group.appendChild(manageRow);
+    }
+    li.appendChild(group);
+    return li;
+  }
+
+  function renderNavInto(tree, where, shown) {
+    if (!tree) return;
+    var active = document.activeElement;
+    var key = active && tree.contains(active) ? active.getAttribute("data-nav-key") : null;
+    while (tree.firstChild) tree.removeChild(tree.firstChild);
+    if (!shown || !NAV || !NAV.spaces) return;
+    NAV.spaces.forEach(function (space) { tree.appendChild(navSpaceItem(space, where)); });
+    if (!key) return;
+    // Focus stays where it was: the same control drawn again, or else its Space.
+    var again = tree.querySelector('[data-nav-key="' + key + '"]') ||
+      tree.querySelector('[data-nav-key="s:' + key.split(":")[1] + '"]');
+    if (again) again.focus({ preventScroll: true });
+  }
+
+  function renderNav() {
+    renderNavInto(sideTreeEl(), "side", sideShown());
+    renderNavInto(drawerTreeEl(), "drawer", drawerIsOpen());
+  }
+
+  // ---- what the customer does in it ----
+  function navToggleSpace(id) {
+    if (!NAV || accountWithheld()) return;
+    NAV.expanded[id] = !NAV.expanded[id];
+    if (NAV.expanded[id]) navLoadConversations(id, false);
+    renderNav();
+  }
+
+  function navChoose(space, c, where) {
+    if (accountWithheld() || !originOpen(where)) return;
+    if (SPACE && SPACE.space.id === space.id && SPACE.conversation.id === c.id) {
+      // Already on screen: back to it as it is.
+      if (where === "drawer") closeDrawer(false);
+      input.focus();
+      return;
+    }
+    if (inFlight) { setNavStatus(COPY_NAV_BUSY); return; }
+    if (transition || creationHolds()) return;   // One at a time (a creation included): the list is marked busy meanwhile.
+    setNavStatus("");
+    openSpaceConversation({ id: space.id, name: space.name }, { id: c.id, title: c.title }, true, false, false, where);
+  }
+
+  function navManage(space, where, opener) {
+    if (accountWithheld()) return;
+    if (inFlight) { setNavStatus(COPY_NAV_BUSY); return; }
+    if (where === "drawer") closeDrawer(false);
+    openSpacesDialog({ id: space.id, name: space.name }, { returnFocus: where === "drawer" ? navMenuBtn : opener });
+  }
+
+  function navNewSpace(where) {
+    if (accountWithheld()) return;
+    if (inFlight) { setNavStatus(COPY_NAV_BUSY); return; }
+    if (where === "drawer") closeDrawer(false);
+    openSpacesDialog(null, { create: true, returnFocus: where === "drawer" ? navMenuBtn : sideNew });
+  }
+
+  // ---- the side panel ----
+  function syncSide() {
+    if (!spacesSide) return;
+    spacesSide.hidden = !navOn;
+    spacesSide.setAttribute("data-open", sideOpen ? "true" : "false");
+    if (sidePanel) sidePanel.hidden = !sideOpen;
+    if (sideToggle) {
+      var label = sideOpen ? "Hide My Spaces" : "Show My Spaces";
+      sideToggle.setAttribute("aria-expanded", sideOpen ? "true" : "false");
+      sideToggle.title = label;
+      if (sideToggleText) sideToggleText.textContent = label;
+    }
+  }
+
+  /* Hiding or showing the panel widens or narrows the conversation's column, and the text reflows: the reading position
+     is kept -- the end stays in view when the customer was at the end, else the first message in view keeps its place. */
+  function keepReadingPosition(change) {
+    var atEnd = atBottom();
+    var top = conversation.getBoundingClientRect().top;
+    var anchor = null, offset = 0;
+    if (!atEnd) {
+      var rows = thread.querySelectorAll(".msg");
+      for (var i = 0; i < rows.length; i++) {
+        var box = rows[i].getBoundingClientRect();
+        if (box.bottom > top) { anchor = rows[i]; offset = box.top - top; break; }
+      }
+    }
+    var before = conversation.scrollTop;
+    change();
+    var to = atEnd ? conversation.scrollHeight - conversation.clientHeight
+      : anchor ? before + (anchor.getBoundingClientRect().top - conversation.getBoundingClientRect().top) - offset : before;
+    to = Math.max(0, Math.round(to));
+    if (to === Math.round(conversation.scrollTop)) return;
+    // At once, not animated (the column's own smooth scrolling is for the customer's scrolling).
+    if (typeof conversation.scrollTo === "function") conversation.scrollTo({ top: to, behavior: "instant" });
+    else conversation.scrollTop = to;
+  }
+
+  function setSideOpen(open) {
+    sideOpen = !!open;
+    if (!sideOpen) abandonTransition("side");
+    keepReadingPosition(syncSide);
+    if (sideOpen) navLoad(true);
+    renderNav();
+  }
+
+  // ---- the drawer ----
+  function renderDrawerPlan() {
+    if (!drawerPlan || !drawerPlanText) return;
+    var known = PLAN_TIER === "free" || PLAN_TIER === "paid";
+    drawerPlan.hidden = !known;
+    drawerPlanText.textContent = PLAN_TIER === "paid" ? "Your plan: Kalillac Premium" : known ? "Your plan: Free" : "";
+    if (drawerUpgrade) drawerUpgrade.hidden = PLAN_TIER !== "free";
+  }
+
+  // The drawer's logo: the header's own, copied the first time the drawer opens (the page loads nothing more for it);
+  // the wordmark when the logo did not load.
+  function drawerBrand() {
+    var slot = document.getElementById("spaces-drawer-brand");
+    if (!slot || slot.firstChild) return;
+    var logo = document.getElementById("brand-logo");
+    if (logo && !logo.hidden && logo.complete && logo.naturalWidth) {
+      var copy = logo.cloneNode(false);
+      copy.removeAttribute("id");
+      copy.alt = "";
+      copy.className = "drawer-logo";
+      slot.appendChild(copy);
+    } else {
+      slot.textContent = "Kalillac AI";
+    }
+  }
+
+  function openDrawer() {
+    if (!spacesDrawer || drawerIsOpen() || !navOn || accountWithheld() || typeof spacesDrawer.showModal !== "function") {
+      return;
+    }
+    closeFileMenu(false);
+    drawerBrand();
+    drawerFocusBack = true;
+    spacesDrawer.showModal();
+    renderDrawerPlan();
+    navLoad(true);
+    renderNav();
+    // The conversation on screen, when it is listed; else the dialog's own first control (Close).
+    var tree = drawerTreeEl();
+    var on = tree && tree.querySelector(".nav-conv.is-current");
+    if (on) on.focus();
+  }
+
+  // returnFocus: back to the menu button (a dismissal), or not (the customer went somewhere: focus is set there).
+  function closeDrawer(returnFocus) {
+    if (!drawerIsOpen()) return;
+    drawerFocusBack = !!returnFocus;
+    abandonTransition("drawer");
+    spacesDrawer.close();
+    if (returnFocus && shownElement(navMenuBtn)) navMenuBtn.focus();     // At once (the close event is later).
+  }
+
+  // ---- the account: hidden while it is confirmed, read again once it is the same account ----
+  function navAfterCheck() {
+    if (!navOn || accountWithheld()) return;
+    syncSide();
+    navLoad(false);
+    renderNav();
+  }
+
+  function navEnable() {
+    if (navOn || !spacesSide) return;
+    navOn = true;
+    document.documentElement.setAttribute("data-spaces-nav", "on");
+    if (!navMenuBtn && navMenuTemplate && navMenuTemplate.content && navMenuTemplate.content.firstElementChild) {
+      navMenuBtn = navMenuTemplate.content.firstElementChild.cloneNode(true);
+      navMenuTemplate.parentNode.insertBefore(navMenuBtn, navMenuTemplate);
+      navMenuBtn.addEventListener("click", openDrawer);
+    }
+    syncSide();
+    navLoad(false);
+    renderNav();
+  }
+
+  if (spacesSide && sideToggle) {
+    sideToggle.addEventListener("click", function () { setSideOpen(!sideOpen); });
+    if (sideNew) sideNew.addEventListener("click", function () { navNewSpace("side"); });
+  }
+  if (spacesDrawer) {
+    if (drawerCloseBtn) drawerCloseBtn.addEventListener("click", function () { closeDrawer(true); });
+    if (drawerNew) drawerNew.addEventListener("click", function () { navNewSpace("drawer"); });
+    // Escape: closed, focus back to the menu button. Its cancel event comes at once, before any answer can arrive.
+    spacesDrawer.addEventListener("cancel", function () {
+      drawerFocusBack = true;
+      abandonTransition("drawer");
+    });
+    // A click on the dimmed page beside the drawer closes it, like Close.
+    spacesDrawer.addEventListener("click", function (event) {
+      if (event.target === spacesDrawer) closeDrawer(true);
+    });
+    spacesDrawer.addEventListener("close", function () {
+      if (spacesDrawer.open) return;      // Opened again meanwhile: this late event belongs to the earlier opening.
+      abandonTransition("drawer");
+      renderNav();
+      var back = drawerFocusBack;
+      drawerFocusBack = false;
+      if (back && shownElement(navMenuBtn)) navMenuBtn.focus();
+    });
+  }
+  if (NAV_WIDE) {
+    var onWidthChange = function () {
+      if (navWide()) closeDrawer(false);
+      else abandonTransition("side");
+      renderNav();
+      navLoad(false);
+    };
+    if (typeof NAV_WIDE.addEventListener === "function") NAV_WIDE.addEventListener("change", onWidthChange);
+    else if (typeof NAV_WIDE.addListener === "function") NAV_WIDE.addListener(onWidthChange);
   }
 
   if (SPACES_OFFERED && spacesTemplate && spacesTemplate.content && spacesTemplate.content.firstElementChild &&
@@ -4640,22 +6260,78 @@
       spacesSearchInput.addEventListener("keydown", onSpacesSearchKey);
     }
     spacesList.addEventListener("keydown", onSpacesListKey);
-    if (spacesEditToggle) spacesEditToggle.addEventListener("click", toggleConversationEditing);
-    spacesClose.addEventListener("click", closeSpacesDialog);
+    spacesClose.addEventListener("click", dismissSpacesDialog);
     // Escape closes the dialog; its cancel event comes first and at once, so a pending transition is abandoned before
     // any answer can arrive (the close event that follows is asynchronous).
-    spacesDialog.addEventListener("cancel", abandonTransition);
+    spacesDialog.addEventListener("cancel", function () {
+      if (creating && creating.origin === "dialog") abandonCreation(creating);
+      abandonTransition("dialog");
+    });
     spacesDialog.addEventListener("close", function () {
       // The close event arrives after the dialog closed; when it was opened again meanwhile, this late
       // event belongs to the earlier opening and must not end the new one.
       if (spacesDialog.open) return;
-      abandonTransition();
+      abandonTransition("dialog");
       spacesView = null;
-      if (spacesBtn) spacesBtn.focus();
+      creationNotice = null;           // Said until the dialog is dismissed.
+      closeSpacesMenus();
+      if (spaceAsk && spaceAsk.open) spaceAsk.close();
+      // What the dialog changed, or created after it was dismissed, is read again by My Spaces (when on screen).
+      navLoad(true);
+      // Dismissed: focus returns to the control that opened the dialog (when still on screen). After a conversation
+      // was entered there is none to return to: focus stays in the message box.
+      var back = spacesReturnFocus;
+      spacesReturnFocus = null;
+      if (back && shownElement(back)) back.focus();
+      else if (back && back.getAttribute && back.getAttribute("data-nav-key")) {
+        var tree = sideTreeEl();
+        var again = tree && tree.querySelector('[data-nav-key="' + back.getAttribute("data-nav-key") + '"]');
+        if (again) again.focus();
+        else if (spacesBtn && shownElement(spacesBtn)) spacesBtn.focus();
+      } else if (back && spacesBtn && shownElement(spacesBtn)) spacesBtn.focus();
     });
+    // The Space page's tabs (Left and Right move between them, as in any tab list) and its options menu.
+    if (spacesTabConversations && spacesTabInstructions) {
+      spacesTabConversations.addEventListener("click", function () {
+        var view = spacesView;
+        if (!view || view.kind !== "space") return;
+        manageBar(view);
+        if (view.conversations) renderConversations(view);
+        else setSpacesStatus("");
+      });
+      spacesTabInstructions.addEventListener("click", function () {
+        var view = spacesView;
+        if (!view || view.kind !== "space") return;
+        if (spacesTabInstructions.getAttribute("aria-selected") === "true" && spacesManage.firstChild) return;
+        editSpace(view, "instructions");
+      });
+      spacesTabs.addEventListener("keydown", function (event) {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
+        event.preventDefault();
+        var to = document.activeElement === spacesTabConversations ? spacesTabInstructions : spacesTabConversations;
+        if (event.key === "Home") to = spacesTabConversations;
+        if (event.key === "End") to = spacesTabInstructions;
+        to.focus();
+        to.click();
+      });
+    }
+    if (spaceMenuBtn && spaceMenu) {
+      wireSpacesMenu(spaceMenuBtn, spaceMenu);
+      document.getElementById("spaces-space-rename").addEventListener("click", function () {
+        closeSpacesMenus();
+        if (spacesView && spacesView.kind === "space") renameSpace(spacesView);
+      });
+      document.getElementById("spaces-space-delete").addEventListener("click", function () {
+        closeSpacesMenus();
+        if (spacesView && spacesView.kind === "space") confirmDeleteSpace(spacesView);
+      });
+    }
     spaceLeave.addEventListener("click", leaveSpace);
     if (spaceConversations) {
       spaceConversations.addEventListener("click", function () { if (SPACE) openSpacesDialog(SPACE.space); });
+    }
+    if (spaceBarSpace) {
+      spaceBarSpace.addEventListener("click", function () { if (SPACE) openSpacesDialog(SPACE.space); });
     }
     if (spaceNew) spaceNew.addEventListener("click", newConversationInSpace);
     // Asked once the page has established whose content it shows (the account question, startAccountCheck, comes
@@ -4680,6 +6356,7 @@
           spacesTemplate.parentNode.insertBefore(spacesBtn, spacesTemplate);
           spacesBtn.addEventListener("click", function () { openSpacesDialog(); });
         }
+        navEnable();                      // My Spaces: the side panel (wide screens) or the drawer's menu button.
         if (START.space) restoreFromAddress();
         else if (START.spaces && !inFlight && TURNS.length === 0) openSpacesDialog();
       }, function () { /* not offered */ });

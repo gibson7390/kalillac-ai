@@ -2092,7 +2092,7 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
 .space-save-icon { width: 13px; height: 13px; flex: none; }
 .space-save-icon > * { display: none; }
 .space-save[data-state="saved"] .space-save-check { display: inline; }
-.space-save[data-state="auto"], .space-save[data-state="working"] {
+.space-save[data-state="auto"], .space-save[data-state="working"], .space-save[data-state="creating"] {
   padding-left: 0;
   padding-right: 0;
   background: transparent;
@@ -2100,7 +2100,8 @@ button.account-menu-button { gap: 4px; cursor: pointer; font-family: inherit; }
   font-weight: 500;
 }
 .space-save[data-state="auto"] .space-save-icon { display: none; }
-.space-save[data-state="working"] .space-save-dot { display: inline; fill: currentColor; stroke: none; }
+.space-save[data-state="working"] .space-save-dot,
+.space-save[data-state="creating"] .space-save-dot { display: inline; fill: currentColor; stroke: none; }
 .space-save[data-state="unsaved"], .space-save[data-state="unknown"] { background: #fff3dc; color: #7a4300; }
 .space-save[data-state="unsaved"] .space-save-alert,
 .space-save[data-state="unknown"] .space-save-alert { display: inline; }
@@ -2822,3 +2823,669 @@ html[data-theme="dark"] .appearance-option:focus-visible { outline-color: #8cc0f
 :root[data-theme="dark"] .file-icon-pdf { background: #33130f; color: #ffa59b; }
 :root[data-theme="dark"] .file-icon-md { background: #1a2338; color: #c3cde0; }
 :root[data-theme="dark"] .file-icon-csv { background: #0c2a2c; color: #6fd8d0; }
+
+/* ==========================================================================
+   Phase 5: /app/ navigation, from the owner-approved references (2026-12-03).
+   My Spaces beside the conversation on wide screens (a panel that can be hidden), the same list in a drawer on
+   phones and narrow windows, the Space bar as a breadcrumb with its three actions, the Space page (tabs, options
+   menus, the rename and delete dialogs) and the file menu as a bottom sheet on phones. Presentation only: every
+   control keeps its function, its accessible name and a touch target of at least 44px where it had one.
+   ========================================================================== */
+
+/* ---- The workspace: My Spaces, then the conversation column ---- */
+.app-body { display: flex; flex: 1 1 auto; min-height: 0; }
+.app-main { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+.app-header-start { display: flex; align-items: center; gap: 8px; min-width: 0; }
+html[data-theme] .app-header-start > .brand :focus-visible { outline-color: #fff; }
+
+/* The menu button that opens the drawer: phones and narrow windows only, for an account that may use Spaces. */
+.nav-menu-btn {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-left: -8px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+}
+.nav-menu-btn svg { width: 26px; height: 26px; }
+.nav-menu-btn:hover { background: rgba(255, 255, 255, 0.1); }
+.nav-menu-btn:focus-visible { outline: 3px solid #fff; outline-offset: 0; }
+@media (max-width: 1023.98px) {
+  html[data-spaces-nav="on"] .nav-menu-btn { display: inline-flex; }
+  /* The drawer holds My Spaces here, so the header keeps only the account. */
+  html[data-spaces-nav="on"] .app-header .spaces-button { display: none; }
+  .spaces-side { display: none !important; }
+}
+
+/* ---- The side panel (wide screens) ---- */
+.spaces-side {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  width: 300px;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background: #f8fafd;
+}
+.spaces-side[hidden] { display: none; }
+.spaces-side[data-open="false"] { width: 76px; }
+.side-toggle {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel);
+  color: #0053cf;
+  box-shadow: var(--shadow-soft);
+  cursor: pointer;
+}
+.side-toggle svg { width: 22px; height: 22px; transition: transform var(--ease); }
+.spaces-side[data-open="false"] .side-toggle svg { transform: rotate(180deg); }
+.side-toggle:hover { border-color: #8faad6; background: var(--blue-soft); }
+.side-panel { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; padding: 22px 16px 0; }
+.side-panel[hidden] { display: none; }
+.side-title { margin: 7px 60px 20px 8px; color: var(--ink); font-size: 23px; font-weight: 700; letter-spacing: -0.015em; line-height: 1.2; }
+
+/* New Space: the one filled action of My Spaces. */
+.nav-new {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 10px;
+  background: #0069ff;
+  color: #fff;
+  font: 600 16px/1.2 var(--font-ui);
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(11, 23, 55, 0.22), 0 6px 14px -6px rgba(0, 105, 255, 0.5);
+}
+.nav-new svg { width: 21px; height: 21px; }
+.nav-new:hover { background: #005ef0; }
+.nav-new:active { background: #0045ad; }
+
+.nav-status { margin: 12px 8px 0; color: var(--muted); font-size: 14px; line-height: 1.45; }
+.nav-status:empty { display: none; }
+.nav-retry {
+  min-height: 36px;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: #0053cf;
+  font: 600 14px/1.2 var(--font-ui);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+/* The list: Spaces, and the conversations of each one opened. Long names wrap; nothing needs hovering. */
+.nav-tree { flex: 1 1 auto; min-height: 0; margin: 14px -16px 0 -16px; padding: 0 16px 16px; list-style: none; overflow-y: auto;
+  scrollbar-width: thin; scrollbar-color: #c6d2e4 transparent; }
+.nav-tree:empty { display: none; }
+.nav-space + .nav-space { margin-top: 2px; }
+.nav-space-toggle, .nav-conv, .nav-manage, .nav-more {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+.nav-space-toggle { gap: 10px; padding: 8px 8px 8px 6px; font: 600 16.5px/1.3 var(--font-ui); }
+.nav-space-toggle:hover, .nav-conv:hover, .nav-manage:hover, .nav-more:hover { background: #edf3fe; }
+.nav-chevron { flex: none; width: 18px; height: 18px; color: #4c5b76; transition: transform var(--ease); }
+.nav-space-toggle[aria-expanded="true"] .nav-chevron { transform: rotate(90deg); }
+.nav-folder { flex: none; width: 23px; height: 23px; }
+.nav-name { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.nav-count {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #e3eaf5;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.nav-convs { margin: 2px 0 8px; padding: 0 0 0 30px; list-style: none; }
+.nav-convs[hidden] { display: none; }
+.nav-convs > li + li { margin-top: 2px; }
+.nav-conv { gap: 12px; padding: 8px 12px; font: 500 15.5px/1.3 var(--font-ui); }
+.nav-chat { flex: none; width: 21px; height: 21px; }
+.nav-conv.is-current { background: #dce8fd; font-weight: 600; }
+.nav-conv[aria-disabled="true"] { cursor: progress; opacity: 0.6; }
+.nav-manage, .nav-more { gap: 10px; padding: 6px 12px; color: #0053cf; font: 600 14px/1.25 var(--font-ui); }
+.nav-manage-icon { flex: none; width: 18px; height: 18px; }
+.nav-more:disabled { cursor: progress; opacity: 0.7; }
+.nav-note { padding: 8px 12px; color: var(--muted); font-size: 14px; line-height: 1.4; }
+.nav-space-toggle:focus-visible, .nav-conv:focus-visible, .nav-manage:focus-visible, .nav-more:focus-visible,
+.nav-new:focus-visible, .side-toggle:focus-visible, .nav-retry:focus-visible {
+  outline: 3px solid #004dcc;
+  outline-offset: 1px;
+}
+
+/* ---- The drawer (phones and narrow windows): the site's navy in every appearance ---- */
+.spaces-drawer {
+  inset: 0 auto 0 0;
+  width: min(380px, calc(100vw - 44px));
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0 22px 22px 0;
+  background: #071233;
+  color: #eef3ff;
+  box-shadow: 18px 0 48px -16px rgba(0, 0, 0, 0.55);
+  font-family: var(--font-ui);
+  overflow: hidden;
+}
+.spaces-drawer[open] { display: flex; flex-direction: column; }
+.spaces-drawer::backdrop { background: rgba(2, 5, 16, 0.55); }
+.drawer-panel { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0;
+  padding: env(safe-area-inset-top, 0) 0 env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0); }
+.drawer-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 14px 10px 22px; }
+.drawer-logo { display: block; width: 152px; height: auto; }
+.drawer-close {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+}
+.drawer-close svg { width: 26px; height: 26px; }
+.drawer-close:hover { background: rgba(255, 255, 255, 0.1); }
+/* The one scrolling part: the list and the two notes below it. */
+.drawer-body { flex: 1 1 auto; min-height: 0; padding: 10px 22px 22px; overflow-y: auto; overscroll-behavior: contain; }
+.drawer-title { margin: 26px 0 8px; color: #c2cde6; font-size: 14px; font-weight: 700; letter-spacing: 0.07em; text-transform: uppercase; }
+.spaces-drawer .nav-status { color: #c2cde6; }
+.spaces-drawer .nav-retry { color: #8cc0ff; }
+.spaces-drawer .nav-tree { margin: 4px 0 0; padding: 0 0 16px; overflow: visible; border-bottom: 1px solid rgba(255, 255, 255, 0.14); }
+.spaces-drawer .nav-space-toggle, .spaces-drawer .nav-conv { color: #fff; }
+.spaces-drawer .nav-chevron { color: #c2cde6; }
+.spaces-drawer .nav-space-toggle[aria-expanded="true"] { background: rgba(255, 255, 255, 0.07); }
+.spaces-drawer .nav-space-toggle:hover, .spaces-drawer .nav-conv:hover, .spaces-drawer .nav-manage:hover,
+.spaces-drawer .nav-more:hover { background: rgba(255, 255, 255, 0.1); }
+.spaces-drawer .nav-count { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.spaces-drawer .nav-conv.is-current { background: #2f62d9; color: #fff; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18); }
+.spaces-drawer .nav-manage, .spaces-drawer .nav-more { color: #8cc0ff; }
+.spaces-drawer .nav-note { color: #c2cde6; }
+.spaces-drawer :focus-visible { outline: 3px solid #fff; outline-offset: 1px; }
+.drawer-card { margin-top: 20px; padding: 16px 18px; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 14px; background: rgba(255, 255, 255, 0.03); }
+.drawer-card[hidden] { display: none; }
+.drawer-card-title, .drawer-plan-line { display: flex; align-items: center; gap: 12px; margin: 0; color: #fff; font-size: 16.5px; font-weight: 700; }
+.drawer-card-title svg, .drawer-plan-line svg, .drawer-plan-link svg { flex: none; width: 22px; height: 22px; }
+.drawer-card-text { margin: 6px 0 0; color: #c9d5ee; font-size: 15px; line-height: 1.5; }
+.drawer-plan-link { display: inline-flex; align-items: center; gap: 12px; min-height: 44px; margin-top: 2px; color: #6fb0ff; font-size: 16.5px;
+  font-weight: 700; text-decoration: none; }
+.drawer-plan-link[hidden] { display: none; }
+.drawer-plan-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+/* While the account is being confirmed, My Spaces shows nothing of it. */
+:root[data-account-check="pending"] #spaces-side-panel,
+:root[data-account-check="pending"] #spaces-drawer { visibility: hidden; }
+
+/* ---- The Space bar: where the conversation lives, then its three actions ---- */
+.space-bar { background: #f8fafd; }
+.space-bar-inner { max-width: none; padding: 12px 24px; gap: 10px 16px; }
+.space-bar-label { display: flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; font-size: 16px; }
+.space-crumb {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 6px 0 2px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: #0053cf;
+  font: 600 16px/1.25 var(--font-ui);
+  cursor: pointer;
+}
+.space-crumb strong { min-width: 0; overflow: hidden; color: inherit; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.space-crumb:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+.space-crumb:focus-visible { outline: 3px solid #004dcc; outline-offset: 1px; }
+.space-bar-icon { flex: none; width: 23px; height: 23px; margin: 0; vertical-align: 0; color: #0053cf; }
+.space-crumb-rest { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 6px; min-width: 0; }
+.space-crumb-rest[hidden] { display: none; }
+.space-crumb-sep { flex: none; width: 17px; height: 17px; color: var(--muted); }
+.space-bar-title { min-width: 0; overflow: hidden; color: var(--ink); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.space-save { margin-right: auto; padding: 6px 14px 6px 11px; gap: 7px; font-size: 14px; }
+.space-save-icon { width: 17px; height: 17px; }
+.space-bar-actions { gap: 12px; }
+.space-bar-actions .space-leave {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 999px;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: var(--shadow-soft);
+}
+.space-bar-actions .space-leave svg { flex: none; width: 19px; height: 19px; }
+.space-bar-action { background: var(--panel); }
+/* Exit Space: the subtle red the owner approved (it leaves the Space; it deletes nothing). */
+.space-bar-actions .space-exit { border-color: #f3c3be; background: #fdf1f0; color: #c0362c; }
+.space-bar-actions .space-exit:hover { border-color: #e8a29b; background: #fbe4e1; color: #a8281f; }
+.space-bar-actions .space-exit:active { background: #f8d6d2; }
+@media (max-width: 1180px) and (min-width: 1024px) {
+  html[data-spaces-nav="on"] .space-bar-inner { flex-wrap: wrap; }
+}
+/* Wide screens with My Spaces: the header spans the workspace, its logo above the panel. */
+@media (min-width: 1024px) {
+  html[data-spaces-nav="on"] .app-header-inner { width: calc(100% - 56px); }
+}
+.spaces-edit-actions .spaces-manage-btn { min-height: 44px; padding: 0 22px; border-radius: 10px; font-size: 15px; }
+@media (max-width: 760px) {
+  .space-bar-inner { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 16px 10px; gap: 8px 10px; }
+  .space-bar-label { font-size: 15px; }
+  .space-crumb { font-size: 15px; gap: 7px; }
+  .space-bar-icon { width: 21px; height: 21px; }
+  .space-save { margin: 0; padding: 4px 10px 4px 8px; font-size: 12.5px; }
+  .space-bar-actions { grid-column: 1 / -1; flex-wrap: wrap; gap: 8px; }
+  .space-bar-actions .space-leave { gap: 6px; padding: 0 12px; font-size: 14px; }
+  .space-bar-actions .space-leave svg { width: 16px; height: 16px; }
+  /* "New" on a phone; its accessible name stays "New conversation". */
+  .space-bar-actions .space-leave svg { width: 16px; height: 16px; }
+  .space-new-more { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0);
+    white-space: nowrap; border: 0; }
+}
+
+/* ---- The Spaces dialog: My Spaces, and a Space's page ---- */
+.spaces-dialog { width: min(560px, calc(100vw - 2 * var(--rail))); }
+.spaces-dialog-top { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+.spaces-dialog-top .spaces-dialog-title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 24px; font-weight: 700; letter-spacing: -0.015em; }
+.spaces-back, .spaces-more-btn {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  color: #0053cf;
+  box-shadow: var(--shadow-soft);
+  cursor: pointer;
+}
+.spaces-more-btn { border-radius: 12px; color: var(--ink); }
+.spaces-back[hidden] { display: none; }
+.spaces-back svg { width: 22px; height: 22px; }
+.spaces-more-btn svg { width: 22px; height: 22px; }
+.spaces-back:hover, .spaces-more-btn:hover, .spaces-more-btn[aria-expanded="true"] { border-color: #8faad6; background: var(--blue-soft); }
+.spaces-back:focus-visible, .spaces-more-btn:focus-visible, .spaces-tab:focus-visible, .spaces-menu-item:focus-visible {
+  outline: 3px solid #004dcc;
+  outline-offset: 2px;
+}
+.spaces-title-icon { display: none; flex: none; width: 28px; height: 28px; color: #0053cf; }
+.spaces-dialog-panel[data-mode^="space"] .spaces-title-icon, .spaces-dialog-panel[data-mode="conversations-edit"] .spaces-title-icon { display: block; }
+.spaces-menu-wrap { position: relative; flex: none; }
+.spaces-menu-wrap[hidden] { display: none; }
+.spaces-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 5;
+  display: grid;
+  gap: 2px;
+  min-width: 180px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+.spaces-menu[hidden] { display: none; }
+.spaces-menu-item {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--ink);
+  font: 600 15px/1.2 var(--font-ui);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.spaces-menu-item:hover { background: var(--blue-soft); }
+.spaces-menu-item.spaces-danger { border: 0; color: #c0362c; }
+.spaces-menu-item.spaces-danger:hover { background: #fdf1f0; }
+
+/* The two tabs of a Space. */
+.spaces-tabs { display: flex; gap: 8px; margin: 14px 0 10px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
+.spaces-tabs[hidden] { display: none; }
+.spaces-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 46px;
+  padding: 0 22px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: none;
+  color: var(--muted);
+  font: 600 16px/1.2 var(--font-ui);
+  cursor: pointer;
+}
+.spaces-tab svg { width: 21px; height: 21px; }
+.spaces-tab:hover { color: var(--ink); background: var(--blue-soft); }
+.spaces-tab[aria-selected="true"] { border-color: var(--line); background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(11, 23, 55, 0.08), 0 4px 12px -6px rgba(11, 23, 55, 0.2); }
+.spaces-tab[aria-selected="true"] svg { color: #0053cf; }
+#spaces-manage-label, #spaces-list-head, #spaces-edit-toggle, #spaces-new-heading { display: none; }
+
+/* New conversation above the conversations: the optional title field, then the filled button (on a phone the field
+   takes its own row). Left blank, the conversation is named by its first exchange, as before. */
+.spaces-new-slot:empty { display: none; }
+.spaces-new-slot .spaces-new { flex-wrap: wrap; gap: 10px; margin: 2px 0 14px; }
+.spaces-new-slot .spaces-new input { flex: 1 1 220px; min-height: 46px; font-size: 15px; }
+.spaces-new-slot .spaces-new-submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 46px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 10px;
+  background: #0069ff;
+  color: #fff;
+  font-size: 15.5px;
+  box-shadow: 0 1px 2px rgba(11, 23, 55, 0.22), 0 6px 14px -6px rgba(0, 105, 255, 0.5);
+}
+.spaces-new-slot .spaces-new-submit:hover { background: #005ef0; }
+.spaces-new-icon { width: 20px; height: 20px; }
+.spaces-dialog-panel[data-mode="space-edit"] .spaces-new-slot { display: none; }
+
+/* A conversation: a card with its icon, its name and how many messages it has, and its options button. */
+.spaces-list .spaces-item-icon { flex: none; width: 23px; height: 23px; color: var(--ink); }
+.spaces-dialog .spaces-item-name { white-space: normal; overflow-wrap: anywhere; }
+.spaces-dialog-panel[data-mode="list"] .spaces-item { justify-content: flex-start; min-height: 56px; padding: 10px 16px; font-size: 15.5px; }
+.spaces-dialog-panel[data-mode="list"] .spaces-item-name { flex: 1 1 auto; }
+.spaces-conv-row { position: relative; }
+.spaces-conv-row > .spaces-item {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  column-gap: 14px;
+  row-gap: 3px;
+  align-items: center;
+  min-height: 70px;
+  padding: 12px 64px 12px 18px;
+  border-color: var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(11, 23, 55, 0.05), 0 6px 16px -12px rgba(11, 23, 55, 0.25);
+  white-space: normal;
+}
+.spaces-conv-row > .spaces-item .spaces-item-icon { grid-row: 1 / span 3; align-self: center; }
+.spaces-conv-row > .spaces-item .spaces-item-name { grid-column: 2; font-size: 16px; font-weight: 700; }
+.spaces-conv-row > .spaces-item .spaces-item-open { grid-column: 2; justify-self: start; margin: 0; }
+.spaces-conv-row > .spaces-item .spaces-item-detail { grid-column: 2; font-size: 14px; }
+.spaces-conv-row > .spaces-menu-wrap { position: absolute; top: 13px; right: 12px; }
+.spaces-conv-row > .spaces-menu-wrap .spaces-more-btn { border-color: transparent; background: transparent; box-shadow: none; }
+.spaces-conv-row > .spaces-menu-wrap .spaces-more-btn:hover,
+.spaces-conv-row > .spaces-menu-wrap .spaces-more-btn[aria-expanded="true"] { border-color: var(--line); background: var(--blue-soft); }
+.spaces-dialog-body .spaces-list { gap: 10px; }
+
+/* The Instructions tab. */
+.spaces-dialog-panel[data-mode="space-edit"] #spaces-manage-group { margin-top: 4px; }
+.spaces-edit-label { font-size: 18px; font-weight: 700; }
+.spaces-edit textarea.spaces-edit-field { min-height: 190px; font-size: 15.5px; line-height: 1.55; }
+.spaces-edit-actions { justify-content: flex-end; }
+
+/* ---- Renaming or deleting (#space-ask) ---- */
+.space-ask {
+  width: min(520px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 20px;
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+  font-family: var(--font-ui);
+  overflow: auto;
+}
+.space-ask::backdrop { background: rgba(11, 23, 55, 0.3); }
+.space-ask-panel { padding: 24px 24px 22px; }
+.space-ask-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.space-ask-title { display: flex; align-items: center; gap: 10px; min-width: 0; margin: 0; font-size: 22px; font-weight: 700;
+  letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.space-ask-danger-icon { display: none; flex: none; width: 25px; height: 25px; }
+.space-ask[data-tone="danger"] .space-ask-title { color: #c0362c; }
+.space-ask[data-tone="danger"] .space-ask-danger-icon { display: block; }
+.space-ask-x {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin: -8px -10px -8px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--ink);
+  cursor: pointer;
+}
+.space-ask-x svg { width: 24px; height: 24px; }
+.space-ask-x:hover { background: var(--blue-soft); }
+.space-ask-text { margin: 16px 0 0; font-size: 16px; line-height: 1.55; overflow-wrap: anywhere; }
+.space-ask-text[hidden], .space-ask-field[hidden] { display: none; }
+.space-ask-field { margin-top: 18px; }
+.space-ask-label { display: block; margin-bottom: 8px; font-size: 15.5px; font-weight: 600; }
+.space-ask-input {
+  width: 100%;
+  min-height: 50px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 400 16px/1.3 var(--font-ui);
+}
+.space-ask-input:focus { border-color: #0069ff; outline: none; box-shadow: 0 0 0 3px rgba(0, 105, 255, 0.18); }
+.space-ask-error { margin: 12px 0 0; color: var(--danger); font-size: 14.5px; line-height: 1.45; }
+.space-ask-error:empty { display: none; }
+.space-ask-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 12px; margin-top: 26px; }
+.space-ask-cancel, .space-ask-confirm {
+  min-height: 46px;
+  padding: 0 24px;
+  border-radius: 10px;
+  font: 600 16px/1.2 var(--font-ui);
+  cursor: pointer;
+}
+.space-ask-cancel { border: 1px solid var(--line-strong); background: var(--panel); color: var(--ink); box-shadow: var(--shadow-soft); }
+.space-ask-cancel:hover { border-color: #8faad6; background: var(--blue-soft); }
+.space-ask-confirm { border: 1px solid #0069ff; background: #0069ff; color: #fff; box-shadow: 0 1px 2px rgba(11, 23, 55, 0.22), 0 6px 14px -6px rgba(0, 105, 255, 0.5); }
+.space-ask-confirm:hover { background: #005ef0; }
+.space-ask-confirm:disabled { cursor: progress; opacity: 0.7; }
+.space-ask[data-tone="danger"] .space-ask-confirm { border-color: #f3b9b3; background: #fdecea; color: #b42318; box-shadow: none; }
+.space-ask[data-tone="danger"] .space-ask-confirm:hover { background: #fbdcd8; }
+.space-ask-cancel:focus-visible, .space-ask-confirm:focus-visible, .space-ask-x:focus-visible { outline: 3px solid #004dcc; outline-offset: 2px; }
+@media (max-width: 420px) {
+  .space-ask-panel { padding: 20px 18px 18px; }
+  .space-ask-actions > button { flex: 1 1 auto; }
+}
+
+/* ---- The file menu: wider spacing and a quiet scrollbar; a bottom sheet on phones ---- */
+.file-menu { padding: 10px; scrollbar-width: thin; scrollbar-color: #c6d2e4 transparent; }
+.file-menu::-webkit-scrollbar { width: 8px; }
+.file-menu::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 8px; background: #c6d2e4; background-clip: padding-box; }
+.file-menu::-webkit-scrollbar-track { background: transparent; }
+.file-menu-sheet-head[hidden] { display: none; }
+.file-menu-backdrop { position: fixed; inset: 0; z-index: 59; background: rgba(11, 23, 55, 0.42); }
+.file-menu-backdrop[hidden] { display: none; }
+.file-menu.is-sheet {
+  position: fixed;
+  top: auto;
+  right: 0;
+  bottom: 0;
+  left: 0 !important;
+  z-index: 60;
+  width: auto;
+  max-width: none;
+  padding: 0 14px calc(14px + env(safe-area-inset-bottom, 0));
+  border-width: 1px 0 0;
+  border-radius: 22px 22px 0 0;
+  overscroll-behavior: contain;
+  box-shadow: 0 -18px 48px -18px rgba(11, 23, 55, 0.45);
+}
+.file-menu.is-sheet .file-menu-sheet-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 52px;
+  margin: 0 -14px 4px;
+  padding: 0 14px;
+  background: var(--panel);
+}
+.file-menu-handle { width: 46px; height: 5px; border-radius: 3px; background: #c6d2e4; }
+.file-menu-close {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--ink);
+  cursor: pointer;
+}
+.file-menu-close svg { width: 22px; height: 22px; }
+.file-menu-close:hover { background: var(--blue-soft); }
+.file-menu-close:focus-visible { outline: 3px solid #004dcc; outline-offset: -2px; }
+.file-menu.is-sheet .file-menu-item { min-height: 56px; }
+
+/* ---- Phones: the message box on one row (End & erase, when shown, on its own row above it) ----
+   The visual order is the keyboard order: End & erase, the +, the message, Send. */
+@media (max-width: 400px) {
+  .composer textarea { order: 0; flex: 1 1 0; min-width: 0; }
+  .erase-btn:not([hidden]) { flex: 1 0 100%; justify-content: flex-start; margin-right: 0; }
+  .erase-btn[hidden] ~ .action-btn,
+  .erase-btn[hidden] ~ .attach-btn:not([hidden]) { margin-left: 0; }
+}
+
+/* ---- Dark appearance ---- */
+:root[data-theme="dark"] .spaces-side { background: #0a1329; }
+:root[data-theme="dark"] .side-toggle { color: #8cc0ff; }
+:root[data-theme="dark"] .side-toggle:hover { border-color: #4a64a0; background: #13224a; }
+:root[data-theme="dark"] .nav-new { background: #0069ff; color: #fff; }
+:root[data-theme="dark"] .nav-new:hover { background: #0a5ce0; }
+:root[data-theme="dark"] .nav-retry, :root[data-theme="dark"] .nav-manage, :root[data-theme="dark"] .nav-more { color: #8cc0ff; }
+:root[data-theme="dark"] .nav-chevron { color: #96a6c6; }
+:root[data-theme="dark"] .nav-space-toggle:hover, :root[data-theme="dark"] .nav-conv:hover, :root[data-theme="dark"] .nav-manage:hover,
+:root[data-theme="dark"] .nav-more:hover { background: #13224a; }
+:root[data-theme="dark"] .nav-count { background: #1b2b52; color: var(--ink); }
+:root[data-theme="dark"] .nav-conv.is-current { background: #1d3b78; }
+:root[data-theme="dark"] .space-bar { background: #0a1329; }
+:root[data-theme="dark"] .space-crumb, :root[data-theme="dark"] .space-bar-icon { color: #8cc0ff; }
+:root[data-theme="dark"] .space-bar-actions .space-exit { border-color: #6b2a26; background: #2d1416; color: #ffa59b; }
+:root[data-theme="dark"] .space-bar-actions .space-exit:hover { border-color: #8d3a33; background: #3a181a; color: #ffb9b1; }
+:root[data-theme="dark"] .spaces-back, :root[data-theme="dark"] .spaces-tab[aria-selected="true"] svg,
+:root[data-theme="dark"] .spaces-title-icon { color: #8cc0ff; }
+:root[data-theme="dark"] .spaces-back:hover, :root[data-theme="dark"] .spaces-more-btn:hover,
+:root[data-theme="dark"] .spaces-more-btn[aria-expanded="true"], :root[data-theme="dark"] .spaces-tab:hover,
+:root[data-theme="dark"] .spaces-menu-item:hover, :root[data-theme="dark"] .space-ask-cancel:hover,
+:root[data-theme="dark"] .space-ask-x:hover, :root[data-theme="dark"] .file-menu-close:hover { border-color: #4a64a0; background: #13224a; }
+:root[data-theme="dark"] .spaces-tab[aria-selected="true"] { border-color: var(--line-strong); background: #16244a; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5); }
+:root[data-theme="dark"] .spaces-menu-item.spaces-danger, :root[data-theme="dark"] .space-ask[data-tone="danger"] .space-ask-title { color: #ff9e96; }
+:root[data-theme="dark"] .spaces-menu-item.spaces-danger:hover { background: #2d1416; }
+:root[data-theme="dark"] .spaces-new-slot .spaces-new-submit { background: #0069ff; color: #fff; }
+:root[data-theme="dark"] .spaces-conv-row > .spaces-item { border-color: var(--line); background: var(--panel); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45); }
+:root[data-theme="dark"] .spaces-conv-row > .spaces-item:hover { border-color: #4a64a0; background: #13224a; }
+:root[data-theme="dark"] .space-ask::backdrop { background: rgba(2, 5, 16, 0.5); }
+:root[data-theme="dark"] .space-ask-confirm { border-color: #0069ff; background: #0069ff; color: #fff; }
+:root[data-theme="dark"] .space-ask[data-tone="danger"] .space-ask-confirm { border-color: #6b2a26; background: #2d1416; color: #ffb2aa; }
+:root[data-theme="dark"] .space-ask[data-tone="danger"] .space-ask-confirm:hover { background: #3a181a; }
+:root[data-theme="dark"] .space-ask-input:focus { border-color: #5aa2ff; box-shadow: 0 0 0 3px rgba(90, 162, 255, 0.28); }
+:root[data-theme="dark"] .file-menu-handle { background: #34487a; }
+:root[data-theme="dark"] .file-menu { scrollbar-color: #34487a transparent; }
+:root[data-theme="dark"] .file-menu::-webkit-scrollbar-thumb { background: #34487a; background-clip: padding-box; }
+:root[data-theme="dark"] .file-menu-backdrop { background: rgba(2, 5, 16, 0.6); }
+:root[data-theme="dark"] .nav-tree { scrollbar-color: #34487a transparent; }
+@media (prefers-reduced-motion: reduce) {
+  .nav-chevron, .side-toggle svg { transition: none; }
+}
+/* The smallest phones: the three Space actions still on one row where they fit. */
+@media (max-width: 380px) {
+  .space-bar .space-bar-inner { padding-left: 14px; padding-right: 14px; }
+  .space-bar .space-bar-actions { gap: 6px; }
+  .space-bar .space-bar-actions .space-leave { gap: 5px; padding: 0 10px; font-size: 13.5px; }
+  /* "Exit" here; its accessible name stays "Exit Space". */
+  .space-exit-more { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+}
+.spaces-new-slot .spaces-new .spaces-new-submit { flex: none; margin-left: 0; }
+@media (max-width: 560px) {
+  .spaces-dialog-top { gap: 10px; }
+  .spaces-dialog-top .spaces-dialog-title { font-size: 20px; }
+  .spaces-title-icon { width: 24px; height: 24px; }
+  .spaces-tabs { gap: 4px; }
+  .spaces-tab { flex: 1 1 0; gap: 7px; padding: 0 12px; font-size: 15px; }
+  .spaces-conv-row > .spaces-item { padding-left: 14px; column-gap: 12px; }
+}
+/* A long list scrolls beneath New conversation, which stays in view (as Start did in the dialog's foot). */
+.spaces-new-slot { position: sticky; top: 0; z-index: 2; margin: 0 -2px; padding: 0 2px; background: var(--panel); }
+.drawer-brand { display: flex; align-items: center; min-height: 44px; color: #fff; font-size: 20px; font-weight: 700; }
+
+/* ---- Owner review (2026-12-03): the reading column uses the desktop's room ----
+   With My Spaces on screen the conversation, the examples and the message box widen with the space beside the panel
+   (64 px gutters), between the former 800 px and 1120 px, so the chat no longer sits in a narrow column. Narrower
+   windows and phones are unchanged (the column is already the full width there). Answers fill the column. */
+@supports (width: 1cqi) {
+  html[data-spaces-nav="on"] .app-main { container-type: inline-size; }
+  html[data-spaces-nav="on"] .app-main * { --measure: clamp(800px, calc(100cqi - 128px), 1120px); }
+}
+@media (min-width: 820px) {
+  html[data-spaces-nav="on"] .msg-assistant .bubble { max-width: 100%; }
+}
+/* The Spaces dialog's Close: the same comfortable target as its other controls. */
+.spaces-dialog .spaces-close { min-height: 44px; padding: 0 16px; }

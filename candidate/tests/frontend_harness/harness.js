@@ -131,7 +131,8 @@
     spaces_restore_refused: "&space=11111111-1111-4111-8111-111111111111&conversation=33333333-3333-4333-8333-333333333333",
     spaces_list_from_address: "&spaces=open"
   };
-  if (scenarioName === "spaces_account_menu" || ADDRESSES[scenarioName] || scenarioName.indexOf("spaces_greeting") === 0) {
+  if (scenarioName === "spaces_account_menu" || ADDRESSES[scenarioName] || scenarioName.indexOf("spaces_greeting") === 0 ||
+      (scenarioName === "spaces_delete_uncertain_reconfirm_once_1280x800" || scenarioName.indexOf("spaces_delete_active_") === 0)) {
     document.documentElement.setAttribute("data-kalillac-accounts", "on");
   }
   if (ADDRESSES[scenarioName]) {
@@ -166,6 +167,9 @@
   // never waits ten seconds; every other timer is real.
   var ERASE_TIMEOUT_MS = 10000;
   var eraseTimers = [];
+  // A new Space conversation's bounded wait (25 seconds) is held the same way.
+  var CREATE_TIMEOUT_MS = 25000;
+  var creationTimers = [];
   var realSetTimeout = window.setTimeout;
   var realClearTimeout = window.clearTimeout;
 
@@ -190,6 +194,11 @@
       eraseTimers.push(timer);
       return timer.id;
     }
+    if (delay === CREATE_TIMEOUT_MS) {
+      var held25 = { id: "creation-timer-" + creationTimers.length, fn: fn, cleared: false, fired: false };
+      creationTimers.push(held25);
+      return held25.id;
+    }
     if (delay >= LONG_TIMER_MS) {
       var held = { id: "long-timer-" + longTimers.length, fn: fn, delay: delay, cleared: false, fired: false };
       longTimers.push(held);
@@ -204,6 +213,9 @@
     }
     for (var j = 0; j < longTimers.length; j++) {
       if (longTimers[j].id === id) { longTimers[j].cleared = true; return; }
+    }
+    for (var c = 0; c < creationTimers.length; c++) {
+      if (creationTimers[c].id === id) { creationTimers[c].cleared = true; return; }
     }
     return realClearTimeout.apply(window, arguments);
   };
@@ -322,6 +334,12 @@
   // here too, and recorded on its own. By default the account has no name, so the workspace is as before; the
   // greeting scenarios name it (a list answers the requests in turn, its last entry any later one).
   var meRequests = [];
+  // My Spaces (Phase 5 navigation): the side panel's and the drawer's background reads (fetch priority "low") are
+  // answered here, outside the queue, so every scenario's own request order is unchanged. A scenario may set what they
+  // answer: NAV_ANSWERS.spaces (the list), NAV_ANSWERS.conversations[spaceId] (a Space's conversations); either may be
+  // a function of the URL. They are recorded in navRequests.
+  var navRequests = [];
+  var NAV_ANSWERS = { spaces: { status: 200, json: { spaces: [], next_cursor: null } }, conversations: {} };
   var ME_NAMED = null, ME_NAMED_PREFERRING = null, setPageVisibility = null;
   var ACCOUNT = { id: "0f0e0d0c-0b0a-4909-8807-060504030201", email: "member@example.test", created_at: "2026-03-14T09:30:00+00:00" };
   function named(name) {
@@ -382,7 +400,29 @@
     ME_ANSWERS.reasoning_preferences_switched = [preferring("balanced", "standard"), other];
   })();
   ME_ANSWERS.reasoning_preferences_space = preferring("quick", "standard");
-  ME_ANSWERS.reasoning_preferences_space_start_reuse = preferring("quick", "standard");
+  // This account until the scenario switches it (however often the page asks), then another one.
+  var creationAccountSwitched = false;
+  (function () {
+    var mine = named("FoxTrout"), other = named("NovaRaven");
+    other.json.user.id = "1a2b3c4d-5e6f-4a0b-9c1d-2e3f4a5b6c7d";
+    other.json.user.email = "other@example.test";
+    ME_ANSWERS.spaces_greeting_creation_account_switch = {
+      status: 200,
+      get json() { return creationAccountSwitched ? other.json : mine.json; }
+    };
+  })();
+  // The same account, answered at once, or held under the name in meHold while the scenario sets one.
+  var meHold = null;
+  (function () {
+    var mine = named("FoxTrout");
+    var held = { status: 200, json: mine.json, get defer() { return meHold; } };
+    ME_ANSWERS.spaces_greeting_creation_reconfirm = held;
+    ME_ANSWERS.spaces_greeting_creation_return = held;
+    ME_ANSWERS.spaces_delete_uncertain_reconfirm_once_1280x800 = held;
+    ["during_check", "after_check", "while_withheld", "while_sending", "after_sending", "sending_and_check",
+     "other_while_sending"].forEach(function (n) { ME_ANSWERS["spaces_delete_active_" + n + "_1280x800"] = held; });
+  })();
+  ME_ANSWERS.reasoning_preferences_space_start_beside_empty = preferring("quick", "standard");
   ME_ANSWERS.reasoning_preferences_space_start_create = preferring("quick", "standard");
   var ME_ANSWER = ME_ANSWERS[scenarioName] || named(undefined);
   ME_NAMED_PREFERRING = preferring;
@@ -390,7 +430,7 @@
 
   // The greeting scenarios control the page's visibility (a hidden or shown tab), as the browser reports it.
   var pageVisibility = "visible";
-  if (scenarioName.indexOf("spaces_greeting") === 0) {
+  if (scenarioName.indexOf("spaces_greeting") === 0 || (scenarioName === "spaces_delete_uncertain_reconfirm_once_1280x800" || scenarioName.indexOf("spaces_delete_active_") === 0)) {
     Object.defineProperty(document, "visibilityState", { configurable: true, get: function () { return pageVisibility; } });
     Object.defineProperty(document, "hidden", { configurable: true, get: function () { return pageVisibility === "hidden"; } });
   }
@@ -413,6 +453,17 @@
   }
 
   window.fetch = function (url, init) {
+    if (init && init.priority === "low" && /^\/api\/spaces(\?|\/)/.test(String(url))) {
+      // The navigation scenarios' lists are in place before the page's first read (it may come before the scenario runs).
+      if (scenarioName.indexOf("spaces_nav_") === 0 && !navListsSet) navLists();
+      navRequests.push({ url: String(url), method: init.method || "GET", headers: init.headers || null });
+      var inSpace = /^\/api\/spaces\/([^/?]+)\/conversations/.exec(String(url));
+      var navAnswer = inSpace
+        ? (NAV_ANSWERS.conversations[inSpace[1]] || { status: 200, json: { conversations: [], next_cursor: null } })
+        : NAV_ANSWERS.spaces;
+      if (typeof navAnswer === "function") navAnswer = navAnswer(String(url));
+      return respond(navAnswer, init.signal || null);
+    }
     if (String(url) === "/api/account/me") {
       meRequests.push({ url: String(url), method: init && init.method, credentials: init && init.credentials,
                         cache: init && init.cache, redirect: init && init.redirect, body: init && init.body || null });
@@ -442,6 +493,8 @@
 
     var spec = queue.shift();
     if (!spec) return Promise.reject(new TypeError("HARNESS: no scripted response"));
+    // An exception thrown by fetch itself, at once (not a rejected promise): the page's own handling is tested.
+    if (spec.throwNow) throw new TypeError(spec.throwNow);
     return respond(spec, init && init.signal);
   };
 
@@ -763,6 +816,13 @@
       if (!pending) throw new Error("HARNESS: nothing deferred as " + name);
       delete deferred[name];
       respond(spec, null).then(pending.resolve, pending.reject);
+      return wait(60);
+    },
+    // Fires every creation timeout that is still armed.
+    fireCreationTimeouts: function () {
+      creationTimers.forEach(function (timer) {
+        if (!timer.cleared && !timer.fired) { timer.fired = true; timer.fn(); }
+      });
       return wait(60);
     },
     // Fires every erase timeout that is still armed.
@@ -2126,9 +2186,10 @@
     a.snap("idle");
   };
 
-  // No pile of empty conversations: an untitled Start reuses the Space's empty one, New conversation on an
-  // empty conversation stays put, and a saved exchange's (automatic) title reaches the Space bar.
-  SCENARIOS.spaces_no_empty_pile = async function (a) {
+  // Spaces conversation integrity (2026-12-05): New conversation always creates a distinct conversation. Beside the
+  // Space's empty one the dialog's New conversation creates (it is not reused), New conversation on an empty
+  // conversation creates another, and a saved exchange's (automatic) title reaches the Space bar.
+  SCENARIOS.spaces_new_beside_empty = async function (a) {
     await a.wait(60);
     a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 1, updated_at: AT }]),
                   conversationsList([{ id: CONV_A, title: "New conversation", message_count: 0, last_message_at: null,
@@ -2138,18 +2199,19 @@
     await until(function () { return document.querySelector("#spaces-list .spaces-item"); }, "conversations");
     a.push({ label: "space-view", submit: text($("spaces-new-submit")), hintShown: !$("spaces-dialog-hint").hidden,
              placeholder: $("spaces-new-name").placeholder, requestCount: requests.length });
-    a.respondWith({ status: 200, json: { conversation: { id: CONV_A, title: "New conversation" },
-                                         next_before_seq: null, messages: [] } });
+    a.respondWith(createdConversation(CONV_B, "New conversation"));
     await a.createInSpaces("");
-    await until(function () { return !$("space-bar").hidden; }, "reused conversation opened");
-    a.spaces("reused");
+    await until(function () { return !$("space-bar").hidden; }, "created conversation opened");
+    a.spaces("created");
     var before = requests.length;
+    a.respondWith(createdConversation(CONV_NEW, "New conversation"));
     $("space-new").click();
     await a.wait(60);
-    a.push({ label: "new-on-empty", added: requests.length - before, focused: document.activeElement.id });
+    a.push({ label: "new-on-empty", added: requests.slice(before).map(function (r) {
+      return (r.method || "GET") + " " + r.url; }), focused: document.activeElement.id });
     a.respondWith({ status: 200, json: { user_message: savedMessage(1, "user", "x"),
                                          assistant_message: savedMessage(2, "assistant", "Saved reply."),
-                                         conversation: { id: CONV_A, title: "Plan the product launch" } } });
+                                         conversation: { id: CONV_NEW, title: "Plan the product launch" } } });
     await a.send("Plan the product launch");
     await a.wait(60);
     a.spaces("titled");
@@ -2372,7 +2434,9 @@
     await a.wait(80);
     a.type("An unsent draft");
     await toResearch(a, true);
-    a.respondWith({ status: 500, json: { error: "internal_error" } });
+    a.respondWith({ status: 500, json: { error: "internal_error" } },
+                  conversationsList([{ id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
+                                     { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]));
     await startNew();
     $("leave-dialog-confirm").click();
     await a.wait(120);
@@ -2803,8 +2867,14 @@
                                            instructions_updated_at: null, created_at: AT, updated_at: AT } } };
   }
   function manage(label) {
-    var buttons = Array.prototype.map.call(document.querySelectorAll("#spaces-manage button"), text);
-    var field = document.getElementById("spaces-edit-field");
+    // Phase 5 navigation: the Space page's tabs, its options menu and the rename/delete dialog (#space-ask).
+    var ask = $("space-ask");
+    var asking = !!(ask && ask.open);
+    var buttons = asking
+      ? Array.prototype.map.call(ask.querySelectorAll(".space-ask-actions button"), text)
+      : Array.prototype.map.call(document.querySelectorAll("#spaces-manage button"), text);
+    var askField = asking && !$("space-ask-field").hidden ? $("space-ask-input") : null;
+    var field = askField || document.getElementById("spaces-edit-field");
     // Layout, for the phone-sized run: controls in the open dialog under a 44 px target, the page's
     // horizontal overflow, and whether the name field's placeholder fits inside it.
     var small = Array.prototype.filter.call(
@@ -2815,14 +2885,22 @@
     var style = getComputedStyle(input);
     var ctx = document.createElement("canvas").getContext("2d");
     ctx.font = style.font;
-    // A field that is not shown (the new-conversation field steps aside while the Space is edited) has no
-    // placeholder to fit; newShown says which it is.
-    var newShown = input.offsetParent !== null;
-    var room = newShown ? input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) : Infinity;
+    // New conversation (Phase 5): the optional title field and its button, above the conversations. newShown: both
+    // are on screen (and no rename/delete question covers them).
+    var inputShown = input.offsetParent !== null;
+    var newShown = inputShown && $("spaces-new-submit").offsetParent !== null && !asking;
+    var room = inputShown ? input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) : Infinity;
     var toggle = $("spaces-edit-toggle");
     var shown = function (id) { return !!$(id) && $(id).offsetParent !== null; };
     var dialog = $("spaces-dialog").getBoundingClientRect();
+    var tabs = Array.prototype.map.call(document.querySelectorAll("#spaces-tabs .spaces-tab"), function (t) {
+      return text(t) + (t.getAttribute("aria-selected") === "true" ? " (selected)" : "");
+    });
     steps.push({ label: label, buttons: buttons, field: field ? field.value : null,
+                 asking: asking, askTitle: asking ? text($("space-ask-title-text")) : null,
+                 askTone: asking ? ask.getAttribute("data-tone") : null,
+                 askError: asking ? text($("space-ask-error")) : null,
+                 tabs: shown("spaces-tabs") ? tabs : [], menu: shown("spaces-space-menu-btn"),
                  mode: $("spaces-dialog-panel").getAttribute("data-mode"), newShown: newShown,
                  toggle: toggle && toggle.offsetParent !== null ? text(toggle) : null,
                  groups: ["spaces-manage-label", "spaces-list-label", "spaces-new-heading"].filter(shown)
@@ -2846,7 +2924,27 @@
     throw new Error("HARNESS: never appeared: " + (label || "?") + " | queue " + queue.length +
                     " | requests " + requests.map(function (r) { return (r.method || "GET") + " " + r.url; }).join(", "));
   }
+  // The Space page's controls (Phase 5): Rename and Delete are in the Space's options menu, Instructions is a tab,
+  // and a rename or deletion is confirmed in #space-ask.
+  var MANAGE_PATHS = {
+    "Rename": ["spaces-space-menu-btn", "spaces-space-rename"],
+    "Delete": ["spaces-space-menu-btn", "spaces-space-delete"],
+    "Instructions": ["spaces-tab-instructions"],
+    "Delete Space": ["space-ask-confirm"]
+  };
   async function clickManage(name) {
+    if (MANAGE_PATHS[name]) {
+      for (var i = 0; i < MANAGE_PATHS[name].length; i++) {
+        var id = MANAGE_PATHS[name][i];
+        var control = await until(function () {
+          var el = $(id);
+          return el && !el.disabled && el.offsetParent !== null ? el : null;
+        }, "manage " + name + " " + id);
+        control.click();
+        await wait(20);
+      }
+      return wait(80);
+    }
     var button = await until(function () {
       return Array.prototype.filter.call(document.querySelectorAll("#spaces-manage button, #spaces-list-head button"),
                                          function (b) { return text(b) === name && !b.disabled && b.offsetParent !== null; })[0];
@@ -2855,6 +2953,12 @@
     return wait(80);
   }
   async function submitEdit(value) {
+    var ask = $("space-ask");
+    if (ask && ask.open && !$("space-ask-field").hidden) {
+      $("space-ask-input").value = value;
+      $("space-ask-form").requestSubmit();
+      return wait(80);
+    }
     var field = await until(function () { return document.getElementById("spaces-edit-field"); }, "edit field");
     field.value = value;
     document.querySelector("#spaces-manage form").requestSubmit();
@@ -2923,8 +3027,25 @@
     a.snap("retried");
   };
 
-  // Editing a Space's conversations: rename one (with the version read first; the open conversation's
-  // bar follows), then delete the open one, which leaves it.
+  // Editing a Space's conversations (Phase 5: from each conversation's options menu, confirmed in #space-ask): rename one
+  // (with the version read first; the open conversation's bar follows), then delete the open one, which leaves it.
+  function conversationRows() {
+    return Array.prototype.map.call(document.querySelectorAll("#spaces-list .spaces-conv-row .spaces-item-name"), text);
+  }
+  async function conversationMenu(index, action) {
+    var more = await until(function () {
+      return document.querySelectorAll("#spaces-list .spaces-conv-row .spaces-more-btn")[index];
+    }, "conversation menu " + index);
+    more.click();
+    await wait(20);
+    var item = await until(function () {
+      var menu = $(more.getAttribute("aria-controls"));
+      return menu && !menu.hidden ? Array.prototype.filter.call(menu.querySelectorAll("button"),
+                                                                 function (b) { return text(b) === action; })[0] : null;
+    }, "menu item " + action);
+    item.click();
+    return wait(40);
+  }
   SCENARIOS.spaces_conversations_edit = async function (a) {
     await a.wait(60);
     openResearchPlan(a);
@@ -2938,31 +3059,36 @@
                                        updated_at: AT }]));
     await a.clickSpaces();
     await a.clickSpacesItem(0);
-    await clickManage("Edit conversations");
+    await until(function () { return conversationRows().length === 2; }, "two conversations");
     steps.push({ label: "editing", mode: $("spaces-dialog-panel").getAttribute("data-mode"),
-                 toggle: text($("spaces-edit-toggle")), newShown: $("spaces-new-name").offsetParent !== null,
-                 rows: Array.prototype.map.call(
-      document.querySelectorAll("#spaces-list .spaces-edit-row .spaces-item-name"), function (r) { return text(r); }) });
+                 menus: document.querySelectorAll("#spaces-list .spaces-conv-row .spaces-more-btn").length,
+                 menuNames: Array.prototype.map.call(
+                   document.querySelectorAll("#spaces-list .spaces-conv-row .spaces-more-btn"), text),
+                 newShown: $("spaces-new-name").offsetParent !== null && $("spaces-new-submit").offsetParent !== null,
+                 rows: conversationRows() });
     a.respondWith({ status: 200, json: { conversation: { id: CONV_A, title: "Plan", version: 2 }, messages: [],
                                          next_before_seq: null } },
                   { status: 200, json: { conversation: { id: CONV_A, title: "Launch plan", version: 3 } } });
-    document.querySelectorAll("#spaces-list .spaces-edit-row")[0].querySelector("button").click();
-    var field = await until(function () { return document.getElementById("spaces-rename-conversation"); }, "rename");
+    await conversationMenu(0, "Rename");
+    var field = await until(function () { return $("space-ask").open && $("space-ask-input"); }, "rename");
+    steps.push({ label: "renaming", askTitle: text($("space-ask-title-text")), field: field.value,
+                 focused: document.activeElement === field, requestCount: requests.length });
     field.value = "Launch plan";
-    field.form.requestSubmit();
+    $("space-ask-form").requestSubmit();
     await until(function () { return text($("spaces-status")) === "Renamed."; }, "renamed");
-    steps.push({ label: "renamed", bar: text($("space-bar-title")), rows: Array.prototype.map.call(
-      document.querySelectorAll("#spaces-list .spaces-edit-row .spaces-item-name"), function (r) { return text(r); }) });
+    await wait(40);
+    steps.push({ label: "renamed", bar: text($("space-bar-title")), rows: conversationRows(), asking: $("space-ask").open,
+                 focusedMenu: !!document.activeElement && document.activeElement.classList.contains("spaces-more-btn") });
     a.respondWith({ status: 204, body: "" });
-    document.querySelectorAll("#spaces-list .spaces-edit-row")[0].querySelectorAll("button")[1].click();
-    var confirmDelete = await until(function () {
-      return Array.prototype.filter.call(document.querySelectorAll("#spaces-list button"),
-                                         function (b) { return text(b) === "Delete conversation"; })[0];
-    }, "confirm delete");
-    confirmDelete.click();
+    await conversationMenu(0, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    steps.push({ label: "confirm-delete", askTitle: text($("space-ask-title-text")), text: text($("space-ask-text")),
+                 tone: $("space-ask").getAttribute("data-tone"),
+                 buttons: Array.prototype.map.call($("space-ask").querySelectorAll(".space-ask-actions button"), text),
+                 focused: document.activeElement ? text(document.activeElement) : null });
+    $("space-ask-confirm").click();
     await until(function () { return text($("spaces-status")) === "Conversation deleted."; }, "deleted");
-    steps.push({ label: "deleted", barShown: !$("space-bar").hidden, rows: Array.prototype.map.call(
-      document.querySelectorAll("#spaces-list .spaces-edit-row .spaces-item-name"), function (r) { return text(r); }) });
+    steps.push({ label: "deleted", barShown: !$("space-bar").hidden, rows: conversationRows(), asking: $("space-ask").open });
     a.snap("deleted-page");
   };
 
@@ -3362,7 +3488,9 @@
 
   // Start without a title reuses a conversation the list showed as empty. Another tab has since saved an
   // exchange in it: it is read from the server (once) and shown, with its current title, not assumed empty.
-  SCENARIOS.spaces_reuse_reads_history = async function (a) {
+  // An empty conversation listed in the Space is opened by choosing it (never by New conversation): it is read from the
+  // server like any other, so it shows what the server holds now.
+  SCENARIOS.spaces_empty_opens_with_what_the_server_holds = async function (a) {
     await a.wait(60);
     a.respondWith(
       spacesList([{ id: SPACE_A, name: "Research", conversation_count: 1, updated_at: AT }]),
@@ -3375,8 +3503,8 @@
     a.respondWith({ status: 200, json: {
       conversation: { id: CONV_A, title: "Question from the other tab" }, next_before_seq: 7,
       messages: [savedMessage(7, "user", "Question from the other tab"), savedMessage(8, "assistant", "Saved answer")] } });
-    await a.createInSpaces("");
-    await until(function () { return !$("space-bar").hidden; }, "reused conversation opened");
+    await a.clickSpacesItem(0);
+    await until(function () { return !$("space-bar").hidden; }, "listed conversation opened");
     a.spaces("reused-existing");
     a.push({ label: "reused-thread", earlier: document.querySelectorAll(".spaces-earlier").length,
              draft: $("composer-input").value, requestCount: requests.length });
@@ -3389,7 +3517,7 @@
     await until(function () { return document.querySelector("#spaces-list .spaces-item"); }, "conversations again");
     var before = requests.length;
     await a.createInSpaces("");
-    await until(function () { return text($("space-bar-title")) === " · New conversation"; }, "new conversation");
+    await until(function () { return text($("space-bar-title")) === "New conversation"; }, "new conversation");
     a.spaces("created-new");
     a.push({ label: "created-requests", added: requests.slice(before).map(function (r) {
       return (r.method || "GET") + " " + r.url; }) });
@@ -3672,8 +3800,8 @@
     a.snap("after");
   };
 
-  // The Spaces list's Start, reusing the Space's empty conversation (read first: still empty) or creating one.
-  SCENARIOS.reasoning_preferences_space_start_reuse = async function (a) {
+  // The Spaces list's New conversation: always created (2026-12-05), whether or not the Space already holds an empty one.
+  SCENARIOS.reasoning_preferences_space_start_beside_empty = async function (a) {
     await a.wait(120);
     await a.clickMode("balanced");
     a.modes("explicit");
@@ -3681,7 +3809,7 @@
       spacesList([{ id: SPACE_A, name: "Research", conversation_count: 2, updated_at: AT }]),
       conversationsList([{ id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
                          { id: CONV_B, title: null, message_count: 0, last_message_at: null, updated_at: AT }]),
-      { status: 200, json: { conversation: { id: CONV_B, title: null }, next_before_seq: null, messages: [] } });
+      { status: 201, json: { conversation: { id: CONV_NEW, title: null } } });
     await a.clickSpaces();
     await a.clickSpacesItem(0);
     await a.createInSpaces("");
@@ -3744,6 +3872,1859 @@
     await a.wait(600000);                          // Left open for the test's real key presses.
   };
 
+
+  // ---- Phase 5 navigation: My Spaces beside the conversation (wide screens) and in the drawer (phones) ----------
+  // Its background reads are answered from NAV_ANSWERS (navRequests); everything the customer does goes through the
+  // queue as before, so each step's requests are exactly the ones it should make.
+  var LONG_SPACE = "A Space whose name is long enough to need a second line in the side panel";
+  var navListsSet = false;
+  function navLists() {
+    navListsSet = true;
+    NAV_ANSWERS.spaces = spacesList([{ id: SPACE_A, name: "Research", conversation_count: 2, updated_at: AT },
+                                     { id: SPACE_B, name: LONG_SPACE, conversation_count: 0, updated_at: AT }]);
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([
+      { id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
+      { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]);
+  }
+  function navTree(where) { return $(where === "drawer" ? "spaces-drawer-tree" : "spaces-side-tree"); }
+  function navConv(where, index) { return navTree(where).querySelectorAll(".nav-conv")[index]; }
+  function focusName() {
+    var el = document.activeElement;
+    if (!el || el === document.body) return null;
+    return el.id || el.getAttribute("data-nav-key") || text(el);
+  }
+  function navState(a, label, where) {
+    where = where || "side";
+    var tree = navTree(where), side = $("spaces-side"), drawer = $("spaces-drawer"), menuBtn = $("nav-menu-btn");
+    var spacesBtn = document.querySelector(".app-header .spaces-button");
+    var mode = document.querySelector('.mode-option[aria-checked="true"]');
+    a.push({
+      label: label,
+      sideShown: !!side && !side.hidden && getComputedStyle(side).display !== "none",
+      panelShown: !!$("spaces-side-panel") && !$("spaces-side-panel").hidden,
+      toggle: [$("spaces-side-toggle").getAttribute("aria-expanded"), text($("spaces-side-toggle-text"))],
+      drawerOpen: !!drawer && drawer.open,
+      menuButtonShown: !!menuBtn && getComputedStyle(menuBtn).display !== "none",
+      spacesButtonShown: !!spacesBtn && getComputedStyle(spacesBtn).display !== "none",
+      spaces: Array.prototype.map.call(tree.querySelectorAll(".nav-space-toggle"), function (b) {
+        return [text(b.querySelector(".nav-name")), b.getAttribute("aria-expanded"), b.classList.contains("is-current")];
+      }),
+      spaceNames: Array.prototype.map.call(tree.querySelectorAll(".nav-space-toggle"), function (b) {
+        var name = b.querySelector(".nav-name");
+        return { text: text(b), lines: Math.round(name.getBoundingClientRect().height / parseFloat(getComputedStyle(name).lineHeight)),
+                 fits: name.scrollWidth <= name.clientWidth + 1, height: b.getBoundingClientRect().height };
+      }),
+      conversations: Array.prototype.map.call(tree.querySelectorAll(".nav-conv"), function (b) {
+        return [text(b.querySelector(".nav-name")), b.getAttribute("aria-current"), b.getAttribute("aria-disabled")];
+      }),
+      manage: Array.prototype.map.call(tree.querySelectorAll(".nav-manage"), text),
+      busy: tree.getAttribute("aria-busy"),
+      status: text($(where === "drawer" ? "spaces-drawer-status" : "spaces-side-status")),
+      planCard: $("spaces-drawer-plan").hidden ? null : text($("spaces-drawer-plan")),
+      navRequests: navRequests.map(function (r) { return r.url; }),
+      requests: requests.map(function (r) { return (r.method || "GET") + " " + r.url; }),
+      leaveOpen: !!$("leave-dialog").open, spacesOpen: !!$("spaces-dialog").open,
+      barShown: !$("space-bar").hidden, barName: text($("space-bar-name")), barTitle: text($("space-bar-title")),
+      users: Array.prototype.map.call(document.querySelectorAll("#thread .msg-user .bubble"), text),
+      draft: $("composer-input").value,
+      mode: mode ? mode.getAttribute("data-mode") : null,
+      scrollTop: Math.round($("conversation").scrollTop),
+      focused: focusName(),
+      overflow: document.documentElement.scrollWidth - window.innerWidth
+    });
+  }
+
+  // The side panel: listed on load, a Space opened in place; a conversation chosen over a temporary one asks first
+  // (Cancel keeps everything); hiding the panel while it opens abandons it (the late answer enters nothing); chosen
+  // again it opens, focus in the message box; hiding and showing the panel then changes nothing but the panel.
+  SCENARIOS.spaces_nav_side_1280x800 = async function (a) {
+    navLists();
+    await a.wait(60);
+    await until(function () { return navTree("side").querySelectorAll(".nav-space-toggle").length === 2; }, "side listed");
+    navState(a, "loaded");
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    await a.send("A temporary question");
+    await a.wait(80);
+    a.type("An unsent draft");
+    navTree("side").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("side", 1); }, "conversations");
+    navState(a, "expanded");
+    navConv("side", 0).click();
+    await a.wait(40);
+    navState(a, "asked");
+    $("leave-dialog-cancel").click();
+    await a.wait(40);
+    navState(a, "cancelled");
+    a.respondWith({ defer: "open-plan" });
+    navConv("side", 0).click();
+    await a.wait(20);
+    $("leave-dialog-confirm").click();
+    await a.wait(20);
+    navState(a, "pending");
+    $("spaces-side-toggle").focus();
+    $("spaces-side-toggle").click();
+    await a.wait(40);
+    navState(a, "hidden");
+    await a.settle("open-plan", conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.wait(80);
+    navState(a, "late-answer");
+    $("spaces-side-toggle").click();
+    await until(function () { return navConv("side", 0); }, "shown again");
+    navState(a, "shown-again");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("side", 0).click();
+    await a.wait(20);
+    $("leave-dialog-confirm").click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    await a.wait(150);                               // The dialogs' late close events.
+    navState(a, "entered");
+    a.type("A draft in Plan");
+    $("spaces-side-toggle").focus();                 // As a click on it would.
+    $("spaces-side-toggle").click();
+    await a.wait(60);
+    navState(a, "hidden-in-space");
+    $("spaces-side-toggle").click();
+    await a.wait(60);
+    navState(a, "shown-in-space");
+  a.snap("end");
+  };
+
+  // A conversation still opening from the side panel never replaces the one on screen once a message is sent, or once
+  // the Space is exited; nor once the Spaces dialog is opened.
+  SCENARIOS.spaces_nav_late_1280x800 = async function (a) {
+    navLists();
+    await a.wait(60);
+    await until(function () { return navTree("side").querySelectorAll(".nav-space-toggle").length === 2; }, "side listed");
+    navTree("side").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("side", 1); }, "conversations");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("side", 0).click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    await a.wait(60);
+    navState(a, "in-plan");
+    a.respondWith({ defer: "open-budget" });
+    navConv("side", 1).click();
+    await a.wait(20);
+    navState(a, "budget-pending");
+    a.respondWith(savedExchange("Saved reply."));
+    await a.send("A question in Plan");
+    await a.wait(120);
+    await a.settle("open-budget", conversationAnswer(CONV_B, "Budget", "Budget"));
+    await a.wait(80);
+    navState(a, "after-send");
+    a.respondWith({ defer: "open-budget-2" });
+    navConv("side", 1).click();
+    await a.wait(20);
+    $("space-leave").click();
+    await a.wait(40);
+    await a.settle("open-budget-2", conversationAnswer(CONV_B, "Budget", "Budget"));
+    await a.wait(80);
+    navState(a, "after-exit");
+    a.respondWith({ defer: "open-budget-3" });
+    navConv("side", 1).click();
+    await a.wait(20);
+    a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 2, updated_at: AT }]));
+    await a.clickSpaces();
+    await a.settle("open-budget-3", conversationAnswer(CONV_B, "Budget", "Budget"));
+    await a.wait(80);
+    navState(a, "after-dialog");
+    $("spaces-close").click();
+    await a.wait(60);
+    a.snap("end");
+  };
+
+  // The drawer (a phone): opened by the menu button, read when it opens; Escape while a conversation is opening abandons
+  // it and returns focus to the menu button; chosen again it opens the conversation and closes, focus in the message
+  // box; reopened, it marks the conversation on screen; Close returns focus to the menu button and changes nothing.
+  SCENARIOS.spaces_nav_drawer_390x844 = async function (a) {
+    navLists();
+    await a.wait(80);
+    navState(a, "loaded", "drawer");
+    $("nav-menu-btn").focus();
+    $("nav-menu-btn").click();
+    await until(function () { return navTree("drawer").querySelectorAll(".nav-space-toggle").length === 2; }, "drawer listed");
+    navState(a, "opened", "drawer");
+    navTree("drawer").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("drawer", 1); }, "drawer conversations");
+    navState(a, "expanded", "drawer");
+    a.respondWith({ defer: "open-plan" });
+    navConv("drawer", 0).click();
+    await a.wait(20);
+    navState(a, "pending", "drawer");
+    await escapeDialog("spaces-drawer");
+    navState(a, "escaped", "drawer");
+    await a.settle("open-plan", conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.wait(80);
+    navState(a, "late-answer", "drawer");
+    $("nav-menu-btn").click();
+    await until(function () { return navConv("drawer", 0); }, "drawer again");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("drawer", 0).click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    await a.wait(150);
+    navState(a, "entered", "drawer");
+    a.type("A draft in Plan");
+    $("nav-menu-btn").click();
+    await until(function () { return navConv("drawer", 0); }, "drawer with the open conversation");
+    await a.wait(40);
+    navState(a, "reopened", "drawer");
+    $("spaces-drawer-close").click();
+    await a.wait(80);
+    navState(a, "closed", "drawer");
+  a.snap("end");
+  };
+
+  // Focus (Codex's correction): the Spaces dialog dismissed returns focus to the control that opened it; a conversation
+  // chosen in it leaves focus in the message box, and the dialog's late close event does not take it back.
+  SCENARIOS.spaces_nav_focus_1280x800 = async function (a) {
+    navLists();
+    await a.wait(60);
+    await until(function () { return navTree("side").querySelectorAll(".nav-space-toggle").length === 2; }, "side listed");
+    navTree("side").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("side", 1); }, "conversations");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("side", 0).click();
+    await until(function () { return !$("space-bar").hidden; }, "entered");
+    await a.wait(60);
+    a.respondWith(conversationsList([{ id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
+                                     { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]));
+    $("space-conversations").focus();
+    $("space-conversations").click();
+    await until(function () { return $("spaces-dialog").open && document.querySelector("#spaces-list .spaces-item"); }, "dialog");
+    await escapeDialog("spaces-dialog");
+    await a.wait(60);
+    navState(a, "dismissed-from-conversations");
+    a.respondWith(conversationsList([{ id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT },
+                                     { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]),
+                  conversationAnswer(CONV_B, "Budget", "Budget"));
+    $("space-conversations").click();
+    await a.clickSpacesItem(1);
+    await until(function () { return text($("space-bar-title")) === "Budget"; }, "Budget");
+    await a.wait(200);
+    navState(a, "chosen-in-dialog");
+    a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 2, updated_at: AT }]));
+    document.querySelector(".app-header .spaces-button").focus();
+    await a.clickSpaces();
+    $("spaces-close").click();
+    await a.wait(80);
+    navState(a, "closed-from-header");
+    $("space-bar-space").focus();
+    a.respondWith(conversationsList([]));
+    $("space-bar-space").click();
+    await until(function () { return $("spaces-dialog").open && text($("spaces-dialog-title")) === "Research"; }, "crumb");
+    await a.wait(40);
+    navState(a, "crumb-opened");
+    await escapeDialog("spaces-dialog");
+    await a.wait(60);
+    navState(a, "crumb-dismissed");
+  a.snap("end");
+  };
+
+
+  // ---- Spaces conversation integrity (2026-12-05) ------------------------------------------------------------------
+  // The Space bar's New conversation and the Conversations dialog's New conversation are one creation for the page:
+  // nothing is sent while it is pending, no second creation request is made, an empty conversation is never reused,
+  // its result is entered only where it was asked, a list older than it never hides it, and a failure stays said.
+  var CONV_NEW = "66666666-6666-4666-8666-666666666666";
+  var CONV_NEW2 = "77777777-7777-4777-8777-777777777777";
+  var CONV_C = "88888888-8888-4888-8888-888888888888";
+  var PLAN_ROW = { id: CONV_A, title: "Plan", message_count: 2, last_message_at: AT, updated_at: AT };
+  function createdConversation(id, title) {
+    return { status: 201, json: { conversation: { id: id, title: title === undefined ? null : title, version: 1,
+                                                  message_count: 0 } } };
+  }
+  function storedExchange(conversationId, reply) {
+    return { status: 200, json: { user_message: savedMessage(1, "user", "x"),
+                                  assistant_message: savedMessage(2, "assistant", reply || "Saved reply."),
+                                  conversation: { id: conversationId } } };
+  }
+  async function toPlan(a) {
+    openResearchPlan(a);
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Plan"; }, "Plan");
+    await a.wait(40);
+  }
+  // Everything the creation can change, as the page shows it, and every request so far.
+  function creationState(a, label) {
+    var side = $("spaces-side-tree");
+    a.push({
+      label: label,
+      barShown: !$("space-bar").hidden, barName: text($("space-bar-name")), barTitle: text($("space-bar-title")),
+      save: [$("space-save").getAttribute("data-state"), text($("space-save-text"))],
+      newDisabled: $("space-new").disabled,
+      sendDisabled: $("send-btn").disabled,
+      spacesOpen: !!$("spaces-dialog").open,
+      dialogTitle: text($("spaces-dialog-title")),
+      status: text($("spaces-status")), tone: $("spaces-status").getAttribute("data-tone"),
+      titleField: $("spaces-new-name").value,
+      startMarked: $("spaces-new-submit").getAttribute("aria-disabled"),
+      dialogItems: Array.prototype.map.call(document.querySelectorAll("#spaces-list .spaces-item"), function (b) {
+        return [text(b).replace(/\s+/g, " ").trim(), b.getAttribute("aria-current")];
+      }),
+      side: side ? Array.prototype.map.call(side.querySelectorAll(".nav-conv"), function (b) {
+        return [b.getAttribute("data-nav-key"), text(b.querySelector(".nav-name")), b.getAttribute("aria-current")];
+      }) : [],
+      sideCounts: side ? Array.prototype.map.call(side.querySelectorAll(".nav-space-toggle"), function (b) {
+        var badge = b.querySelector(".nav-count");
+        return [text(b.querySelector(".nav-name")), badge ? text(badge) : null];
+      }) : [],
+      users: Array.prototype.map.call(document.querySelectorAll("#thread .msg-user .bubble"), text),
+      draft: $("composer-input").value,
+      requests: requests.map(function (r) { return (r.method || "GET") + " " + r.url; }),
+      bodies: requests.map(function (r) { return r.body; }),
+      aborted: requests.filter(function (r) { return r.aborted; }).map(function (r) { return r.method + " " + r.url; }),
+      armedTimers: creationTimers.filter(function (t) { return !t.cleared && !t.fired; }).length,
+      // The dialog's Try again for a Space's list that could not be read (targeted corrections, 2026-12-06).
+      retry: Array.prototype.map.call(document.querySelectorAll("#spaces-list .spaces-more-row button"), function (b) {
+        return [text(b), b.getAttribute("aria-describedby"), b.type, b.disabled];
+      }),
+      navRequests: navRequests.map(function (r) { return r.url; })
+    });
+  }
+  function untilEntered(id, label) {
+    return until(function () {
+      var key = 'c:' + SPACE_A + ':' + id;
+      return !$("space-bar").hidden && !$("spaces-dialog").open &&
+        !document.querySelector("#thread .msg-user") && $("space-save").getAttribute("data-state") === "auto" &&
+        (!$("spaces-side-tree") || !navTree("side").querySelector(".nav-conv") ||
+         !!navTree("side").querySelector('[data-nav-key="' + key + '"][aria-current="true"]'));
+    }, label || "entered " + id);
+  }
+
+  // F1: a message sent (Enter, Send, the form) while the Space bar's New conversation is pending is not sent to the
+  // conversation being replaced; the draft stays and goes to the new conversation once it is confirmed.
+  SCENARIOS.spaces_create_send_while_pending = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Draft for the new conversation");
+    creationState(a, "before");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    // A message save the harness would answer, were any sent now.
+    a.respondWith(storedExchange(CONV_A, "Wrong conversation."));
+    await a.pressEnter();
+    a.clickSend();
+    await a.submitForm();
+    $("space-new").click();                           // Again: refused while pending.
+    await a.wait(30);
+    creationState(a, "attempted");
+    queue.length = 0;                                 // Nothing was sent: the save answer above is unused.
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await untilEntered(CONV_NEW);
+    creationState(a, "entered");
+    a.respondWith(storedExchange(CONV_NEW));
+    a.clickSend();
+    await until(function () { return document.querySelector("#thread .msg-user"); }, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    a.snap("end");
+  };
+
+  // F1 + F2: from a named empty conversation, then an unnamed empty one, New conversation creates a distinct one each
+  // time; an example prompt chosen while one is pending fills the box but is not sent until it is confirmed.
+  SCENARIOS.spaces_create_from_empty_with_prompt = async function (a) {
+    await a.wait(60);
+    a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 0, updated_at: AT }]),
+                  conversationsList([]), createdConversation(CONV_C, "Kickoff"));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return text($("spaces-dialog-title")) === "Research" && text($("spaces-status")); }, "Research");
+    await a.createInSpaces("Kickoff");
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Kickoff"; }, "Kickoff");
+    await a.wait(40);
+    creationState(a, "named-empty");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    a.respondWith(storedExchange(CONV_C, "Wrong conversation."));
+    document.querySelector(".hint").click();
+    await a.pressEnter();
+    a.clickSend();
+    await a.wait(30);
+    creationState(a, "prompt-held");
+    queue.length = 0;
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await untilEntered(CONV_NEW);
+    creationState(a, "unnamed-empty");
+    a.respondWith(createdConversation(CONV_NEW2, null));
+    $("space-new").click();
+    await until(function () { return requests.length && requests[requests.length - 1].method === "POST" &&
+                                     !$("space-new").disabled; }, "second created");
+    await a.wait(60);
+    creationState(a, "second");
+    a.respondWith(storedExchange(CONV_NEW2));
+    a.clickSend();
+    await until(function () { return document.querySelector("#thread .msg-user"); }, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    a.snap("end");
+  };
+
+  // F2: the dialog's New conversation creates a distinct conversation beside empty ones (the server's default title,
+  // untitled, and named), untitled and then named; none of them is read, changed or removed.
+  SCENARIOS.spaces_create_never_reuses = async function (a) {
+    await a.wait(60);
+    var listed = [
+      { id: CONV_A, title: "New conversation", message_count: 0, last_message_at: null, updated_at: AT },
+      { id: CONV_B, title: null, message_count: 0, last_message_at: null, updated_at: AT },
+      { id: CONV_C, title: "Kickoff", message_count: 0, last_message_at: null, updated_at: AT }];
+    a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 3, updated_at: AT }]),
+                  conversationsList(listed), { defer: "create" });
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return document.querySelectorAll("#spaces-list .spaces-item").length === 3; }, "listed");
+    await a.createInSpaces("");
+    creationState(a, "pending");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await untilEntered(CONV_NEW);
+    creationState(a, "entered");
+    a.respondWith(conversationsList([{ id: CONV_NEW, title: null, message_count: 0, last_message_at: null, updated_at: AT }]
+                                      .concat(listed)),
+                  createdConversation(CONV_NEW2, "Launch plan"));
+    $("space-conversations").click();
+    await until(function () { return document.querySelectorAll("#spaces-list .spaces-item").length === 4; }, "relisted");
+    await a.wait(40);
+    creationState(a, "listed-after");
+    await a.createInSpaces("Launch plan");
+    await until(function () { return text($("space-bar-title")) === "Launch plan" && !$("spaces-dialog").open; }, "named");
+    await a.wait(40);
+    creationState(a, "named");
+    a.snap("end");
+  };
+
+  // F3, the Space bar first: while its creation is pending, the dialog's New conversation (opened from Conversations)
+  // and further presses of the Space bar's are refused; one request, and the title typed in the dialog stays.
+  SCENARIOS.spaces_create_overlap_bar_first = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Draft kept through both");
+    a.respondWith({ defer: "bar" });
+    $("space-new").click();
+    $("space-new").click();
+    $("space-new").click();
+    await a.wait(20);
+    a.respondWith(conversationsList([PLAN_ROW]), { defer: "dialog" });
+    $("space-conversations").click();
+    await until(function () { return $("spaces-dialog").open && document.querySelector("#spaces-list .spaces-item"); }, "dialog");
+    await a.wait(40);
+    await a.createInSpaces("Second title");
+    await a.createInSpaces("Second title");
+    creationState(a, "pending");
+    await a.settle("bar", createdConversation(CONV_NEW, null));
+    await untilEntered(CONV_NEW);
+    creationState(a, "entered");
+    if (deferred.dialog) await a.settle("dialog", createdConversation(CONV_NEW2, "Second title"));
+    await a.wait(80);
+    creationState(a, "settled");
+    a.snap("end");
+  };
+
+  // F3, the dialog first: while its creation is pending, the Space bar's New conversation and a second dialog
+  // submission are refused; one request, and the dialog's title is the new conversation's.
+  SCENARIOS.spaces_create_overlap_dialog_first = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Draft kept through both");
+    a.respondWith(conversationsList([PLAN_ROW]), { defer: "dialog" }, { defer: "bar" });
+    $("space-conversations").click();
+    await until(function () { return $("spaces-dialog").open && document.querySelector("#spaces-list .spaces-item"); }, "dialog");
+    await a.wait(40);
+    await a.createInSpaces("Dialog title");
+    $("space-new").click();
+    await a.wait(20);
+    await a.createInSpaces("Dialog title");
+    creationState(a, "pending");
+    await a.settle("dialog", createdConversation(CONV_NEW, "Dialog title"));
+    await until(function () { return text($("space-bar-title")) === "Dialog title" && !$("spaces-dialog").open; }, "entered");
+    await a.wait(60);
+    creationState(a, "entered");
+    a.snap("end");
+  };
+
+  // F4: My Spaces' lists read before a creation was confirmed and answered after it (in both completion orders), then
+  // the dialog's list, then reopening the conversation before and the created one.
+  SCENARIOS.spaces_create_stale_lists_1280x800 = async function (a) {
+    navLists();
+    await a.wait(60);
+    await until(function () { return navTree("side").querySelectorAll(".nav-space-toggle").length === 2; }, "side listed");
+    navTree("side").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("side", 1); }, "conversations");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("side", 0).click();
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Plan"; }, "Plan");
+    await a.wait(60);
+    creationState(a, "in-plan");
+    // 1. The Space's conversations are read again (the panel hidden and shown); that read is answered only after the
+    //    creation is confirmed, with the list as it was before it.
+    NAV_ANSWERS.conversations[SPACE_A] = { defer: "old-list" };
+    $("spaces-side-toggle").click();
+    $("spaces-side-toggle").click();
+    await until(function () { return deferred["old-list"]; }, "old list asked");
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    creationState(a, "created");
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([
+      { id: CONV_NEW, title: null, message_count: 0, last_message_at: null, updated_at: AT }, PLAN_ROW,
+      { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]);
+    await a.settle("old-list", conversationsList([PLAN_ROW,
+      { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]));
+    await a.wait(60);
+    creationState(a, "after-old-list");
+    // 2. The Spaces list (with its counts) is read again; that read is answered only after the next creation is
+    //    confirmed, with the count from before it.
+    NAV_ANSWERS.spaces = { defer: "old-spaces" };
+    $("spaces-side-toggle").click();
+    $("spaces-side-toggle").click();
+    await until(function () { return deferred["old-spaces"]; }, "old spaces asked");
+    a.respondWith(createdConversation(CONV_NEW2, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW2);
+    creationState(a, "created-2");
+    var four = [{ id: CONV_NEW2, title: null, message_count: 0, last_message_at: null, updated_at: AT },
+                { id: CONV_NEW, title: null, message_count: 0, last_message_at: null, updated_at: AT }, PLAN_ROW,
+                { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }];
+    NAV_ANSWERS.spaces = spacesList([{ id: SPACE_A, name: "Research", conversation_count: 4, updated_at: AT },
+                                     { id: SPACE_B, name: LONG_SPACE, conversation_count: 0, updated_at: AT }]);
+    NAV_ANSWERS.conversations[SPACE_A] = { defer: "fresh-list" };
+    await a.settle("old-spaces", spacesList([{ id: SPACE_A, name: "Research", conversation_count: 3, updated_at: AT },
+                                             { id: SPACE_B, name: LONG_SPACE, conversation_count: 0, updated_at: AT }]));
+    await a.wait(60);
+    creationState(a, "after-old-spaces");
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList(four);
+    await until(function () { return deferred["fresh-list"]; }, "fresh list asked");
+    await a.settle("fresh-list", conversationsList(four));
+    await a.wait(60);
+    creationState(a, "relisted");
+    // 3. The Conversations dialog agrees.
+    a.respondWith(conversationsList(four));
+    $("space-conversations").click();
+    await until(function () { return document.querySelectorAll("#spaces-list .spaces-item").length === 4; }, "dialog");
+    await a.wait(40);
+    creationState(a, "dialog");
+    $("spaces-close").click();
+    await a.wait(80);
+    // 4. Reopening: the conversation before, then the first one created (read from the server: still empty).
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navTree("side").querySelector('[data-nav-key="c:' + SPACE_A + ':' + CONV_A + '"]').click();
+    await until(function () { return text($("space-bar-title")) === "Plan" && document.querySelector("#thread .msg-user"); }, "Plan again");
+    await a.wait(60);
+    creationState(a, "reopened-plan");
+    a.respondWith({ status: 200, json: { conversation: { id: CONV_NEW, title: null }, next_before_seq: null, messages: [] } });
+    navTree("side").querySelector('[data-nav-key="c:' + SPACE_A + ':' + CONV_NEW + '"]').click();
+    await untilEntered(CONV_NEW, "reopened new");
+    await a.wait(60);
+    creationState(a, "reopened-new");
+    a.snap("end");
+  };
+
+  // F5: failures of the Space bar's New conversation (uncertain: a 5xx, no answer, an exception, an unreadable or
+  // unexpected answer; confirmed: a 4xx) and of the dialog's: said in the Space's list through its refreshes, never
+  // retried, the conversation on screen, its save status, the draft and the typed title kept; then it works.
+  SCENARIOS.spaces_create_failures = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Keep this draft");
+    var plan = conversationsList([PLAN_ROW]);
+    var listedAfter = function (label) {
+      return until(function () {
+        return $("spaces-dialog").open && text($("spaces-dialog-title")) === "Research" &&
+          document.querySelector("#spaces-list .spaces-item") && !$("space-new").disabled;
+      }, label);
+    };
+    var close = async function () { $("spaces-close").click(); await a.wait(80); };
+    // An uncertain outcome (503): said, and still said once the list is read again.
+    a.respondWith({ status: 503, json: { error: "service_unavailable" } }, plan);
+    $("space-new").click();
+    await listedAfter("after 503");
+    await a.wait(40);
+    creationState(a, "uncertain-503");
+    a.respondWith(spacesList([{ id: SPACE_A, name: "Research", conversation_count: 1, updated_at: AT }]), plan);
+    await a.spacesBack();
+    await a.clickSpacesItem(0);
+    await listedAfter("relisted");
+    await a.wait(40);
+    creationState(a, "uncertain-relisted");
+    await close();
+    // A confirmed refusal (409).
+    a.respondWith({ status: 409, json: { error: "conversation_limit_reached" } }, plan);
+    $("space-new").click();
+    await listedAfter("after 409");
+    await a.wait(40);
+    creationState(a, "refused-409");
+    await close();
+    // No answer (a lost connection).
+    a.respondWith({ reject: "Failed to fetch" }, plan);
+    $("space-new").click();
+    await listedAfter("after lost");
+    await a.wait(40);
+    creationState(a, "lost");
+    await close();
+    // An exception thrown at once by the request itself.
+    a.respondWith({ throwNow: "HARNESS-THROWN" }, plan);
+    $("space-new").click();
+    await listedAfter("after thrown");
+    await a.wait(40);
+    creationState(a, "thrown");
+    await close();
+    // A 201 whose body cannot be read, then a 201 without a valid conversation.
+    a.respondWith({ status: 201, bodyError: true }, plan);
+    $("space-new").click();
+    await listedAfter("after unreadable");
+    await a.wait(40);
+    creationState(a, "unreadable");
+    await close();
+    a.respondWith({ status: 201, json: { conversation: { id: "../../api/chat", title: "x" } } }, plan);
+    $("space-new").click();
+    await listedAfter("after malformed");
+    await a.wait(40);
+    creationState(a, "malformed");
+    await close();
+    // The dialog's New conversation with a title: refused (422), said, the title kept; then created with it.
+    a.respondWith(plan, { status: 422, json: { error: "invalid_request" } });
+    $("space-conversations").click();
+    await listedAfter("dialog");
+    await a.createInSpaces("Launch plan");
+    await a.wait(40);
+    creationState(a, "dialog-refused");
+    a.respondWith(createdConversation(CONV_NEW, "Launch plan"));
+    $("spaces-new").requestSubmit();
+    await until(function () { return text($("space-bar-title")) === "Launch plan" && !$("spaces-dialog").open; }, "created");
+    await a.wait(60);
+    creationState(a, "created");
+    a.respondWith(storedExchange(CONV_NEW));
+    a.clickSend();
+    await until(function () { return document.querySelector("#thread .msg-user"); }, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    a.snap("end");
+  };
+
+  // A message save still pending: New conversation does not interrupt or redirect it; once it is saved, the next
+  // creation works and the next message goes to the new conversation.
+  SCENARIOS.spaces_create_while_saving = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.respondWith({ defer: "save" });
+    await a.send("Question for Plan");
+    creationState(a, "saving");
+    $("space-new").click();
+    await a.wait(30);
+    creationState(a, "new-while-saving");
+    await a.settle("save", storedExchange(CONV_A, "Plan reply."));
+    await until(function () { return $("space-save").getAttribute("data-state") === "saved"; }, "saved");
+    creationState(a, "saved");
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    creationState(a, "entered");
+    a.respondWith(storedExchange(CONV_NEW, "New reply."));
+    await a.send("Question for the new one");
+    await until(function () { return $("space-save").getAttribute("data-state") === "saved"; }, "saved again");
+    creationState(a, "sent-new");
+    a.snap("end");
+  };
+
+  // Exit Space while a creation is pending: the late confirmation never enters it (it is listed in My Spaces, not
+  // marked), and the temporary conversation can be used meanwhile.
+  SCENARIOS.spaces_create_exit_while_pending_1280x800 = async function (a) {
+    navLists();
+    await a.wait(60);
+    await until(function () { return navTree("side").querySelectorAll(".nav-space-toggle").length === 2; }, "side listed");
+    navTree("side").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("side", 1); }, "conversations");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("side", 0).click();
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Plan"; }, "Plan");
+    await a.wait(60);
+    a.type("Draft after leaving");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    await a.leaveSpace();
+    await a.wait(40);
+    creationState(a, "left");
+    // The server lists it from now on (any read of the list after this sees it).
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([
+      { id: CONV_NEW, title: null, message_count: 0, last_message_at: null, updated_at: AT }, PLAN_ROW,
+      { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT }]);
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await a.wait(80);
+    creationState(a, "late-created");
+    a.respondWith(ok("A temporary answer.", "s-1"));
+    a.clickSend();
+    await until(function () { return document.querySelector("#thread .msg-user"); }, "temporary sent");
+    await a.wait(80);
+    creationState(a, "sent-temporary");
+    a.snap("end");
+  };
+
+  // Another account signs in while a creation is pending: the guard is released, nothing is entered for either
+  // account, and the late answer changes nothing.
+  SCENARIOS.spaces_greeting_creation_account_switch = async function (a) {
+    await settled();
+    await toPlan(a);
+    a.type("A draft for this account");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    creationAccountSwitched = true;              // From now on the server names another account.
+    setPageVisibility("hidden");
+    setPageVisibility("visible");
+    await settled();
+    creationState(a, "switched");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await a.wait(80);
+    creationState(a, "late-answer");
+    a.snap("end");
+  };
+
+  // ---- Spaces lifecycle completion (2026-12-05) ------------------------------------------------------------------------
+  var BUDGET_ROW = { id: CONV_B, title: "Budget", message_count: 2, last_message_at: AT, updated_at: AT };
+  function newRow(id, title) {
+    return { id: id, title: title === undefined ? null : title, message_count: 0, last_message_at: null, updated_at: AT };
+  }
+  function dialogListed(label, count) {
+    return until(function () {
+      var items = document.querySelectorAll("#spaces-list .spaces-item").length;
+      return $("spaces-dialog").open && text($("spaces-dialog-title")) === "Research" &&
+        (count === undefined ? items > 0 : items === count) && text($("spaces-status")) !== "Loading…";
+    }, label);
+  }
+  function untilUsers(n, label) {
+    return until(function () { return document.querySelectorAll("#thread .msg-user").length === n; }, label);
+  }
+  async function toPlanSide(a) {
+    navLists();
+    await a.wait(60);
+    await until(function () { return navTree("side").querySelectorAll(".nav-space-toggle").length === 2; }, "side listed");
+    navTree("side").querySelector(".nav-space-toggle").click();
+    await until(function () { return navConv("side", 1); }, "conversations");
+    a.respondWith(conversationAnswer(CONV_A, "Plan", "Plan"));
+    navConv("side", 0).click();
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Plan"; }, "Plan");
+    await a.wait(60);
+  }
+
+  // An account check (the tab hidden and shown) while a creation is pending: the answer that arrives during the check
+  // waits for the same account to be confirmed, then opens the new conversation (the draft goes there); a check
+  // answered before the creation leaves it pending, and one request only is made.
+  SCENARIOS.spaces_greeting_creation_reconfirm = async function (a) {
+    await settled();
+    await toPlan(a);
+    a.type("Draft for the new conversation");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    meHold = "me1";
+    setPageVisibility("hidden");
+    setPageVisibility("visible");
+    await until(function () { return deferred.me1; }, "asked");
+    meHold = null;
+    creationState(a, "covered");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await a.wait(60);
+    creationState(a, "answered-while-covered");
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await untilEntered(CONV_NEW);
+    creationState(a, "confirmed");
+    a.respondWith(storedExchange(CONV_NEW));
+    a.clickSend();
+    await untilUsers(1, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    a.respondWith({ defer: "create2" });
+    $("space-new").click();
+    await a.wait(20);
+    meHold = "me2";
+    setPageVisibility("hidden");
+    setPageVisibility("visible");
+    await until(function () { return deferred.me2; }, "asked again");
+    meHold = null;
+    await a.settle("me2", ME_NAMED("FoxTrout"));
+    await a.wait(60);
+    $("space-new").click();
+    await a.wait(30);
+    creationState(a, "reconfirmed-while-pending");
+    await a.settle("create2", createdConversation(CONV_NEW2, null));
+    await untilEntered(CONV_NEW2);
+    creationState(a, "entered-2");
+    a.snap("end");
+  };
+
+  // The account switched away from and back to (another window's notice) while a creation is pending: the account's
+  // content leaves the page and comes back as it was; the creation is not waited for any more, but its request stays
+  // the account's: no second request until its outcome is known and, being uncertain (its answer arrived after the
+  // content was withheld), until the Space's list has been read again and shown.
+  // Another tab's sign-in/sign-out notice, on the app's same-origin channel. The channel stays open for the page's life,
+  // as another tab's does: an unreferenced one may be collected before its message is delivered (an intermittent
+  // "never appeared: asked").
+  var otherTab = null;
+  function announceFromOtherTab() {
+    if (!otherTab) otherTab = new BroadcastChannel("kalillac-account");
+    otherTab.postMessage("auth-changed");
+  }
+  SCENARIOS.spaces_greeting_creation_return = async function (a) {
+    await settled();
+    await toPlan(a);
+    a.type("Draft kept for this account");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    meHold = "me1";
+    announceFromOtherTab();
+    await until(function () { return deferred.me1; }, "asked");
+    meHold = null;
+    creationState(a, "withheld");
+    a.respondWith({ status: 200, json: { space: { id: SPACE_A, name: "Research" } } },
+                  conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await until(function () {
+      return !$("space-bar").hidden && text($("space-bar-title")) === "Plan" &&
+        $("composer-input").value === "Draft kept for this account";
+    }, "restored");
+    await a.wait(60);
+    creationState(a, "returned");
+    a.respondWith(conversationsList([PLAN_ROW]));
+    $("space-new").click();
+    await dialogListed("refused while outstanding", 1);
+    await a.wait(40);
+    await a.createInSpaces("Another");
+    creationState(a, "refused-while-outstanding");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await a.wait(60);
+    creationState(a, "first-answered");
+    a.respondWith(conversationsList([newRow(CONV_NEW), PLAN_ROW]));
+    await a.createInSpaces("");
+    await dialogListed("reconciled", 2);
+    await a.wait(40);
+    creationState(a, "reconciled");
+    a.respondWith(createdConversation(CONV_NEW2, null));
+    await a.createInSpaces("");
+    await untilEntered(CONV_NEW2);
+    creationState(a, "created");
+    a.respondWith(storedExchange(CONV_NEW2));
+    a.clickSend();
+    await untilUsers(1, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    a.snap("end");
+  };
+
+  // A stalled creation: after the bounded wait the request is aborted, the outcome is said as uncertain, the Space's
+  // list is read again and shown, and the conversation on screen, its draft and its save status are as they were: the
+  // message goes to it. Then New conversation creates (once, as asked).
+  SCENARIOS.spaces_create_timeout = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Still for Plan");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    a.respondWith(conversationsList([PLAN_ROW]));
+    await a.fireCreationTimeouts();
+    await dialogListed("timed out", 1);
+    await a.wait(40);
+    creationState(a, "timed-out");
+    $("spaces-close").click();
+    await a.wait(80);
+    a.respondWith(storedExchange(CONV_A, "Plan reply."));
+    a.clickSend();
+    await untilUsers(2, "sent to Plan");
+    await a.wait(80);
+    creationState(a, "sent-to-plan");
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    creationState(a, "created");
+    a.snap("end");
+  };
+
+  // The server confirms a creation after the wait ended: it is listed (My Spaces and the dialog), never opened. A later
+  // creation's wait is not ended by that older answer; its own confirmation opens it.
+  SCENARIOS.spaces_create_late_after_timeout_1280x800 = async function (a) {
+    await toPlanSide(a);
+    a.type("Draft through both");
+    a.respondWith({ defer: "first", ignoreAbort: true });
+    $("space-new").click();
+    await a.wait(20);
+    a.respondWith(conversationsList([PLAN_ROW, BUDGET_ROW]));
+    await a.fireCreationTimeouts();
+    await dialogListed("timed out", 2);
+    await a.wait(40);
+    creationState(a, "timed-out");
+    // The server lists what it created from now on.
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([newRow(CONV_NEW), PLAN_ROW, BUDGET_ROW]);
+    await a.settle("first", createdConversation(CONV_NEW, null));
+    await a.wait(60);
+    creationState(a, "first-late-in-dialog");
+    $("spaces-close").click();
+    await a.wait(80);
+    a.respondWith({ defer: "second" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "second-pending");
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([newRow(CONV_NEW2), newRow(CONV_NEW), PLAN_ROW, BUDGET_ROW]);
+    await a.settle("second", createdConversation(CONV_NEW2, null));
+    await a.wait(100);
+    creationState(a, "second-answered");
+    await untilEntered(CONV_NEW2);
+    await a.wait(60);
+    creationState(a, "second-entered");
+    a.respondWith(storedExchange(CONV_NEW2));
+    a.clickSend();
+    await untilUsers(1, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    a.snap("end");
+  };
+
+  // An older creation's late answer arriving while a newer one is pending: the newer wait stays.
+  SCENARIOS.spaces_create_older_answer_1280x800 = async function (a) {
+    await toPlanSide(a);
+    a.type("Draft for the newer one");
+    a.respondWith({ defer: "first", ignoreAbort: true });
+    $("space-new").click();
+    await a.wait(20);
+    a.respondWith(conversationsList([PLAN_ROW, BUDGET_ROW]));
+    await a.fireCreationTimeouts();
+    await dialogListed("timed out", 2);
+    $("spaces-close").click();
+    await a.wait(80);
+    a.respondWith({ defer: "second" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "second-pending");
+    // The server lists what it created from now on.
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([newRow(CONV_NEW), PLAN_ROW, BUDGET_ROW]);
+    await a.settle("first", createdConversation(CONV_NEW, null));
+    await a.wait(60);
+    a.respondWith(storedExchange(CONV_A, "Wrong conversation."));
+    await a.pressEnter();
+    a.clickSend();
+    await a.wait(30);
+    creationState(a, "older-answered");
+    queue.length = 0;
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([newRow(CONV_NEW2), newRow(CONV_NEW), PLAN_ROW, BUDGET_ROW]);
+    await a.settle("second", createdConversation(CONV_NEW2, null));
+    await untilEntered(CONV_NEW2);
+    await a.wait(60);
+    creationState(a, "second-entered");
+    a.snap("end");
+  };
+
+  // The Conversations dialog dismissed while its creation is pending, and the customer moves elsewhere: the wait ends
+  // (the message box, its save status and Budget are usable), the Space bar's New conversation makes no second request
+  // meanwhile, and the late confirmation lists the conversation without opening it; the message goes to Budget.
+  SCENARIOS.spaces_create_dialog_dismissed_1280x800 = async function (a) {
+    await toPlanSide(a);
+    a.type("Draft for wherever I am");
+    a.respondWith(conversationsList([PLAN_ROW, BUDGET_ROW]), { defer: "create" });
+    $("space-conversations").click();
+    await dialogListed("dialog", 2);
+    await a.wait(40);
+    await a.createInSpaces("Dialog title");
+    creationState(a, "pending");
+    $("spaces-close").click();
+    await a.wait(80);
+    creationState(a, "dismissed");
+    a.respondWith(conversationsList([PLAN_ROW, BUDGET_ROW]));
+    $("space-new").click();
+    await dialogListed("bar refused", 2);
+    await a.wait(40);
+    creationState(a, "bar-refused");
+    $("spaces-dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+    $("spaces-dialog").close();
+    await a.wait(80);
+    a.respondWith(conversationAnswer(CONV_B, "Budget", "Budget"));
+    navTree("side").querySelector('[data-nav-key="c:' + SPACE_A + ':' + CONV_B + '"]').click();
+    await until(function () { return text($("space-bar-title")) === "Budget"; }, "Budget");
+    await a.wait(60);
+    creationState(a, "budget");
+    NAV_ANSWERS.conversations[SPACE_A] = conversationsList([newRow(CONV_NEW, "Dialog title"), PLAN_ROW, BUDGET_ROW]);
+    await a.settle("create", createdConversation(CONV_NEW, "Dialog title"));
+    await a.wait(80);
+    creationState(a, "late-created");
+    a.respondWith(storedExchange(CONV_B, "Budget reply."));
+    a.clickSend();
+    await untilUsers(2, "sent to Budget");
+    await a.wait(80);
+    creationState(a, "sent-to-budget");
+    a.snap("end");
+  };
+
+  // Escape (the dialog's cancel) while its creation is pending: the same as Close.
+  SCENARIOS.spaces_create_dialog_escape = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Draft for Plan");
+    a.respondWith(conversationsList([PLAN_ROW]), { defer: "create" });
+    $("space-conversations").click();
+    await dialogListed("dialog", 1);
+    await a.wait(40);
+    await a.createInSpaces("");
+    $("spaces-dialog").dispatchEvent(new Event("cancel", { cancelable: true }));
+    $("spaces-dialog").close();
+    await a.wait(80);
+    creationState(a, "escaped");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await a.wait(80);
+    creationState(a, "late-created");
+    a.respondWith(storedExchange(CONV_A, "Plan reply."));
+    a.clickSend();
+    await untilUsers(2, "sent to Plan");
+    await a.wait(80);
+    creationState(a, "sent-to-plan");
+    a.snap("end");
+  };
+
+  // An exception while the outcome is being shown: the wait still ends (nothing stays disabled), and the uncertain
+  // outcome is reconciled before another creation is made.
+  SCENARIOS.spaces_create_exception_in_answer = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Kept draft");
+    var real = HTMLDialogElement.prototype.showModal;
+    HTMLDialogElement.prototype.showModal = function () { throw new Error("HARNESS-SHOWMODAL"); };
+    a.respondWith({ status: 503, json: { error: "database_unavailable" } });
+    $("space-new").click();
+    await a.wait(80);
+    HTMLDialogElement.prototype.showModal = real;
+    creationState(a, "thrown");
+    a.respondWith(conversationsList([PLAN_ROW]));
+    $("space-new").click();
+    await dialogListed("reconciled", 1);
+    await a.wait(40);
+    creationState(a, "reconciled");
+    $("spaces-close").click();
+    await a.wait(80);
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    creationState(a, "created");
+    a.snap("end");
+  };
+
+  // Which answers are confirmed refusals (the server's own codes for what it refuses before writing) and which are
+  // uncertain (any other 4xx, a proxy's page, a 408, 429 or 499).
+  SCENARIOS.spaces_create_refusal_contract = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Kept draft");
+    var plan = conversationsList([PLAN_ROW]);
+    var cases = [
+      ["404-not_found", { status: 404, json: { error: "not_found" } }],
+      ["404-html", { status: 404, body: "<html>Not Found</html>", contentType: "text/html" }],
+      ["409-limit", { status: 409, json: { error: "conversation_limit_reached" } }],
+      ["409-other", { status: 409, json: { error: "version_conflict" } }],
+      ["403-origin", { status: 403, json: { error: "origin_rejected" } }],
+      ["413-body", { status: 413, json: { error: "body_too_large" } }],
+      ["422-invalid", { status: 422, json: { error: "invalid_request" } }],
+      ["400-query", { status: 400, json: { error: "query_not_allowed" } }],
+      ["408", { status: 408, json: { error: "request_timeout" } }],
+      ["429", { status: 429, json: { error: "busy" } }],
+      ["499", { status: 499, json: { error: "request_cancelled" } }],
+      ["422-no-code", { status: 422, json: {} }]
+    ];
+    for (var i = 0; i < cases.length; i++) {
+      a.respondWith(cases[i][1], plan);
+      $("space-new").click();
+      await dialogListed(cases[i][0], 1);
+      await a.wait(40);
+      creationState(a, cases[i][0]);
+      $("spaces-close").click();
+      await a.wait(80);
+    }
+    a.snap("end");
+  };
+
+  // ---- Targeted Spaces corrections (2026-12-06) -------------------------------------------------------------------
+  // A Space of 51 conversations: the Spaces list counts them all; a first page lists 50 and points to the rest.
+  function earlierRow(i) {
+    return { id: "abcdef01-0000-4000-8000-" + ("000000000000" + i.toString(16)).slice(-12), title: "Earlier " + i,
+             message_count: 2, last_message_at: AT, updated_at: AT };
+  }
+  function firstFifty() {
+    var rows = [PLAN_ROW];
+    for (var i = 1; i <= 49; i++) rows.push(earlierRow(i));
+    return rows;
+  }
+  function pageWithMore(rows) { return { status: 200, json: { conversations: rows, next_cursor: "cursor-NEXT_1" } }; }
+  function researchCounting(n) {
+    return spacesList([{ id: SPACE_A, name: "Research", conversation_count: n, updated_at: AT }]);
+  }
+  function sideCount() {
+    var badge = navTree("side").querySelector(".nav-count");
+    return badge ? text(badge) : null;
+  }
+  async function toPlanPaged(a) {
+    a.respondWith(researchCounting(51), pageWithMore(firstFifty()), conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Plan"; }, "Plan");
+  }
+
+  // Codex's scenario: My Spaces' first page of the Space (50 of 51) is held, a conversation is created, then the page
+  // is released. The created conversation stays listed and current, and the count is 52 (the Spaces list's 51, read
+  // before the creation was sent, and the one created), also after the server's own count is read again.
+  SCENARIOS.spaces_create_paginated_count_1280x800 = async function (a) {
+    NAV_ANSWERS.spaces = researchCounting(51);
+    NAV_ANSWERS.conversations[SPACE_A] = { defer: "page1" };
+    await a.wait(60);
+    await until(function () { return sideCount() === "51"; }, "counted");
+    creationState(a, "counted");
+    await toPlanPaged(a);
+    await until(function () { return deferred.page1; }, "first page asked");
+    await a.wait(40);
+    a.type("For the new conversation");
+    creationState(a, "page-held");
+    // The server's count once CONV_NEW is created: what a Spaces read asked after its confirmation answers.
+    NAV_ANSWERS.spaces = researchCounting(52);
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    await a.wait(40);
+    creationState(a, "created-page-held");
+    await a.settle("page1", pageWithMore(firstFifty()));
+    await until(function () { return navConv("side", 0); }, "page shown");
+    await a.wait(60);
+    creationState(a, "page-released");
+    a.respondWith(storedExchange(CONV_NEW));
+    a.clickSend();
+    await untilUsers(1, "sent");
+    await a.wait(80);
+    creationState(a, "sent");
+    NAV_ANSWERS.spaces = researchCounting(52);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore([newRow(CONV_NEW)].concat(firstFifty().slice(0, 49)));
+    $("spaces-side-toggle").click();
+    $("spaces-side-toggle").click();
+    await a.wait(150);
+    creationState(a, "read-again");
+    a.snap("end");
+  };
+
+  // The Spaces read behind the count overlaps a creation: answered while it is pending, with the server's count that
+  // already includes it, and a first page that does not list it yet. Confirmed afterwards, the conversation is not
+  // added on top of that count: the Spaces are read again, and the count stays 52 (never 53).
+  SCENARIOS.spaces_create_count_overlap_1280x800 = async function (a) {
+    NAV_ANSWERS.spaces = researchCounting(51);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(firstFifty());
+    await a.wait(60);
+    await until(function () { return sideCount() === "51"; }, "counted");
+    await toPlanPaged(a);
+    await until(function () { return navConv("side", 49); }, "first page shown");
+    await a.wait(40);
+    a.type("Overlapping draft");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(20);
+    creationState(a, "pending");
+    NAV_ANSWERS.spaces = { defer: "overlap" };
+    $("spaces-side-toggle").click();
+    $("spaces-side-toggle").click();
+    await until(function () { return deferred.overlap; }, "overlap asked");
+    await a.settle("overlap", researchCounting(52));
+    await a.wait(80);
+    creationState(a, "overlap-answered");
+    NAV_ANSWERS.spaces = researchCounting(52);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore([newRow(CONV_NEW)].concat(firstFifty().slice(0, 49)));
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await untilEntered(CONV_NEW);
+    await a.wait(150);
+    creationState(a, "confirmed");
+    a.snap("end");
+  };
+
+  // An uncertain creation whose reconciling read of the Space's list fails, by an HTTP failure and then by a rejected
+  // request: the warning stays said beside the failure, with Try again for the list; the draft and Plan are kept and
+  // nothing is created meanwhile (no automatic retry). Try again then reads it, and only then can another be created.
+  SCENARIOS.spaces_create_uncertain_list_fails = async function (a) {
+    await a.wait(60);
+    await toPlan(a);
+    a.type("Kept for Plan");
+    function listReads() {
+      return requests.filter(function (r) { return (r.method || "GET") === "GET" && /\/conversations\?limit=50$/.test(r.url); }).length;
+    }
+    a.respondWith({ status: 503, json: { error: "database_unavailable" } }, { status: 500, json: { error: "internal" } });
+    $("space-new").click();
+    function listFailed() {
+      return $("spaces-dialog").open && text($("spaces-status")).indexOf("couldn't load") !== -1;
+    }
+    await until(listFailed, "list failed");
+    await a.wait(40);
+    creationState(a, "http-failed");
+    a.respondWith({ reject: "network down" });
+    await a.createInSpaces("");
+    await until(function () { return listFailed() && listReads() === 3; }, "rejected");
+    await a.wait(40);
+    creationState(a, "rejected");
+    a.respondWith(conversationsList([PLAN_ROW]));
+    document.querySelector("#spaces-list .spaces-more-row button").click();
+    await dialogListed("reconciled", 1);
+    await a.wait(40);
+    creationState(a, "reconciled");
+    $("spaces-close").click();
+    await a.wait(80);
+    a.respondWith(storedExchange(CONV_A, "Plan reply."));
+    a.clickSend();
+    await untilUsers(2, "sent to Plan");
+    await a.wait(80);
+    creationState(a, "sent-to-plan");
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    creationState(a, "created");
+    a.snap("end");
+  };
+
+  // ---- Targeted deletion count correction (2026-12-06) ------------------------------------------------------------
+  var EARLIER_1 = "abcdef01-0000-4000-8000-000000000001";
+  var EARLIER_1_KEY = "c:" + SPACE_A + ":" + EARLIER_1;
+  // The Space's first page once "Earlier 1" is deleted: 50 rows again (the next one moves up), more to come.
+  function fiftyWithout1() {
+    var rows = firstFifty().filter(function (r) { return r.id !== EARLIER_1; });
+    rows.push(earlierRow(50));
+    return rows;
+  }
+  function deletionState(a, label) {
+    creationState(a, label);
+    var state = steps[steps.length - 1];
+    state.rows = conversationRows();
+    state.deleteRequests = requests.filter(function (r) { return r.method === "DELETE"; }).map(function (r) {
+      return r.method + " " + r.url;
+    });
+    state.asking = !!$("space-ask").open;
+  }
+  function toggleSide() {
+    $("spaces-side-toggle").click();
+    $("spaces-side-toggle").click();
+  }
+  // Plan open from a Space of 51 conversations (My Spaces counts 51, its first page shown), a draft typed, and the
+  // Conversations dialog showing that Space's first page.
+  async function researchDialog(a) {
+    NAV_ANSWERS.spaces = researchCounting(51);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(firstFifty());
+    await a.wait(60);
+    await until(function () { return sideCount() === "51"; }, "counted");
+    await toPlanPaged(a);
+    await until(function () { return navConv("side", 49); }, "first page shown");
+    await a.wait(40);
+    a.type("Draft kept for Plan");
+    a.respondWith(researchCounting(51), pageWithMore(firstFifty()));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return conversationRows().length === 50; }, "dialog listed");
+    await a.wait(40);
+  }
+  // Earlier 1 (not the open conversation) is deleted from the dialog; its DELETE answer is held as "delete".
+  async function deleteEarlier1(a) {
+    a.respondWith({ defer: "delete" });
+    await conversationMenu(1, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await until(function () { return deferred.delete; }, "delete sent");
+  }
+  async function untilDeleted() {
+    await until(function () { return text($("spaces-status")) === "Conversation deleted."; }, "deleted");
+    await wait(80);
+  }
+
+  // Codex's first finding: the Spaces read behind the count is answered after the server committed the deletion but
+  // before its 204 arrives (the count already leaves it out; My Spaces' re-read of the list is still on its way). The
+  // 204 must not take it away again: the count is hidden and read again, and is 50, never 49.
+  SCENARIOS.spaces_delete_count_read_committed_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deleteEarlier1(a);
+    deletionState(a, "pending");
+    NAV_ANSWERS.spaces = researchCounting(50);
+    NAV_ANSWERS.conversations[SPACE_A] = { defer: "relist" };
+    toggleSide();
+    await until(function () { return deferred.relist; }, "relist asked");
+    await until(function () { return sideCount() === "50"; }, "committed count read");
+    await a.wait(40);
+    deletionState(a, "committed-read");
+    NAV_ANSWERS.spaces = { defer: "reread" };
+    await a.settle("delete", { status: 204, body: "" });
+    await untilDeleted();
+    deletionState(a, "deleted");
+    if (deferred.reread) await a.settle("reread", researchCounting(50));
+    await a.wait(80);
+    deletionState(a, "reread");
+    NAV_ANSWERS.spaces = researchCounting(50);
+    await a.settle("relist", pageWithMore(fiftyWithout1()));
+    await a.wait(80);
+    deletionState(a, "relisted");
+    // The dialog's next page (its cursor follows the first page read before the deletion): one row, Earlier 50.
+    a.respondWith({ status: 200, json: { conversations: [earlierRow(50)], next_cursor: null } });
+    var more = Array.prototype.filter.call(document.querySelectorAll("#spaces-list .spaces-more-row button"),
+                                           function (b) { return text(b) === "Show more conversations"; })[0];
+    if (more) more.click();
+    await until(function () { return conversationRows().length === 50; }, "dialog's next page");
+    await a.wait(40);
+    deletionState(a, "next-page");
+    a.snap("end");
+  };
+
+  // Codex's second finding: a Spaces read asked before the deletion is answered after its 204 with the total from
+  // before it; a page of the Space's conversations asked before it arrives last and still lists it. Neither restores
+  // the outdated count or the deleted conversation: that read is not applied but read again (50), the row stays gone.
+  SCENARIOS.spaces_delete_count_read_stale_1280x800 = async function (a) {
+    await researchDialog(a);
+    NAV_ANSWERS.conversations[SPACE_A] = { defer: "relist" };
+    toggleSide();
+    await until(function () { return deferred.relist; }, "relist asked");
+    NAV_ANSWERS.spaces = { defer: "before" };
+    toggleSide();
+    await until(function () { return deferred.before; }, "before asked");
+    await a.wait(40);
+    deletionState(a, "reads-pending");
+    await deleteEarlier1(a);
+    NAV_ANSWERS.spaces = { defer: "reread" };
+    await a.settle("delete", { status: 204, body: "" });
+    await untilDeleted();
+    deletionState(a, "deleted");
+    await a.settle("before", researchCounting(51));
+    await a.wait(80);
+    deletionState(a, "stale-answered");
+    if (deferred.reread) await a.settle("reread", researchCounting(50));
+    await a.wait(80);
+    deletionState(a, "reread");
+    NAV_ANSWERS.spaces = researchCounting(50);
+    await a.settle("relist", pageWithMore(firstFifty()));
+    await a.wait(80);
+    deletionState(a, "stale-page");
+    a.snap("end");
+  };
+
+  // A creation and a deletion overlapping one Spaces read: the read is asked before a conversation is created, the
+  // created conversation is then deleted, and the read is answered last (with the server's total between the two).
+  // The count is 52 after the creation, 51 after the deletion (added once, taken away once), and stays 51 when the
+  // overlapping read arrives (not applied, read again) and when read again (never 52).
+  SCENARIOS.spaces_create_delete_count_overlap_1280x800 = async function (a) {
+    NAV_ANSWERS.spaces = researchCounting(51);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(firstFifty());
+    await a.wait(60);
+    await until(function () { return sideCount() === "51"; }, "counted");
+    await toPlanPaged(a);
+    await until(function () { return navConv("side", 49); }, "first page shown");
+    await a.wait(40);
+    NAV_ANSWERS.spaces = { defer: "span" };
+    toggleSide();
+    await until(function () { return deferred.span; }, "span asked");
+    a.respondWith(createdConversation(CONV_NEW, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW);
+    await a.wait(40);
+    deletionState(a, "created");
+    var withNew = [newRow(CONV_NEW)].concat(firstFifty().slice(0, 49));
+    a.respondWith(researchCounting(52), pageWithMore(withNew));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return conversationRows().length === 50; }, "dialog listed");
+    await a.wait(40);
+    a.respondWith({ defer: "delete" });
+    await conversationMenu(0, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await until(function () { return deferred.delete; }, "delete sent");
+    NAV_ANSWERS.spaces = { defer: "final" };
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(firstFifty());
+    await a.settle("delete", { status: 204, body: "" });
+    await untilDeleted();
+    deletionState(a, "deleted");
+    await a.settle("span", researchCounting(52));
+    await a.wait(80);
+    deletionState(a, "span-answered");
+    if (deferred.final) await a.settle("final", researchCounting(51));
+    await a.wait(150);
+    deletionState(a, "final");
+    a.snap("end");
+  };
+
+  // A deletion whose answer never arrives (the request rejected): the server may or may not have made it, so the
+  // count is hidden and the Spaces read again; nothing is sent again. Here the server had made it: 50.
+  SCENARIOS.spaces_delete_count_unknown_outcome_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deleteEarlier1(a);
+    NAV_ANSWERS.spaces = { defer: "reread" };
+    RECON.list = pageWithMore(fiftyWithout1());
+    RECON.check = { defer: "check" };
+    reconAnswers(SPACE_A);
+    await a.settle("delete", { reject: "network down" });
+    await until(function () { return text($("space-ask-error")) !== ""; }, "failed");
+    await a.wait(80);
+    deletionState(a, "failed");
+    if (deferred.check) await a.settle("check", { status: 404, json: { error: "not_found" } });
+    if (deferred.reread) await a.settle("reread", researchCounting(50));
+    await a.wait(150);
+    deletionState(a, "reread");
+    a.snap("end");
+  };
+
+  // ---- Conversation state reconciliation (2026-12-06) -------------------------------------------------------------
+  // My Spaces' background reads of a Space (fetch priority "low") answered from RECON: its list, or one conversation
+  // read to settle a deletion not known to have been made (".../conversations/{id}?limit=1").
+  var RECON = { list: null, check: null };
+  function reconAnswers(spaceId) {
+    NAV_ANSWERS.conversations[spaceId] = function (url) {
+      return /\/conversations\/[^/?]+\?limit=1$/.test(url) ? RECON.check : RECON.list;
+    };
+  }
+  function researchOf(n) {
+    return spacesList([{ id: SPACE_A, name: "Research", conversation_count: n, updated_at: AT }]);
+  }
+  function researchAndOther(n) {
+    return spacesList([{ id: SPACE_A, name: "Research", conversation_count: n, updated_at: AT },
+                       { id: SPACE_B, name: "Notes", conversation_count: 0, updated_at: AT }]);
+  }
+  function reconState(a, label) {
+    deletionState(a, label);
+    var state = steps[steps.length - 1];
+    var side = $("spaces-side-tree");
+    state.sideNotes = side ? Array.prototype.map.call(side.querySelectorAll(".nav-note"), function (n) {
+      return text(n).replace(/\s+/g, " ").trim();
+    }) : [];
+    state.sideRetries = side ? Array.prototype.map.call(side.querySelectorAll(".nav-retry"), function (b) {
+      return [text(b), b.getAttribute("data-nav-key"), b.type];
+    }) : [];
+    state.dialogRetry = Array.prototype.filter.call(document.querySelectorAll("#spaces-list .spaces-more-row button"),
+      function (b) { return text(b) === "Try again"; }).map(function (b) {
+        return [text(b), b.getAttribute("aria-describedby"), b.type, b.disabled];
+      });
+    state.askError = text($("space-ask-error"));
+    state.checks = navRequests.filter(function (r) { return /\/conversations\/[^/?]+\?limit=1$/.test(r.url); })
+      .map(function (r) { return r.method + " " + r.url; });
+    state.messagePosts = requests.filter(function (r) { return r.method === "POST" && /\/messages$/.test(r.url); })
+      .map(function (r) { return r.url; });
+  }
+  function dialogTryAgain() {
+    return Array.prototype.filter.call(document.querySelectorAll("#spaces-list .spaces-more-row button"),
+                                       function (b) { return text(b) === "Try again"; })[0] || null;
+  }
+  async function sendToOpen(a, reply) {
+    if ($("spaces-dialog").open) $("spaces-close").click();
+    await a.wait(60);
+    var before = requests.filter(function (r) { return r.method === "POST" && /\/messages$/.test(r.url); }).length;
+    a.respondWith(storedExchange(CONV_A, reply || "Plan reply."));
+    a.clickSend();
+    await until(function () {
+      return requests.filter(function (r) { return r.method === "POST" && /\/messages$/.test(r.url); }).length > before;
+    }, "sent");
+    await a.wait(80);
+  }
+
+  // Finding 1: a deletion not known to have been made (an error answer), in a Space whose whole list is loaded. No
+  // count is shown -- not even the whole list's length -- until the conversation itself is read; an older list that
+  // still holds it changes nothing; a failed read keeps it unknown, said with Try again in the dialog and My Spaces;
+  // switching to another Space and back keeps it; the deletion is never sent again. Read as not found: 2.
+  SCENARIOS.spaces_delete_uncertain_full_list_1280x800 = async function (a) {
+    var rows = [PLAN_ROW, BUDGET_ROW, earlierRow(1)];
+    NAV_ANSWERS.spaces = researchOf(3);
+    RECON.list = conversationsList(rows);
+    RECON.check = { defer: "check-unused" };
+    reconAnswers(SPACE_A);
+    await a.wait(60);
+    await until(function () { return sideCount() === "3"; }, "counted");
+    a.respondWith(researchOf(3), conversationsList(rows), conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await a.clickSpacesItem(0);
+    await until(function () { return !$("space-bar").hidden && text($("space-bar-title")) === "Plan"; }, "Plan");
+    await until(function () { return navConv("side", 2); }, "side listed");
+    await a.wait(40);
+    a.type("Draft kept for Plan");
+    a.respondWith(researchOf(3), conversationsList(rows));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return conversationRows().length === 3; }, "dialog listed");
+    await a.wait(40);
+    reconState(a, "listed");
+    // A read of the Space's list asked before the deletion, still on its way.
+    RECON.list = { defer: "old-list" };
+    toggleSide();
+    await until(function () { return deferred["old-list"]; }, "old list asked");
+    // The deletion: an error answer (the server had in fact deleted it).
+    NAV_ANSWERS.spaces = researchOf(2);
+    RECON.check = { defer: "check1" };
+    a.respondWith({ status: 503, json: { error: "database_unavailable" } });
+    await conversationMenu(2, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await until(function () { return text($("space-ask-error")) !== ""; }, "uncertain");
+    await a.wait(60);
+    reconState(a, "uncertain");
+    $("space-ask-cancel").click();
+    await a.wait(40);
+    await a.settle("old-list", conversationsList(rows));
+    await a.wait(80);
+    reconState(a, "old-list");
+    if (deferred.check1) await a.settle("check1", { reject: "network down" });
+    await a.wait(80);
+    reconState(a, "check-failed");
+    // Another Space, then back: the list is read again, and so is the conversation (still failing).
+    a.respondWith(researchAndOther(2), conversationsList([]));
+    $("spaces-back").click();
+    await until(function () { return document.querySelectorAll("#spaces-list .spaces-item").length === 2; }, "spaces");
+    await a.clickSpacesItem(1);
+    await until(function () { return text($("spaces-dialog-title")) === "Notes"; }, "other space");
+    await a.wait(60);
+    reconState(a, "other-space");
+    RECON.check = { defer: "check2" };
+    a.respondWith(researchAndOther(2), conversationsList(rows));
+    $("spaces-back").click();
+    await until(function () { return document.querySelectorAll("#spaces-list .spaces-item").length === 2; }, "spaces again");
+    await a.clickSpacesItem(0);
+    await until(function () { return conversationRows().length === 3; }, "back in Research");
+    await a.wait(40);
+    reconState(a, "rechecking");
+    if (deferred.check2) await a.settle("check2", { status: 503, json: { error: "database_unavailable" } });
+    await a.wait(60);
+    reconState(a, "check-failed-2");
+    // Try again (the dialog's): the list and the conversation are read again, nothing is deleted again.
+    RECON.check = { defer: "check3" };
+    a.respondWith(conversationsList([PLAN_ROW, BUDGET_ROW]));
+    var again = dialogTryAgain();
+    if (again) again.click();
+    await until(function () { return conversationRows().length === 2; }, "list read again");
+    await a.wait(40);
+    // A read of My Spaces' list asked before the conversation is settled, answered after it (still holding it).
+    RECON.list = { defer: "old-list-2" };
+    toggleSide();
+    await until(function () { return deferred["old-list-2"]; }, "old list 2 asked");
+    reconState(a, "retried");
+    if (deferred.check3) await a.settle("check3", { status: 404, json: { error: "not_found" } });
+    await a.wait(120);
+    reconState(a, "resolved");
+    RECON.list = conversationsList([PLAN_ROW, BUDGET_ROW]);
+    await a.settle("old-list-2", conversationsList(rows));
+    await a.wait(80);
+    reconState(a, "old-list-2");
+    await sendToOpen(a);
+    reconState(a, "sent");
+    a.snap("end");
+  };
+
+  // Finding 2 (Codex's scenario): a creation's successful answer is held; a list read finds the created conversation;
+  // it is deleted (204); the creation's answer is then released. It is never opened, listed, counted again or chosen:
+  // Plan stays on screen with its draft, the creation's guard is released, Send goes to Plan, and the next New
+  // conversation is created and opened. The count waits for the creation's answer (the deletion may be of its
+  // conversation), then is 51: the creation added once, the deletion taken away once.
+  SCENARIOS.spaces_create_late_after_deleted_1280x800 = async function (a) {
+    NAV_ANSWERS.spaces = researchCounting(51);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(firstFifty());
+    await a.wait(60);
+    await until(function () { return sideCount() === "51"; }, "counted");
+    await toPlanPaged(a);
+    await until(function () { return navConv("side", 49); }, "first page shown");
+    await a.wait(40);
+    a.type("Draft kept for Plan");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(40);
+    reconState(a, "creating");
+    a.respondWith(researchCounting(52), pageWithMore([newRow(CONV_NEW)].concat(firstFifty().slice(0, 49))));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return conversationRows().length === 50; }, "found");
+    await a.wait(40);
+    reconState(a, "found");
+    a.respondWith({ status: 204, body: "" });
+    await conversationMenu(0, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await untilDeleted();
+    reconState(a, "deleted");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await a.wait(120);
+    reconState(a, "late-created");
+    await sendToOpen(a);
+    reconState(a, "sent");
+    // The server's state once CONV_NEW2 is created (a re-read of My Spaces asked after its confirmation shows it).
+    NAV_ANSWERS.spaces = researchCounting(52);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore([newRow(CONV_NEW2)].concat(firstFifty().slice(0, 49)));
+    a.respondWith(createdConversation(CONV_NEW2, null));
+    $("space-new").click();
+    await untilEntered(CONV_NEW2);
+    await a.wait(40);
+    reconState(a, "created-again");
+    a.snap("end");
+  };
+
+  // An answer that opens a conversation, asked before the conversation was deleted (204) and arriving after: it never
+  // opens it. Plan stays on screen with its draft, and Send goes to Plan.
+  SCENARIOS.spaces_open_late_after_deleted_1280x800 = async function (a) {
+    await researchDialog(a);
+    a.respondWith({ defer: "open" });
+    await a.clickSpacesItem(1);
+    await until(function () { return deferred.open; }, "opening");
+    a.respondWith({ status: 204, body: "" });
+    await conversationMenu(1, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await untilDeleted();
+    NAV_ANSWERS.spaces = researchCounting(50);                       // The server's state since.
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(fiftyWithout1());
+    reconState(a, "deleted");
+    await a.settle("open", conversationAnswer(EARLIER_1, "Earlier 1", "Earlier"));
+    await a.wait(120);
+    reconState(a, "late-open");
+    await sendToOpen(a);
+    reconState(a, "sent");
+    a.snap("end");
+  };
+
+  // A deletion not known to have been made (no answer), deleted again by the customer (their own choice, never
+  // automatic: 204), through a same-account check, then its conversation read as not found: counted once (50, never
+  // 49), and Send goes to Plan.
+  SCENARIOS.spaces_delete_uncertain_reconfirm_once_1280x800 = async function (a) {
+    await researchDialog(a);
+    RECON.list = pageWithMore(firstFifty());
+    RECON.check = { defer: "check1" };
+    reconAnswers(SPACE_A);
+    a.respondWith({ reject: "network down" });
+    await conversationMenu(1, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await until(function () { return text($("space-ask-error")) !== ""; }, "uncertain");
+    await a.wait(60);
+    reconState(a, "uncertain");
+    NAV_ANSWERS.spaces = researchCounting(50);
+    RECON.list = pageWithMore(fiftyWithout1());
+    a.respondWith({ status: 204, body: "" });
+    $("space-ask-confirm").click();
+    await untilDeleted();
+    reconState(a, "confirmed");
+    meHold = "me1";
+    setPageVisibility("hidden");
+    setPageVisibility("visible");
+    await until(function () { return deferred.me1; }, "account asked");
+    meHold = null;
+    await a.wait(40);
+    reconState(a, "covered");
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await a.wait(150);
+    reconState(a, "reconfirmed");
+    if (deferred.check1) await a.settle("check1", { status: 404, json: { error: "not_found" } });
+    await a.wait(150);
+    reconState(a, "checked");
+    await sendToOpen(a);
+    reconState(a, "sent");
+    a.snap("end");
+  };
+
+
+  // ---- Active conversation deletion safety (2026-12-06) -----------------------------------------------------------
+  // Plan (open, its draft typed) is deleted from the Conversations dialog; the DELETE's answer is held as "delete".
+  async function deletePlan(a) {
+    a.respondWith({ defer: "delete" });
+    await conversationMenu(0, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await until(function () { return deferred.delete; }, "delete sent");
+  }
+  // The server's state once Plan is deleted.
+  function serverWithoutPlan() {
+    NAV_ANSWERS.spaces = researchCounting(50);
+    var rows = firstFifty().filter(function (r) { return r.id !== CONV_A; });
+    rows.push(earlierRow(50));
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(rows);
+  }
+  function chatPosts() {
+    return requests.filter(function (r) { return r.method === "POST" && r.url === "/api/chat"; }).length;
+  }
+  function spacePosts() {
+    return requests.filter(function (r) { return r.method === "POST" && /\/messages$/.test(r.url); }).length;
+  }
+  function activeState(a, label) {
+    reconState(a, label);
+    var state = steps[steps.length - 1];
+    state.navStatus = text($("spaces-side-status"));
+    state.chatPosts = chatPosts();
+    state.covered = document.documentElement.getAttribute("data-account-check");
+    state.accountCheck = !$("account-check").hidden;
+    state.notice = $("handoff-notice").hidden ? null : text($("handoff-notice-text"));
+  }
+  function cover(name) {
+    meHold = name;
+    setPageVisibility("hidden");
+    setPageVisibility("visible");
+    return until(function () { return deferred[name]; }, "account asked " + name).then(function () { meHold = null; });
+  }
+  // The message being sent from Plan (its draft), its answer held as "message".
+  async function sendHeld(a) {
+    if ($("spaces-dialog").open) $("spaces-close").click();
+    await a.wait(60);
+    a.respondWith({ defer: "message" });
+    a.clickSend();
+    await until(function () { return deferred.message; }, "message sent");
+    await a.wait(40);
+  }
+  // Send, once more: wherever the page sends it now (never anywhere when it refuses).
+  async function sendAgain(a, words) {
+    if (words) a.type(words);
+    var before = chatPosts() + spacePosts();
+    a.respondWith(ok("Temporary reply."));
+    a.clickSend();
+    await until(function () { return chatPosts() + spacePosts() > before; }, "sent again");
+    await a.wait(80);
+  }
+
+  // Codex's first finding: the open conversation's deletion is confirmed while the same account is being confirmed
+  // again (the 204 first, then the account). Left once the account is confirmed: its draft stays, unsent; said in My
+  // Spaces; Send never goes to the deleted conversation.
+  SCENARIOS.spaces_delete_active_during_check_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deletePlan(a);
+    await cover("me1");
+    await a.wait(40);
+    activeState(a, "covered");
+    serverWithoutPlan();
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(120);
+    activeState(a, "deleted-while-covered");
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await a.wait(150);
+    activeState(a, "reconfirmed");
+    await sendAgain(a);
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
+  // The other order: the account confirmed first, then the 204. Left at once.
+  SCENARIOS.spaces_delete_active_after_check_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deletePlan(a);
+    await cover("me1");
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await a.wait(150);
+    activeState(a, "reconfirmed");
+    serverWithoutPlan();
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(120);
+    activeState(a, "deleted");
+    await sendAgain(a);
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
+  // The account's content withheld (a change heard from another tab): the 204 reaches nothing on the page but is still
+  // recorded; the same account's answer reads Plan again (a read answered before the deletion committed) and never
+  // enters it. The draft is given back, unsent.
+  SCENARIOS.spaces_delete_active_while_withheld_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deletePlan(a);
+    meHold = "me1";
+    announceFromOtherTab();
+    await until(function () { return deferred.me1; }, "account asked");
+    meHold = null;
+    await a.wait(40);
+    activeState(a, "withheld");
+    serverWithoutPlan();
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(120);
+    activeState(a, "deleted-while-withheld");
+    a.respondWith({ status: 200, json: { space: { id: SPACE_A, name: "Research" } } },
+                  conversationAnswer(CONV_A, "Plan", "Plan"));
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await until(function () { return $("account-check").hidden; }, "account confirmed");
+    await a.wait(150);
+    activeState(a, "returned");
+    await sendAgain(a);
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
+  // Codex's second finding: the open conversation's deletion is confirmed while a message sent there is being answered
+  // (the 204 first, then the message's answer). The request is neither stopped nor sent again; its answer never says
+  // Saved; the conversation is left once it has ended; the next Send never goes to it.
+  SCENARIOS.spaces_delete_active_while_sending_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deletePlan(a);
+    await sendHeld(a);
+    activeState(a, "sending");
+    serverWithoutPlan();
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(120);
+    activeState(a, "deleted-while-sending");
+    await a.settle("message", storedExchange(CONV_A, "Plan reply."));
+    await a.wait(150);
+    activeState(a, "answered");
+    await sendAgain(a, "Next message");
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
+  // The other order: the message answered (and saved) first, then the 204: left at once.
+  SCENARIOS.spaces_delete_active_after_sending_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deletePlan(a);
+    await sendHeld(a);
+    await a.settle("message", storedExchange(CONV_A, "Plan reply."));
+    await a.wait(120);
+    activeState(a, "answered");
+    serverWithoutPlan();
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(120);
+    activeState(a, "deleted");
+    await sendAgain(a, "Next message");
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
+  // Both at once: a message being answered, the account being confirmed again, the 204, then the message's answer
+  // (under the cover: it cannot be left yet, and never says Saved), then the account: left.
+  SCENARIOS.spaces_delete_active_sending_and_check_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deletePlan(a);
+    await sendHeld(a);
+    await cover("me1");
+    serverWithoutPlan();
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(80);
+    await a.settle("message", storedExchange(CONV_A, "Plan reply."));
+    await a.wait(150);
+    activeState(a, "answered-while-covered");
+    await a.settle("me1", ME_NAMED("FoxTrout"));
+    await a.wait(150);
+    activeState(a, "reconfirmed");
+    await sendAgain(a, "Next message");
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
+  // Only the conversation deleted is left: another one's deletion confirmed while Plan's message is being answered
+  // changes nothing for Plan (Saved, current, and the next Send goes to Plan).
+  SCENARIOS.spaces_delete_active_other_while_sending_1280x800 = async function (a) {
+    await researchDialog(a);
+    await deleteEarlier1(a);
+    await sendHeld(a);
+    NAV_ANSWERS.spaces = researchCounting(50);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(fiftyWithout1());
+    await a.settle("delete", { status: 204, body: "" });
+    await a.wait(120);
+    await a.settle("message", storedExchange(CONV_A, "Plan reply."));
+    await a.wait(150);
+    activeState(a, "answered");
+    a.respondWith(storedExchange(CONV_A, "Plan again."));
+    a.type("Next message");
+    a.clickSend();
+    await until(function () { return spacePosts() === 2; }, "sent to Plan");
+    await a.wait(80);
+    activeState(a, "sent");
+    a.snap("end");
+  };
+
   // ---- run ---------------------------------------------------------------------
   window.addEventListener("load", function () {
     var scenario = SCENARIOS[scenarioName];
@@ -3756,6 +5737,7 @@
         modeRequests: modeRequests,
         planRequests: planRequests,
         meRequests: meRequests,
+        navRequests: navRequests,
         replacements: replacements,
         copied: copied,
         eraseTimers: eraseTimers.map(function (t) { return { cleared: t.cleared, fired: t.fired }; })

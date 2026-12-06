@@ -418,7 +418,10 @@ def test_a_homepage_message_without_an_account_record_is_neither_shown_nor_sent(
     home.wait_for("!document.getElementById('handoff-notice').hidden")
     settle(home, 0.8)
     after = state(home)
-    assert chats(site, start) == [] and after["draft"] == "" and "Zephyr" not in after["text"]
+    # The handed message is nowhere; the only Alice content on her own page is her Space's name, listed by My Spaces
+    # (Phase 5) from the server's answer for her -- nothing else marked "Zephyr" (conversation, messages, drafts).
+    assert chats(site, start) == [] and after["draft"] == "" and "Alice Zephyr homepage question" not in after["text"]
+    assert "zephyr" not in after["text"].replace(A["space"]["name"], "").lower()
     assert "couldn’t confirm that your message from the homepage was written" in after["notice"]
     forget_handoff_ledger(home)
 

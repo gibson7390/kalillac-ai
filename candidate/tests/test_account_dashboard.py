@@ -762,6 +762,40 @@ def test_can_add_false_is_stated_from_the_servers_own_answer(page, plan_files_ti
     assert page.text("[data-testid='storage-cannot-add']") == expected
 
 
+def test_can_add_false_shows_no_quota_or_space_available(page):
+    """2026-12-05: an account that may not add files (a Free account where files need Premium, or a former Premium
+    account) is offered no space: its stored total only, no meter, nothing "available", and its files stay listed to
+    download and delete. The overview's card says the same."""
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, files=SYNTHETIC_FILES, storage={**STORAGE, "status": "active", "can_add": False})
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    page.open("/account/files", ready="document.querySelector('[data-testid=\"storage-cannot-add\"]')")
+    assert page.text("[data-testid='storage-used']") == "31 MB stored"
+    assert "available" not in page.text("[data-testid='storage-summary']").replace("You can still download", "")
+    assert page.eval("return !!document.querySelector('[data-testid=\"storage-meter\"]');") is False
+    assert page.eval("return document.querySelectorAll('[data-testid=\"file-row\"]').length;") == len(SYNTHETIC_FILES)
+    assert page.eval("return document.querySelectorAll('[data-testid=\"button-delete-file\"]').length;") == len(SYNTHETIC_FILES)
+    assert page.eval("return document.querySelector('[data-testid=\"link-storage-premium\"]')?.getAttribute('href');") == "/account/premium"
+    open_tab(page, "overview")
+    page.wait_for("document.querySelector('[data-testid=\"summary-files-cannot-add\"]')")
+    assert page.text("[data-testid='summary-files-cannot-add']") == "31 MB stored. Adding files is part of Kalillac Premium."
+    assert page.eval("return !!document.querySelector('[data-testid=\"summary-files\"] [role=\"meter\"]');") is False
+    assert "250 MB" not in page.text("[data-testid='summary-files']")
+
+
+def test_an_empty_account_that_cannot_add_files_is_not_invited_to_attach_any(page):
+    page.site.files_mark = True
+    page.site.api.reset(signed_in=True, files=[], storage={**STORAGE, "used_bytes": 0, "remaining_bytes": 250 * MB, "files_used": 0,
+                                                            "files_remaining": 300, "status": "active", "can_add": False})
+    page.site.api.override("GET", "/api/plan", 200, PLAN_FACTS)
+    page.open("/account/files", ready="document.querySelector('[data-testid=\"files-empty-cannot-add\"]')")
+    assert page.text("[data-testid='storage-used']") == "No files stored"
+    assert page.text("[data-testid='files-empty-cannot-add']") == (
+        "Attaching files to a message and having Kalillac create documents are part of Kalillac Premium.")
+    assert page.text("[data-testid='storage-cannot-add']") == "Adding new files is part of Kalillac Premium."
+    assert "250 MB" not in page.text("[data-testid='files-section']")
+
+
 def test_can_add_true_or_unstated_says_nothing(page):
     open_my_files(page, storage={**STORAGE, "status": "active", "can_add": True})
     assert page.eval("return !!document.querySelector('[data-testid=\"storage-cannot-add\"]');") is False

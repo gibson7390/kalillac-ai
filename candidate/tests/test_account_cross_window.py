@@ -199,9 +199,12 @@ def sign_in(window, account, path="/account/sign-in?next=%2Faccount"):
 
 
 def sign_out(window):
-    """Sign out through the account pages (Security, Sign out), as Codex did."""
+    """Sign out through the account pages (Security, Sign out), as Codex did. An account page that has just heard
+    another window's notice shows its loading state until its own check is answered (account-pages.tsx): its navigation
+    is waited for, not assumed (the click used to race that check, failing intermittently under load)."""
     if window.eval("return location.pathname;") != "/account":
         window.open("/account", ready=GREETING_READY)
+    window.wait_for("document.querySelector(\"[data-testid='account-tab-security']\")")
     open_tab(window, "security")
     window.click_selector("[data-testid='button-sign-out']")
     window.wait_for("location.pathname === '/account/sign-in' && document.querySelector('#email')")
