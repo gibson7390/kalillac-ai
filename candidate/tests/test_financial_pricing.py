@@ -666,11 +666,28 @@ def test_only_the_provider_control_seam_and_startup_use_the_financial_package():
     # (load_financial_config) read-only before a start; no route or routing module reaches them.
     # kalillac_admin is the private owner administration API, its own process (tools/owner_admin_server.py),
     # which reads the configured ceilings the same way; the application never imports it.
+    # kalillac_ops/collect.py is the operations collector, its own monitoring process (kalillac-ops-check): it
+    # reads the configured ceilings to report spending anomalies (owner-authorized, G). Exactly one read-only
+    # dependency is allowed: load_limits from kalillac_finance.limits, which parses configuration alone (below).
     operator = ("tools/", "kalillac_admin/")
-    application = [name for name in users if not name.startswith(operator)]
+    monitoring = ("kalillac_ops/",)
+    application = [name for name in users if not name.startswith(operator + monitoring)]
     assert sorted(application) == ["app_fastapi_candidate.py", "kalillac_accounts/paid_access.py",
                                    "kalillac_routing/provider_controls.py"]
     assert {"tools/finance_ledger_admin.py", "tools/staging_preflight.py"} <= set(users)
+    assert sorted(name for name in users if name.startswith(monitoring)) == ["kalillac_ops/collect.py"]
+    collector = (CANDIDATE / "kalillac_ops" / "collect.py").read_text(encoding="utf-8")
+    finance = re.findall(r"^\s*(?:from\s+(kalillac_finance\S*)\s+import\s+(.+)|import\s+(kalillac_finance\S*).*)$",
+                         collector, re.MULTILINE)
+    assert finance == [("kalillac_finance.limits", "load_limits", "")]
+    # That module and what it imports parse configuration only: no ledger, database, spending authorization or
+    # enforcement path (each stays behind the seams above).
+    allowed = {"limits.py": {"dataclasses", ".money", ".scopes"}, "money.py": {"re"},
+               "scopes.py": {"dataclasses", "enum", ".money"}}
+    for name, modules in allowed.items():
+        source = (CANDIDATE / "kalillac_finance" / name).read_text(encoding="utf-8")
+        found = set(re.findall(r"^\s*(?:from\s+(\.?[\w.]+)\s+import|import\s+([\w.]+))", source, re.MULTILINE))
+        assert {a or b for a, b in found} - {"__future__"} == modules, name
     admin = re.compile(r"^\s*(?:from\s+kalillac_admin[\s.]|import\s+kalillac_admin\b)", re.MULTILINE)
     for path in CANDIDATE.rglob("*.py"):
         relative = path.relative_to(CANDIDATE).parts
