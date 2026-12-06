@@ -32,7 +32,7 @@ from test_v1_lifecycle_postgres import EMAIL, ORIGIN, PASSWORDS, SETTINGS, TABLE
 from test_v1_revocation_postgres import admin_sql
 from test_v1_transition_postgres import DEPLOYMENT, credential, world  # noqa: F401
 
-from test_owner_admin import _migration_0032  # noqa: E402
+from test_owner_admin import _migration_0032, head_column_grants  # noqa: E402
 
 TOKEN = secrets.token_urlsafe(32)
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -108,7 +108,7 @@ def test_support_and_administration_under_the_final_grants(live, monkeypatch):
     admin_sql(w, f"CREATE ROLE {role} NOLOGIN NOINHERIT")
     with w.migration.begin() as c:
         c.exec_driver_sql(f"SET LOCAL ROLE {w.names['owner']}")
-        for statement in _migration_0032().admin_grant_statements(role):
+        for statement in (*_migration_0032().admin_grant_statements(role), *head_column_grants(role)):
             c.exec_driver_sql(statement)
     admin_sql(w, f"GRANT {role} TO {name}")
     # The shared lifecycle fixture deliberately grants PUBLIC INSERT on its

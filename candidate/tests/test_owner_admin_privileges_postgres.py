@@ -36,7 +36,7 @@ from test_owner_admin_postgres import denied
 from test_v1_revocation_postgres import admin_sql
 from test_v1_transition_postgres import world  # noqa: F401
 
-from test_owner_admin import _migration_0032  # noqa: E402
+from test_owner_admin import _migration_0032, head_column_grants  # noqa: E402
 
 TABLE = "unexpected table privileges"
 COLUMN = "unexpected column privileges"
@@ -67,9 +67,9 @@ def owner_sql(w, *statements):
 
 @contextmanager
 def provisioned(w):
-    """The admin login, its dedicated NOLOGIN role with the reviewed 0032 grants (as in
-    test_owner_admin_postgres), and an unrelated NOLOGIN role to own foreign objects. Verified once
-    before the test body: the untouched head world must pass."""
+    """The admin login, its dedicated NOLOGIN role with the reviewed grants at the head (0032's, then 0034's
+    two column grants exactly as migration 0034 issues them; as in test_owner_admin_postgres), and an unrelated
+    NOLOGIN role to own foreign objects. Verified once before the test body: the untouched head world must pass."""
     database = w.runtime_engine.url.database
     tag = uuid.uuid4().hex[:12]
     name, password = "kalillac_test_admin_" + tag, secrets.token_urlsafe(24)
@@ -81,7 +81,7 @@ def provisioned(w):
               f"CREATE ROLE {other} NOLOGIN NOINHERIT")
     engine = create_engine(w.runtime_engine.url.set(username=name, password=password), hide_parameters=True)
     try:
-        owner_sql(w, *_migration_0032().admin_grant_statements(role))
+        owner_sql(w, *_migration_0032().admin_grant_statements(role), *head_column_grants(role))
         admin_sql(w, f"GRANT {role} TO {name}")
         p = SimpleNamespace(engine=engine, env={"KALILLAC_ADMIN_ROLE": role}, login=name, role=role, other=other)
         passes(p)

@@ -347,6 +347,26 @@ def _migration_0032():
     return module
 
 
+def head_column_grants(role):
+    """Migration 0034's additions to the administration role (ADMIN_COLUMN_GRANTS_0034), exactly as 0034 issues
+    them: with 0032's statements, the reviewed grants at the head that the administration server verifies."""
+    from kalillac_db.admin_privileges import ADMIN_COLUMN_GRANTS_0034
+    return [f"GRANT {privileges} ON TABLE kalillac.{table} TO {role}"
+            for table, privileges in ADMIN_COLUMN_GRANTS_0034.items()]
+
+
+def test_the_head_grants_are_0032s_and_0034s_exactly():
+    """B (hosted run 47587973905): PostgreSQL fixtures that provision the administration role must give it the
+    head's grants (admin_grants_at_head), not 0032's alone, or the strict startup check refuses them."""
+    from kalillac_db.admin_privileges import ADMIN_TABLE_GRANTS, admin_grants_at_head
+    assert len(ADMIN_TABLE_GRANTS) + len(head_column_grants("r")) == len(admin_grants_at_head())
+    assert head_column_grants("kalillac_admin") == [
+        "GRANT UPDATE (checkout_session_deadline, checkout_escalation) ON TABLE kalillac.account_billing TO kalillac_admin"]
+    for name in ("test_owner_admin_postgres.py", "test_owner_admin_privileges_postgres.py"):
+        source = (CANDIDATE / "tests" / name).read_text(encoding="utf-8")
+        assert source.count("admin_grant_statements(role)") == source.count("head_column_grants(role)") == 1, name
+
+
 def test_the_public_runtime_role_gets_only_the_customer_support_grants(monkeypatch):
     """Regression: 0032 granted INSERT on the audit and the notes to the public runtime role, so a
     compromised public application could forge owner audit and idempotency rows."""
