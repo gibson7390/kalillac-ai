@@ -1,4 +1,4 @@
-import { type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, Expand, X } from 'lucide-react';
 import { SAMPLE_FILES, type SampleFile } from './sample-manifest';
 
@@ -59,13 +59,29 @@ export function DocumentStack() {
 }
 
 /* A sample opened for a closer look: a native modal <dialog> (focus is held inside it, Escape closes it, focus
-   returns to the button that opened it), one page at a time with its neighbours as buttons, and the download. */
+   returns to the button that opened it), one page at a time with its neighbours as buttons, and the download.
+
+   The preview area holds still while pages change (2026-12-04: the first press of an arrow made the whole dialog
+   jump). The page image is a new element for each page, and its size used to come from the image itself: until a
+   page had loaded it was 0 x 0, so the dialog (as tall as its content, centred) collapsed to its header and footer,
+   re-centred, and sprang back when the image arrived -- on every first visit to a page, and on opening; pages already
+   in the cache decoded at once, which is why going back seemed fine. Now:
+     - the image's box comes from the page's known dimensions (--ar), so it is the right size before it loads;
+     - an invisible block shaped like the sample's tallest page shares the image's cell, so the preview area keeps
+       one height for the whole document (a spreadsheet's sheets differ in shape, which moved the dialog, and the
+       arrows under the pointer, on every press);
+     - the room for a page (--view-max) is measured from the dialog itself -- its limit less its header, page strip
+       and footer -- instead of an estimate that left the page 18 px taller than its area (a scrollbar); and
+     - the page strip scrolls itself, and only itself, to keep the current page's button in view. */
 function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const view = useRef<HTMLDivElement>(null);
+  const strip = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState(0);
   const copy = sample ? SAMPLE_COPY[sample.key] : null;
 
-  useEffect(() => {
+  // Opened in the layout phase, so the room for a page is measured (below) before the dialog is first painted.
+  useLayoutEffect(() => {
     const element = dialog.current;
     if (!element) return;
     if (sample && !element.open) {
@@ -74,6 +90,33 @@ function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose:
       else element.setAttribute('open', '');
     }
   }, [sample]);
+
+  useLayoutEffect(() => {
+    const element = dialog.current, area = view.current;
+    if (!sample || !element || !area || typeof ResizeObserver !== 'function') return;
+    const fit = () => {
+      if (!element.open) return;
+      const limit = parseFloat(getComputedStyle(element).maxHeight);
+      const padding = parseFloat(getComputedStyle(area).paddingTop) + parseFloat(getComputedStyle(area).paddingBottom);
+      if (!Number.isFinite(limit)) return;
+      const room = Math.floor(limit - (element.offsetHeight - area.offsetHeight) - padding);
+      area.style.setProperty('--view-max', `${Math.max(160, room)}px`);
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(element);
+    for (const part of element.querySelectorAll('.m-dialog-head, .m-dialog-pages, .m-dialog-foot')) observer.observe(part);
+    window.addEventListener('resize', fit);
+    return () => { observer.disconnect(); window.removeEventListener('resize', fit); };
+  }, [sample]);
+
+  useEffect(() => {
+    const row = strip.current, button = row?.children[page] as HTMLElement | undefined;
+    if (!row || !button) return;
+    const left = button.offsetLeft - row.offsetLeft, right = left + button.offsetWidth;
+    if (left < row.scrollLeft) row.scrollLeft = left - 12;
+    else if (right > row.scrollLeft + row.clientWidth) row.scrollLeft = right - row.clientWidth + 12;
+  }, [page, sample]);
 
   const close = () => {
     const element = dialog.current;
@@ -87,6 +130,8 @@ function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose:
   // From the page actually shown when the press is handled, so presses in quick succession each move one page.
   const step = (by: number) => setPage(shown => Math.min(count - 1, Math.max(0, shown + by)));
   const current = sample?.pages[page];
+  const ratio = (p: { large: { width: number; height: number } }) => p.large.width / p.large.height;
+  const tallest = sample ? Math.min(...sample.pages.map(ratio)) : 1;
   /* The arrows, the page and the thumbnails are pressed, not read. A second or third press in quick succession is
      the browser's gesture for selecting a word or a block, and it highlighted the page image, the thumbnails and the
      text around them (seen in Microsoft Edge, with its selection toolbar). Two things are stopped, both only for a
@@ -122,20 +167,26 @@ function SampleDialog({ sample, onClose }: { sample: SampleFile | null; onClose:
           <FormatBadge sample={sample} />
           <div className="m-dialog-heading">
             <h2 id="m-dialog-title">{copy.title}</h2>
-            <p aria-live="polite" data-testid="sample-dialog-page">Page {page + 1} of {count} <span aria-hidden="true">·</span> {current.label}</p>
+            {/* Every page's line, unseen, in the same cell: on a phone a long label takes two lines, and the cell is
+                as tall as the longest from the start, so the header never grows (and the dialog never moves) mid-visit. */}
+            <div className="m-dialog-where">
+              {sample.pages.map((p, index) => <p key={p.small.src} className="m-dialog-where-room" aria-hidden="true">Page {index + 1} of {count} · {p.label}</p>)}
+              <p aria-live="polite" data-testid="sample-dialog-page">Page {page + 1} of {count} <span aria-hidden="true">·</span> {current.label}</p>
+            </div>
           </div>
           <button type="button" className="m-dialog-close" onClick={close} aria-label="Close preview" data-testid="sample-dialog-close"><X size={20} aria-hidden="true" /></button>
         </header>
-        <div className="m-dialog-view">
+        <div className="m-dialog-view" ref={view}>
           <button type="button" className="m-dialog-step m-dialog-prev" onClick={() => step(-1)} disabled={page === 0} aria-label="Previous page"><ChevronLeft size={22} aria-hidden="true" /></button>
-          <figure className="m-dialog-figure">
-            <img key={current.large.src} src={current.large.src} srcSet={`${current.small.src} ${current.small.width}w, ${current.large.src} ${current.large.width}w`}
+          <figure className="m-dialog-figure" style={{ '--ar-tallest': tallest } as CSSProperties}>
+            <span className="m-dialog-room" aria-hidden="true" />
+            <img key={current.large.src} style={{ '--ar': ratio(current) } as CSSProperties} src={current.large.src} srcSet={`${current.small.src} ${current.small.width}w, ${current.large.src} ${current.large.width}w`}
               sizes="(max-width: 760px) 92vw, 860px" width={current.large.width} height={current.large.height}
               alt={`${copy.title}: ${current.label.toLowerCase()} (page ${page + 1} of ${count} in this preview).`} draggable={false} data-testid="sample-dialog-image" />
           </figure>
           <button type="button" className="m-dialog-step m-dialog-next" onClick={() => step(1)} disabled={page === count - 1} aria-label="Next page"><ChevronRight size={22} aria-hidden="true" /></button>
         </div>
-        <div className="m-dialog-pages" role="group" aria-label="Pages in this preview">
+        <div className="m-dialog-pages" role="group" aria-label="Pages in this preview" ref={strip}>
           {sample.pages.map((p, index) => (
             <button key={p.small.src} type="button" className="m-dialog-thumb" onClick={() => setPage(index)} aria-current={index === page || undefined}
               aria-label={`Page ${index + 1}: ${p.label}`}>

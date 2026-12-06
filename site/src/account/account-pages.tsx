@@ -16,7 +16,7 @@ import { type FormEvent, type MouseEvent as ReactMouseEvent, type ReactNode, typ
 import { Link, Redirect, useLocation } from 'wouter';
 import {
   AlignJustify, AlignLeft, ArrowLeft, ArrowRight, CalendarClock, Check, CircleAlert, Clock3, CreditCard, Crown, Download, FolderOpen,
-  HardDrive, LayoutGrid, Layers, ListTree, LockKeyhole, MessageSquareText, RefreshCw, Scale, Search, SearchX, ShieldCheck,
+  HardDrive, LayoutGrid, Layers, ListTree, LockKeyhole, LogIn, LogOut, MessageSquare, MessageSquareText, RefreshCw, Scale, Search, SearchX, ShieldCheck,
   SlidersHorizontal, Sparkles, Trash2, UserRound, X, Zap,
 } from 'lucide-react';
 import NotFound from '@/pages/not-found';
@@ -514,9 +514,12 @@ const Notice = ({ notice, focusRef }: { notice: NoticeData; focusRef?: RefObject
 type FieldProps = {
   id: string; label: string; kind: 'email' | 'password'; autoComplete: string;
   inputRef: RefObject<HTMLInputElement | null>; error?: string | null; hint?: string;
+  /* Called at every change of the value, however it was made: typing, a paste, or a browser's or password manager's
+     autofill (which reports input, change or both, so this must be safe to call twice for one change). */
+  onEdit?: () => void;
 };
 
-function Field({ id, label, kind, autoComplete, inputRef, error, hint }: FieldProps) {
+function Field({ id, label, kind, autoComplete, inputRef, error, hint, onEdit }: FieldProps) {
   const [shown, setShown] = useState(false);
   const describedBy = [hint ? `${id}-hint` : '', `${id}-error`].filter(Boolean).join(' ');
   return (
@@ -532,6 +535,7 @@ function Field({ id, label, kind, autoComplete, inputRef, error, hint }: FieldPr
           autoComplete={autoComplete} spellCheck={false} autoCapitalize="none" autoCorrect="off"
           inputMode={kind === 'email' ? 'email' : undefined}
           aria-invalid={error ? true : undefined} aria-describedby={describedBy}
+          onInput={onEdit} onChange={onEdit}
         />
         {kind === 'password' && (
           <button type="button" className="acct-reveal" aria-controls={id} aria-pressed={shown}
@@ -575,9 +579,12 @@ function focusedControl(): HTMLElement | null {
    When the account is being confirmed (the account check, above) the dialog withdraws itself at once: it closes,
    whatever it was waiting for, and `onWithdraw` lets its owner forget what it was about. It does not open, and its
    buttons do nothing, while that confirmation is unresolved. */
-function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending, error, onConfirm, onCancel, onWithdraw, testid }: {
+function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending, error, onConfirm, onCancel, onWithdraw, testid,
+                         mark, cancelTestid = 'button-cancel-delete-file', confirmTestid = 'button-confirm-delete-file' }: {
   open: boolean; title: string; children: ReactNode; confirmLabel: string; busyLabel: string; pending: boolean;
   error: NoticeData | null; onConfirm: () => void; onCancel: () => void; onWithdraw: () => void; testid: string;
+  /* The mark above the title (a file deletion's bin when not given), and the two buttons' test ids. */
+  mark?: ReactNode; cancelTestid?: string; confirmTestid?: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -609,9 +616,11 @@ function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending
             onClick={(event) => { if (event.target === dialog.current) cancel(); }}>
       <div className="k-dialog-surface">
         <span className="k-dialog-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" focusable="false">
-            <path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6"/><path d="M14 11v6"/>
-          </svg>
+          {mark ?? (
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round" focusable="false">
+              <path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6"/><path d="M14 11v6"/>
+            </svg>
+          )}
         </span>
         <h2 className="k-dialog-title" id={titleId}>{title}</h2>
         <div className="k-dialog-text" id={textId}>{children}</div>
@@ -622,9 +631,9 @@ function ConfirmDialog({ open, title, children, confirmLabel, busyLabel, pending
         )}
         <div className="k-dialog-actions">
           <button type="button" className="acct-button acct-button-secondary" onClick={cancel}
-                  aria-disabled={pending || undefined} data-testid="button-cancel-delete-file">Cancel</button>
+                  aria-disabled={pending || undefined} data-testid={cancelTestid}>Cancel</button>
           <button type="button" className="acct-button acct-button-destructive" onClick={confirm}
-                  aria-disabled={pending || undefined} data-testid="button-confirm-delete-file">
+                  aria-disabled={pending || undefined} data-testid={confirmTestid}>
             {pending && <Spinner />}{pending ? busyLabel : confirmLabel}
           </button>
         </div>
@@ -1450,9 +1459,112 @@ function usePlanFacts(enabled: boolean): api.PlanFacts | null {
   return facts;
 }
 
+/* A checkout the server refused because the account's address isn't verified (email_verification_required; 2026-12-05
+   billing-state lifecycle correction). Kept by the account page, which holds the session and every section's state and
+   outlives the dashboard: a check (another window's sign-in or sign-out, a return to the page, the server saying the
+   account changed) may replace the dashboard with the page's neutral state and show it again, and the refusal stays.
+   - It belongs to the account it was given for (sameAccount) and the context it was given in. While it stands, the
+     page shows the address as not verified, whatever the account read said before.
+   - Only a session answer for that account, in a later context, saying email_verified: true ends it. Every check moves
+     the account epoch on before it asks, and a refusal is recorded only when no check began while its request was on
+     its way (accountCall), so an answer shown in a later context was asked after the refusal; superseded and late
+     answers never reach the page (the latest check wins). An answer that says false, or nothing, leaves it standing.
+   - Nothing is shown while the account is uncertain (there is no dashboard then), and never for another account. A
+     confirmed sign-out, or a session answer naming another account, ends it. Memory only: a new page load reads afresh. */
+function useVerificationRefusal(session: SessionState, context: number) {
+  const [refusal, setRefusal] = useState<{ user: api.AccountUser; context: number } | null>(null);
+  const signedIn = session.state === 'signed-in' ? session.user : null;
+  const standing = refusal && signedIn && sameAccount(refusal.user, signedIn) ? refusal : null;
+  const verifiedSince = !!standing && context > standing.context && signedIn?.email_verified === true;
+  useEffect(() => {
+    if (!refusal) return;
+    if (session.state === 'signed-out' || (signedIn && (!sameAccount(refusal.user, signedIn) || verifiedSince))) setRefusal(null);
+  }, [refusal, session.state, signedIn, verifiedSince]);
+  const record = useCallback((user: api.AccountUser, askedIn: number) => {
+    // Only for the account and context the page still shows, with no check under way.
+    if (accountCheckPending() || askedIn !== context || !signedIn || !sameAccount(user, signedIn)) return;
+    setRefusal({ user, context: askedIn });
+  }, [context, signedIn]);
+  return { refused: !!standing && !verifiedSince, record };
+}
+
+/* The verification email request (POST email-verification/request; 2026-12-05 verification request lifecycle), asked
+   for from the overview or from Plan & billing. Kept by the account page, beside the refusal: the page holds the session
+   and stays mounted across sections and across the dashboard's replacement during an account check.
+   - One request at a time per account for as long as this page is open: the overview and Plan & billing share it, and
+     neither a check that confirms the same account again nor a rebuilt dashboard forgets one still on its way. It is
+     a guard in this page only: the server alone decides what is sent, to whom and how often (other windows, other
+     browsers and its own rate limits are its business, not this page's).
+   - Each request releases only its own guard, however it ends (an answer, success or failure, or an unexpected
+     exception from the client), so an older request's end can never free a newer one's.
+   - Nothing is sent while the account is uncertain (a check under way) or with no account established.
+   - Its answer is used as every account answer is (accountCall): only while the context it was asked in is still the
+     one shown. Then it is shown where it was asked for, with focus, as before, and only for the account it was sent
+     for. Overtaken by a check (or by another account), it releases its guard and changes nothing else: the newer check
+     decides what is shown, and another account's page never shows it. Another account or a confirmed sign-out forgets
+     a shown answer. Memory only.
+   - An unexpected exception (2026-12-05) is caught here, never left unhandled. The request may have reached the
+     server, so the page doesn't say it wasn't sent: in a context still current it says the request couldn't be
+     confirmed (fixed wording, nothing from the exception); otherwise nothing. It is never tried again by itself. */
+const VERIFICATION_UNCONFIRMED: NoticeData = {
+  tone: 'error', title: 'Your request couldn’t be confirmed',
+  body: 'A verification email may already be on its way. Check your inbox before you ask for another.',
+};
+type VerificationFrom = 'overview' | 'billing';
+type VerificationAnswer = { account: string | null; from: VerificationFrom; notice: NoticeData; focus: number };
+
+function useVerificationRequest(session: SessionState, sessionEnded: () => void) {
+  const outstanding = useRef(new Map<string, object>());          // Account -> its request's own token.
+  const [pendingAccounts, setPendingAccounts] = useState<ReadonlySet<string>>(() => new Set());
+  const [answer, setAnswer] = useState<VerificationAnswer | null>(null);
+  const focusCount = useRef(0);
+  const shownId = session.state === 'signed-in' ? session.user.id : null;
+  useEffect(() => {
+    if (!answer) return;
+    if (session.state === 'signed-out' || (session.state === 'signed-in' && answer.account !== shownId)) setAnswer(null);
+  }, [answer, session.state, shownId]);
+  const request = useCallback(async (from: VerificationFrom) => {
+    if (accountCheckPending()) return;                            // Identity uncertain: nothing is sent.
+    const account = accountCheck.account;
+    if (account !== null && outstanding.current.has(account)) return;   // One at a time for this account.
+    const mine = {};
+    if (account !== null) {
+      outstanding.current.set(account, mine);
+      setPendingAccounts(new Set(outstanding.current.keys()));
+    }
+    // accountCall decides before anything is awaited, so the request is made for this same account (or not at all),
+    // and it settles once the request has ended, whether or not its answer may still be used.
+    const asked = accountContext();
+    let result: api.ApiResult<null> | null;
+    try {
+      result = await accountCall((account) => api.requestVerification(account));
+    } catch {
+      // Its outcome is unknown: said only while the context it was asked in is still the one shown.
+      result = null;
+      if (stillCurrent(asked)) setAnswer({ account, from, notice: VERIFICATION_UNCONFIRMED, focus: ++focusCount.current });
+    } finally {
+      if (account !== null && outstanding.current.get(account) === mine) {
+        outstanding.current.delete(account);
+        setPendingAccounts(new Set(outstanding.current.keys()));
+      }
+    }
+    if (!result) return;                                          // Superseded (or ended unexpectedly, above).
+    if (!result.ok && result.status === 401) { sessionEnded(); return; }
+    const notice: NoticeData = result.ok
+      ? { tone: 'success', title: 'Verification email requested',
+          body: 'If it can be delivered, a link will arrive at your account address shortly. It expires after 24 hours.' }
+      : result.status === 429 ? { tone: 'error', title: 'Too many requests', body: waitPhrase(result.retryAfter) }
+      : result.status === 404 ? { tone: 'info', title: 'Email verification isn’t available right now' }
+      : UNREACHABLE;
+    setAnswer({ account, from, notice, focus: ++focusCount.current });
+  }, [sessionEnded]);
+  return { pending: shownId !== null && pendingAccounts.has(shownId), answer, request };
+}
+
 function AccountOverviewPage() {
   const [, navigate] = useLocation();
   const { session, context, reload, setSession } = useSession();
+  const verificationRefusal = useVerificationRefusal(session, context);
   // A saved display name replaces the one shown, for this same signed-in answer only.
   const nameSaved = useCallback((name: string) => {
     setSession(shown => shown.state === 'signed-in' ? { ...shown, user: { ...shown.user, display_name: name } } : shown);
@@ -1483,6 +1595,7 @@ function AccountOverviewPage() {
     carryNotice(SESSION_ENDED);
     navigate(signInFor(currentSectionPath()), { replace: true });
   }, [navigate]);
+  const verificationRequest = useVerificationRequest(session, sessionEnded);
 
   /* Phase 4C.2 account-request ownership: every read below is made for the account of the current account context
      and answered by the server for that account only (accountCall). An answer from a superseded context changes
@@ -1508,14 +1621,17 @@ function AccountOverviewPage() {
     else setBilling({ state: 'error' });
   }, [sessionEnded]);
 
-  // Offered only where the server provides them; anything but a clear answer shows none.
+  // Offered only where the server provides them; anything but a clear answer shows none. What is shown instead says
+  // which it is (2026-12-05): still loading; not offered here (404, or 403 for an account whose state refuses it);
+  // or a read that failed and can be tried again. None of the three shows a security action.
   const loadSecurity = useCallback(async () => {
     setSecurity({ state: 'loading' });
     const result = await accountCall((account) => api.getAccountSecurity(account));
     if (!result) return;
     if (result.ok) setSecurity({ state: 'ready', value: result.data });
     else if (result.status === 401) sessionEnded();
-    else setSecurity({ state: 'unavailable' });
+    else if (result.status === 404 || result.status === 403) setSecurity({ state: 'unavailable' });
+    else setSecurity({ state: 'error' });
   }, [sessionEnded]);
 
   // Today's responses (Phase 4C.3): the server's own allowance figures for this account, shown as given.
@@ -1561,10 +1677,13 @@ function AccountOverviewPage() {
     lede = FILES_OFFERED ? 'Your membership, files and settings, in one place.' : 'Your membership and settings, in one place.';
     body = <Dashboard user={session.user} context={context} plan={plan} billing={billing} security={security} usage={usage}
                       onRetryPlan={() => void loadPlan()} onRetryBilling={() => void loadBilling()}
-                      onRetryUsage={() => void loadUsage()} onSessionEnded={sessionEnded}
+                      onRetryUsage={() => void loadUsage()} onRetrySecurity={() => void loadSecurity()}
+                      onSessionEnded={sessionEnded}
                       checkoutReturn={checkoutReturn} preferences={session.preferences}
                       onPreferencesSaved={preferencesSaved}
-                      onRefreshPlan={() => { void loadPlan(); void loadBilling(); }} onNameSaved={nameSaved} />;
+                      onRefreshPlan={() => { void loadPlan(); void loadBilling(); }} onNameSaved={nameSaved}
+                      verificationRefused={verificationRefusal.refused} onVerificationRefused={verificationRefusal.record}
+                      verificationRequest={verificationRequest} />;
   }
 
   return (
@@ -1584,15 +1703,15 @@ function breakableEmail(email: string): ReactNode {
 }
 
 /* Something that couldn't be loaded: what failed, in words, and one clear way to try again. */
-function Problem({ children, onRetry, testid, retryTestid }: {
-  children: ReactNode; onRetry: () => void; testid: string; retryTestid?: string;
+function Problem({ children, onRetry, testid, retryTestid, retryRef }: {
+  children: ReactNode; onRetry: () => void; testid: string; retryTestid?: string; retryRef?: RefObject<HTMLButtonElement | null>;
 }) {
   return (
     <div className="dash-problem">
       <CircleAlert size={17} strokeWidth={2} className="dash-problem-icon" aria-hidden="true" />
       <p className="dash-problem-text" data-testid={testid}>{children}</p>
       <button type="button" className="acct-button acct-button-secondary acct-button-compact dash-retry" onClick={onRetry}
-              data-testid={retryTestid}>
+              ref={retryRef} data-testid={retryTestid}>
         <RefreshCw size={15} strokeWidth={2} aria-hidden="true" />Try again
       </button>
     </div>
@@ -1720,11 +1839,15 @@ function membershipOf(tier: api.Entitlements['tier'] | null, billing: Loadable<a
   };
 }
 
-function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan, onRetryBilling, onRetryUsage,
-                     onSessionEnded, checkoutReturn, onRefreshPlan, onNameSaved, preferences, onPreferencesSaved }: {
+function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan, onRetryBilling, onRetryUsage, onRetrySecurity,
+                     onSessionEnded, checkoutReturn, onRefreshPlan, onNameSaved, preferences, onPreferencesSaved,
+                     verificationRefused, onVerificationRefused, verificationRequest }: {
   user: api.AccountUser; context: number; plan: Loadable<api.Entitlements>; billing: Loadable<api.BillingStatus>;
   security: Loadable<api.AccountSecurity>; usage: Loadable<api.DailyAllowance | 'not-enforced' | null>;
-  onRetryPlan: () => void; onRetryBilling: () => void; onRetryUsage: () => void; onSessionEnded: () => void;
+  onRetryPlan: () => void; onRetryBilling: () => void; onRetryUsage: () => void; onRetrySecurity: () => void;
+  onSessionEnded: () => void;
+  verificationRefused: boolean; onVerificationRefused: (user: api.AccountUser, context: number) => void;
+  verificationRequest: ReturnType<typeof useVerificationRequest>;
   checkoutReturn: CheckoutReturn; onRefreshPlan: () => void; onNameSaved: (name: string) => void;
   preferences: api.AccountPreferences | null; onPreferencesSaved: (saved: api.AccountPreferences) => void;
 }) {
@@ -1823,27 +1946,32 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
   /* --- account actions on the overview and in Security ------------------------------------------------------------ */
   const stored = useAccountFiles(onSessionEnded, context);
   const memberSince = formatDate(user.created_at, false);
-  const [verification, setVerification] = useState<NoticeData | null>(null);
+  // The verification email request is kept by the account page (useVerificationRequest): one at a time for this
+  // account, shared by the overview and Plan & billing, and still known after this dashboard is replaced. Its answer is
+  // shown where it was asked for (the overview's callout, or Plan & billing beside the upgrade it unlocks), and only
+  // for the account it was sent for.
+  const verify = verificationRequest;
+  const verificationAnswer = verify.answer && verify.answer.account === user.id ? verify.answer : null;
+  const verification = verificationAnswer?.notice ?? null;
+  const verificationFrom = verificationAnswer?.from ?? 'overview';
+  // A checkout refused for an unverified address is kept by the account page (useVerificationRefusal), which outlives
+  // this dashboard; while it stands, the whole dashboard shows the address as not verified.
+  const emailVerified = verificationRefused ? false : user.email_verified;
   const [verificationRef, focusVerification] = useFocusOn<HTMLDivElement>();
   const [signOutNotice, setSignOutNotice] = useState<NoticeData | null>(null);
   const [signOutRef, focusSignOut] = useFocusOn<HTMLDivElement>();
-  const verify = usePendingGuard();
   const signOut = usePendingGuard();
   const tier = plan.state === 'ready' ? plan.value.tier : null;
   const membership = membershipOf(tier, billing);
 
-  const requestVerification = () => void verify.run(async () => {
-    const result = await accountCall((account) => api.requestVerification(account));
-    if (!result) return;
-    if (result.ok) {
-      setVerification({ tone: 'success', title: 'Verification email requested',
-        body: 'If it can be delivered, a link will arrive at your account address shortly. It expires after 24 hours.' });
-    } else if (result.status === 401) { onSessionEnded(); return; }
-    else if (result.status === 429) setVerification({ tone: 'error', title: 'Too many requests', body: waitPhrase(result.retryAfter) });
-    else if (result.status === 404) setVerification({ tone: 'info', title: 'Email verification isn’t available right now' });
-    else setVerification(UNREACHABLE);
-    focusVerification();
-  });
+  const requestVerification = (from: VerificationFrom = 'overview') => void verify.request(from);
+  // A new answer takes focus, as before; one already shown before this dashboard was rebuilt doesn't take it again.
+  const focusedAnswer = useRef(verificationAnswer?.focus ?? 0);
+  useEffect(() => {
+    const focus = verificationAnswer?.focus ?? 0;
+    if (focus && focus !== focusedAnswer.current) focusVerification();
+    focusedAnswer.current = focus;
+  }, [verificationAnswer?.focus, focusVerification]);
 
   const doSignOut = () => void signOut.run(async () => {
     const result = await accountCall((account) => api.logout(account));
@@ -1916,7 +2044,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <p className="acct-identity-email" data-testid="account-email">{breakableEmail(user.email)}</p>
                 <p className="acct-identity-meta">
                   {memberSince && <span>Member since <span data-testid="account-member-since">{memberSince}</span></span>}
-                  {user.email_verified === true && (
+                  {emailVerified === true && (
                     <span className="dash-hero-verified" data-testid="account-verification">
                       <Check size={14} strokeWidth={2.4} aria-hidden="true" />Email verified
                     </span>
@@ -1934,7 +2062,7 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
           </section>
           {profileNotice?.where === 'overview' && <Notice notice={profileNotice.notice} focusRef={profileNoticeRef} />}
 
-          {user.email_verified === false && (
+          {emailVerified === false && (
             <section className="acct-section dash-attention" aria-labelledby="acct-verification-heading">
               <div className="dash-attention-copy">
                 <CircleAlert size={20} strokeWidth={2} className="dash-attention-icon" aria-hidden="true" />
@@ -1947,16 +2075,16 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <div className="acct-row-detail">
                   <span className="acct-unverified">Not verified yet</span>
                   <button type="button" className="acct-button acct-button-secondary acct-button-compact"
-                          aria-disabled={verify.pending || undefined} onClick={requestVerification}
+                          aria-disabled={verify.pending || undefined} onClick={() => requestVerification('overview')}
                           data-testid="button-request-verification">
                     {verify.pending && <Spinner />}{verify.pending ? 'Requesting…' : 'Send verification email'}
                   </button>
                 </div>
               </div>
-              {verification && <Notice notice={verification} focusRef={verificationRef} />}
+              {verification && verificationFrom === 'overview' && <Notice notice={verification} focusRef={verificationRef} />}
             </section>
           )}
-          {user.email_verified === true && verification && <Notice notice={verification} focusRef={verificationRef} />}
+          {emailVerified === true && verification && verificationFrom === 'overview' && <Notice notice={verification} focusRef={verificationRef} />}
 
           <ul className="dash-cards" aria-label="Your account at a glance" data-files={FILES_OFFERED || undefined}>
             <li className="dash-card dash-card-usage" data-testid="summary-usage">
@@ -1987,7 +2115,14 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <p className="dash-card-value">
                   {fileCount === null ? '…' : fileCount === 0 ? 'No files' : count(fileCount, 'file', 'files')}
                 </p>
-                {storage && storage.limitBytes > 0 ? (
+                {storage && storage.canAdd === false ? (
+                  /* This account may not add files (the server's can_add): no space is offered to it, so none is shown
+                     as available. What it already has can still be downloaded and deleted in My Files. */
+                  <p className="dash-card-meta" data-testid="summary-files-cannot-add">
+                    {fileCount ? `${fileSize(storage.usedBytes)} stored. ` : ''}
+                    {facts?.files?.tier === 'paid' ? 'Adding files is part of Kalillac Premium.' : 'Adding files isn’t available to this account right now.'}
+                  </p>
+                ) : storage && storage.limitBytes > 0 ? (
                   <div className="dash-card-meter">
                     <Meter label="Storage" max={storage.limitBytes} used={storage.usedBytes} reserved={storage.reservedBytes}
                            tone={storageTone(storage)}
@@ -2027,8 +2162,11 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 <h3 className="dash-card-label">Security</h3>
               </div>
               <p className="dash-card-value">Your sign-in</p>
-              <p className="dash-card-meta">{securityItems.length > 1
-                ? `${securityItems.slice(0, -1).join(', ')} and ${securityItems[securityItems.length - 1]}.` : 'Sign out of this browser.'}</p>
+              <p className="dash-card-meta" data-testid="summary-security-meta">{security.state === 'loading'
+                ? 'Sign out of this browser. Your other security settings are loading…'
+                : security.state === 'error' ? 'Sign out of this browser. Your other security settings couldn’t be loaded.'
+                : securityItems.length > 1
+                  ? `${securityItems.slice(0, -1).join(', ')} and ${securityItems[securityItems.length - 1]}.` : 'Sign out of this browser.'}</p>
               <Link href={SECTION_PATHS.security} className="dash-card-link" data-testid="summary-open-security">
                 Open Security<ArrowRight size={15} strokeWidth={2} aria-hidden="true" />
               </Link>
@@ -2117,8 +2255,11 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               </section>
             )}
             {billing.state === 'ready' && plan.state === 'ready' && (
-              <BillingSection status={billing.value} tier={plan.value.tier} emailVerified={user.email_verified} membership={membership}
-                              onSessionEnded={onSessionEnded} checkoutReturn={checkoutReturn} onRefreshPlan={onRefreshPlan} />
+              <BillingSection status={billing.value} tier={plan.value.tier} emailVerified={emailVerified} membership={membership}
+                              onSessionEnded={onSessionEnded} checkoutReturn={checkoutReturn} onRefreshPlan={onRefreshPlan}
+                              verification={{ request: () => requestVerification('billing'), pending: verify.pending,
+                                notice: verificationFrom === 'billing' ? verification : null, noticeRef: verificationRef }}
+                              onVerificationRequired={() => onVerificationRefused(user, context)} />
             )}
             {billing.state === 'ready' && plan.state !== 'ready' && (
               <Problem onRetry={onRetryPlan} testid="plan-error">Your plan couldn’t be loaded.</Problem>
@@ -2179,7 +2320,9 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
                 </div>
               </div>
             </section>
-            {privacyUndecided && <Pending label="Loading your account settings…" />}
+            {/* The deletion request appears only once the server has offered it; until then, or when it can't be read
+                or isn't offered, this says so (and a failed read can be tried again). */}
+            <CapabilityState security={security} offered={deletionOffered} onRetry={onRetrySecurity} where="privacy" context={context} />
             {deletionOffered && <DeletionSection paid={tier === 'paid'} membership={membership} onSessionEnded={onSessionEnded} />}
           </section>
         )}
@@ -2202,6 +2345,8 @@ function Dashboard({ user, context, plan, billing, security, usage, onRetryPlan,
               </div>
             </div>
           </section>
+          <CapabilityState security={security} offered={!!(securityOffers?.sessions || securityOffers?.password_change)}
+                           onRetry={onRetrySecurity} where="security" context={context} />
           {securityOffers?.sessions && <SessionsSection onSessionEnded={onSessionEnded} />}
           {securityOffers?.password_change && <PasswordSection onSessionEnded={onSessionEnded} />}
         </section>
@@ -2608,21 +2753,29 @@ function StorageSummaryPanel({ storage, onRetry, fileCount, premiumFiles }: {
     );
   }
   const s = storage.value;
-  const tone = storageTone(s);
-  const files = s.filesLimit > 0 ? `${s.filesUsed.toLocaleString('en-US')} of ${s.filesLimit.toLocaleString('en-US')} files` : count(s.filesUsed, 'file', 'files');
+  /* An account that may not add files (the server's can_add false: a Free account where files need Premium, or a
+     former Premium account) is offered no space: its stored total is shown, never a quota or space "available"
+     (2026-12-05). Its files stay listed below, to download while available and to delete. */
+  const locked = s.canAdd === false;
+  const tone = locked ? 'normal' : storageTone(s);
+  const files = !locked && s.filesLimit > 0 ? `${s.filesUsed.toLocaleString('en-US')} of ${s.filesLimit.toLocaleString('en-US')} files` : count(s.filesUsed, 'file', 'files');
   return (
     <div className="dash-storage" data-tone={tone} data-testid="storage-summary">
       <div className="dash-storage-head">
         <span className="dash-card-icon"><HardDrive {...CARD_ICON} /></span>
         <div className="dash-storage-figures">
           <p className="dash-storage-used" data-testid="storage-used">
-            <strong>{fileSize(s.usedBytes)}</strong>
-            {s.limitBytes > 0 ? <span> of {fileSize(s.limitBytes)} used</span> : <span> stored</span>}
+            {locked && s.usedBytes === 0 && s.filesUsed === 0 ? <strong>No files stored</strong> : <>
+              <strong>{fileSize(s.usedBytes)}</strong>
+              {!locked && s.limitBytes > 0 ? <span> of {fileSize(s.limitBytes)} used</span> : <span> stored</span>}
+            </>}
           </p>
-          <p className="dash-storage-meta">{files}{s.limitBytes > 0 && <> · {fileSize(s.remainingBytes)} available</>}</p>
+          {!(locked && s.filesUsed === 0) && (
+            <p className="dash-storage-meta">{files}{!locked && s.limitBytes > 0 && <> · {fileSize(s.remainingBytes)} available</>}</p>
+          )}
         </div>
       </div>
-      {s.limitBytes > 0 && (
+      {!locked && s.limitBytes > 0 && (
         <Meter label="Storage" max={s.limitBytes} used={s.usedBytes} reserved={s.reservedBytes} tone={tone}
                valueText={`${fileSize(s.usedBytes)} of ${fileSize(s.limitBytes)} used, ${fileSize(s.remainingBytes)} available`}
                testid="storage-meter" />
@@ -2637,17 +2790,22 @@ function StorageSummaryPanel({ storage, onRetry, fileCount, premiumFiles }: {
       {(s.reservedBytes > 0 || s.filesReserved > 0) && (
         <p className="dash-storage-note" data-testid="storage-reserved">An upload in progress is holding {fileSize(s.reservedBytes)} until it finishes.</p>
       )}
-      {s.expiredBytes !== null && s.expiredFiles !== null && s.expiredFiles > 0 && (
+      {!locked && s.expiredBytes !== null && s.expiredFiles !== null && s.expiredFiles > 0 && (
         <p className="dash-storage-note" data-testid="storage-expired">
           This includes {fileSize(s.expiredBytes)} in {count(s.expiredFiles, 'expired file', 'expired files')}, which still
           {s.expiredFiles === 1 ? ' counts' : ' count'} until {s.expiredFiles === 1 ? 'it’s' : 'they’re'} cleared away. Deleting {s.expiredFiles === 1 ? 'it' : 'them'} frees the space now.
         </p>
       )}
-      {s.canAdd === false && (
-        <p className="dash-storage-note" data-testid="storage-cannot-add">
-          {premiumFiles ? 'Adding new files is part of Kalillac Premium.' : 'Adding new files isn’t available to this account right now.'}
-          {' '}{(fileCount ?? s.filesUsed) > 0 ? 'You can still download and delete the files you have.' : ''}
-        </p>
+      {locked && (
+        <div className="dash-storage-locked">
+          <p className="dash-storage-note" data-testid="storage-cannot-add">
+            {premiumFiles ? 'Adding new files is part of Kalillac Premium.' : 'Adding new files isn’t available to this account right now.'}
+            {' '}{(fileCount ?? s.filesUsed) > 0 ? 'You can still download and delete the files you have.' : ''}
+          </p>
+          {premiumFiles && (
+            <Link href={ACCOUNT_PATHS.premium} className="acct-link" data-testid="link-storage-premium">Explore Kalillac Premium</Link>
+          )}
+        </div>
       )}
       {tone === 'out' && <p className="dash-storage-note dash-storage-out" data-testid="storage-full">Your storage is full. Delete files you no longer need to make room.</p>}
     </div>
@@ -2739,7 +2897,7 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
     <section className="acct-section acct-files-section" aria-labelledby="acct-files-heading" data-testid="files-section">
       <StorageSummaryPanel storage={storage} onRetry={() => void loadStorage()} fileCount={files.state === 'ready' ? total : null}
                            premiumFiles={premiumFiles} />
-      {keptDays !== null && (
+      {keptDays !== null && !(storage.state === 'ready' && storage.value.canAdd === false && files.state === 'ready' && total === 0) && (
         <p className="dash-files-retention"><CalendarClock {...FILE_ICON} />Each file stays available for {count(keptDays, 'day', 'days')} after it’s stored.</p>
       )}
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
@@ -2751,7 +2909,15 @@ function FilesSection({ files, setFiles, load, storage, loadStorage, keptDays, p
         <div className="acct-empty" data-testid="files-empty">
           <span className="acct-empty-mark" aria-hidden="true"><FolderOpen size={21} strokeWidth={1.9} /></span>
           <p className="acct-empty-title">No files yet</p>
-          <p className="acct-empty-text">Files you attach to a message and documents Kalillac creates for you appear here.</p>
+          {/* An account that may not add files (the server's can_add) is not invited to attach any. */}
+          {storage.state === 'ready' && storage.value.canAdd === false ? (
+            <p className="acct-empty-text" data-testid="files-empty-cannot-add">
+              {premiumFiles ? 'Attaching files to a message and having Kalillac create documents are part of Kalillac Premium.'
+                : 'Adding files isn’t available to this account right now.'}
+            </p>
+          ) : (
+            <p className="acct-empty-text">Files you attach to a message and documents Kalillac creates for you appear here.</p>
+          )}
         </div>
       )}
       {files.state === 'ready' && total > 0 && (
@@ -2891,6 +3057,89 @@ const SECURITY_UNAVAILABLE: NoticeData = {
   tone: 'error', title: 'That couldn’t be completed right now', body: 'Try again in a few minutes.',
 };
 
+/* What stands where security actions would be while they are not shown (2026-12-05). The actions themselves appear only
+   once the server has offered them (GET /api/account/security); this never shows one. Loading: a status line. A failed
+   read: what failed, and Try again (the same read). Not offered here (404/403, or the server offers none of them): a
+   plain explanation, with nothing to retry. */
+function CapabilityState({ security, offered, onRetry, where, context }: {
+  security: Loadable<api.AccountSecurity>; offered: boolean; onRetry: () => void; where: 'security' | 'privacy'; context: number;
+}) {
+  const what = where === 'security' ? 'Your password and session settings' : 'Account deletion settings';
+  /* Try again (2026-12-05 corrections): the button leaves with the failure it belongs to. A retry asked for from the
+     focused Try again owns focus: while the read is under way focus rests on the section's heading, and it stays there
+     when the read succeeds (whatever the server then offers follows it in reading order; nothing is offered before its
+     answer); should the read fail again, it moves to the new Try again. The retry gives focus up for good the moment
+     focus leaves that heading, wherever it goes (a key press, a click, another section, the account being confirmed),
+     and when the account context changes; it never takes focus back. */
+  const retrying = useRef(false);                 // A retry's answer is awaited.
+  const ownsFocus = useRef(false);                // Focus is still where that retry put it.
+  const releaseOwnership = useRef<(() => void) | null>(null);
+  const retryRef = useRef<HTMLButtonElement | null>(null);
+  const giveUpFocus = () => { ownsFocus.current = false; releaseOwnership.current?.(); releaseOwnership.current = null; };
+  useEffect(() => { retrying.current = false; giveUpFocus(); }, [context]);
+  useEffect(() => giveUpFocus, []);
+  useEffect(() => {
+    if (!retrying.current) return;
+    const heading = document.getElementById(SECTION_HEADING[where]);
+    const panel = heading?.closest<HTMLElement>('.dash-panel');
+    const shown = !!heading && !!panel && !panel.hidden && !accountCheckPending();
+    if (security.state === 'loading') {
+      // The focused Try again has just left, so focus is on nothing: it goes to the heading, and is owned until it leaves.
+      const active = document.activeElement;
+      if (!ownsFocus.current || !heading || !shown || (active && active !== document.body)) { giveUpFocus(); return; }
+      heading.focus();
+      const left = () => { if (document.activeElement !== heading) giveUpFocus(); };   // Not when the window loses focus.
+      heading.addEventListener('blur', left);
+      releaseOwnership.current = () => heading.removeEventListener('blur', left);
+      return;
+    }
+    retrying.current = false;
+    const owned = ownsFocus.current && shown && document.activeElement === heading;
+    giveUpFocus();
+    if (owned && security.state === 'error') retryRef.current?.focus();
+  }, [security.state, where]);
+  const retry = () => {
+    giveUpFocus();
+    retrying.current = true;
+    ownsFocus.current = !!retryRef.current && document.activeElement === retryRef.current;
+    onRetry();
+  };
+  if (security.state === 'loading') {
+    return (
+      <div className="dash-capability" data-testid={`${where}-capability-loading`}>
+        <Pending label={where === 'security' ? 'Loading your password and session settings…' : 'Loading your account settings…'} />
+      </div>
+    );
+  }
+  if (security.state === 'error') {
+    return (
+      <div className="dash-capability">
+        <Problem onRetry={retry} testid={`${where}-capability-error`} retryTestid={`button-retry-${where}-capability`} retryRef={retryRef}>
+          {what} couldn’t be loaded. They aren’t shown until they can be checked.
+        </Problem>
+      </div>
+    );
+  }
+  if (offered) return null;
+  return (
+    <section className="acct-section acct-setting dash-capability-unavailable" aria-labelledby={`acct-${where}-unavailable-heading`}
+             data-testid={`${where}-capability-unavailable`}>
+      <div className="acct-setting-head">
+        <h3 id={`acct-${where}-unavailable-heading`} className="acct-section-title">
+          {where === 'security' ? 'Password and sessions' : 'Account deletion'}
+        </h3>
+      </div>
+      <div className="acct-setting-body">
+        <p className="acct-section-text">
+          {where === 'security'
+            ? 'Changing your password and signing out other sessions aren’t available here right now.'
+            : 'Requesting account deletion isn’t available here right now.'}
+        </p>
+      </div>
+    </section>
+  );
+}
+
 /* Every failure these operations share. A wrong current password is handled by its own field. */
 function securityProblem(result: api.ApiError): NoticeData {
   if (result.status === 0) return UNREACHABLE;
@@ -2919,18 +3168,29 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
     focusNotice();
   });
 
+  /* Sign out everywhere ends this session too, so it is confirmed first (2026-12-05): the button only opens the dialog,
+     and the request is sent only from its confirming button. Cancel, Escape or a click outside send nothing; focus goes
+     back to the button. A failure is shown in the dialog, which stays open to try again or cancel. */
+  const [confirming, setConfirming] = useState(false);
+  const [confirmProblem, setConfirmProblem] = useState<NoticeData | null>(null);
+  const askEverywhere = () => {
+    if (accountCheckPending()) return;
+    setNotice(null); setConfirmProblem(null); setConfirming(true);
+  };
+  const closeConfirm = () => { setConfirming(false); setConfirmProblem(null); };
+
   const signOutEverywhere = () => void everywhere.run(async () => {
-    setNotice(null);
+    setConfirmProblem(null);
     const result = await accountCall((account) => api.revokeAllSessions(account));
     if (!result) return;
     if (result.ok) {
+      setConfirming(false);
       carryNotice({ tone: 'info', title: 'You’re signed out everywhere', body: 'Sign in again to continue.' });
       navigate(ACCOUNT_PATHS.signIn);
       return;
     }
-    if (result.status === 401) { onSessionEnded(); return; }
-    setNotice(securityProblem(result));
-    focusNotice();
+    if (result.status === 401) { setConfirming(false); onSessionEnded(); return; }
+    setConfirmProblem(securityProblem(result));
   });
 
   return (
@@ -2946,24 +3206,117 @@ function SessionsSection({ onSessionEnded }: { onSessionEnded: () => void }) {
                 onClick={signOutOthers} data-testid="button-revoke-others">
           {others.pending && <Spinner />}{others.pending ? 'Signing out…' : 'Sign out other sessions'}
         </button>
-        <button type="button" className="acct-button acct-button-secondary" aria-disabled={everywhere.pending || undefined}
-                onClick={signOutEverywhere} data-testid="button-revoke-all">
-          {everywhere.pending && <Spinner />}{everywhere.pending ? 'Signing out…' : 'Sign out everywhere'}
+        <button type="button" className="acct-button acct-button-danger" aria-haspopup="dialog"
+                onClick={askEverywhere} data-testid="button-revoke-all">
+          Sign out everywhere
         </button>
       </div>
       </div>
+      <ConfirmDialog open={confirming} title="Sign out everywhere?" confirmLabel="Sign out everywhere" busyLabel="Signing out…"
+                     pending={everywhere.pending} error={confirmProblem} testid="dialog-revoke-all"
+                     cancelTestid="button-cancel-revoke-all" confirmTestid="button-confirm-revoke-all"
+                     mark={<LogOut size={21} strokeWidth={1.9} />}
+                     onConfirm={signOutEverywhere} onCancel={closeConfirm} onWithdraw={closeConfirm}>
+        <p>Every session of your account ends, on every browser and device, including this one.</p>
+        <p>You’ll need to sign in again to continue.</p>
+      </ConfirmDialog>
     </section>
   );
 }
 
+const CURRENT_PASSWORD_WRONG = 'That isn’t your current password.';
+const NEW_PASSWORD_LENGTH = 'Use 12–256 characters.';
+const NEW_PASSWORD_UNCHANGED = 'Your new password must be different from your current password.';
+
+type SayingPart = 'current' | 'next' | 'notice';
+type FieldProblem = [problem: string | null, field: RefObject<HTMLInputElement | null>, label: string, part: SayingPart];
+type Saying = { id: number; text: string };
+
+/* Password change, corrected 2026-12-06 (Codex NEEDS CORRECTION on ebb5c9cc8b04): each field's error and aria-invalid
+   (which also draws the invalid border) describe what the field holds now, not what it held at the last submission.
+   - Editing the current password clears its error. Once the new password has been refused, it is checked again at
+     every change (typed, pasted or autofilled), in characters as the server counts them.
+   - The server's refusal of a field's value marks that field only while it still holds the value refused. An answer
+     that arrives after the customer changed the field says the password wasn't changed, without taking focus from them.
+   - An error newly shown is said once: by focus (the field's aria-describedby) when focus moves to its field, otherwise
+     by the form's status region. Submission still validates both fields, and the server still enforces its own rules.
+   Corrected again 2026-12-06 (Codex NEEDS CORRECTION on 1c5e981): focus moves to an invalid field only once its error
+   and aria-invalid are in the DOM (a layout effect after the render that shows them), so the field is read with its
+   error. Corrected a third time 2026-12-06 (Codex NEEDS CORRECTION on c191255): a status region is atomic, so one
+   region shared by both fields re-read the unchanged field's error whenever the other changed. Each field (and the
+   notice) now has its own polite status region, present and empty from the start; a field's region is emptied when its
+   error resolves (a removal, which is not announced).
+   Completed 2026-12-06 (owner): a new password identical to the current one is refused. Once both fields hold values,
+   every change to either field checks it (the new password's error, said in its region when it appears); submission is
+   refused the same way, and the server's password_unchanged answer is handled like its other refusals. */
 function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
   const current = useRef<HTMLInputElement>(null);
   const next = useRef<HTMLInputElement>(null);
   const [currentError, setCurrentError] = useState<string | null>(null);
   const [nextError, setNextError] = useState<string | null>(null);
+  // The errors shown now, for the edit handlers (an input and a change event can both arrive for one change).
+  const currentShown = useRef<string | null>(null);
+  const nextShown = useRef<string | null>(null);
+  const recheckNext = useRef(false);
   const [notice, setNotice] = useState<NoticeData | null>(null);
   const [noticeRef, focusNotice] = useFocusOn<HTMLDivElement>();
+  // What each field's status region (and the notice's) says: a new node each time something is said, so the same words
+  // said again are announced again; a node removed is not announced.
+  const [said, setSaid] = useState<Partial<Record<SayingPart, Saying>>>({});
+  const sayings = useRef(0);
+  // The field focus is to move to once the render showing its error has been committed (see the layout effect).
+  const [focusTo, setFocusTo] = useState<{ field: RefObject<HTMLInputElement | null>; request: number } | null>(null);
+  const focusRequests = useRef(0);
+  useLayoutEffect(() => { focusTo?.field.current?.focus(); }, [focusTo]);
   const guard = usePendingGuard();
+
+  const say = (part: SayingPart, text: string) => {
+    const id = ++sayings.current;
+    setSaid(all => ({ ...all, [part]: { id, text } }));
+  };
+  const unsay = (part: SayingPart) => setSaid(all => {
+    if (!all[part]) return all;
+    const rest = { ...all };
+    delete rest[part];
+    return rest;
+  });
+  // Showing a field's error (or none) ends what the region said about the field's previous error.
+  const showCurrent = (problem: string | null) => { currentShown.current = problem; setCurrentError(problem); unsay('current'); };
+  const showNext = (problem: string | null) => { nextShown.current = problem; setNextError(problem); unsay('next'); };
+
+  /* Focus goes to the first field with a problem, after its error is rendered; every problem focus does not read out
+     (another field's, or the first one's when focus is already there) is said in the region. */
+  const reveal = (problems: FieldProblem[]) => {
+    const first = problems.find(([problem]) => problem)?.[1] ?? null;
+    const moved = first !== null && document.activeElement !== first.current;
+    if (first && moved) setFocusTo({ field: first, request: ++focusRequests.current });
+    for (const [problem, field, label, part] of problems) {
+      if (problem && !(moved && field === first)) say(part, `${label}: ${problem}`);
+    }
+  };
+
+  const notChanged = (body: string) => {
+    const title = 'Your password wasn’t changed';
+    setNotice({ tone: 'caution', title, body });
+    say('notice', `${title}. ${body}`);
+  };
+
+  // The new password's problem: the same as the current password (checked whenever both hold values), otherwise its
+  // length (checked only once it has been refused, or at submission).
+  const nextProblemOf = (currentValue: string, nextValue: string, lengthToo: boolean) =>
+    currentValue && nextValue === currentValue ? NEW_PASSWORD_UNCHANGED
+      : lengthToo ? newPasswordProblem(nextValue) : null;
+  const recheckNextField = () => {
+    const problem = nextProblemOf(current.current?.value ?? '', next.current?.value ?? '', recheckNext.current);
+    if (problem === nextShown.current) return;
+    showNext(problem);
+    if (problem) say('next', `New password: ${problem}`);
+  };
+  const currentEdited = () => {
+    if (currentShown.current) showCurrent(null);
+    recheckNextField();
+  };
+  const nextEdited = recheckNextField;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -2971,12 +3324,14 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
       const currentValue = current.current?.value ?? '';
       const nextValue = next.current?.value ?? '';
       const currentProblem = currentValue ? null : 'Enter your current password.';
-      const nextProblem = newPasswordProblem(nextValue);
-      setCurrentError(currentProblem);
-      setNextError(nextProblem);
+      const nextProblem = nextProblemOf(currentValue, nextValue, true);
+      showCurrent(currentProblem);
+      showNext(nextProblem);
+      if (nextProblem) recheckNext.current = true;
       setNotice(null);
+      setSaid({});
       if (currentProblem || nextProblem) {
-        focusFirstInvalid([[currentProblem, current], [nextProblem, next]]);
+        reveal([[currentProblem, current, 'Current password', 'current'], [nextProblem, next, 'New password', 'next']]);
         return;
       }
       const result = await accountCall((account) => api.changePassword(currentValue, nextValue, account));
@@ -2984,6 +3339,7 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
       if (result.ok) {
         if (current.current) current.current.value = '';
         if (next.current) next.current.value = '';
+        recheckNext.current = false;
         setNotice({ tone: 'success', title: 'Your password was changed',
           body: 'Every other session of this account was signed out. This browser stays signed in.' });
         focusNotice();
@@ -2991,13 +3347,31 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
       }
       if (result.status === 401) { onSessionEnded(); return; }
       if (result.status === 403 && result.code === 'invalid_current_password') {
-        setCurrentError('That isn’t your current password.');
-        current.current?.focus();
+        if ((current.current?.value ?? '') !== currentValue) {
+          notChanged('The current password you entered wasn’t correct. Check it, then try again.');
+          return;
+        }
+        showCurrent(CURRENT_PASSWORD_WRONG);
+        reveal([[CURRENT_PASSWORD_WRONG, current, 'Current password', 'current']]);
         return;
       }
       if (result.status === 422 && result.code === 'password_length') {
-        setNextError('Use 12–256 characters.');
-        next.current?.focus();
+        if ((next.current?.value ?? '') !== nextValue) {
+          notChanged('The new password you entered wasn’t accepted. Use 12–256 characters.');
+          return;
+        }
+        recheckNext.current = true;
+        showNext(NEW_PASSWORD_LENGTH);
+        reveal([[NEW_PASSWORD_LENGTH, next, 'New password', 'next']]);
+        return;
+      }
+      if (result.status === 422 && result.code === 'password_unchanged') {
+        if ((current.current?.value ?? '') !== currentValue || (next.current?.value ?? '') !== nextValue) {
+          notChanged(NEW_PASSWORD_UNCHANGED);
+          return;
+        }
+        showNext(NEW_PASSWORD_UNCHANGED);
+        reveal([[NEW_PASSWORD_UNCHANGED, next, 'New password', 'next']]);
         return;
       }
       setNotice(securityProblem(result));
@@ -3013,11 +3387,21 @@ function PasswordSection({ onSessionEnded }: { onSessionEnded: () => void }) {
       </div>
       <div className="acct-setting-body">
       {notice && <Notice notice={notice} focusRef={noticeRef} />}
+      <div className="sr-only" data-testid="password-announcement">
+        {(['current', 'next', 'notice'] as const).map((part) => {
+          const saying = said[part];
+          return (
+            <p key={part} role="status" aria-atomic="true" data-testid={`password-announcement-${part}`}>
+              {saying ? <span key={saying.id}>{saying.text} </span> : null}
+            </p>
+          );
+        })}
+      </div>
       <form className="acct-form acct-form-inline" onSubmit={submit} noValidate aria-labelledby="acct-password-heading">
         <Field id="security-current-password" label="Current password" kind="password" autoComplete="current-password"
-               inputRef={current} error={currentError} />
+               inputRef={current} error={currentError} onEdit={currentEdited} />
         <Field id="security-new-password" label="New password" kind="password" autoComplete="new-password"
-               inputRef={next} error={nextError} hint="12–256 characters" />
+               inputRef={next} error={nextError} hint="12–256 characters" onEdit={nextEdited} />
         <div className="acct-actions acct-actions-form">
           <SubmitButton pending={guard.pending} idle="Change password" busy="Changing…" />
         </div>
@@ -3109,7 +3493,7 @@ function DeletionSection({ paid, membership, onSessionEnded }: { paid: boolean; 
 
 const CHECKOUT_MESSAGES: Record<string, NoticeData> = {
   email_verification_required: { tone: 'info', title: 'Verify your email first',
-    body: 'Verify your account’s email address before starting a paid plan. You can send a verification email above.' },
+    body: 'Checkout couldn’t start because this account’s email address isn’t verified yet. Send a verification email, then open the link in it before you upgrade.' },
   already_subscribed: { tone: 'info', title: 'This account already has a subscription',
     body: 'Use Manage billing to change it.' },
   subscription_unresolved: { tone: 'error', title: 'A previous subscription needs attention',
@@ -3124,9 +3508,13 @@ const CHECKOUT_MESSAGES: Record<string, NoticeData> = {
     body: 'Try again in a few minutes.' },
 };
 
-function BillingSection({ status, tier, emailVerified, membership, onSessionEnded, checkoutReturn = null, onRefreshPlan }: {
+function BillingSection({ status, tier, emailVerified, membership, onSessionEnded, checkoutReturn = null, onRefreshPlan, verification,
+                          onVerificationRequired }: {
   status: api.BillingStatus; tier: api.Entitlements['tier']; emailVerified: boolean | undefined; membership: Membership;
-  onSessionEnded: () => void; checkoutReturn?: CheckoutReturn; onRefreshPlan?: () => void;
+  onSessionEnded: () => void; checkoutReturn?: CheckoutReturn; onRefreshPlan?: () => void; onVerificationRequired: () => void;
+  /* The overview's own verification request (POST /api/account/email-verification/request), offered here too, beside
+     the upgrade it unlocks (2026-12-05). The server still decides whether checkout may start. */
+  verification?: { request: () => void; pending: boolean; notice: NoticeData | null; noticeRef: RefObject<HTMLDivElement | null> };
 }) {
   const [notice, setNotice] = useState<NoticeData | null>(null);
   const returned = checkoutReturnNotice(checkoutReturn, tier);
@@ -3135,8 +3523,18 @@ function BillingSection({ status, tier, emailVerified, membership, onSessionEnde
   const checkout = usePendingGuard();
   const portal = usePendingGuard();
   const periodEnd = formatDate(status.current_period_end, true);
+  /* Checkout refused because this account's address isn't verified (2026-12-05 corrections). The server's answer to a
+     request bound to this account outranks what the page last read: the dashboard keeps it for this account
+     (onVerificationRequired) and passes the address on as not verified, so the upgrade is withdrawn (checkout is never
+     tried again by itself) and the verification email is offered in its place until the server says it's verified. */
   const needsVerification = tier === 'free' && emailVerified === false;
+  // Once the server says the address is verified, the refusal's notice no longer describes this account.
+  useEffect(() => {
+    if (emailVerified === true) setNotice((shown) => (shown === CHECKOUT_MESSAGES.email_verification_required ? null : shown));
+  }, [emailVerified]);
   const paymentProblem = status.subscription_status === 'past_due' || status.subscription_status === 'unpaid';
+  const verifyShown = tier === 'free' && !awaitingConfirmation && needsVerification;
+  const refusalShownInVerify = verifyShown && notice === CHECKOUT_MESSAGES.email_verification_required;
 
   const go = (guard: ReturnType<typeof usePendingGuard>, start: (account: string) => Promise<api.ApiResult<string>>) =>
     () => void guard.run(async () => {
@@ -3147,6 +3545,7 @@ function BillingSection({ status, tier, emailVerified, membership, onSessionEnde
       if (!result) return;
       if (result.ok) { window.location.assign(result.data); return; }
       if (result.status === 401) { onSessionEnded(); return; }
+      if (result.code === 'email_verification_required') onVerificationRequired();
       setNotice((result.code && CHECKOUT_MESSAGES[result.code]) || UNREACHABLE);
       focusNotice();
     });
@@ -3175,16 +3574,33 @@ function BillingSection({ status, tier, emailVerified, membership, onSessionEnde
         <p className="acct-section-text dash-billing-problem" data-testid="billing-payment-problem">Stripe couldn’t collect the last payment. Update your payment method in Manage billing.</p>
       )}
       {tier === 'free' && !awaitingConfirmation && (needsVerification
-        ? <p className="acct-section-text" data-testid="billing-needs-verification">Verify your email address before starting a paid plan.</p>
+        ? (
+          <div className="dash-billing-verify">
+            {refusalShownInVerify && notice
+              ? <Notice notice={notice} focusRef={noticeRef} />
+              : <p className="acct-section-text" data-testid="billing-needs-verification">Verify your email address before starting a paid plan.</p>}
+            {verification && (
+              <>
+                {verification.notice && <Notice notice={verification.notice} focusRef={verification.noticeRef} />}
+                <div className="acct-actions">
+                  <button type="button" className="acct-button acct-button-secondary" aria-disabled={verification.pending || undefined}
+                          onClick={verification.request} data-testid="button-billing-request-verification">
+                    {verification.pending && <Spinner />}{verification.pending ? 'Requesting…' : 'Send verification email'}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )
         : <p className="acct-section-text" data-testid="billing-upgrade-note">Upgrading opens Stripe’s secure checkout, where you can review what Kalillac Premium costs before you pay. Paid access is added after Stripe confirms the payment, which can take a few minutes.</p>)}
-      {notice && <Notice notice={notice} focusRef={noticeRef} />}
+      {notice && !refusalShownInVerify && <Notice notice={notice} focusRef={noticeRef} />}
       {/* Just back from a paid Checkout: no second purchase is offered while Stripe confirms the first. */}
       {(status.portal_available || (tier === 'free' && !needsVerification && !awaitingConfirmation)) && (
         <div className="acct-actions">
           {tier === 'free' && !needsVerification && !awaitingConfirmation && (
-            <button type="button" className="acct-button acct-button-primary" aria-disabled={checkout.pending || undefined}
+            <button type="button" className="acct-button acct-button-primary acct-button-upgrade" aria-disabled={checkout.pending || undefined}
                     onClick={go(checkout, api.startCheckout)} data-testid="button-upgrade">
-              {checkout.pending && <Spinner />}{checkout.pending ? 'Opening checkout…' : 'Upgrade to Kalillac Premium'}
+              {checkout.pending ? <Spinner /> : <Sparkles size={18} strokeWidth={2} aria-hidden="true" />}{checkout.pending ? 'Opening checkout…' : 'Upgrade to Kalillac Premium'}
             </button>
           )}
           {status.portal_available && (
@@ -3420,6 +3836,9 @@ function AuthoritativeRegistrationPage() {
    the application, and Stripe's checkout shows it before any payment. The upgrade itself stays in Plan and
    billing on the account page, unchanged. */
 
+/* The Premium page's buttons carry the homepage's leading icons (decorative: the words are the name). */
+const PREMIUM_BUTTON_ICON = { size: 18, strokeWidth: 2, 'aria-hidden': true } as const;
+
 const NOTE_PREMIUM: Note = {
   title: 'About the price',
   body: 'Upgrading opens Stripe’s secure checkout, which shows the price before you pay. Paid access is added after Stripe confirms the payment.',
@@ -3482,8 +3901,8 @@ function PremiumPage() {
       <div className="premium-status premium-status-paid" data-testid="premium-status">
         <p className="premium-status-title">You have Kalillac Premium.</p>
         <div className="acct-actions">
-          <a className="acct-button acct-button-primary" href={CHAT_PATH} data-testid="link-premium-open-chat">Open the chat</a>
-          <Link href={SECTION_PATHS.subscription} className="acct-button acct-button-secondary" data-testid="link-premium-billing">Plan & billing</Link>
+          <a className="acct-button acct-button-primary" href={CHAT_PATH} data-testid="link-premium-open-chat"><MessageSquare {...PREMIUM_BUTTON_ICON} />Open the chat</a>
+          <Link href={SECTION_PATHS.subscription} className="acct-button acct-button-secondary" data-testid="link-premium-billing"><CreditCard {...PREMIUM_BUTTON_ICON} />Plan & billing</Link>
         </div>
       </div>
     );
@@ -3492,7 +3911,7 @@ function PremiumPage() {
       <div className="premium-status" data-testid="premium-status">
         <p className="premium-status-title">You’re on the Free plan.</p>
         <div className="acct-actions">
-          <Link href={SECTION_PATHS.subscription} className="acct-button acct-button-primary" data-testid="link-premium-upgrade">Upgrade to Kalillac Premium</Link>
+          <Link href={SECTION_PATHS.subscription} className="acct-button acct-button-primary premium-button-gold" data-testid="link-premium-upgrade"><Sparkles {...PREMIUM_BUTTON_ICON} />Upgrade to Kalillac Premium</Link>
           <a className="acct-link" href={CHAT_PATH} data-testid="link-premium-chat">Back to the chat</a>
         </div>
       </div>
@@ -3502,8 +3921,8 @@ function PremiumPage() {
       <div className="premium-status" data-testid="premium-status">
         <p className="premium-status-title">Premium is part of a Kalillac account.</p>
         <div className="acct-actions">
-          <Link href={ACCOUNT_PATHS.create} className="acct-button acct-button-primary" data-testid="link-premium-create">Create an account</Link>
-          <Link href={signInFor(ACCOUNT_PATHS.premium)} className="acct-button acct-button-secondary" data-testid="link-premium-sign-in">Sign in</Link>
+          <Link href={ACCOUNT_PATHS.create} className="acct-button acct-button-primary" data-testid="link-premium-create"><UserRound {...PREMIUM_BUTTON_ICON} />Create an account</Link>
+          <Link href={signInFor(ACCOUNT_PATHS.premium)} className="acct-button acct-button-secondary" data-testid="link-premium-sign-in"><LogIn {...PREMIUM_BUTTON_ICON} />Sign in</Link>
         </div>
       </div>
     );
@@ -3574,7 +3993,7 @@ function PremiumPage() {
             </div>
             <div className="premium-card" data-testid="premium-card">
               <div className="premium-card-top">
-                <span className="premium-card-mark" aria-hidden="true"><svg {...PREMIUM_ICON_PROPS}><path d="M12 3l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/></svg></span>
+                <span className="premium-card-mark" aria-hidden="true"><Crown size={24} strokeWidth={1.9} /></span>
                 <span className="premium-card-name">Kalillac Premium</span>
                 <span className="premium-card-tag">Membership</span>
               </div>

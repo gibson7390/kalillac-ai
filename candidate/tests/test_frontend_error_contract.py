@@ -36,8 +36,8 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261204-nc4c3b"
-CSS_CACHE_KEY = "20261204-nc4c3b"
+CACHE_KEY = "20261206-sci7"
+CSS_CACHE_KEY = "20261205-sci2"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
 # from it under frontend/.
@@ -177,7 +177,7 @@ REASONING_SCENARIOS = ("reasoning_offered", "reasoning_free_account", "reasoning
                        "reasoning_preferences_delayed_choice", "reasoning_preferences_changed_default",
                        "reasoning_preferences_begun", "reasoning_preferences_lapsed_new", "reasoning_preferences_premium_new",
                        "reasoning_preferences_none_new", "reasoning_preferences_anonymous", "reasoning_preferences_switched",
-                       "reasoning_preferences_space", "reasoning_preferences_space_start_reuse",
+                       "reasoning_preferences_space", "reasoning_preferences_space_start_beside_empty",
                        "reasoning_preferences_space_start_create")
 
 # Syntax highlighting of rendered fenced code (frontend presentation only).
@@ -230,6 +230,36 @@ GREETING_SCENARIOS = ("spaces_greeting_1280x800", "spaces_greeting_long_360x640"
                       "spaces_greeting_malformed_on_return", "spaces_greeting_late_after_hide",
                       "spaces_greeting_out_of_order", "spaces_greeting_sign_out_pending")
 
+# Phase 5 navigation: My Spaces beside the conversation (wide screens) and in the drawer (phones).
+NAV_SCENARIOS = ("spaces_nav_side_1280x800", "spaces_nav_late_1280x800", "spaces_nav_drawer_390x844",
+                 "spaces_nav_focus_1280x800")
+
+# Spaces conversation integrity (2026-12-05): one creation for both New conversation controls.
+CREATION_SCENARIOS = ("spaces_create_send_while_pending", "spaces_create_from_empty_with_prompt",
+                      "spaces_create_never_reuses", "spaces_create_overlap_bar_first",
+                      "spaces_create_overlap_dialog_first", "spaces_create_stale_lists_1280x800",
+                      "spaces_create_failures", "spaces_create_while_saving",
+                      "spaces_create_exit_while_pending_1280x800", "spaces_greeting_creation_account_switch",
+                      # Lifecycle completion (2026-12-05).
+                      "spaces_greeting_creation_reconfirm", "spaces_greeting_creation_return", "spaces_create_timeout",
+                      "spaces_create_late_after_timeout_1280x800", "spaces_create_older_answer_1280x800",
+                      "spaces_create_dialog_dismissed_1280x800", "spaces_create_dialog_escape",
+                      "spaces_create_exception_in_answer", "spaces_create_refusal_contract",
+                      # Targeted corrections (2026-12-06).
+                      "spaces_create_paginated_count_1280x800", "spaces_create_count_overlap_1280x800",
+                      "spaces_create_uncertain_list_fails",
+                      # Targeted deletion count correction (2026-12-06).
+                      "spaces_delete_count_read_committed_1280x800", "spaces_delete_count_read_stale_1280x800",
+                      "spaces_create_delete_count_overlap_1280x800", "spaces_delete_count_unknown_outcome_1280x800",
+                      # Conversation state reconciliation (2026-12-06).
+                      "spaces_delete_uncertain_full_list_1280x800", "spaces_create_late_after_deleted_1280x800",
+                      "spaces_open_late_after_deleted_1280x800", "spaces_delete_uncertain_reconfirm_once_1280x800",
+                      # Active conversation deletion safety (2026-12-06).
+                      "spaces_delete_active_during_check_1280x800", "spaces_delete_active_after_check_1280x800",
+                      "spaces_delete_active_while_withheld_1280x800", "spaces_delete_active_while_sending_1280x800",
+                      "spaces_delete_active_after_sending_1280x800", "spaces_delete_active_sending_and_check_1280x800",
+                      "spaces_delete_active_other_while_sending_1280x800")
+
 SCENARIOS = (
     [f"code_{code}" for code in COPY]
     + list(GENERIC_FAILURES)
@@ -251,12 +281,14 @@ SCENARIOS = (
        "spaces_start_twice", "spaces_confirm_twice_while_creating", "spaces_other_conversation_while_opening", "spaces_open_fails", "spaces_create_fails", "spaces_close_while_opening", "spaces_files_select_nothing", "spaces_files_select_draft", "spaces_files_select_attachment", "spaces_files_select_format", "spaces_files_select_everything", "spaces_failed_exchange_leave", "spaces_retry_keeps_the_key", "spaces_create", "spaces_not_offered",
        "spaces_header_360x640", "spaces_manage", "spaces_earlier_messages", "spaces_with_modes",
        "spaces_conversations_edit", "spaces_manage_360x640", "spaces_account_menu", "spaces_restore_from_address",
-       "spaces_restore_refused", "spaces_list_from_address", "spaces_no_empty_pile", "spaces_signed_out_accounts",
+       "spaces_restore_refused", "spaces_list_from_address", "spaces_new_beside_empty", "spaces_signed_out_accounts",
        "spaces_save_status", "spaces_search_1280x800", "spaces_long_list_360x640", "spaces_long_list_1280x800",
        "spaces_more_conversations", "reasoning_learn_more", "reasoning_learn_more_accounts",
-       "reasoning_learn_more_360x640", "spaces_save_ambiguous", "spaces_reuse_reads_history",
+       "reasoning_learn_more_360x640", "spaces_save_ambiguous", "spaces_empty_opens_with_what_the_server_holds",
        "reasoning_unoffered", "reasoning_premium_unstated", "reasoning_keyboard"]
     + list(GREETING_SCENARIOS)
+    + list(NAV_SCENARIOS)
+    + list(CREATION_SCENARIOS)
 )
 
 
@@ -504,9 +536,10 @@ def test_every_scenario_completed(browser_results):
     # Only the two scenarios in which the server stops naming the account shown ask for the page to be replaced
     # (Phase 4C.2 protected-state correction); every other scenario stays on its own page.
     replaced = {name for name in SCENARIOS if browser_results["results"][name].get("replacements")}
-    # The account-switch preference scenario (Phase 4C.3 acceptance correction) is the third.
+    # The account-switch preference scenario (Phase 4C.3 acceptance correction) is the third; the account switch during
+    # a conversation's creation (Spaces conversation integrity, 2026-12-05) the fourth.
     assert replaced == {"spaces_greeting_restored", "spaces_greeting_signed_out_on_return",
-                        "reasoning_preferences_switched"}, replaced
+                        "reasoning_preferences_switched", "spaces_greeting_creation_account_switch"}, replaced
 
 
 def test_no_request_left_the_page(browser_results):
@@ -1005,9 +1038,10 @@ def test_daily_limit_markup_is_fixed_accessible_copy():
     markup = daily_limit_markup()
     page = INDEX_HTML.read_text(encoding="utf-8")
 
-    # Exactly six native dialogs: this one, the End & erase confirmation, Spaces, the reasoning modes, (Phase 4B)
-    # the confirmation before a Space conversation replaces a temporary one, and (Phase 4C.1) Appearance.
-    assert page.count("<dialog") == 6
+    # Exactly eight native dialogs: this one, the End & erase confirmation, Spaces, the reasoning modes, (Phase 4B)
+    # the confirmation before a Space conversation replaces a temporary one, (Phase 4C.1) Appearance, and (Phase 5)
+    # the My Spaces drawer and the rename/delete confirmation.
+    assert page.count("<dialog") == 8
     assert page.count('<dialog class="appearance-dialog" id="appearance-dialog" aria-labelledby="appearance-dialog-title" '
                       'aria-describedby="appearance-dialog-text">') == 1
     assert page.count('<dialog class="erase-dialog leave-dialog" id="leave-dialog" aria-labelledby="leave-dialog-title" '
@@ -1077,11 +1111,12 @@ def test_daily_limit_dialog_script_contract():
     assert region.count("Date.now()") == 1
     assert "return DAY_MS - (Date.now() % DAY_MS) + 1000;" in region
     assert "limitHoldTimer = setTimeout(releaseDailyLimit, msUntilUtcReset());" in region
-    # Every way to send checks the pause; the rejected rows are removed.
-    assert "if (!text || inFlight || limitHeld) return;" in source
-    assert "if (inFlight || limitHeld || failedExchange !== exchange) return;" in source
-    assert "if (inFlight || limitHeld) return;" in source
-    assert "actionBtn.disabled = limitHeld || input.value.trim().length === 0;" in source
+    # Every way to send checks the pause (and, since 2026-12-05, a Space conversation still being created); the
+    # rejected rows are removed.
+    assert "if (!text || inFlight || limitHeld || creationHolds()) return;" in source
+    assert "if (inFlight || limitHeld || creationHolds() || failedExchange !== exchange) return;" in source
+    assert "if (inFlight || limitHeld || creationHolds()) return;" in source
+    assert "actionBtn.disabled = limitHeld || creationHolds() || input.value.trim().length === 0;" in source
     reject = region[region.index("function rejectForDailyLimit"):]
     assert "restoreDraft(exchange);" in reject and "removeChild(rows[i])" in reject
 
@@ -1370,7 +1405,7 @@ def test_repeated_start_sends_one_creation_and_enters_it(browser_results):
     pending, entered = states["pending"], states["entered"]
     # Three Starts while the first is pending: exactly one POST, and the dialog says it is busy.
     assert space_calls(pending) == [f"GET {SPACES_BASE}?limit=50", f"POST {SPACES_BASE}"], pending["requests"]
-    assert pending["busy"] == "true" and pending["startMarked"] == "true" and pending["status"] == "Creating…"
+    assert pending["busy"] == "true" and pending["startMarked"] == "true" and pending["status"] == "Creating conversation…"
     assert entered["barShown"] and not entered["spacesOpen"] and entered["busy"] is None
     assert space_calls(entered) == space_calls(pending)                      # Nothing more was asked.
 
@@ -1397,18 +1432,24 @@ def test_another_conversation_cannot_be_chosen_while_one_is_opening(browser_resu
     assert space_calls(entered) == space_calls(pending)
 
 
-@pytest.mark.parametrize("name,failed_call,retry_call", [
-    ("spaces_open_fails", f"GET {SPACES_BASE}/{CONV_B}?limit=100", f"GET {SPACES_BASE}/{CONV_A}?limit=100"),
-    ("spaces_create_fails", f"POST {SPACES_BASE}", f"POST {SPACES_BASE}"),
+@pytest.mark.parametrize("name,failed_call,then,retry_call,said", [
+    ("spaces_open_fails", f"GET {SPACES_BASE}/{CONV_B}?limit=100", [], f"GET {SPACES_BASE}/{CONV_A}?limit=100",
+     "Kalillac couldn't load your Spaces. Please try again."),
+    # A 500 may have created it (Spaces conversation integrity, 2026-12-05): said as unconfirmed, never as refused, and
+    # (lifecycle completion) the Space's list is read again and shown before another creation is made.
+    ("spaces_create_fails", f"POST {SPACES_BASE}", [f"GET {SPACES_BASE}?limit=50"], f"POST {SPACES_BASE}",
+     "Kalillac couldn't confirm that the new conversation was created. "
+     "Check this Space's conversations before you create another."),
 ])
-def test_a_failed_transition_keeps_the_temporary_work_and_the_next_one_works(browser_results, name, failed_call, retry_call):
+def test_a_failed_transition_keeps_the_temporary_work_and_the_next_one_works(browser_results, name, failed_call,
+                                                                            then, retry_call, said):
     states = transition_steps(scenario(browser_results, name))
     failed, entered = states["failed"], states["entered"]
-    assert failed["status"] in ("Kalillac couldn't load your Spaces. Please try again.",
-                                "Kalillac couldn't create that. Please check the name and try again.")
+    assert failed["status"] == said
     assert failed["users"] == ["A temporary question"] and failed["draft"] == "An unsent draft"
     assert not failed["barShown"] and failed["busy"] is None and failed["startMarked"] is None   # The operation ended.
-    assert space_calls(failed)[-1] == failed_call and space_calls(failed).count(failed_call) == 1
+    assert space_calls(failed)[-1 - len(then):] == [failed_call] + then
+    assert space_calls(failed).count(failed_call) == 1
     assert entered["barShown"] and entered["draft"] == "An unsent draft"
     assert space_calls(entered)[len(space_calls(failed)):] == [retry_call]
 
@@ -1476,7 +1517,7 @@ def test_a_saved_conversation_opens_sends_with_a_key_and_leaves(browser_results)
     assert loaded["sessionStatusShown"] and loaded["eraseShown"]
     # Only well-formed ids are listed; a name is text, never markup.
     listed = step(result, "listed")
-    assert listed["dialogOpen"] and listed["title"] == "Spaces" and not listed["back"]
+    assert listed["dialogOpen"] and listed["title"] == "My Spaces" and not listed["back"]
     assert listed["items"] == ["Research1 conversation", "<img src=x onerror=alert(1)>0 conversations"]
     space = step(result, "space")
     assert space["title"] == "Research" and space["back"] and space["items"] == ["Plan2 messages"]
@@ -1484,7 +1525,8 @@ def test_a_saved_conversation_opens_sends_with_a_key_and_leaves(browser_results)
     # controls are gone.
     opened = step(result, "opened")
     assert not opened["dialogOpen"] and opened["barShown"]
-    assert opened["barText"] == "Space: Research · Plan Saved to your account Conversations New conversation Exit Space"
+    assert opened["barText"] == ("Space: Research, conversation: Plan Saved to your account Conversations "
+                                 "New conversation Exit Space")
     assert opened["save"] == ["saved", "Saved to your account", "status", True]      # What the server returned.
     assert not opened["sessionStatusShown"] and not opened["eraseShown"]
     snap = step(result, "opened")
@@ -1533,7 +1575,7 @@ def test_creating_a_space_and_a_conversation_opens_it_without_loading(browser_re
     empty = step(result, "empty")
     assert empty["items"] == [] and empty["status"] == "Create your first Space: give it a name below."
     created = step(result, "created-space")
-    assert created["title"] == "Trip" and created["status"] == "Start this Space’s first conversation below."
+    assert created["title"] == "Trip" and created["status"] == "No conversations yet. Choose New conversation to start one."
     opened = step(result, "created-conversation")
     assert not opened["dialogOpen"] and opened["barShown"]
     # A new conversation holds nothing yet: the bar promises nothing is "saved", only that saving is automatic.
@@ -1550,12 +1592,22 @@ def test_a_conversation_is_renamed_with_its_version_and_deleting_the_open_one_le
     result = scenario(browser_results, "spaces_conversations_edit")
     editing = step(result, "editing")
     assert editing["rows"] == ["Plan", "Notes"]
-    # Editing conversations: the toggle reads Done, and the new-conversation field steps aside.
-    assert (editing["mode"], editing["toggle"], editing["newShown"]) == ("conversations-edit", "Done", False)
+    # Phase 5: each conversation has its own options button, named for it; the optional title field and New
+    # conversation stay in view.
+    assert (editing["mode"], editing["menus"], editing["newShown"]) == ("space", 2, True)
+    assert editing["menuNames"] == ["Options for Plan", "Options for Notes"]
+    renaming = step(result, "renaming")
+    # Nothing is read or sent until Rename is pressed; the field starts with the title and has focus.
+    assert (renaming["askTitle"], renaming["field"], renaming["focused"]) == ("Rename conversation", "Plan", True)
     renamed = step(result, "renamed")
-    assert renamed["rows"] == ["Launch plan", "Notes"] and renamed["bar"] == " · Launch plan"
+    assert renamed["rows"] == ["Launch plan", "Notes"] and renamed["bar"] == "Launch plan"
+    assert not renamed["asking"] and renamed["focusedMenu"]          # Focus back on that conversation's options.
+    confirm = step(result, "confirm-delete")
+    assert confirm["askTitle"] == "Delete conversation" and confirm["tone"] == "danger"
+    assert confirm["text"] == "Delete “Launch plan”? This can’t be undone."
+    assert confirm["buttons"] == ["Cancel", "Delete conversation"] and confirm["focused"] == "Cancel"
     deleted = step(result, "deleted")
-    assert deleted["rows"] == ["Notes"] and not deleted["barShown"]
+    assert deleted["rows"] == ["Notes"] and not deleted["barShown"] and not deleted["asking"]
     writes = [(m, u, b) for m, u, b in spaces_requests(result) if m in ("PATCH", "DELETE")]
     assert writes == [
         ("PATCH", f"/api/spaces/{SPACE_A}/conversations/{CONV_A}", {"title": "Launch plan", "expected_version": 2}),
@@ -1565,20 +1617,21 @@ def test_a_conversation_is_renamed_with_its_version_and_deleting_the_open_one_le
 def test_a_space_is_renamed_given_instructions_and_deleted_with_its_version(browser_results):
     result = scenario(browser_results, "spaces_manage")
     view = step(result, "space-view")
-    assert view["buttons"] == ["Rename", "Instructions", "Delete"] and view["mode"] == "space"
-    # The Space has no conversations here: nothing to edit, so no Edit conversations; the other parts are labelled.
-    assert view["toggle"] is None and view["newShown"]
-    assert view["groups"] == ["Manage this Space", "Conversations", "Start a conversation"]
+    # Phase 5: the Space page -- its options menu (Rename, Delete Space), its two tabs, New conversation.
+    assert view["tabs"] == ["Conversations (selected)", "Instructions"] and view["menu"] and view["mode"] == "space"
+    assert view["newShown"] and view["listShown"] and not view["asking"]
     renaming = step(result, "renaming")
-    assert renaming["field"] == "Research" and renaming["buttons"] == ["Save", "Cancel"]
-    # While the Space itself is edited, the conversation list and the new-conversation field step aside.
-    for label in ("renaming", "instructions", "conflict", "confirm-delete"):
+    # Renaming is asked in its own dialog, over the Space page, with the name the server holds now.
+    assert renaming["asking"] and renaming["askTitle"] == "Rename Space" and renaming["askTone"] == "normal"
+    assert renaming["field"] == "Research" and renaming["buttons"] == ["Cancel", "Rename"]
+    # The Instructions tab: the conversations and New conversation step aside.
+    for label in ("instructions", "conflict"):
         editing = step(result, label)
         assert editing["mode"] == "space-edit" and not editing["newShown"] and not editing["listShown"], label
-        assert editing["groups"] == ["Manage this Space"], label
+        assert editing["tabs"] == ["Conversations", "Instructions (selected)"], label
     for label in ("renamed", "instructions-saved"):
         back = step(result, label)
-        assert back["mode"] == "space" and back["newShown"] and back["listShown"], label
+        assert back["mode"] == "space" and back["newShown"] and back["listShown"] and not back["asking"], label
     renamed = step(result, "renamed")
     # The dialog, the open conversation's bar and the status follow the server's answer.
     assert (renamed["title"], renamed["barName"], renamed["status"]) == ("Research 2026", "Research 2026", "Renamed.")
@@ -1590,9 +1643,12 @@ def test_a_space_is_renamed_given_instructions_and_deleted_with_its_version(brow
     assert conflict["tone"] == "problem"
     assert [step(result, label)["tone"] for label in ("renamed", "instructions-saved", "deleted")] == [None] * 3
     assert step(result, "instructions-saved")["status"] == "Instructions saved."
-    assert step(result, "confirm-delete")["buttons"] == ["Delete Space", "Cancel"]
+    confirm = step(result, "confirm-delete")
+    assert confirm["asking"] and confirm["askTitle"] == "Delete Space" and confirm["askTone"] == "danger"
+    assert confirm["buttons"] == ["Cancel", "Delete Space"]
     deleted = step(result, "deleted")
-    assert deleted["title"] == "Spaces" and deleted["status"] == "Space deleted." and not deleted["barShown"]
+    assert deleted["title"] == "My Spaces" and deleted["status"] == "Space deleted." and not deleted["barShown"]
+    assert not deleted["asking"]
     writes = [(m, u, b) for m, u, b in spaces_requests(result) if m in ("PATCH", "PUT", "DELETE")]
     assert writes == [
         ("PATCH", f"/api/spaces/{SPACE_A}", {"name": "Research 2026", "expected_version": 3}),
@@ -1613,7 +1669,8 @@ def test_managing_a_space_on_a_phone_keeps_touch_targets_and_fits(browser_result
         assert snap["placeholderFits"], label                 # "Conversation title (optional)" in full
         assert snap["dialogInView"] and snap["closeInView"], label      # nothing is pushed off the screen
     assert step(result, "conflict")["tone"] == "problem"
-    # The field whose placeholder is measured is on screen wherever the Space itself is not being edited.
+    # New conversation is on screen wherever neither the instructions nor a rename/delete question is open (the last
+    # step is the list of Spaces, where the create field is the new-Space form).
     assert [step(result, label)["newShown"] for label in labels] == [True, False, True, False, False, True, False, True]
 
 
@@ -1722,7 +1779,7 @@ def test_a_space_and_conversation_in_the_address_reopen_once_the_account_confirm
     restored = step(result, "restored")
     assert restored["barShown"] and restored["address"] == f"&space={SPACE_A}&conversation={CONV_A}"
     assert step(result, "restored-view")["users"] == ["Earlier question"]
-    assert step(result, "restored-bar")["barText"].startswith("Space: Research · Plan Saved to your account")
+    assert step(result, "restored-bar")["barText"].startswith("Space: Research, conversation: Plan Saved to your account")
 
 
 def test_an_address_the_account_cannot_open_leaves_the_temporary_chat(browser_results):
@@ -1738,24 +1795,29 @@ def test_my_spaces_from_the_account_pages_opens_the_spaces_list(browser_results)
     listed = step(result, "listed")
     assert listed["dialogOpen"] and listed["address"] == "&spaces=open"      # Read, never rewritten.
     dialog = step(result, "listed-dialog")
-    assert dialog["title"] == "Spaces" and dialog["items"] == ["Research1 conversation"]
+    assert dialog["title"] == "My Spaces" and dialog["items"] == ["Research1 conversation"]
 
 
-def test_untitled_conversations_are_reused_instead_of_piling_up_and_titles_reach_the_bar(browser_results):
-    result = scenario(browser_results, "spaces_no_empty_pile")
+def test_new_conversation_beside_an_empty_one_creates_another_and_titles_reach_the_bar(browser_results):
+    """Spaces conversation integrity (2026-12-05): New conversation always creates a distinct conversation. The Space's
+    empty conversation is never reused (not read, changed or removed), from the dialog or the Space bar."""
+    result = scenario(browser_results, "spaces_new_beside_empty")
     view = step(result, "space-view")
-    assert view["submit"] == "Start" and view["hintShown"] is False
+    assert view["submit"] == "New conversation" and view["hintShown"] is False
     assert view["placeholder"] == "Conversation title (optional)"
-    reused = step(result, "reused")
-    assert reused["barShown"] and not reused["dialogOpen"]
+    created = step(result, "created")
+    assert created["barShown"] and not created["dialogOpen"]
     calls = spaces_requests(result)
-    assert not any(method == "POST" and url.endswith("/conversations") for method, url, _ in calls)
-    # The reused conversation is read from the server (once), like any existing one; here it is still empty.
-    assert calls[3] == ("GET", f"/api/spaces/{SPACE_A}/conversations/{CONV_A}?limit=100", None)
-    assert reused["save"] == ["auto", "Saves automatically", "status", True] and reused["requestCount"] == 4
-    assert step(result, "new-on-empty") == {"label": "new-on-empty", "added": 0, "focused": "composer-input"}
+    assert calls[2:4] == [("GET", f"/api/spaces/{SPACE_A}/conversations?limit=50", None),
+                          ("POST", f"/api/spaces/{SPACE_A}/conversations", {})]
+    assert not any(CONV_A in url for _, url, _ in calls)                     # The empty one: untouched.
+    assert created["save"] == ["auto", "Saves automatically", "status", True] and created["requestCount"] == 4
+    # New conversation on the (empty) conversation just created: another one, not "already new".
+    assert step(result, "new-on-empty") == {"label": "new-on-empty", "focused": "composer-input",
+                                            "added": [f"POST /api/spaces/{SPACE_A}/conversations"]}
+    assert calls[5][:2] == ("POST", f"/api/spaces/{SPACE_A}/conversations/{CONV_NEW}/messages")
     titled = step(result, "titled")
-    assert titled["barText"].startswith("Space: Research · Plan the product launch Saved to your account")
+    assert titled["barText"].startswith("Space: Research, conversation: Plan the product launch Saved to your account")
 
 def test_without_the_spaces_mark_the_page_asks_nothing_about_spaces(browser_results):
     for name, result in browser_results["results"].items():
@@ -2492,8 +2554,8 @@ def test_spaces_new_conversations_start_with_the_default_and_opened_ones_keep_th
     assert chat_modes(result) == ["quick"]
 
 
-def test_the_spaces_lists_start_begins_with_the_default_whether_it_reuses_or_creates(browser_results):
-    for name in ("reasoning_preferences_space_start_reuse", "reasoning_preferences_space_start_create"):
+def test_the_spaces_lists_new_conversation_begins_with_the_default_beside_an_empty_one_or_not(browser_results):
+    for name in ("reasoning_preferences_space_start_beside_empty", "reasoning_preferences_space_start_create"):
         result = scenario(browser_results, name)
         assert checked(result, "explicit") == ["balanced"], name
         assert checked(result, "started") == ["quick"], name
@@ -2610,8 +2672,8 @@ def test_a_long_list_scrolls_inside_the_dialog_and_keeps_its_actions_in_view(bro
     assert step(result, "end")["focused"] == "Space 30"
     assert step(result, "up-to-search")["focused"] == "spaces-search-input"
     parts = step(result, "space-parts")
-    assert parts["groups"] == ["Manage this Space", "Conversations", "Start a conversation"]
-    assert parts["buttons"] == ["Rename", "Instructions", "Delete"] and parts["toggle"] == "Edit conversations"
+    # Phase 5: the Space page's two tabs and options menu; the optional title and New conversation in view above the list.
+    assert parts["tabs"] == ["Conversations (selected)", "Instructions"] and parts["menu"]
     assert parts["dialogInView"] and parts["closeInView"] and parts["newShown"]
 
 
@@ -2724,8 +2786,10 @@ def test_not_saved_is_claimed_only_for_refusals_that_precede_the_save():
     assert 'setSaveState("unsaved")' not in source and 'setSaveState("unknown")' not in source
 
 
-def test_a_reused_conversation_shows_what_the_server_holds_now(browser_results):
-    result = scenario(browser_results, "spaces_reuse_reads_history")
+def test_an_empty_conversation_chosen_in_the_list_shows_what_the_server_holds_now(browser_results):
+    """An empty conversation is opened only by choosing it (New conversation never reuses it): read from the server like
+    any other, so it shows what another tab has saved in it since the list was read."""
+    result = scenario(browser_results, "spaces_empty_opens_with_what_the_server_holds")
     reused = step(result, "reused-existing")
     # Read once from the server, with its messages and its current title; not entered as empty.
     calls = spaces_requests(result)
@@ -2734,7 +2798,7 @@ def test_a_reused_conversation_shows_what_the_server_holds_now(browser_results):
         ("GET", f"/api/spaces/{SPACE_A}/conversations?limit=50", None),
         ("GET", f"/api/spaces/{SPACE_A}/conversations/{CONV_A}?limit=100", None)]
     assert reused["save"] == SAVED
-    assert reused["barText"].startswith("Space: Research · Question from the other tab Saved to your account")
+    assert reused["barText"].startswith("Space: Research, conversation: Question from the other tab Saved to your account")
     page = step(result, "reused-page")
     assert page["users"] == ["Question from the other tab"]
     assert page["assistants"][0]["text"].strip() == "Saved answer" and page["assistants"][0]["actions"] == ["Copy"]
@@ -2747,23 +2811,30 @@ def test_a_reused_conversation_shows_what_the_server_holds_now(browser_results):
     assert step(result, "created-requests")["added"] == [f"POST /api/spaces/{SPACE_A}/conversations"]
 
 
-def test_reuse_is_the_only_empty_fast_path_left_for_created_conversations():
+def test_both_new_conversation_controls_share_one_creation_and_never_reuse():
+    """Spaces conversation integrity (2026-12-05): the dialog's and the Space bar's New conversation both go through
+    createConversation, the only creation request; neither reuses or reads an empty conversation, and the only entry
+    without a read follows a 201 for the conversation this page's pending creation asked for."""
     source = APP_JS.read_text(encoding="utf-8")
-    create = source[source.index("function createInSpaces"):source.index("function openSpaceConversation")]
-    # Reusing an empty conversation reads it like any other; the only entry without a read follows a 201 for a
-    # conversation this page created, and only for the pending transition that created it (Phase 4B final corrections).
-    assert create.count("openSpaceConversation(") == 1
-    # Phase 4C.3 acceptance correction: both are opened as new conversations (the trailing `fresh`), for the account's
-    # default reasoning; a reused one only if the server still holds no message in it.
-    assert "openSpaceConversation(view.space, { id: empty.id, title: empty.title }, true, true, true);" in create
-    entry = "enterSpace(view.space, { id: c.id, title: validName(c.title, SPACE_TITLE_MAX) ? c.title : null }, [], null, true);"
-    assert create.count("enterSpace(") == 1 and entry in create
-    part = create[create.index("var op = beginTransition();"):]
-    assert part.index('spacesRequest("POST", spaceUrl(') < part.index(
-        "if (!endTransition(op) || inFlight || !spacesDialog.open) return;") < part.index("r.status !== 201") < part.index(entry)
-    # Phase 4B: reusing or creating a conversation is confirmed first when a temporary conversation is on screen,
-    # before anything is asked of the server (the trailing true says the caller has already confirmed).
-    assert create.index("confirmLeavingTemporary(function () {") < create.index('spacesRequest("POST", spaceUrl(')
+    dialog = source[source.index("function createInSpaces"):source.index("/* Entering a Space conversation (Phase 4B")]
+    bar = source[source.index("function newConversationInSpace"):source.index("/* ---- coming back from the account pages")]
+    create = source[source.index("function createConversation"):source.index("function creationStep")]
+    assert "openSpaceConversation(" not in dialog and "message_count === 0" not in dialog and "DEFAULT_TITLE" not in source
+    assert dialog.count("createConversation(view.space, value, \"dialog\");") == 1
+    assert bar.count('createConversation(open.space, "", "bar");') == 1 and "TURNS.length" not in bar
+    assert source.count('spacesRequest("POST", spaceUrl(') == 1 and source.count("/conversations\"), title ?") == 1
+    # Confirmed first over a temporary conversation, before anything is asked of the server; an earlier creation of
+    # this account that has not ended (or is not reconciled) is said before that.
+    assert dialog.index("creationRefusedFor(earlier)") < dialog.index("confirmLeavingTemporary(function () {")
+    assert dialog.index("confirmLeavingTemporary(function () {") < dialog.index("createConversation(")
+    # Both guards are taken before the request; every step of it runs through creationStep.
+    assert create.index("var op = creating = CREATIONS[creationAccount()] = {") < create.index('spacesRequest("POST"')
+    # The request itself, its bounded wait, its response, its answer and its failure.
+    assert create.count("creationStep(op, function () {") == 5
+    entry = "enterSpace(op.space, conversation, [], null, true);"
+    assert source.count(entry) == 1
+    present = source[source.index("function presentCreation"):source.index("function creationRefusedFor")]
+    assert present.index('if (outcome === "created") {') < present.index("if (here) {") < present.index(entry)
 
 
 @pytest.mark.parametrize("name", ["reasoning_unoffered", "reasoning_premium_unstated"])
@@ -3055,3 +3126,1003 @@ def test_signing_out_while_a_question_is_pending_removes_the_name_for_good(brows
     assert greeted(step(result, "first"), "FoxTrout")
     assert neutral(step(result, "signing-out"))
     assert neutral(step(result, "pending-answered"))
+
+
+# --- Phase 5 navigation: My Spaces beside the conversation and in the drawer -----------------------------------------
+
+NAV_LIST = "/api/spaces?limit=50"
+LONG_SPACE = "A Space whose name is long enough to need a second line in the side panel"
+NAV_RESEARCH = f"/api/spaces/{SPACE_A}/conversations?limit=50"
+
+
+def test_my_spaces_lists_the_spaces_beside_the_conversation_and_opens_one_in_place(browser_results):
+    result = scenario(browser_results, "spaces_nav_side_1280x800")
+    loaded = step(result, "loaded")
+    assert loaded["sideShown"] and loaded["panelShown"] and loaded["toggle"] == ["true", "Hide My Spaces"]
+    assert not loaded["menuButtonShown"] and loaded["spacesButtonShown"] and loaded["overflow"] <= 0
+    assert [s_[:2] for s_ in loaded["spaces"]] == [["Research", "false"], [LONG_SPACE, "false"]]
+    # Long names wrap in full (no ellipsis, nothing to hover); every row is a 44 px target; counts are spoken.
+    long_name = loaded["spaceNames"][1]
+    assert long_name["fits"] and long_name["lines"] >= 2 and all(n["height"] >= 44 for n in loaded["spaceNames"])
+    assert loaded["spaceNames"][0]["text"] == "Research2, 2 conversations"
+    # Its own read, in the background; nothing in the customer's queue but the Spaces question.
+    assert loaded["navRequests"] == [NAV_LIST] and loaded["requests"] == ["GET /api/spaces?limit=1"]
+    expanded = step(result, "expanded")
+    assert expanded["spaces"][0][:2] == ["Research", "true"]
+    assert [c[0] for c in expanded["conversations"]] == ["Plan", "Budget"] and expanded["manage"] == ["Manage Space: Research"]
+    assert expanded["navRequests"] == [NAV_LIST, NAV_RESEARCH]
+
+
+def test_choosing_in_my_spaces_over_a_temporary_conversation_asks_and_cancel_keeps_everything(browser_results):
+    result = scenario(browser_results, "spaces_nav_side_1280x800")
+    asked = step(result, "asked")
+    assert asked["leaveOpen"] and not asked["barShown"] and asked["requests"][-1] == "POST /api/chat"
+    cancelled = step(result, "cancelled")
+    assert not cancelled["leaveOpen"] and not cancelled["barShown"]
+    assert cancelled["users"] == ["A temporary question"] and cancelled["draft"] == "An unsent draft"
+    assert cancelled["requests"] == asked["requests"]                         # Nothing was read or sent.
+
+
+def test_hiding_my_spaces_abandons_a_conversation_still_opening(browser_results):
+    result = scenario(browser_results, "spaces_nav_side_1280x800")
+    pending = step(result, "pending")
+    assert pending["busy"] == "true" and all(c[2] == "true" for c in pending["conversations"])
+    assert pending["status"] == "Opening…" and not pending["barShown"]
+    hidden = step(result, "hidden")
+    assert not hidden["panelShown"] and hidden["toggle"] == ["false", "Show My Spaces"] and hidden["focused"] == "spaces-side-toggle"
+    assert hidden["busy"] is None and not hidden["barShown"] and hidden["draft"] == "An unsent draft"
+    late = step(result, "late-answer")
+    # The answer arrived after the panel was hidden: nothing was entered, the temporary conversation is as it was.
+    assert not late["barShown"] and late["users"] == ["A temporary question"] and late["draft"] == "An unsent draft"
+    shown = step(result, "shown-again")
+    assert shown["panelShown"] and shown["navRequests"].count(NAV_LIST) == 2       # Read again when shown again.
+
+
+def test_a_conversation_chosen_in_my_spaces_opens_with_focus_in_the_message_box(browser_results):
+    result = scenario(browser_results, "spaces_nav_side_1280x800")
+    entered = step(result, "entered")
+    assert entered["barShown"] and (entered["barName"], entered["barTitle"]) == ("Research", "Plan")
+    assert entered["users"] == ["Plan question"] and entered["draft"] == "An unsent draft"   # The typed text stays.
+    assert entered["focused"] == "composer-input"                   # Not taken back by a late close event.
+    assert entered["conversations"][0] == ["Plan", "true", None] and entered["spaces"][0][2]
+    assert entered["requests"][-1] == f"GET /api/spaces/{SPACE_A}/conversations/{CONV_A}?limit=100"
+
+
+def test_hiding_my_spaces_in_a_space_changes_nothing_but_the_panel(browser_results):
+    result = scenario(browser_results, "spaces_nav_side_1280x800")
+    hidden, shown = step(result, "hidden-in-space"), step(result, "shown-in-space")
+    for snap in (hidden, shown):
+        assert snap["barShown"] and (snap["barName"], snap["barTitle"]) == ("Research", "Plan"), snap["label"]
+        assert snap["users"] == ["Plan question"] and snap["draft"] == "A draft in Plan", snap["label"]
+        assert snap["focused"] == "spaces-side-toggle", snap["label"]
+    assert not hidden["panelShown"] and shown["panelShown"]
+    assert hidden["mode"] == shown["mode"] and hidden["scrollTop"] == shown["scrollTop"]
+    # Nothing was sent or read for the conversation by hiding or showing the panel.
+    assert [r for r in shown["requests"] if "/messages" in r] == []
+
+
+def test_a_late_choice_never_replaces_the_conversation_after_a_send_an_exit_or_the_dialog(browser_results):
+    result = scenario(browser_results, "spaces_nav_late_1280x800")
+    assert step(result, "in-plan")["barTitle"] == "Plan"
+    assert step(result, "budget-pending")["busy"] == "true"
+    after_send = step(result, "after-send")
+    assert after_send["barTitle"] == "Plan" and after_send["users"][-1] == "A question in Plan" and after_send["busy"] is None
+    posts = [r for r in after_send["requests"] if r.startswith("POST")]
+    assert posts == [f"POST /api/spaces/{SPACE_A}/conversations/{CONV_A}/messages"]
+    after_exit = step(result, "after-exit")
+    assert not after_exit["barShown"] and after_exit["users"] == []
+    after_dialog = step(result, "after-dialog")
+    assert not after_dialog["barShown"] and after_dialog["spacesOpen"]
+
+
+def test_the_drawer_opens_from_the_menu_button_and_escape_abandons_what_is_opening(browser_results):
+    result = scenario(browser_results, "spaces_nav_drawer_390x844")
+    loaded = step(result, "loaded")
+    # A phone: the menu button, no side panel, no header Spaces button; nothing read until the drawer opens.
+    assert loaded["menuButtonShown"] and not loaded["sideShown"] and not loaded["spacesButtonShown"]
+    assert loaded["navRequests"] == [] and loaded["overflow"] <= 0
+    opened = step(result, "opened")
+    assert opened["drawerOpen"] and opened["navRequests"] == [NAV_LIST]
+    assert [s_[0] for s_ in opened["spaces"]] == ["Research", LONG_SPACE] and opened["focused"] == "spaces-drawer-close"
+    assert opened["planCard"] is None                     # No plan stated by the server here: none shown.
+    pending = step(result, "pending")
+    assert pending["status"] == "Opening…" and pending["busy"] == "true"
+    escaped = step(result, "escaped")
+    assert not escaped["drawerOpen"] and escaped["focused"] == "nav-menu-btn" and not escaped["barShown"]
+    late = step(result, "late-answer")
+    assert not late["drawerOpen"] and not late["barShown"] and late["focused"] == "nav-menu-btn"
+
+
+def test_the_drawer_opens_a_conversation_marks_it_and_closing_it_changes_nothing(browser_results):
+    result = scenario(browser_results, "spaces_nav_drawer_390x844")
+    entered = step(result, "entered")
+    assert not entered["drawerOpen"] and entered["barShown"] and entered["barTitle"] == "Plan"
+    assert entered["focused"] == "composer-input"
+    reopened = step(result, "reopened")
+    assert reopened["drawerOpen"] and reopened["conversations"][0][:2] == ["Plan", "true"]
+    assert reopened["focused"] == f"c:{SPACE_A}:{CONV_A}"          # The conversation on screen.
+    closed = step(result, "closed")
+    assert not closed["drawerOpen"] and closed["focused"] == "nav-menu-btn"
+    assert closed["barShown"] and closed["barTitle"] == "Plan" and closed["draft"] == "A draft in Plan"
+    assert closed["users"] == ["Plan question"]
+
+
+def test_the_spaces_dialog_returns_focus_to_its_opener_and_never_takes_it_back(browser_results):
+    result = scenario(browser_results, "spaces_nav_focus_1280x800")
+    assert step(result, "dismissed-from-conversations")["focused"] == "space-conversations"
+    chosen = step(result, "chosen-in-dialog")
+    assert chosen["barTitle"] == "Budget" and chosen["focused"] == "composer-input" and not chosen["spacesOpen"]
+    assert step(result, "closed-from-header")["focused"] == "spaces-btn"
+    assert step(result, "crumb-opened")["spacesOpen"]
+    assert step(result, "crumb-dismissed")["focused"] == "space-bar-space"
+
+
+def test_my_spaces_markup_is_fixed_copy_and_names_are_text():
+    page = INDEX_HTML.read_text(encoding="utf-8")
+    source = APP_JS.read_text(encoding="utf-8")
+    assert 'id="spaces-side" aria-label="My Spaces" hidden' in page
+    assert '<dialog class="spaces-drawer" id="spaces-drawer" aria-labelledby="spaces-drawer-title">' in page
+    assert '<dialog class="space-ask" id="space-ask" aria-labelledby="space-ask-title" aria-describedby="space-ask-text">' in page
+    # The drawer's notes are fixed copy; the plan line is filled only from the server's stated plan.
+    assert "Keep conversations organized by project. Each Space can have its own instructions." in page
+    assert 'drawerPlanText.textContent = PLAN_TIER === "paid" ? "Your plan: Kalillac Premium" : known ? "Your plan: Free" : "";' in source
+    # Names from the server are only ever set as text in My Spaces.
+    nav = source[source.index("/* ---- My Spaces: the wide screen"):source.index("if (SPACES_OFFERED && spacesTemplate")]
+    assert "innerHTML" not in nav and "insertAdjacentHTML" not in nav
+
+
+# ---- Spaces conversation integrity (2026-12-05) -----------------------------------------------------------------
+# The Space bar's and the Conversations dialog's New conversation are one creation for the page (createConversation).
+# Each scenario's server answers are scripted and released by name, so every completion order is explicit.
+
+CONV_NEW = "66666666-6666-4666-8666-666666666666"
+CONV_NEW2 = "77777777-7777-4777-8777-777777777777"
+CONV_C = "88888888-8888-4888-8888-888888888888"
+CONVS = f"/api/spaces/{SPACE_A}/conversations"
+CREATE = f"POST {CONVS}"
+CREATING = "Creating conversation…"
+CREATE_FAILED = "Kalillac couldn't create that. Please check the name and try again."
+CREATE_UNCERTAIN = ("Kalillac couldn't confirm that the new conversation was created. "
+                    "Check this Space's conversations before you create another.")
+AUTO = ["auto", "Saves automatically"]
+SAVED_NOW = ["saved", "Saved to your account"]
+PROMPT = "Find this week’s biggest technology stories"
+
+
+def creation_steps(result):
+    return {s_["label"]: s_ for s_ in result["steps"] if "newDisabled" in s_}
+
+
+def creations(state):
+    return [r for r in state["requests"] if r == CREATE]
+
+
+def creation_bodies(state):
+    return [state["bodies"][i] for i, r in enumerate(state["requests"]) if r == CREATE]
+
+
+def message_posts(state):
+    return [r for r in state["requests"] if r.startswith("POST ") and r.endswith("/messages")]
+
+
+def body_of(state, request):
+    return state["bodies"][state["requests"].index(request)]
+
+
+def test_nothing_is_sent_while_a_new_conversation_is_created_and_the_draft_goes_to_it(browser_results):
+    """F1: Enter, Send and the form while the Space bar's New conversation is pending send nothing (in the baseline
+    the message went to the conversation being replaced); the draft stays and is sent to the new conversation."""
+    s = creation_steps(scenario(browser_results, "spaces_create_send_while_pending"))
+    draft = "Draft for the new conversation"
+    assert s["before"]["save"] == SAVED_NOW and s["before"]["barTitle"] == "Plan"
+    pending = s["pending"]
+    assert pending["save"] == ["creating", CREATING] and pending["newDisabled"] and pending["sendDisabled"]
+    assert pending["barTitle"] == "Plan" and pending["users"] == ["Earlier question"] and pending["draft"] == draft
+    attempted = s["attempted"]
+    assert message_posts(attempted) == [] and creations(attempted) == [CREATE] and body_of(attempted, CREATE) == {}
+    assert attempted["draft"] == draft and attempted["users"] == ["Earlier question"] and attempted["barTitle"] == "Plan"
+    assert attempted["save"] == ["creating", CREATING]
+    entered = s["entered"]
+    assert entered["barShown"] and entered["barTitle"] == "" and entered["users"] == [] and entered["draft"] == draft
+    assert entered["save"] == AUTO and not entered["newDisabled"] and not entered["sendDisabled"]
+    assert creations(entered) == [CREATE] and message_posts(entered) == []
+    sent = s["sent"]
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_NEW}/messages"]
+    assert body_of(sent, f"POST {CONVS}/{CONV_NEW}/messages")["message"] == draft
+    assert sent["users"] == [draft] and sent["save"] == SAVED_NOW
+
+
+def test_new_conversation_from_named_and_unnamed_empty_ones_creates_and_an_example_waits(browser_results):
+    """F1 + F2: from a named empty conversation, then an unnamed empty one, New conversation creates a distinct one each
+    time (the baseline stayed put); an example prompt chosen while one is pending fills the box and is not sent."""
+    s = creation_steps(scenario(browser_results, "spaces_create_from_empty_with_prompt"))
+    named = s["named-empty"]
+    assert named["barTitle"] == "Kickoff" and named["users"] == [] and creation_bodies(named) == [{"title": "Kickoff"}]
+    pending = s["pending"]
+    assert creations(pending) == [CREATE, CREATE] and pending["save"] == ["creating", CREATING]
+    held = s["prompt-held"]
+    assert held["draft"] == PROMPT and message_posts(held) == [] and held["sendDisabled"] and held["barTitle"] == "Kickoff"
+    unnamed = s["unnamed-empty"]
+    assert unnamed["barTitle"] == "" and unnamed["users"] == [] and unnamed["save"] == AUTO and unnamed["draft"] == PROMPT
+    second = s["second"]
+    assert creation_bodies(second) == [{"title": "Kickoff"}, {}, {}] and second["draft"] == PROMPT
+    assert second["barTitle"] == "" and second["save"] == AUTO and message_posts(second) == []
+    sent = s["sent"]
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_NEW2}/messages"]
+    assert body_of(sent, f"POST {CONVS}/{CONV_NEW2}/messages")["message"] == PROMPT and sent["users"] == [PROMPT]
+
+
+def test_the_dialogs_new_conversation_never_reuses_empty_conversations(browser_results):
+    """F2: beside empty conversations (the server's default title, untitled, named) the dialog's New conversation
+    creates, untitled and then titled; none of the empty ones is read, changed or removed."""
+    s = creation_steps(scenario(browser_results, "spaces_create_never_reuses"))
+    pending = s["pending"]
+    assert pending["spacesOpen"] and pending["status"] == CREATING and pending["startMarked"] == "true"
+    assert creations(pending) == [CREATE] and creation_bodies(pending) == [{}] and pending["newDisabled"]
+    entered = s["entered"]
+    assert entered["barShown"] and entered["barTitle"] == "" and not entered["spacesOpen"] and entered["save"] == AUTO
+    listed = s["listed-after"]
+    assert listed["dialogItems"] == [["Untitled conversationOpen now0 messages", "true"],
+                                     ["New conversation0 messages", None], ["Untitled conversation0 messages", None],
+                                     ["Kickoff0 messages", None]]
+    named = s["named"]
+    assert named["barTitle"] == "Launch plan" and creation_bodies(named) == [{}, {"title": "Launch plan"}]
+    for conv in (CONV_A, CONV_B, CONV_C):
+        assert not any(conv in r for r in named["requests"]), conv
+    assert not any(r.startswith(("DELETE", "PATCH", "PUT")) for r in named["requests"])
+
+
+@pytest.mark.parametrize("name,first_title", [("spaces_create_overlap_bar_first", None),
+                                              ("spaces_create_overlap_dialog_first", "Dialog title")])
+def test_both_new_conversation_controls_share_one_creation(browser_results, name, first_title):
+    """F3: whichever control is first, the other (and repeated presses of either) makes no request while it is pending;
+    one creation, its own title, the draft kept. (In the baseline the Space bar first let the dialog create a second.)"""
+    s = creation_steps(scenario(browser_results, name))
+    pending, entered = s["pending"], s["entered"]
+    assert creations(pending) == [CREATE] and creation_bodies(pending) == [{"title": first_title} if first_title else {}]
+    assert pending["status"] == CREATING and pending["save"] == ["creating", CREATING] and pending["newDisabled"]
+    assert pending["startMarked"] == "true" and pending["barTitle"] == "Plan"
+    assert pending["titleField"] == ("Second title" if first_title is None else "Dialog title")
+    assert pending["draft"] == "Draft kept through both"
+    assert entered["barTitle"] == (first_title or "") and not entered["spacesOpen"] and entered["users"] == []
+    assert entered["draft"] == "Draft kept through both" and entered["save"] == AUTO
+    assert creations(entered) == [CREATE] and message_posts(entered) == []
+    if "settled" in s:
+        assert creations(s["settled"]) == [CREATE] and s["settled"]["barTitle"] == ""
+
+
+def test_lists_read_before_a_creation_never_hide_it_or_its_selection(browser_results):
+    """F4: My Spaces' conversations, and its counts, read before a creation was confirmed and answered after it, never
+    hide the new conversation, unmark it or undercount it; the dialog, the bar and the save status agree; reopening
+    the conversation before and the created one works."""
+    s = creation_steps(scenario(browser_results, "spaces_create_stale_lists_1280x800"))
+    research = "Research"
+    plan, budget = [f"c:{SPACE_A}:{CONV_A}", "Plan"], [f"c:{SPACE_A}:{CONV_B}", "Budget"]
+    new, new2 = [f"c:{SPACE_A}:{CONV_NEW}", "Untitled conversation"], [f"c:{SPACE_A}:{CONV_NEW2}", "Untitled conversation"]
+    assert s["in-plan"]["side"] == [plan + ["true"], budget + [None]] and s["in-plan"]["sideCounts"][0] == [research, "2"]
+    for label in ("created", "after-old-list"):
+        state = s[label]
+        assert state["side"] == [new + ["true"], plan + [None], budget + [None]], (label, state["side"])
+        assert state["sideCounts"][0] == [research, "3"] and state["barTitle"] == "" and state["save"] == AUTO, label
+    for label in ("created-2", "after-old-spaces", "relisted"):
+        state = s[label]
+        assert state["side"] == [new2 + ["true"], new + [None], plan + [None], budget + [None]], (label, state["side"])
+        assert state["sideCounts"][0] == [research, "4"] and state["save"] == AUTO, label
+    # The Spaces list answered with the count from before the creation was read again, not shown.
+    assert s["after-old-spaces"]["navRequests"].count("/api/spaces?limit=50") == 4
+    dialog = s["dialog"]
+    assert dialog["dialogItems"] == [["Untitled conversationOpen now0 messages", "true"],
+                                     ["Untitled conversation0 messages", None], ["Plan2 messages", None],
+                                     ["Budget2 messages", None]]
+    assert creations(dialog) == [CREATE, CREATE] and message_posts(dialog) == []
+    reopened = s["reopened-plan"]
+    assert reopened["barTitle"] == "Plan" and reopened["users"] == ["Plan question"] and reopened["save"] == SAVED_NOW
+    assert reopened["side"] == [new2 + [None], new + [None], plan + ["true"], budget + [None]]
+    again = s["reopened-new"]
+    assert again["barTitle"] == "" and again["users"] == [] and again["save"] == AUTO
+    assert again["side"] == [new2 + [None], new + ["true"], plan + [None], budget + [None]]
+    assert again["requests"][-1] == f"GET {CONVS}/{CONV_NEW}?limit=100" and again["sideCounts"][0] == [research, "4"]
+
+
+@pytest.mark.parametrize("label,text,creations_so_far", [
+    ("uncertain-503", CREATE_UNCERTAIN, 1), ("uncertain-relisted", CREATE_UNCERTAIN, 1),
+    ("refused-409", CREATE_FAILED, 2), ("lost", CREATE_UNCERTAIN, 3), ("thrown", CREATE_UNCERTAIN, 4),
+    ("unreadable", CREATE_UNCERTAIN, 5), ("malformed", CREATE_UNCERTAIN, 6), ("dialog-refused", CREATE_FAILED, 7)])
+def test_a_failed_creation_is_said_until_dismissed_and_keeps_everything(browser_results, label, text, creations_so_far):
+    """F5: a confirmed refusal (4xx) and an uncertain outcome (5xx, no answer, an exception, an unreadable or invalid
+    201) are said differently, in the Space's list, and stay said when it is read again; nothing is retried; the
+    conversation on screen, its save status, the draft and the typed title are kept, and the guard is released."""
+    state = creation_steps(scenario(browser_results, "spaces_create_failures"))[label]
+    assert state["spacesOpen"] and state["dialogTitle"] == "Research" and state["status"] == text
+    assert state["tone"] == "problem" and len(creations(state)) == creations_so_far
+    assert state["barTitle"] == "Plan" and state["users"] == ["Earlier question"] and state["save"] == SAVED_NOW
+    assert state["draft"] == "Keep this draft" and not state["newDisabled"] and not state["sendDisabled"]
+    assert state["titleField"] == ("Launch plan" if label == "dialog-refused" else "")
+    assert message_posts(state) == []
+
+
+def test_after_failures_the_next_creation_works_and_the_draft_goes_to_it(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_failures"))
+    created, sent = s["created"], s["sent"]
+    assert created["barTitle"] == "Launch plan" and created["users"] == [] and created["save"] == AUTO
+    assert created["draft"] == "Keep this draft" and not created["spacesOpen"] and created["status"] == ""
+    assert creation_bodies(created)[-2:] == [{"title": "Launch plan"}, {"title": "Launch plan"}]
+    assert len(creations(created)) == 8
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_NEW}/messages"] and sent["users"] == ["Keep this draft"]
+    assert sent["save"] == SAVED_NOW
+
+
+def test_a_pending_message_save_is_never_interrupted_or_redirected(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_while_saving"))
+    assert s["saving"]["save"] == ["working", "Generating…"]
+    waiting = s["new-while-saving"]
+    assert creations(waiting) == [] and waiting["barTitle"] == "Plan" and waiting["save"] == ["working", "Generating…"]
+    assert message_posts(waiting) == [f"POST {CONVS}/{CONV_A}/messages"]
+    assert s["saved"]["save"] == SAVED_NOW and s["saved"]["users"] == ["Earlier question", "Question for Plan"]
+    assert s["entered"]["users"] == [] and s["entered"]["save"] == AUTO and creations(s["entered"]) == [CREATE]
+    assert message_posts(s["sent-new"]) == [f"POST {CONVS}/{CONV_A}/messages", f"POST {CONVS}/{CONV_NEW}/messages"]
+    assert s["sent-new"]["users"] == ["Question for the new one"] and s["sent-new"]["save"] == SAVED_NOW
+
+
+def test_exit_space_while_creating_never_enters_the_late_conversation(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_exit_while_pending_1280x800"))
+    plan, budget = [f"c:{SPACE_A}:{CONV_A}", "Plan"], [f"c:{SPACE_A}:{CONV_B}", "Budget"]
+    assert s["pending"]["save"] == ["creating", CREATING] and s["pending"]["sendDisabled"]
+    left = s["left"]
+    assert not left["barShown"] and left["draft"] == "Draft after leaving" and not left["sendDisabled"]
+    late = s["late-created"]
+    assert not late["barShown"] and late["users"] == [] and late["draft"] == "Draft after leaving"
+    assert late["side"] == [[f"c:{SPACE_A}:{CONV_NEW}", "Untitled conversation", None], plan + [None], budget + [None]]
+    assert late["sideCounts"][0] == ["Research", "3"] and not late["newDisabled"]
+    sent = s["sent-temporary"]
+    assert sent["requests"][-1] == "POST /api/chat" and message_posts(sent) == [] and sent["users"] == ["Draft after leaving"]
+
+
+def test_an_account_change_while_creating_ends_the_wait_and_enters_nothing(browser_results):
+    result = scenario(browser_results, "spaces_greeting_creation_account_switch")
+    s = creation_steps(result)
+    assert s["pending"]["save"] == ["creating", CREATING] and s["pending"]["newDisabled"]
+    switched, late = s["switched"], s["late-answer"]
+    assert result["replacements"] == ["/app/"]
+    assert not switched["newDisabled"] and switched["save"] != ["creating", CREATING]
+    assert not switched["barShown"] and switched["users"] == [] and switched["draft"] == ""
+    # The request stays the account's (its bounded wait still armed) until it is answered; that late answer, to the
+    # other account's page, changes nothing on it, and nothing was sent.
+    assert switched["armedTimers"] == 1 and late["armedTimers"] == 0
+    unchanged = lambda state: {k: v for k, v in state.items() if k not in ("label", "armedTimers")}
+    assert unchanged(late) == unchanged(switched)
+    assert creations(late) == [CREATE] and message_posts(late) == []
+
+
+# --- Spaces lifecycle completion (2026-12-05) -----------------------------------------------------------------------
+PLAN_KEY, BUDGET_KEY = f"c:{SPACE_A}:{CONV_A}", f"c:{SPACE_A}:{CONV_B}"
+NEW_KEY, NEW2_KEY = f"c:{SPACE_A}:{CONV_NEW}", f"c:{SPACE_A}:{CONV_NEW2}"
+LIST_READ = f"GET {CONVS}?limit=50"
+
+
+def waiting(state):
+    """The customer is waiting for a creation: nothing can be sent and neither control creates."""
+    return state["save"] == ["creating", CREATING] and state["sendDisabled"] and state["newDisabled"]
+
+
+def test_an_account_check_while_creating_opens_it_once_the_same_account_is_confirmed(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_greeting_creation_reconfirm"))
+    draft = "Draft for the new conversation"
+    for label in ("pending", "covered", "answered-while-covered"):
+        assert waiting(s[label]), label
+        assert s[label]["barTitle"] == "Plan" and s[label]["draft"] == draft and creations(s[label]) == [CREATE]
+    # Answered during the check: not opened, nothing sent, until the same account is confirmed.
+    assert s["answered-while-covered"]["users"] == ["Earlier question"] and message_posts(s["answered-while-covered"]) == []
+    confirmed = s["confirmed"]
+    assert confirmed["users"] == [] and confirmed["save"] == AUTO and confirmed["draft"] == draft
+    assert not confirmed["sendDisabled"] and not confirmed["newDisabled"]
+    assert message_posts(s["sent"]) == [f"POST {CONVS}/{CONV_NEW}/messages"] and s["sent"]["users"] == [draft]
+    # A check answered while the next creation is pending leaves it pending; another press makes no request.
+    again = s["reconfirmed-while-pending"]
+    assert waiting(again) and creations(again) == [CREATE, CREATE]
+    assert s["entered-2"]["save"] == AUTO and s["entered-2"]["users"] == [] and creations(s["entered-2"]) == [CREATE, CREATE]
+
+
+def test_the_account_switched_away_and_back_keeps_its_creation_request_until_reconciled(browser_results):
+    result = scenario(browser_results, "spaces_greeting_creation_return")
+    s = creation_steps(result)
+    draft = "Draft kept for this account"
+    assert result["replacements"] == []
+    assert waiting(s["pending"]) and s["pending"]["draft"] == draft
+    withheld = s["withheld"]
+    assert not withheld["barShown"] and withheld["users"] == [] and withheld["draft"] == ""
+    returned = s["returned"]
+    assert returned["barTitle"] == "Plan" and returned["users"] == ["Plan question"] and returned["draft"] == draft
+    assert returned["save"] == SAVED_NOW and not returned["sendDisabled"] and not returned["newDisabled"]
+    assert creations(returned) == [CREATE]
+    # The first request has not ended: neither control makes another; the Space's list says it is being created.
+    refused = s["refused-while-outstanding"]
+    assert refused["spacesOpen"] and refused["status"] == CREATING and refused["titleField"] == "Another"
+    assert creations(refused) == [CREATE] and refused["requests"][-1] == LIST_READ
+    # Its answer arrived after the account's content was withheld: never read, so uncertain; never opened.
+    first = s["first-answered"]
+    assert first["status"] == CREATE_UNCERTAIN and first["tone"] == "problem" and first["barTitle"] == "Plan"
+    assert creations(first) == [CREATE] and message_posts(first) == [] and first["draft"] == draft
+    # New conversation now reads the list again (no creation): it shows what the server holds.
+    reconciled = s["reconciled"]
+    assert creations(reconciled) == [CREATE] and reconciled["requests"][-2:] == [LIST_READ, LIST_READ]
+    assert reconciled["dialogItems"][0] == ["Untitled conversation0 messages", None]
+    assert reconciled["status"] == CREATE_UNCERTAIN
+    # Then it creates, once, and the draft goes to that conversation.
+    assert creations(s["created"]) == [CREATE, CREATE] and s["created"]["save"] == AUTO
+    assert message_posts(s["sent"]) == [f"POST {CONVS}/{CONV_NEW2}/messages"] and s["sent"]["users"] == [draft]
+
+
+def test_a_stalled_creation_is_aborted_said_as_uncertain_and_the_message_stays_with_its_conversation(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_timeout"))
+    assert waiting(s["pending"]) and s["pending"]["armedTimers"] == 1 and s["pending"]["aborted"] == []
+    out = s["timed-out"]
+    assert out["aborted"] == [CREATE] and out["armedTimers"] == 0
+    assert out["status"] == CREATE_UNCERTAIN and out["tone"] == "problem" and out["spacesOpen"]
+    assert out["requests"][-2:] == [CREATE, LIST_READ]             # Read again and shown; never created again.
+    assert out["barTitle"] == "Plan" and out["save"] == SAVED_NOW and out["draft"] == "Still for Plan"
+    assert not out["sendDisabled"] and not out["newDisabled"] and out["users"] == ["Earlier question"]
+    sent = s["sent-to-plan"]
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_A}/messages"] and creations(sent) == [CREATE]
+    assert sent["users"] == ["Earlier question", "Still for Plan"]
+    assert creations(s["created"]) == [CREATE, CREATE] and s["created"]["users"] == [] and s["created"]["save"] == AUTO
+
+
+def test_a_creation_confirmed_after_the_wait_is_listed_and_never_opened(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_late_after_timeout_1280x800"))
+    assert s["timed-out"]["status"] == CREATE_UNCERTAIN and s["timed-out"]["aborted"] == [CREATE]
+    late = s["first-late-in-dialog"]
+    # Known now: no longer uncertain, listed in the dialog and My Spaces, the conversation on screen unchanged.
+    assert late["status"] == "" and late["dialogItems"][0] == ["Untitled conversation", None]
+    assert late["side"] == [[NEW_KEY, "Untitled conversation", None], [PLAN_KEY, "Plan", "true"],
+                            [BUDGET_KEY, "Budget", None]]
+    assert late["barTitle"] == "Plan" and late["draft"] == "Draft through both" and message_posts(late) == []
+    assert waiting(s["second-pending"]) and creations(s["second-pending"]) == [CREATE, CREATE]
+    entered = s["second-entered"]
+    assert entered["side"][:3] == [[NEW2_KEY, "Untitled conversation", "true"], [NEW_KEY, "Untitled conversation", None],
+                                   [PLAN_KEY, "Plan", None]]
+    assert message_posts(s["sent"]) == [f"POST {CONVS}/{CONV_NEW2}/messages"]
+    assert s["sent"]["users"] == ["Draft through both"]
+
+
+def test_an_older_creations_late_answer_never_ends_a_newer_wait(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_older_answer_1280x800"))
+    assert waiting(s["second-pending"])
+    older = s["older-answered"]
+    assert waiting(older) and older["barTitle"] == "Plan" and message_posts(older) == []   # Enter and Send refused.
+    assert older["side"][0] == [NEW_KEY, "Untitled conversation", None] and older["draft"] == "Draft for the newer one"
+    entered = s["second-entered"]
+    assert entered["side"][0] == [NEW2_KEY, "Untitled conversation", "true"] and creations(entered) == [CREATE, CREATE]
+    assert message_posts(entered) == [] and entered["draft"] == "Draft for the newer one"
+
+
+def test_dismissing_the_dialog_ends_the_wait_and_a_late_creation_never_redirects(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_dialog_dismissed_1280x800"))
+    draft = "Draft for wherever I am"
+    pending = s["pending"]
+    assert waiting(pending) and pending["spacesOpen"] and pending["status"] == CREATING
+    dismissed = s["dismissed"]
+    assert not dismissed["spacesOpen"] and dismissed["save"] == SAVED_NOW and dismissed["barTitle"] == "Plan"
+    assert not dismissed["sendDisabled"] and not dismissed["newDisabled"] and dismissed["draft"] == draft
+    # Its request has not ended: the Space bar's New conversation makes none; the list says it is being created.
+    bar = s["bar-refused"]
+    assert bar["spacesOpen"] and bar["status"] == CREATING and creations(bar) == [CREATE]
+    assert s["budget"]["barTitle"] == "Budget" and s["budget"]["draft"] == draft
+    late = s["late-created"]
+    assert late["barTitle"] == "Budget" and late["users"] == ["Budget question"] and late["draft"] == draft
+    assert late["side"] == [[NEW_KEY, "Dialog title", None], [PLAN_KEY, "Plan", None], [BUDGET_KEY, "Budget", "true"]]
+    sent = s["sent-to-budget"]
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_B}/messages"] and sent["users"] == ["Budget question", draft]
+
+
+def test_escape_on_the_dialog_ends_the_wait_like_close(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_dialog_escape"))
+    escaped = s["escaped"]
+    assert not escaped["spacesOpen"] and escaped["save"] == SAVED_NOW and not escaped["sendDisabled"]
+    assert s["late-created"]["barTitle"] == "Plan" and s["late-created"]["users"] == ["Earlier question"]
+    assert message_posts(s["sent-to-plan"]) == [f"POST {CONVS}/{CONV_A}/messages"]
+
+
+def test_an_exception_while_the_outcome_is_shown_ends_the_wait_and_is_reconciled(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_exception_in_answer"))
+    thrown = s["thrown"]
+    assert not thrown["newDisabled"] and not thrown["sendDisabled"] and thrown["save"] == SAVED_NOW
+    assert not thrown["spacesOpen"] and thrown["draft"] == "Kept draft" and creations(thrown) == [CREATE]
+    reconciled = s["reconciled"]
+    assert reconciled["spacesOpen"] and reconciled["status"] == CREATE_UNCERTAIN and creations(reconciled) == [CREATE]
+    assert reconciled["requests"][-1] == LIST_READ
+    assert creations(s["created"]) == [CREATE, CREATE] and s["created"]["users"] == []
+
+
+REFUSAL_CONTRACT = [("404-not_found", CREATE_FAILED), ("404-html", CREATE_UNCERTAIN), ("409-limit", CREATE_FAILED),
+                    ("409-other", CREATE_UNCERTAIN), ("403-origin", CREATE_FAILED), ("413-body", CREATE_FAILED),
+                    ("422-invalid", CREATE_FAILED), ("400-query", CREATE_UNCERTAIN), ("408", CREATE_UNCERTAIN),
+                    ("429", CREATE_UNCERTAIN), ("499", CREATE_UNCERTAIN), ("422-no-code", CREATE_UNCERTAIN)]
+
+
+def test_only_the_servers_own_refusals_before_writing_are_confirmed(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_refusal_contract"))
+    for index, (label, said) in enumerate(REFUSAL_CONTRACT):
+        state = s[label]
+        assert state["status"] == said and state["tone"] == "problem", label
+        assert state["barTitle"] == "Plan" and state["save"] == SAVED_NOW and state["draft"] == "Kept draft", label
+        assert creations(state) == [CREATE] * (index + 1), label           # One request each, never retried.
+        assert state["requests"][-2:] == [CREATE, LIST_READ], label
+
+
+def test_the_creation_lifecycle_is_bounded_owned_by_its_account_and_token_checked():
+    source = APP_JS.read_text(encoding="utf-8")
+    block = source[source.index("var CREATE_TIMEOUT_MS"):source.index("function setTransitionBusy")]
+    assert "var CREATE_TIMEOUT_MS = 25000;" in block
+    # Exactly the refusals the server makes before it writes (kalillac_spaces/router.py and its guards).
+    table = block[block.index("var CREATE_REFUSALS = {"):block.index("};", block.index("var CREATE_REFUSALS = {"))]
+    assert re.findall(r"(\d{3}): \[([^\]]*)\]", table) == [
+        ("401", '"not_authenticated"'),
+        ("403", '"origin_rejected", "email_verification_required", "account_unavailable"'),
+        ("404", '"not_found"'), ("409", '"conversation_limit_reached", "account_changed"'),
+        ("413", '"body_too_large"'), ("415", '"json_required"'), ("422", '"invalid_request"')]
+    # The wait ends in an abort and an uncertain outcome, never a retry.
+    timed = block[block.index("function creationTimedOut"):block.index("function createdIn")]
+    assert timed.index('settleCreation(op, "uncertain")') < timed.index("op.controller.abort()")
+    assert source.count('spacesRequest("POST", spaceUrl(') == 1
+    # Every step: whatever it throws, the creation ends; only its own guards are released.
+    step = block[block.index("function creationStep"):block.index("function settleCreation")]
+    assert "try {" in step and "} catch (e) {" in step and "} finally {" in step
+    assert 'if (failed) settleCreation(op, "uncertain");' in step
+    assert "if (op.outcome !== null && !op.parked) releaseCreation(op);" in step
+    assert "if (!op || creating !== op) return false;" in block
+    assert "else if (CREATIONS[op.account] === op) delete CREATIONS[op.account];" in block
+    # The account's content withheld: the wait ends, the request is kept.
+    withhold = source[source.index("function withholdAccountContent"):source.index("function replacePage")]
+    assert "if (creating) abandonCreation(creating);" in withhold and "delete CREATIONS" not in withhold
+
+
+# --- Targeted Spaces corrections (2026-12-06) -----------------------------------------------------------------------
+SPACES_FAILED = "Kalillac couldn't load your Spaces. Please try again."
+UNCERTAIN_AND_FAILED = CREATE_UNCERTAIN + " " + SPACES_FAILED
+SPACES_READ = "/api/spaces?limit="
+
+
+def spaces_reads(state):
+    return [u for u in state["navRequests"] if u.startswith(SPACES_READ)]
+
+
+def test_a_creation_merged_into_an_older_first_page_is_counted_once(browser_results):
+    """Codex's scenario: 51 conversations, the first 50-row page held, a conversation created, the page released."""
+    s = creation_steps(scenario(browser_results, "spaces_create_paginated_count_1280x800"))
+    assert s["counted"]["sideCounts"] == [["Research", "51"]]
+    held = s["page-held"]
+    assert held["sideCounts"] == [["Research", "51"]] and held["side"] == [] and held["barTitle"] == "Plan"
+    # Confirmed while the page is still on its way: counted at once (the Spaces list was read before it was sent).
+    created = s["created-page-held"]
+    assert created["sideCounts"] == [["Research", "52"]] and creations(created) == [CREATE]
+    assert created["draft"] == "For the new conversation" and created["users"] == [] and created["save"] == AUTO
+    # The older page arrives: the new conversation stays listed and current, and is not counted twice.
+    released = s["page-released"]
+    assert released["sideCounts"] == [["Research", "52"]]
+    assert len(released["side"]) == 51
+    assert released["side"][0] == [NEW_KEY, "Untitled conversation", "true"]
+    assert released["side"][1] == [PLAN_KEY, "Plan", None]
+    assert creations(released) == [CREATE]
+    sent = s["sent"]
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_NEW}/messages"] and sent["users"] == ["For the new conversation"]
+    # The server's own count, read after the creation, includes it: still 52.
+    again = s["read-again"]
+    assert again["sideCounts"] == [["Research", "52"]] and again["side"][0] == [NEW_KEY, "Untitled conversation", "true"]
+    assert len(spaces_reads(again)) > len(spaces_reads(sent))
+
+
+def test_a_count_read_while_the_creation_was_pending_is_read_again_never_added_to(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_count_overlap_1280x800"))
+    assert waiting(s["pending"]) and s["pending"]["sideCounts"] == [["Research", "51"]]
+    overlap = s["overlap-answered"]
+    assert waiting(overlap) and overlap["sideCounts"] == [["Research", "52"]]     # The server's count, as read.
+    confirmed = s["confirmed"]
+    # It may or may not have included the creation (here it did): read again, never 53.
+    assert confirmed["sideCounts"] == [["Research", "52"]]
+    assert len(spaces_reads(confirmed)) == len(spaces_reads(overlap)) + 1
+    assert confirmed["side"][0] == [NEW_KEY, "Untitled conversation", "true"]
+    assert [row[0] for row in confirmed["side"]].count(NEW_KEY) == 1
+    assert creations(confirmed) == [CREATE] and confirmed["draft"] == "Overlapping draft"
+
+
+def test_an_uncertain_creation_stays_said_when_its_list_cannot_be_read(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_uncertain_list_fails"))
+    draft = "Kept for Plan"
+    for label in ("http-failed", "rejected"):
+        state = s[label]
+        # The creation's warning beside the list's failure, marked as a problem, with Try again for the list only.
+        assert state["spacesOpen"] and state["dialogTitle"] == "Research", label
+        assert state["status"] == UNCERTAIN_AND_FAILED and state["tone"] == "problem", label
+        assert state["retry"] == [["Try again", "spaces-status", "button", False]], label
+        assert state["dialogItems"] == [], label
+        # Nothing created again; the draft and Plan are kept; nothing sent.
+        assert creations(state) == [CREATE] and state["requests"][-1] == LIST_READ, label
+        assert state["barTitle"] == "Plan" and state["draft"] == draft and state["users"] == ["Earlier question"], label
+        assert message_posts(state) == [] and not state["sendDisabled"], label
+    assert s["http-failed"]["requests"][-2:] == [CREATE, LIST_READ]
+    # New conversation again while unreconciled: no creation, the list is read again (that request rejected).
+    assert s["rejected"]["requests"][-3:] == [CREATE, LIST_READ, LIST_READ]
+    reconciled = s["reconciled"]
+    assert reconciled["requests"][-4:] == [CREATE, LIST_READ, LIST_READ, LIST_READ] and creations(reconciled) == [CREATE]
+    assert reconciled["retry"] == [] and reconciled["status"] == CREATE_UNCERTAIN and len(reconciled["dialogItems"]) == 1
+    assert reconciled["draft"] == draft and reconciled["barTitle"] == "Plan"
+    sent = s["sent-to-plan"]
+    assert message_posts(sent) == [f"POST {CONVS}/{CONV_A}/messages"] and sent["users"] == ["Earlier question", draft]
+    # Reconciled: the next New conversation creates (once).
+    assert creations(s["created"]) == [CREATE, CREATE] and s["created"]["users"] == [] and s["created"]["save"] == AUTO
+
+
+def test_counts_are_derived_and_failed_lists_keep_the_creation_warning():
+    source = APP_JS.read_text(encoding="utf-8")
+    # No count is raised by hand: a created conversation is counted from CREATED against the read behind the count.
+    assert "conversation_count += 1" not in source
+    count = source[source.index("function navCount"):source.index("function navCountChanged")]
+    assert "if (made.sent > counted.answered) n += 1;" in count
+    assert "else if (made.confirmed > counted.asked) unsure = true;" in count and "return unsure ? null : n;" in count
+    assert "op.sent = ++countClock;" in source and source.index("op.sent = ++countClock;") < source.index(
+        'spacesRequest("POST", spaceUrl(')
+    # Every failed read of a Space's list goes through conversationsFailed (the warning kept, Try again for the list).
+    show = source[source.index("function showSpace(space)"):source.index("function creationWarningFor")]
+    assert show.count("conversationsFailed(view, true)") == 2 and "setSpacesStatus(COPY_SPACES_FAILED)" not in show
+    failed = source[source.index("function conversationsFailed"):source.index("function loadMoreConversations")]
+    assert "showCreationSpace(view.space)" in failed and 'spacesRequest("POST"' not in failed
+    assert 'again.setAttribute("aria-describedby", "spaces-status");' in failed
+
+
+# --- Targeted deletion count correction (2026-12-06) ----------------------------------------------------------------
+EARLIER_1 = "abcdef01-0000-4000-8000-000000000001"
+EARLIER_1_KEY = f"c:{SPACE_A}:{EARLIER_1}"
+DELETE_EARLIER_1 = f"DELETE {CONVS}/{EARLIER_1}"
+DRAFT_KEPT = "Draft kept for Plan"
+
+
+def side_keys(state):
+    return [row[0] for row in state["side"]]
+
+
+def plan_kept(state):
+    """Plan stays the conversation on screen (current in My Spaces), with its draft; nothing was sent."""
+    return (state["barTitle"] == "Plan" and state["draft"] == DRAFT_KEPT and state["side"][0] == [PLAN_KEY, "Plan", "true"]
+            and message_posts(state) == [])
+
+
+def test_a_count_read_after_the_deletion_committed_is_not_lowered_again(browser_results):
+    """Codex's first finding: the Spaces read includes the committed deletion before the delete's 204 arrives."""
+    s = creation_steps(scenario(browser_results, "spaces_delete_count_read_committed_1280x800"))
+    pending = s["pending"]
+    assert pending["sideCounts"] == [["Research", "51"]] and pending["deleteRequests"] == [DELETE_EARLIER_1]
+    committed = s["committed-read"]
+    assert committed["sideCounts"] == [["Research", "50"]]           # The server's count, deletion included.
+    deleted = s["deleted"]
+    # The 204 arrives: that count may or may not have included it (here it did), so it is hidden and read again.
+    assert deleted["sideCounts"] == [["Research", None]], deleted["sideCounts"]
+    assert len(spaces_reads(deleted)) == len(spaces_reads(committed)) + 1
+    assert deleted["rows"].count("Earlier 1") == 0 and len(deleted["rows"]) == 49 and plan_kept(deleted)
+    for label in ("reread", "relisted", "next-page"):
+        state = s[label]
+        assert state["sideCounts"] == [["Research", "50"]], (label, state["sideCounts"])
+        assert EARLIER_1_KEY not in side_keys(state) and plan_kept(state), label
+        assert state["deleteRequests"] == [DELETE_EARLIER_1], label         # Never sent again.
+    assert len(s["relisted"]["side"]) == 50
+    # The dialog's next page follows its earlier first page: 50 listed, Earlier 1 not among them, Earlier 50 last.
+    page = s["next-page"]
+    assert len(page["rows"]) == 50 and "Earlier 1" not in page["rows"] and page["rows"][-1] == "Earlier 50"
+
+
+def test_a_count_read_before_the_deletion_and_answered_after_it_never_restores_it(browser_results):
+    """Codex's second finding: a Spaces read captures the pre-deletion total but arrives after the delete's 204."""
+    s = creation_steps(scenario(browser_results, "spaces_delete_count_read_stale_1280x800"))
+    assert s["reads-pending"]["sideCounts"] == [["Research", "51"]]
+    deleted = s["deleted"]
+    # The count read before the deletion was sent cannot include it: one less, at once.
+    assert deleted["sideCounts"] == [["Research", "50"]] and deleted["deleteRequests"] == [DELETE_EARLIER_1]
+    stale = s["stale-answered"]
+    # A read that overlapped the deletion may or may not include it: it is not applied but read again; the count
+    # stays the one derived from the read before the deletion (50), never that read's old 51.
+    assert stale["sideCounts"] == [["Research", "50"]], stale["sideCounts"]
+    assert len(spaces_reads(stale)) == len(spaces_reads(deleted)) + 1
+    for label in ("reread", "stale-page"):
+        state = s[label]
+        assert state["sideCounts"] == [["Research", "50"]], (label, state["sideCounts"])
+        assert EARLIER_1_KEY not in side_keys(state) and plan_kept(state), label
+        assert state["deleteRequests"] == [DELETE_EARLIER_1], label
+    # A page of the Space read before the deletion still lists it: it stays out (49 of that page's 50 rows).
+    page = s["stale-page"]
+    assert len(page["side"]) == 49 and "Earlier 1" not in page["rows"] and len(page["rows"]) == 49
+
+
+def test_a_conversation_created_and_deleted_around_one_count_read_is_counted_once_each_way(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_create_delete_count_overlap_1280x800"))
+    created = s["created"]
+    assert created["sideCounts"] == [["Research", "52"]] and created["side"][0] == [NEW_KEY, "Untitled conversation", "true"]
+    deleted = s["deleted"]
+    # Added once, taken away once: 51; the deleted conversation was on screen, so it is left.
+    assert deleted["sideCounts"] == [["Research", "51"]], deleted["sideCounts"]
+    assert NEW_KEY not in side_keys(deleted) and not deleted["barShown"]
+    assert deleted["deleteRequests"] == [f"DELETE {CONVS}/{CONV_NEW}"] and creations(deleted) == [CREATE]
+    span = s["span-answered"]
+    # The read asked before both and answered after both: not applied but read again, never its 52.
+    assert span["sideCounts"] == [["Research", "51"]], span["sideCounts"]
+    assert len(spaces_reads(span)) == len(spaces_reads(deleted)) + 1
+    final = s["final"]
+    assert final["sideCounts"] == [["Research", "51"]], final["sideCounts"]
+    assert NEW_KEY not in side_keys(final) and creations(final) == [CREATE]
+    assert final["deleteRequests"] == [f"DELETE {CONVS}/{CONV_NEW}"]
+
+
+def test_a_deletion_of_unknown_outcome_hides_the_count_until_read_again_and_is_never_resent(browser_results):
+    s = creation_steps(scenario(browser_results, "spaces_delete_count_unknown_outcome_1280x800"))
+    failed = s["failed"]
+    assert failed["sideCounts"] == [["Research", None]], failed["sideCounts"]
+    assert failed["asking"] and failed["deleteRequests"] == [DELETE_EARLIER_1]
+    assert "Earlier 1" in failed["rows"] and len(failed["rows"]) == 50 and plan_kept(failed)
+    again = s["reread"]
+    assert again["sideCounts"] == [["Research", "50"]], again["sideCounts"]
+    assert EARLIER_1_KEY not in side_keys(again) and plan_kept(again)
+    assert again["deleteRequests"] == [DELETE_EARLIER_1]
+
+
+def test_deletions_are_counted_through_the_same_reconciliation_as_creations():
+    source = APP_JS.read_text(encoding="utf-8")
+    # No count is lowered (or raised) by hand: deletions are derived in navCount from DELETED, like creations.
+    assert "conversation_count -=" not in source and "conversation_count += 1" not in source
+    count = source[source.index("function navCount"):source.index("function navCountChanged")]
+    assert "if (gone.deleted && gone.sent > counted.answered) n -= 1;" in count
+    assert "gone.ended < counted.asked) return;" in count and "else unsure = true;" in count
+    remove = source[source.index("function navRemoveConversation"):source.index("function navEnter")]
+    assert "conversation_count" not in remove and "CREATED" not in remove
+    # The deletion's place on the clock is taken before its request; it is sent once, never retried.
+    delete = source[source.index("function confirmDeleteConversation"):source.index("function readSpace")]
+    assert delete.index("noteDeleting(view.space.id, c.id)") < delete.index('spacesRequest("DELETE"')
+    assert delete.count('spacesRequest("DELETE"') == 1 and delete.count("deletionEnded(gone,") == 2
+    # Pages read before a deletion leave the deleted conversation out; an overlapping read is read again.
+    read = source[source.index("function readConversations"):source.index("function showSpace(space)")]
+    assert "wasDeleted(c.id)" in read
+    assert "var endedSince = DELETED.some(function (gone) { return gone.ended > countAsked; });" in source
+
+
+# --- Conversation state reconciliation (2026-12-06) -----------------------------------------------------------------
+DELETE_UNCERTAIN = "Kalillac couldn't confirm that the conversation was deleted."
+CHECK_EARLIER_1 = f"GET {CONVS}/{EARLIER_1}?limit=1"
+PLAN_MESSAGES = f"{CONVS}/{CONV_A}/messages"
+RETRY = [["Try again", "spaces-status", "button", False]]
+CONFIRM_NOTE = "Couldn’t confirm a deletion. Try again"
+
+
+def recon_steps(name, browser_results):
+    return {s_["label"]: s_ for s_ in scenario(browser_results, name)["steps"] if "checks" in s_}
+
+
+def test_an_uncertain_deletion_hides_every_count_until_its_conversation_is_read(browser_results):
+    """Codex's first finding: a deletion of unknown outcome in a Space whose whole list is loaded."""
+    s = recon_steps("spaces_delete_uncertain_full_list_1280x800", browser_results)
+    assert s["listed"]["sideCounts"] == [["Research", "3"]] and len(s["listed"]["side"]) == 3
+    for label, state in s.items():
+        assert state["deleteRequests"] == ([] if label == "listed" else [f"DELETE {CONVS}/{EARLIER_1}"]), label
+        if label != "sent":
+            assert plan_kept(state), label
+    uncertain = s["uncertain"]
+    # Not known whether it was made: no count (not even the whole list's length); its conversation is read.
+    assert uncertain["sideCounts"] == [["Research", None]], uncertain["sideCounts"]
+    assert uncertain["askError"] == DELETE_UNCERTAIN and uncertain["checks"] == [CHECK_EARLIER_1]
+    assert uncertain["status"] == DELETE_UNCERTAIN and uncertain["tone"] == "problem"
+    assert uncertain["dialogRetry"] == [] and "Earlier 1" in uncertain["rows"]
+    # An older list that still holds it is shown, but restores no count.
+    old = s["old-list"]
+    assert old["sideCounts"] == [["Research", None]], old["sideCounts"]
+    assert EARLIER_1_KEY in side_keys(old)
+    # Its read fails: still unknown, said with Try again in the dialog and in My Spaces; nothing is sent again.
+    failed = s["check-failed"]
+    assert failed["sideCounts"] == [["Research", None]] and failed["status"] == DELETE_UNCERTAIN
+    assert failed["dialogRetry"] == RETRY and CONFIRM_NOTE in failed["sideNotes"]
+    assert ["Try again", f"d:{SPACE_A}", "button"] in failed["sideRetries"]
+    # Another Space: nothing of it is said there; Research's count stays hidden.
+    other = s["other-space"]
+    assert other["dialogTitle"] == "Notes" and other["status"] != DELETE_UNCERTAIN and other["dialogRetry"] == []
+    assert other["sideCounts"] == [["Research", None]]
+    # Back in Research: its list and its conversation are read again (failing again): Try again once more.
+    assert s["rechecking"]["status"] == DELETE_UNCERTAIN and s["rechecking"]["dialogRetry"] == []
+    assert s["rechecking"]["checks"] == [CHECK_EARLIER_1] * 2
+    assert s["check-failed-2"]["dialogRetry"] == RETRY and s["check-failed-2"]["sideCounts"] == [["Research", None]]
+    retried = s["retried"]
+    assert retried["rows"] == ["Plan", "Budget"] and retried["checks"] == [CHECK_EARLIER_1] * 3
+    assert retried["sideCounts"] == [["Research", None]]
+    # Not found: it was deleted. Counted once (2); out of both lists; said.
+    resolved = s["resolved"]
+    assert resolved["sideCounts"] == [["Research", "2"]], resolved["sideCounts"]
+    assert EARLIER_1_KEY not in side_keys(resolved) and resolved["status"] == "Conversation deleted."
+    assert resolved["dialogRetry"] == [] and CONFIRM_NOTE not in resolved["sideNotes"]
+    # A list read before that, answered after it, never brings it back.
+    late = s["old-list-2"]
+    assert late["sideCounts"] == [["Research", "2"]] and side_keys(late) == [PLAN_KEY, BUDGET_KEY]
+    sent = s["sent"]
+    assert sent["messagePosts"] == [PLAN_MESSAGES] and sent["users"] == ["Plan question", DRAFT_KEPT]
+
+
+def test_a_late_creation_answer_never_reactivates_a_conversation_deleted_since(browser_results):
+    """Codex's second finding: a held 201, the conversation found by a list and deleted, then the 201 released."""
+    s = recon_steps("spaces_create_late_after_deleted_1280x800", browser_results)
+    assert s["creating"]["sideCounts"] == [["Research", "51"]] and s["creating"]["newDisabled"]
+    found = s["found"]
+    assert found["rows"][0] == "Untitled conversation" and len(found["rows"]) == 50
+    deleted = s["deleted"]
+    # The deletion may be of the conversation the creation makes: its count waits for the creation's answer.
+    assert deleted["sideCounts"] == [["Research", None]], deleted["sideCounts"]
+    assert deleted["deleteRequests"] == [f"DELETE {CONVS}/{CONV_NEW}"] and "Untitled conversation" not in deleted["rows"]
+    late = s["late-created"]
+    # Never opened, listed, chosen or counted again; Plan, its draft and its sends stay; the guard is released.
+    assert plan_kept(late) and late["barTitle"] == "Plan" and not late["newDisabled"]
+    assert NEW_KEY not in side_keys(late) and "Untitled conversation" not in late["rows"]
+    assert late["sideCounts"] == [["Research", "51"]], late["sideCounts"]
+    assert creations(late) == [CREATE]
+    sent = s["sent"]
+    assert sent["messagePosts"] == [PLAN_MESSAGES] and sent["users"] == ["Plan question", DRAFT_KEPT]
+    again = s["created-again"]
+    assert creations(again) == [CREATE, CREATE] and again["side"][0] == [NEW2_KEY, "Untitled conversation", "true"]
+    assert NEW_KEY not in side_keys(again) and again["sideCounts"] == [["Research", "52"]]
+
+
+def test_a_late_open_answer_never_opens_a_conversation_deleted_since(browser_results):
+    s = recon_steps("spaces_open_late_after_deleted_1280x800", browser_results)
+    for label in ("deleted", "late-open"):
+        state = s[label]
+        assert plan_kept(state) and EARLIER_1_KEY not in side_keys(state), label
+        assert "Earlier 1" not in state["rows"] and state["deleteRequests"] == [f"DELETE {CONVS}/{EARLIER_1}"], label
+    assert s["late-open"]["status"] == "Conversation deleted."
+    assert s["late-open"]["sideCounts"] == [["Research", "50"]]
+    assert s["sent"]["messagePosts"] == [PLAN_MESSAGES] and s["sent"]["users"] == ["Plan question", DRAFT_KEPT]
+    assert s["sent"]["sideCounts"] == [["Research", "50"]]
+
+
+def test_an_uncertain_deletion_deleted_again_is_counted_once_through_an_account_check(browser_results):
+    s = recon_steps("spaces_delete_uncertain_reconfirm_once_1280x800", browser_results)
+    uncertain = s["uncertain"]
+    assert uncertain["sideCounts"] == [["Research", None]] and uncertain["askError"] == DELETE_UNCERTAIN
+    assert uncertain["checks"] == [CHECK_EARLIER_1] and uncertain["deleteRequests"] == [f"DELETE {CONVS}/{EARLIER_1}"]
+    # Deleted again by the customer (never automatically): confirmed, and counted once.
+    for label in ("confirmed", "reconfirmed", "checked"):
+        state = s[label]
+        assert state["sideCounts"] == [["Research", "50"]], (label, state["sideCounts"])
+        assert state["deleteRequests"] == [f"DELETE {CONVS}/{EARLIER_1}"] * 2, label
+        assert EARLIER_1_KEY not in side_keys(state) and plan_kept(state), label
+    assert s["sent"]["messagePosts"] == [PLAN_MESSAGES] and s["sent"]["users"] == ["Plan question", DRAFT_KEPT]
+
+
+def test_one_reconciliation_settles_deletions_and_late_answers():
+    source = APP_JS.read_text(encoding="utf-8")
+    count = source[source.index("function navCount"):source.index("function navCountChanged")]
+    assert count.index("if (deletionUnknownIn(space.id)) return null;") < count.index("return entry.list.length;")
+    recon = source[source.index("function reconcileDeletion"):source.index("function reconcileDeletionsIn")]
+    assert 'spacesRequest("GET", spaceUrl(gone.spaceId, "/conversations/" + gone.id + "?limit=1"), undefined, "low")' in recon
+    assert '"DELETE"' not in recon and "if (gone.checking !== check" in recon
+    delete = source[source.index("function confirmDeleteConversation"):source.index("function readSpace")]
+    assert delete.count('spacesRequest("DELETE"') == 1
+    present = source[source.index("function presentCreation"):source.index("function creationRefusedFor")]
+    assert present.index('if (outcome === "created" && deletionAsked(conversation.id)) return;') < present.index(
+        "enterSpace(op.space, conversation")
+    opening = source[source.index("function openSpaceConversation"):source.index("var spacesReturnFocus")]
+    assert opening.index("if (deletionAsked(conversation.id)) return;") < opening.index("enterSpace(space, conversation, r.data")
+    late = source[source.index("function createdLate"):source.index("function presentCreation")]
+    assert late.index("if (deletionAsked(conversation.id)) return;") < late.index("navCreated(op.space, conversation)")
+    assert "deletionAsked(made.id)" in source[source.index("function withCreated"):source.index("function showCreationSpace")]
+    withhold = source[source.index("function withholdAccountContent"):source.index("function replacePage")]
+    assert "CREATED = [];" in withhold and "DELETED = [];" in withhold
+
+
+# --- Active conversation deletion safety (2026-12-06) ---------------------------------------------------------------
+DELETE_PLAN = [f"DELETE {CONVS}/{CONV_A}"]
+GONE_SAID = "This conversation was deleted. Anything you hadn’t sent is still in the message box."
+
+
+def active_steps(name, browser_results):
+    return {s_["label"]: s_ for s_ in scenario(browser_results, name)["steps"] if "navStatus" in s_}
+
+
+def left_with_draft(state, draft):
+    """Out of the deleted conversation: no Space bar, nothing of Plan in My Spaces, the draft in the box (unsent), the
+    change said beside the message box, and Send available (with a draft) for what is now on screen."""
+    return (not state["barShown"] and state["draft"] == draft and PLAN_KEY not in side_keys(state)
+            and state["notice"] == GONE_SAID and state["sendDisabled"] == (draft.strip() == ""))
+
+
+def never_sent_to_plan_after(state, before):
+    return state["messagePosts"] == [PLAN_MESSAGES] * before
+
+
+def test_an_open_conversation_deleted_during_an_account_check_is_left_once_the_account_is_confirmed(browser_results):
+    s = active_steps("spaces_delete_active_during_check_1280x800", browser_results)
+    assert s["covered"]["covered"] == "pending" and s["covered"]["deleteRequests"] == DELETE_PLAN
+    held = s["deleted-while-covered"]
+    assert held["covered"] == "pending" and held["messagePosts"] == [] and held["chatPosts"] == 0
+    back = s["reconfirmed"]
+    assert back["covered"] is None and left_with_draft(back, DRAFT_KEPT), {k: back[k] for k in (
+        "barShown", "barTitle", "draft", "notice", "sendDisabled")}
+    sent = s["sent"]
+    assert sent["messagePosts"] == [] and sent["chatPosts"] == 1 and sent["users"] == [DRAFT_KEPT]
+    assert sent["deleteRequests"] == DELETE_PLAN and sent["notice"] is None
+
+
+def test_an_open_conversation_deleted_after_an_account_check_is_left_at_once(browser_results):
+    s = active_steps("spaces_delete_active_after_check_1280x800", browser_results)
+    assert s["reconfirmed"]["barTitle"] == "Plan" and s["reconfirmed"]["draft"] == DRAFT_KEPT
+    deleted = s["deleted"]
+    assert left_with_draft(deleted, DRAFT_KEPT), {k: deleted[k] for k in ("barShown", "draft", "notice", "sendDisabled")}
+    assert s["sent"]["messagePosts"] == [] and s["sent"]["chatPosts"] == 1
+
+
+def test_an_open_conversation_deleted_while_withheld_is_never_entered_again(browser_results):
+    s = active_steps("spaces_delete_active_while_withheld_1280x800", browser_results)
+    assert s["withheld"]["accountCheck"] and not s["withheld"]["barShown"]
+    returned = s["returned"]
+    # Read again for the same account (a read answered before the deletion committed): never entered.
+    assert not returned["barShown"] and returned["draft"] == DRAFT_KEPT, (returned["barShown"], returned["draft"])
+    assert returned["messagePosts"] == [] and not returned["sendDisabled"] and returned["notice"] == GONE_SAID
+    assert s["sent"]["messagePosts"] == [] and s["sent"]["chatPosts"] == 1 and s["sent"]["users"] == [DRAFT_KEPT]
+
+
+def test_an_open_conversation_deleted_while_a_message_is_answered_is_left_when_it_ends(browser_results):
+    s = active_steps("spaces_delete_active_while_sending_1280x800", browser_results)
+    assert s["sending"]["messagePosts"] == [PLAN_MESSAGES] and s["sending"]["users"] == ["Plan question", DRAFT_KEPT]
+    during = s["deleted-while-sending"]
+    # Never interrupted: the request goes on (not aborted), the conversation stays until it ends.
+    assert during["barTitle"] == "Plan" and during["aborted"] == [] and during["save"][0] == "working"
+    answered = s["answered"]
+    assert answered["save"][0] != "saved", answered["save"]
+    assert left_with_draft(answered, ""), {k: answered[k] for k in ("barShown", "draft", "notice", "save", "sendDisabled")}
+    assert answered["aborted"] == [] and never_sent_to_plan_after(answered, 1)
+    sent = s["sent"]
+    assert never_sent_to_plan_after(sent, 1) and sent["chatPosts"] == 1 and sent["users"] == ["Next message"]
+
+
+def test_an_open_conversation_deleted_after_its_message_was_answered_is_left_at_once(browser_results):
+    s = active_steps("spaces_delete_active_after_sending_1280x800", browser_results)
+    assert s["answered"]["save"][0] == "saved" and s["answered"]["barTitle"] == "Plan"
+    deleted = s["deleted"]
+    assert left_with_draft(deleted, ""), {k: deleted[k] for k in ("barShown", "draft", "notice", "sendDisabled")}
+    assert deleted["save"][0] != "saved"
+    sent = s["sent"]
+    assert never_sent_to_plan_after(sent, 1) and sent["chatPosts"] == 1
+
+
+def test_a_late_answer_for_a_deleted_conversation_never_says_saved_while_it_cannot_be_left(browser_results):
+    s = active_steps("spaces_delete_active_sending_and_check_1280x800", browser_results)
+    covered = s["answered-while-covered"]
+    assert covered["covered"] == "pending" and covered["save"][0] != "saved", covered["save"]
+    assert covered["aborted"] == []
+    back = s["reconfirmed"]
+    assert left_with_draft(back, ""), {k: back[k] for k in ("barShown", "draft", "notice", "save", "sendDisabled")}
+    sent = s["sent"]
+    assert never_sent_to_plan_after(sent, 1) and sent["chatPosts"] == 1
+
+
+def test_another_conversation_deleted_while_a_message_is_answered_leaves_the_open_one_alone(browser_results):
+    s = active_steps("spaces_delete_active_other_while_sending_1280x800", browser_results)
+    answered = s["answered"]
+    assert answered["barTitle"] == "Plan" and answered["save"][0] == "saved" and answered["notice"] is None
+    assert answered["side"][0] == [PLAN_KEY, "Plan", "true"] and EARLIER_1_KEY not in side_keys(answered)
+    sent = s["sent"]
+    assert sent["messagePosts"] == [PLAN_MESSAGES] * 2 and sent["chatPosts"] == 0
+
+
+def test_a_deleted_conversation_is_refused_at_the_submission_boundary():
+    source = APP_JS.read_text(encoding="utf-8")
+    start = source.index("function requestReply")
+    reply = source[start:source.index("exchange.epoch = conversationEpoch;", start)]
+    assert reply.index("if (spaceDestinationGone()) return Promise.resolve();") < reply.index("requestSpaceReply(exchange)")
+    send = source[source.index("function sendText"):source.index("function retryExchange")]
+    assert send.index("if (spaceDestinationGone())") < send.index('input.value = ""')
+    for name, end in (("function retryExchange", "function retryTurn"), ("function retryTurn", "function startNewConversation")):
+        assert "if (spaceDestinationGone()) { leaveGoneConversation(); return; }" in source[source.index(name):source.index(end)]
+    space = source[source.index("function requestSpaceReply"):source.index("var spacesSide = ")]
+    assert space.count("leaveGoneConversation();") == 1
+    save = source[source.index("function setSaveState"):source.index("function exchangeStored")]
+    assert 'if (state !== "auto" && spaceDestinationGone()) return;' in save
+    sync = source[source.index("function syncSendEnabled"):source.index("function syncSendEnabled") + 900]
+    assert "if (spaceDestinationGone()) actionBtn.disabled = true;" in sync
+    gone = source[source.index("var GONE = [];"):source.index("function reconcileDeletion")]
+    assert "g.owner === accountOwner" in gone
+    withhold = source[source.index("function withholdAccountContent"):source.index("function replacePage")]
+    assert "GONE" not in withhold
+    uncover = source[source.index("function uncoverAccountContent"):source.index("function accountWithheld")]
+    assert "leaveGoneConversation();" in uncover

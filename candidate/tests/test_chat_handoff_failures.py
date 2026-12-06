@@ -101,6 +101,14 @@ def withheld(observed, text):
     return observed["draft"] == "" and text not in observed["text"]
 
 
+def withheld_on_alices_page(observed, message):
+    """On a page signed in as Alice herself (Phase 5 navigation): the handed message is nowhere -- not in the composer,
+    not on the page -- and the only Alice content on the page is her own Space's name, listed by My Spaces from the
+    server's answer for her. Her conversation, its messages and any draft (all marked "Zephyr") stay off the page."""
+    rest = observed["text"].replace(A["space"]["name"], "")
+    return withheld(observed, message) and "zephyr" not in rest.lower()
+
+
 @pytest.fixture
 def accounts_mark(windows):
     open_window, site = windows
@@ -150,7 +158,7 @@ def test_digest_rejection_withholds_even_for_the_same_account(accounts_mark):
     home.wait_for(NOTICE_SHOWN)
     settle(home, 0.4)
     observed = state(home)
-    assert chats(site, start) == [] and withheld(observed, "Zephyr") and UNVERIFIED in observed["notice"]
+    assert chats(site, start) == [] and withheld_on_alices_page(observed, "Alice Zephyr unverified question") and UNVERIFIED in observed["notice"]
 
 
 def test_unavailable_hashing_withholds(accounts_mark):
@@ -163,7 +171,7 @@ def test_unavailable_hashing_withholds(accounts_mark):
     home.wait_for(NOTICE_SHOWN)
     settle(home, 0.4)
     observed = state(home)
-    assert chats(site, start) == [] and withheld(observed, "Zephyr") and UNVERIFIED in observed["notice"]
+    assert chats(site, start) == [] and withheld_on_alices_page(observed, "Alice Zephyr question without hashing") and UNVERIFIED in observed["notice"]
 
 
 def test_review_record_removal_failure_never_shows_another_accounts_draft(accounts_mark):
@@ -210,7 +218,7 @@ def test_record_read_failure_withholds(accounts_mark):
     home.wait_for(NOTICE_SHOWN)
     settle(home, 0.4)
     observed = state(home)
-    assert chats(site, start) == [] and withheld(observed, "Zephyr") and UNVERIFIED in observed["notice"]
+    assert chats(site, start) == [] and withheld_on_alices_page(observed, "Alice Zephyr question with an unreadable record") and UNVERIFIED in observed["notice"]
 
 
 @pytest.mark.parametrize("record", ["absent", "malformed-json", "wrong-shape", "another-envelope", "declared-unknown",
@@ -243,7 +251,7 @@ def test_an_origin_that_cannot_be_verified_is_neither_shown_nor_sent(accounts_ma
     home.wait_for(NOTICE_SHOWN)
     settle(home, 0.4)
     observed = state(home)
-    assert chats(site, start) == [] and withheld(observed, "Zephyr"), observed
+    assert chats(site, start) == [] and withheld_on_alices_page(observed, "Alice Zephyr injected question"), observed
     assert UNVERIFIED in observed["notice"] and observed["record"] is None
 
 
@@ -342,7 +350,7 @@ def test_an_envelope_that_expires_while_the_account_is_checked_is_discarded(acco
         home.wait_for(NOTICE_SHOWN)
         settle(home, 0.6)
         observed = state(home)
-        assert chats(site, start) == [] and withheld(observed, "Zephyr") and EXPIRED in observed["notice"]
+        assert chats(site, start) == [] and withheld_on_alices_page(observed, "Alice Zephyr expired handoff") and EXPIRED in observed["notice"]
     finally:
         held.release()
 
@@ -367,7 +375,7 @@ def test_a_prompt_comparison_still_sends_once_or_drops(accounts_mark, match):
     else:
         home.wait_for(NOTICE_SHOWN)
         settle(home, 0.4)
-        assert chats(site, start) == [] and withheld(state(home), "Zephyr")
+        assert chats(site, start) == [] and withheld_on_alices_page(state(home), "Alice Zephyr prompt comparison")
 
 
 # --- AUTH-03: a current 401 to a request bound to an account, whatever its body -----------------------------------

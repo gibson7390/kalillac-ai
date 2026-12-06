@@ -517,6 +517,8 @@ def test_signing_out_everywhere_or_deleting_the_account_withdraws_everything(win
     if change == "sign-out-everywhere":
         b.wait_for("document.querySelector(\"[data-testid='button-revoke-all']\")")
         b.click_selector("[data-testid='button-revoke-all']")
+        b.wait_for("document.querySelector('[data-testid=\"dialog-revoke-all\"]')?.open")
+        b.click_selector("[data-testid='button-confirm-revoke-all']")
     else:
         b.wait_for("document.querySelector(\"[data-testid='button-open-deletion']\")")
         b.click_selector("[data-testid='button-open-deletion']")
@@ -569,8 +571,18 @@ def test_switching_to_another_account_and_back_never_brings_the_earlier_screen_b
     wait_greeting(a, HI_ALICE)                               # Alice is greeted again, from the server,
     settle(a, 1.0)
     seen = observe(a)
-    assert [t for t in seen["alice"] if "zephyr" in t.lower()] == [], seen   # but nothing of the earlier screen returns.
-    assert composer(a) == ""
+    # Nothing of the earlier screen returns: not the conversation, its messages, nor the draft. (Phase 5: the new page
+    # lists Alice's Spaces in My Spaces, read afresh for her from the server -- her Space's name is the only one allowed.)
+    earlier = [A["conversation"]["title"], A["messages"][0]["content"], A["messages"][1]["content"], "Alice Zephyr draft"]
+    page = a.eval("return document.body.textContent + ' ' + [...document.querySelectorAll('input, textarea')]"
+                  ".map((e) => e.value).join(' ');")
+    assert [t for t in earlier if t in page] == [], seen
+    # Beyond her Space's name, nothing marked "Zephyr" anywhere a person could read it (text, fields, titles, labels).
+    labels = a.eval("return [...document.querySelectorAll('[title], [aria-label], a[download]')].map((e) => "
+                    "(e.getAttribute('title') || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + "
+                    "(e.getAttribute('download') || '')).join(' ') + ' ' + document.title;")
+    assert "zephyr" not in (page + " " + labels).replace(A["space"]["name"], "").lower(), seen
+    assert seen["space_bar"] == "" and composer(a) == ""
 
 
 @pytest.mark.parametrize("answer", ["unavailable", "malformed", "network"])

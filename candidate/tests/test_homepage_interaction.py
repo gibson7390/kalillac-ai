@@ -318,7 +318,22 @@ return {
   galleryLine: words(q('.m-gallery-line')), provenance: words(q('[data-testid="sample-provenance"]')),
   premiumLink: (q('[data-testid="link-home-premium"]') || {getAttribute: () => null}).getAttribute('href'),
   plans: qa('[data-testid="plan-comparison"] li[data-testid^="plan-"]').map(li => [li.getAttribute('data-testid'), words(li)]),
-  steps: qa('.m-step').map(li => words(li.querySelector('h3'))),
+  steps: qa('[data-testid="how-flow"] .m-flow-step').map(li => words(li.querySelector('h3'))),
+  howBadges: qa('[data-testid="how-flow"] .m-flow-link').map(b => [words(b), b.getAttribute('data-secure')]),
+  howNote: words(q('[data-testid="how-flow"] .m-flow-note')),
+  howPrivacy: (q('[data-testid="link-how-privacy"]') || {getAttribute: () => null}).getAttribute('href'),
+  howText: words(q('[data-testid="section-how"]')),
+  howOverflow: (s => s ? s.scrollWidth - s.clientWidth : null)(q('[data-testid="section-how"]')),
+  // The desktop connectors, in page coordinates: where the answer path to the customer starts and ends, and the
+  // cards it must connect (Kalillac and Your Response; never OpenAI).
+  howWires: (() => { const svg = q('[data-testid="how-flow"] .m-flow-wires'); if (!svg) return null;
+    const at = (path, t) => { const p = path.getPointAtLength(t * path.getTotalLength()), m = path.getScreenCTM();
+      return [p.x * m.a + m.e, p.y * m.d + m.f]; };
+    const box = name => { const r = rect(q(`[data-flow-card="${name}"]`)); return [r.left, r.top, r.right, r.bottom]; };
+    const deliver = svg.querySelector('.m-wire-deliver');
+    return { paths: qa('[data-testid="how-flow"] .m-flow-base path').map(p => p.getAttribute('class')),
+      deliver: deliver ? [at(deliver, 0), at(deliver, 1)] : null,
+      kalillac: box('kalillac'), openai: box('openai'), response: box('response') }; })(),
   trust: qa('[data-testid="section-trust"] li').map(li => [li.getAttribute('data-testid'), words(li.querySelector('h3')),
     words(li.querySelector('p'))]),
   privacySections: qa('section').filter(s => s.textContent.includes('Temporary session data can remain in server memory')).length,
@@ -543,8 +558,46 @@ def test_one_privacy_section_tells_temporary_saved_and_stored_apart(structure):
     assert structure["privacySections"] == 1 and structure["privacyLink"] == "/privacy"
 
 
+# How it works (2026-12-04): the route a request takes. Kalillac sits between the customer and the AI provider in
+# both directions; the answer comes back through Kalillac, never straight from OpenAI to the customer.
+HOW_STEPS = ["Your Prompt", "Kalillac AI", "Web Research — When Needed", "OpenAI", "Back through Kalillac",
+             "Your Response"]
+HOW_NOT_SAID = ("stream", "directly to you", "end-to-end", "end to end", "encrypted at rest", "every message",
+                "every request")
+
+
+def test_how_it_works_follows_the_request_through_kalillac(structure):
+    assert structure["steps"] == HOW_STEPS
+    text = structure["howText"]
+    for claim in HOW_NOT_SAID:
+        assert claim not in text, claim
+    assert "Brave first, with Tavily as a fallback." in text
+    assert "When an AI answer is needed" in text                 # not every action goes to OpenAI
+    # Encryption in transit only, and a plain-HTTP page (this harness, the local preview) is never shown as HTTPS.
+    assert "HTTPS encrypts these connections in transit." in structure["howNote"]
+    assert structure["howPrivacy"] == "/privacy"
+    plain = structure["href"].startswith("http:")
+    assert structure["howBadges"] == [["Local HTTP" if plain else "HTTPS", "false" if plain else "true"],
+                                      ["HTTPS", "true"]]
+    assert ("This local preview uses plain HTTP." in structure["howNote"]) == plain
+    assert structure["howOverflow"] == 0
+    wires = structure["howWires"]
+    if structure["innerWidth"] < 1181:
+        assert wires is None                                     # the vertical layout draws no desktop connectors
+        return
+    assert wires["paths"] == ["m-wire m-wire-send", "m-wire m-wire-ask", "m-wire m-wire-answer", "m-wire m-wire-deliver",
+                              "m-wire m-wire-branch m-wire-out", "m-wire m-wire-branch m-wire-back"], wires["paths"]
+    (sx, sy), (ex, ey) = wires["deliver"]
+    kl, kt, kr, kb = wires["kalillac"]
+    ol, ot, orr, ob = wires["openai"]
+    rl, rt, rr, rb = wires["response"]
+    assert kl < sx < kr and kb - 1 <= sy, (wires["deliver"], wires["kalillac"])   # leaves Kalillac's base
+    assert rl < ex < rr and rb - 1 <= ey <= rb + 24, (wires["deliver"], wires["response"])  # arrives at the answer
+    assert not (ol - 1 <= sx <= orr + 1), "the answer must not start at OpenAI"
+
+
 def test_how_it_works_and_the_closing_action(structure):
-    assert structure["steps"] == ["Ask anything", "Kalillac gets to work", "Use your results"]
+    assert structure["steps"] == HOW_STEPS
     closing = structure["closing"]
     assert closing[0] == ["Open chat", "/app/"]
     assert closing[1:] == ([["Create an account", "/account/create"]] if structure["accounts"] else [])
@@ -570,7 +623,7 @@ def test_no_capability_the_deployment_lacks_is_advertised(structure):
     for claim in SPACE_TRANSFER:
         assert claim not in page, claim
     steps = structure["steps"]
-    assert steps == ["Ask anything", "Kalillac gets to work", "Use your results"]
+    assert steps == HOW_STEPS
 
 
 def test_the_footer_names_the_company(structure):
@@ -961,9 +1014,723 @@ def test_homepage_source_makes_no_absolute_claims_and_respects_reduced_motion():
     assert home.count(MEMORY_SENTENCE.lower()) == 1
     assert css.count("@media (prefers-reduced-motion: reduce)") >= 1
     assert re.search(r"@media \(prefers-reduced-motion: no-preference\) \{[^}]*animation", css)
-    # No continuous motion on the homepage: its decoration is still, so nothing needs to pause.
-    marketing = css[css.index("/* ---------------- Homepage: the marketing layer"):css.index("/* Footer: the brand")]
-    assert "animation" not in marketing and "@keyframes" not in marketing
+    # No continuous motion on the homepage: its decoration is still, so nothing needs to pause. The one motion is How
+    # it works (owner-approved 2026-12-04), checked rule by rule in test_homepage_motion_is_only_the_approved_motion.
+    assert motion_problems(css) == []
+
+
+# ---- Homepage motion, rule by rule (How it works acceptance corrections, 2026-12-04) ----------------------------
+# Every rule in the site stylesheet that sets any animation property is walked through its enclosing at-rules, and
+# every selector of a comma-separated list is checked on its own. Allowed: How it works' one pass (selectors under
+# `.m-flow.is-playing` or `.m-flow.is-playing.is-wide`, directly inside prefers-reduced-motion: no-preference and under
+# no width query, so a resize can never switch or restart an animation before the script ends the pass), and
+# the two behaviours that predate it -- the mobile navigation menu's entrance (k-menu-in, no-preference only) and the
+# site-wide reduced-motion rule that cuts every animation to one near-instant iteration. Every animation plays exactly
+# one iteration.
+FLOW_WIDE_QUERY = "(min-width: 1181px)"
+NO_PREFERENCE = "@media (prefers-reduced-motion: no-preference)"
+FLOW_KEYFRAMES = ("m-flow-draw", "m-flow-pulse", "m-flow-tick", "m-flow-lit", "m-flow-arrive", "m-flow-rise")
+APPROVED_KEYFRAMES = {"k-menu-in", *FLOW_KEYFRAMES}
+
+
+def css_blocks(css: str):
+    """(enclosing at-rules, prelude, body) for every style rule and @keyframes block, in source order."""
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+    found, stack, pos, prelude_start = [], [], 0, 0
+    while pos < len(css):
+        ch = css[pos]
+        if ch == "{":
+            prelude = " ".join(css[prelude_start:pos].split())
+            if prelude.startswith("@keyframes"):
+                depth, end = 1, pos + 1
+                while depth:
+                    depth += {"{": 1, "}": -1}.get(css[end], 0)
+                    end += 1
+                found.append((tuple(stack), prelude, css[pos + 1:end - 1]))
+                pos = prelude_start = end
+                continue
+            if prelude.startswith("@"):
+                stack.append(prelude)
+                pos = prelude_start = pos + 1
+                continue
+            end = css.index("}", pos)
+            found.append((tuple(stack), prelude, css[pos + 1:end]))
+            pos = prelude_start = end + 1
+            continue
+        if ch == "}":
+            if stack:
+                stack.pop()
+            pos = prelude_start = pos + 1
+            continue
+        if ch == ";" and css[prelude_start:pos].strip().startswith("@"):
+            pos = prelude_start = pos + 1
+            continue
+        pos += 1
+    return found
+
+
+def top_level_split(text: str) -> list[str]:
+    parts, depth, current = [], 0, ""
+    for ch in text:
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if ch == "," and depth == 0:
+            parts.append(current.strip())
+            current = ""
+        else:
+            current += ch
+    return [part for part in (*parts, current.strip()) if part]
+
+
+def animation_declarations(body: str) -> list[tuple[str, str]]:
+    return [(name.strip().lower(), value.strip()) for name, value in
+            (d.split(":", 1) for d in body.split(";") if ":" in d) if name.strip().lower().startswith("animation")]
+
+
+NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+EASING_FUNCTIONS = ("cubic-bezier", "steps", "linear")
+MATH_FUNCTIONS = ("calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "exp", "pow", "sqrt", "log",
+                  "hypot", "sin", "cos", "tan", "asin", "acos", "atan", "atan2")
+
+
+def top_level_tokens(text: str) -> list[str]:
+    tokens, depth, current = [], 0, ""
+    for ch in text:
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if ch.isspace() and depth == 0:
+            if current:
+                tokens.append(current)
+            current = ""
+        else:
+            current += ch
+    return [*tokens, current] if current else tokens
+
+
+def custom_properties(css: str) -> dict[str, list[str]]:
+    """Every value each custom property is given anywhere in the stylesheet."""
+    found: dict[str, list[str]] = {}
+    for _, _, body in css_blocks(css):
+        for name, value in re.findall(r"(--[\w-]+)\s*:\s*([^;]+)", body):
+            found.setdefault(name, []).append(value.strip())
+    return found
+
+
+def count_problems(token: str, custom: dict[str, list[str]], seen=()) -> list[str]:
+    """What in one top-level token of an animation value could make it play more than once."""
+    token = token.strip()
+    if token == "infinite":
+        return ["infinite"]
+    if re.fullmatch(NUMBER + r"m?s", token, re.I):
+        return []                                            # a duration or a delay
+    if re.fullmatch(NUMBER, token):
+        return [] if token == "1" else [f"plays {token} times"]
+    call = re.fullmatch(r"([\w-]+)\((.*)\)", token, re.S)
+    if call:
+        function, inside = call.group(1).lower(), call.group(2)
+        if function in EASING_FUNCTIONS:
+            return []
+        if function == "var":
+            name, _, fallback = inside.partition(",")
+            name = name.strip()
+            if name in seen:
+                return [f"var({name}) refers to itself"]
+            values = custom.get(name, []) + ([fallback] if fallback.strip() else [])
+            if not values:
+                return [f"var({name}) is never defined"]
+            return [p for v in values for t in top_level_tokens(v) for p in count_problems(t, custom, (*seen, name))]
+        if function in MATH_FUNCTIONS:
+            return [] if re.search(r"\d(?:m?s)\b", inside) else [f"{token} may be an iteration count"]
+        return [f"unrecognised function {token}"]
+    return []                                                # a keyframes name or a keyword
+
+
+def iteration_problems(name: str, value: str, custom: dict[str, list[str]] | None = None) -> list[str]:
+    custom = custom or {}
+    value = value.replace("!important", "").strip()
+    if name == "animation-iteration-count":
+        problems = []
+        for layer in top_level_split(value):
+            tokens = top_level_tokens(layer)
+            if tokens != ["1"]:
+                found = [p for t in tokens for p in count_problems(t, custom)]
+                problems.append(f"{name}: {layer}" + (f" ({'; '.join(found)})" if found else ""))
+        return problems
+    if name != "animation":
+        return [f"{name}: {p}" for t in top_level_tokens(value) for p in count_problems(t, custom)
+                if "var(" in t] if name in ("animation-duration", "animation-delay") else []
+    return [f"animation layer {layer!r}: {p}" for layer in top_level_split(value)
+            for t in top_level_tokens(layer) for p in count_problems(t, custom)]
+
+
+FLOW_SELECTOR = re.compile(r"\.m-flow\.is-playing(?:\.is-wide)?(?:\s*>\s*|\s+)(?P<rest>\S.*)")
+
+
+def escapes_the_section(selector: str) -> bool:
+    """True unless the selector can only match inside the playing How it works panel: it starts with exactly
+    `.m-flow.is-playing` (or `.m-flow.is-playing.is-wide`) followed by a descendant or child combinator, and uses no
+    sibling combinator (+ or ~) outside parentheses."""
+    match = FLOW_SELECTOR.fullmatch(selector.strip())
+    if not match:
+        return True
+    depth = 0
+    for ch in match.group("rest"):
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if depth == 0 and ch in "+~":
+            return True
+    return False
+
+
+def motion_problems(css: str) -> list[str]:
+    problems, used = [], set()
+    blocks = css_blocks(css)
+    custom = custom_properties(css)
+    for context, prelude, body in blocks:
+        if prelude.startswith("@keyframes"):
+            name = prelude.split()[1]
+            if name not in APPROVED_KEYFRAMES:
+                problems.append(f"unapproved keyframes {name}")
+            if any(word in body for word in ("filter", "blur")):
+                problems.append(f"keyframes {name} animate a filter")
+            continue
+        declarations = animation_declarations(body)
+        if not declarations:
+            continue
+        for name, value in declarations:
+            problems += [f"{prelude}: {p}" for p in iteration_problems(name, value, custom)]
+            if name in ("animation", "animation-name"):
+                used.update(n for layer in top_level_split(value) for n in re.findall(r"[\w-]+", layer)
+                            if n in APPROVED_KEYFRAMES or n.startswith(("m-", "k-")))
+        selectors = top_level_split(prelude)
+        if context == ("@media (prefers-reduced-motion: reduce)",) and selectors == ["*", "*::before", "*::after"]:
+            continue                                     # the site-wide reduced-motion rule: one near-instant pass
+        for selector in selectors:
+            if selector == ".mobile-site-menu" and context == (NO_PREFERENCE,):
+                continue                                 # the mobile navigation menu's entrance (predates How it works)
+            if escapes_the_section(selector) or context != (NO_PREFERENCE,):
+                problems.append(f"unapproved animation: {selector!r} in {context}")
+        if any(word in body for word in ("filter", "blur")):
+            problems.append(f"{prelude}: animates with a filter")
+    missing = APPROVED_KEYFRAMES - {prelude.split()[1] for _, prelude, _ in blocks if prelude.startswith("@keyframes")}
+    if missing:
+        problems.append(f"approved keyframes missing: {sorted(missing)}")
+    return problems
+
+
+def test_homepage_motion_is_only_the_approved_motion():
+    css = SITE_CSS.read_text(encoding="utf-8")
+    assert motion_problems(css) == []
+    blocks = css_blocks(css)
+    # The approved behaviours are still there: the mobile menu's entrance and How it works' one pass, which uses every
+    # one of its keyframes.
+    menu = [b for c, p, b in blocks if p == ".mobile-site-menu" and c == (NO_PREFERENCE,)]
+    assert len(menu) == 1 and "k-menu-in" in menu[0] and "both" in menu[0]
+    flow_names = {n for c, p, b in blocks if p.startswith(".m-flow.is-playing")
+                  for _, v in animation_declarations(b) for n in re.findall(r"m-flow-[\w-]+", v)}
+    assert flow_names == set(FLOW_KEYFRAMES), flow_names
+
+
+@pytest.mark.parametrize("bad, expected", [
+    # A comma-separated list that sneaks an unrelated selector in beside an approved one.
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow, .hero { animation: m-flow-draw 1s both; } }",
+     "'.hero'"),
+    # Repeats, infinitely or a fixed number of times.
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation: m-flow-draw 1s infinite; } }",
+     "infinite"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation: m-flow-draw 1s 2 both; } }",
+     "plays 2 times"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation-iteration-count: 3; } }",
+     "animation-iteration-count"),
+    # How it works' motion outside the reduced-motion gate, or a new animation elsewhere.
+    (".m-flow.is-playing .m-glow { animation: m-flow-draw 1s both; }", "unapproved animation"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-plan-card { animation: m-flow-rise 1s both; } }", "'.m-plan-card'"),
+    ("@keyframes shimmer { to { opacity: 1; } }", "unapproved keyframes shimmer"),
+    # A pass chosen by a width query: a resize would switch its animations before the script can end it.
+    ("@media (prefers-reduced-motion: no-preference) { @media (max-width: 1180px) { .m-flow.is-playing .m-flow-step "
+     "{ animation: m-flow-rise 1s both; } } }", "unapproved animation"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing.is-tall .m-glow { animation: m-flow-draw 1s both; } }",
+     "unapproved animation"),
+    # Codex acceptance review, 2026-12-04: selectors that reach outside the section, and other spellings of "twice".
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing + .unrelated { animation: m-flow-draw 1s both; } }",
+     "'.m-flow.is-playing + .unrelated'"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing ~ .hero { animation: m-flow-draw 1s both; } }",
+     "'.m-flow.is-playing ~ .hero'"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow ~ .x { animation: m-flow-draw 1s both; } }",
+     "unapproved animation"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing:not(.x) .m-glow { animation: m-flow-draw 1s both; } }",
+     "unapproved animation"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation: m-flow-draw 1s 2e0 both; } }",
+     "plays 2e0 times"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation: m-flow-draw 1s calc(2) both; } }",
+     "calc(2) may be an iteration count"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation: m-flow-draw 1s 1.5 both; } }",
+     "plays 1.5 times"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation-iteration-count: calc(1 + 1); } }",
+     "animation-iteration-count"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow { animation-iteration-count: 2e0; } }",
+     "animation-iteration-count"),
+    (":root { --m-twice: 2; } @media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .m-glow "
+     "{ animation: m-flow-draw 1s var(--m-twice) both; } }", "plays 2 times"),
+    (":root { --k-dur-slow: infinite; }", "infinite"),
+    ("@media (prefers-reduced-motion: no-preference) { .m-flow.is-playing .x { animation: m-flow-draw 1s both; filter: blur(2px); } }",
+     "filter"),
+])
+def test_the_motion_check_rejects_what_it_must(bad, expected):
+    """The rule walker itself: each of these, added to the real stylesheet, is reported."""
+    problems = motion_problems(SITE_CSS.read_text(encoding="utf-8") + "\n" + bad + "\n")
+    assert any(expected in p for p in problems), problems
+
+
+def test_flow_breakpoint_is_one_query_shared_by_css_and_script():
+    # The vertical route is the default; the wide layout starts at exactly FLOW_WIDE, in the stylesheet and in the
+    # script that draws the connectors and cancels the motion, so no width (fractional ones included) gets neither.
+    source = (SITE / "src" / "home" / "home-sections.tsx").read_text(encoding="utf-8")
+    assert f"const FLOW_WIDE = '{FLOW_WIDE_QUERY}';" in source
+    css = SITE_CSS.read_text(encoding="utf-8")
+    flow = css[css.index("/* ---- How it works: what happens after Send"):css.index(".m-trust {")]
+    queries = set(re.findall(r"@media ([^{]+?) \{", flow))
+    assert queries == {"(max-width: 720px)", FLOW_WIDE_QUERY, f"{FLOW_WIDE_QUERY} and (max-width: 1320px)",
+                       "(prefers-reduced-motion: no-preference)"}, queries
+    assert "1180" not in flow
+
+
+
+# ---- How it works plays once per page view, in a real browser ---------------------------------------------------
+# A recorder notes every animation that starts on the page (which element, which keyframes) and samples every live
+# animation's iteration count. The sequence must play once when the section is first seen and never again: not on
+# scrolling back, not on resizing across the breakpoint (either way, any number of times), not on toggling reduced
+# motion; a breakpoint crossing or reduced motion mid-sequence ends it for good; reduced motion when first seen means
+# it never plays. The mobile navigation menu keeps its entrance animation.
+FLOW_RECORDER = r"""
+const fm = window.__fm = { starts: [], samples: [], changes: [], ids: new WeakMap(), next: 0 };
+for (const q of ['(min-width: 1181px)', '(prefers-reduced-motion: reduce)'])
+  matchMedia(q).addEventListener('change', e => fm.changes.push([q, e.matches, performance.now()]));
+const owner = t => !t || !t.closest ? String(t) : t.closest('[data-testid="how-flow"]') ? 'flow'
+  : t.closest('#mobile-site-menu') ? 'menu' : (t.getAttribute('class') || t.nodeName);
+const id = t => { if (!fm.ids.has(t)) fm.ids.set(t, ++fm.next); return fm.ids.get(t); };
+document.addEventListener('animationstart', e => fm.starts.push([e.animationName, owner(e.target), id(e.target),
+  e.pseudoElement || '', performance.now()]), true);
+fm.timer = setInterval(() => { for (const a of document.getAnimations()) {
+  const t = a.effect && a.effect.target, k = `${a.animationName}|${owner(t)}|${a.effect.getComputedTiming().iterations}`;
+  if (!fm.samples.includes(k)) fm.samples.push(k); } }, 50);
+fm.flow = () => document.querySelector('[data-testid="how-flow"]');
+fm.state = () => { const f = fm.flow();
+  return { motion: f.getAttribute('data-flow-motion'), playing: f.classList.contains('is-playing'),
+    running: f.getAnimations({ subtree: true }).filter(a => a.playState === 'running').length,
+    wires: f.querySelectorAll('.m-flow-wires .m-flow-base path').length,
+    spine: getComputedStyle(f.querySelector('.m-flow-spine')).display,
+    flowStarts: fm.starts.filter(s => s[1] === 'flow').length, width: document.documentElement.getBoundingClientRect().width,
+    overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth }; };
+fm.wait = ms => new Promise(r => setTimeout(r, ms));
+fm.until = async (want, ms) => { const end = performance.now() + ms;
+  while (performance.now() < end) { if (fm.state().motion === want) return true; await fm.wait(25); } return false; };
+fm.show = () => document.getElementById('how-it-works').scrollIntoView({ block: 'start' });
+return true;
+"""
+FLOW_STARTUP_GAP = r"""
+(() => {
+  const real = window.matchMedia.bind(window), forced = {};
+  window.matchMedia = q => { const m = real(q);
+    return new Proxy(m, { get(t, k) { if (k === 'matches' && q in forced) return forced[q];
+      const v = t[k]; return typeof v === 'function' ? v.bind(t) : v; } }); };
+  const RealIO = window.IntersectionObserver;
+  window.IntersectionObserver = class extends RealIO {
+    constructor(callback, options) {
+      super((entries, observer) => {
+        callback(entries, observer);
+        const flip = window.__flipAfterSeen;
+        if (flip && entries.some(e => e.isIntersecting)) {
+          window.__flipAfterSeen = null;
+          Object.assign(forced, flip);
+          window.__gap = { flipped: Object.keys(flip), at: performance.now(),
+            motion: document.querySelector('[data-testid="how-flow"]').getAttribute('data-flow-motion') };
+        }
+      }, options);
+    }
+  };
+})();
+"""
+FLOW_SEQUENCE = {"desktop": ["m-flow-draw"] * 6 + ["m-flow-pulse"] + ["m-flow-tick"] * 4 + ["m-flow-lit", "m-flow-arrive"],
+                 "vertical": ["m-flow-rise"] * 6 + ["m-flow-pulse"] + ["m-flow-tick"] * 4 + ["m-flow-lit", "m-flow-arrive"]}
+
+
+@pytest.fixture(scope="module")
+def flow_motion(tmp_path_factory):
+    browser = require_browser_and_build()
+    profile = tmp_path_factory.mktemp("edge-flow-motion")
+    site = Site()
+    site.marks = LAUNCH
+    r: dict = {}
+
+    with site.http:
+        with browser_page(browser, profile, (1440, 900), False) as (devtools, session):
+            page = Page(devtools, session)
+
+            def metrics(width, height=900, mobile=False):
+                devtools.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height,
+                              "deviceScaleFactor": 1, "mobile": mobile}, session)
+
+            def preference(value):
+                devtools.call("Emulation.setEmulatedMedia", {"features": [
+                    {"name": "prefers-reduced-motion", "value": value}]}, session)
+
+            def fresh(width=1440, height=900, mobile=False, value="no-preference"):
+                metrics(width, height, mobile)
+                preference(value)
+                devtools.call("Page.navigate", {"url": site.http.origin + "/"}, session)
+                time.sleep(0.5)
+                for _ in range(200):
+                    try:
+                        if page.eval("return !!document.querySelector('[data-testid=\"how-flow\"]');"):
+                            break
+                    except AssertionError:
+                        pass
+                    time.sleep(0.05)
+                page.eval(FLOW_RECORDER)
+
+            state = lambda: page.eval("return window.__fm.state();")
+            show = lambda: page.eval("window.__fm.show(); return true;")
+            until = lambda want, ms: page.eval(f"return await window.__fm.until('{want}', {ms});")
+            starts = lambda: page.eval("return window.__fm.starts;")
+
+            # A. Desktop: the whole pass once, then scrolling back, resizing across the breakpoint, reduced motion.
+            fresh()
+            r["A_idle"] = state()
+            show()
+            r["A_playing"] = until("playing", 3000)
+            r["A_done"] = until("done", 12000)
+            r["A_after"] = state()
+            r["A_starts"] = starts()
+            page.eval("window.scrollTo(0, 0); await window.__fm.wait(600); window.__fm.show(); "
+                      "await window.__fm.wait(1500); return true;")
+            r["A_scrolled"] = state()
+            r["A_resized"] = []
+            for width in (1100, 1180, 1181, 1440, 1024, 1181, 1180, 1440):
+                metrics(width)
+                time.sleep(0.5)
+                show()
+                time.sleep(0.4)
+                r["A_resized"].append([width, state()])
+            preference("reduce")
+            time.sleep(0.6)
+            r["A_reduced"] = state()
+            preference("no-preference")
+            time.sleep(1.5)
+            r["A_unreduced"] = state()
+            r["A_samples"] = page.eval("return window.__fm.samples;")
+            r["A_final_starts"] = starts()
+
+            # B. A breakpoint crossing mid-sequence ends it for good, at once.
+            fresh()
+            show()
+            r["B_playing"] = until("playing", 3000)
+            time.sleep(0.6)
+            r["B_before"] = state()
+            metrics(1100)
+            time.sleep(0.5)
+            r["B_cancelled"] = state()
+            time.sleep(5)
+            r["B_later"] = state()
+            metrics(1440)
+            time.sleep(1)
+            show()
+            time.sleep(1)
+            r["B_back"] = state()
+            r["B_starts"], r["B_changes"] = starts(), page.eval("return window.__fm.changes;")
+
+            # C. Reduced motion turned on mid-sequence ends it for good; turning it off does not restart it.
+            fresh()
+            show()
+            r["C_playing"] = until("playing", 3000)
+            time.sleep(0.6)
+            preference("reduce")
+            time.sleep(0.5)
+            r["C_cancelled"] = state()
+            preference("no-preference")
+            time.sleep(5)
+            r["C_later"] = state()
+            r["C_starts"], r["C_changes"] = starts(), page.eval("return window.__fm.changes;")
+
+            # D. Reduced motion when the section is first seen: it never plays, even after the preference changes.
+            fresh(value="reduce")
+            show()
+            time.sleep(1)
+            r["D_seen"] = state()
+            preference("no-preference")
+            time.sleep(2)
+            r["D_after"] = state()
+
+            # E. Phone: the vertical pass once; crossing to wide and back does not replay; the mobile menu animates.
+            fresh(390, 844, True)
+            show()
+            r["E_playing"] = until("playing", 3000)
+            r["E_done"] = until("done", 12000)
+            r["E_after"] = state()
+            r["E_starts"] = starts()
+            for width, mobile in ((1440, False), (390, True)):
+                metrics(width, 844, mobile)
+                time.sleep(0.5)
+                show()
+                time.sleep(0.5)
+            r["E_crossed"] = state()
+            page.eval("window.scrollTo(0, 0); await window.__fm.wait(300); "
+                      "document.querySelector('[data-testid=\"button-mobile-menu\"]').click(); "
+                      "await window.__fm.wait(800); return true;")
+            r["E_menu"] = [s for s in starts() if s[1] == "menu"]
+            r["E_final"] = state()
+            r["E_samples"] = page.eval("return window.__fm.samples;")
+
+            # F. Startup: the layout or the motion preference changes between the moment the section is seen (when
+            # both are read) and the moment the pass's listeners start. Real media changes cannot be timed into that
+            # gap, so matchMedia reports a different answer from then on, with no change event, exactly as a change
+            # made before any listener existed would look. The pass must end before it plays anything.
+            devtools.call("Page.addScriptToEvaluateOnNewDocument", {"source": FLOW_STARTUP_GAP}, session)
+            r["F"] = {}
+            for case, flip in (("reduced", {"(prefers-reduced-motion: reduce)": True}),
+                               ("narrow", {"(min-width: 1181px)": False})):
+                fresh()
+                page.eval(f"window.__flipAfterSeen = {json.dumps(flip)}; return true;")
+                show()
+                time.sleep(1.5)
+                st = state()
+                st["gap"] = page.eval("return window.__gap;")
+                for width in (1100, 1440):
+                    metrics(width)
+                    time.sleep(0.5)
+                    show()
+                    time.sleep(0.5)
+                st["after"] = state()
+                r["F"][case] = st
+
+    shutil.rmtree(profile, ignore_errors=True)
+    return r
+
+
+def flow_starts(starts):
+    return [s for s in starts if s[1] == "flow"]
+
+
+def test_flow_plays_once_when_first_seen(flow_motion):
+    r = flow_motion
+    assert r["A_idle"]["motion"] == "idle" and r["A_idle"]["flowStarts"] == 0 and not r["A_idle"]["playing"]
+    assert r["A_playing"] is True and r["A_done"] is True
+    played = flow_starts(r["A_starts"])
+    assert sorted(s[0] for s in played) == sorted(FLOW_SEQUENCE["desktop"]), played
+    # Each element's animation started exactly once (no element replays within the pass either).
+    assert len({(s[0], s[2], s[3]) for s in played}) == len(played), played
+    after = r["A_after"]
+    assert after["motion"] == "done" and not after["playing"] and after["running"] == 0, after
+    assert after["wires"] == 6 and after["overflow"] == 0, after
+    # Nothing else on the page animated, and every animation that ran had one iteration.
+    assert [s for s in r["A_final_starts"] if s[1] != "flow"] == [], r["A_final_starts"]
+    for sample in r["A_samples"]:
+        name, who, iterations = sample.split("|")
+        assert who == "flow" and iterations == "1", sample
+
+
+def test_flow_does_not_replay_after_scrolling_resizing_or_changing_motion_preference(flow_motion):
+    r = flow_motion
+    once = len(FLOW_SEQUENCE["desktop"])
+    for label, st in [("scrolled back", r["A_scrolled"]), *[(f"resized to {w}", st) for w, st in r["A_resized"]],
+                      ("reduced motion on", r["A_reduced"]), ("reduced motion off", r["A_unreduced"])]:
+        assert st["flowStarts"] == once and st["motion"] == "done" and not st["playing"] and st["running"] == 0, (label, st)
+        assert st["overflow"] == 0, (label, st)
+    # The layout follows the width on both sides of the breakpoint: connectors from 1181 px, the spine below.
+    for width, st in r["A_resized"]:
+        wide = width >= 1181
+        assert (st["wires"], st["spine"]) == ((6, "none") if wide else (0, "block")), (width, st)
+    assert len(r["A_final_starts"]) == once
+
+
+def test_flow_cancelled_mid_sequence_never_restarts(flow_motion):
+    r = flow_motion
+    for case, query in (("B", "(min-width: 1181px)"), ("C", "(prefers-reduced-motion: reduce)")):
+        assert r[f"{case}_playing"] is True, case
+        # The page's own record of the moment the layout (B) or the motion preference (C) changed mid-sequence.
+        changed = [t for q, _, t in r[f"{case}_changes"] if q == query]
+        assert changed, (case, r[f"{case}_changes"])
+        played = flow_starts(r[f"{case}_starts"])
+        assert played and played[0][4] < changed[0], (case, played, changed)
+        # Nothing of the sequence -- of either layout -- started from that moment on, and it is over for good.
+        assert [s for s in played if s[4] >= changed[0]] == [], (case, played, changed)
+        assert len(played) < len(FLOW_SEQUENCE["desktop"]), (case, played)
+    for label in ("B_cancelled", "B_later", "B_back", "C_cancelled", "C_later"):
+        st = r[label]
+        assert st["motion"] == "done" and not st["playing"] and st["running"] == 0, (label, st)
+    assert r["B_back"]["wires"] == 6 and r["B_back"]["flowStarts"] == len(flow_starts(r["B_starts"]))
+
+
+def test_flow_startup_change_ends_the_pass_before_it_plays(flow_motion):
+    for case, st in flow_motion["F"].items():
+        gap = st["gap"]
+        # The change really fell in the gap: after the section was seen and read, before React rendered the pass.
+        assert gap and gap["motion"] == "idle", (case, gap)
+        assert st["motion"] == "done" and not st["playing"] and st["running"] == 0 and st["flowStarts"] == 0, (case, st)
+        after = st["after"]
+        assert after["motion"] == "done" and not after["playing"] and after["flowStarts"] == 0, (case, after)
+
+
+def test_flow_never_plays_when_reduced_motion_is_on_when_first_seen(flow_motion):
+    r = flow_motion
+    for label in ("D_seen", "D_after"):
+        st = r[label]
+        assert st["motion"] == "done" and st["flowStarts"] == 0 and not st["playing"] and st["running"] == 0, (label, st)
+
+
+def test_phone_plays_the_vertical_pass_once_and_the_menu_keeps_its_entrance(flow_motion):
+    r = flow_motion
+    assert r["E_playing"] is True and r["E_done"] is True
+    played = flow_starts(r["E_starts"])
+    assert sorted(s[0] for s in played) == sorted(FLOW_SEQUENCE["vertical"]), played
+    after = r["E_after"]
+    assert after["wires"] == 0 and after["spine"] == "block" and after["overflow"] == 0, after
+    assert r["E_crossed"]["flowStarts"] == len(played) and r["E_crossed"]["motion"] == "done", r["E_crossed"]
+    assert [m[0] for m in r["E_menu"]] == ["k-menu-in"], r["E_menu"]
+    assert r["E_final"]["flowStarts"] == len(played)
+    # Every animation the phone ran -- the vertical pass and the menu's entrance -- had one computed iteration.
+    owners = set()
+    for sample in r["E_samples"]:
+        name, who, iterations = sample.split("|")
+        owners.add(who)
+        assert who in ("flow", "menu") and iterations == "1", sample
+    assert owners == {"flow", "menu"}, r["E_samples"]
+
+
+# ---- How it works at the breakpoint, at real browser zoom and on phones; keyboard to its Privacy Policy link -------
+# Real page zoom (no emulation) gives fractional CSS widths: a 1329 px window at 110% is 1180.9 CSS px (the window keeps
+# 30 device px for itself), where the former
+# max-width: 1180px / min-width: 1181px pair matched neither layout; 1330 px is 1181.8. 200% in 1440 x 900 is the
+# accessibility zoom, with the sticky header present. The Privacy Policy link is reached with the keyboard from the
+# section (a click on its heading sets the focus start point), and must show its ring, uncovered by the header.
+FLOW_ZOOM_VIEWPORTS = {
+    # name: (size, phone, real zoom percent or None)
+    "320x640": ((320, 640), True, None),
+    "390x844": ((390, 844), True, None),
+    "1180x800": ((1180, 800), False, None),
+    "1181x800": ((1181, 800), False, None),
+    "1440x900": ((1440, 900), False, None),
+    "1920x1080": ((1920, 1080), False, None),
+    "window-1329-zoom110": ((1329, 900), False, 110),
+    "window-1330-zoom110": ((1330, 900), False, 110),
+    "window-1440-zoom200": ((1440, 900), False, 200),
+}
+FLOW_LAYOUT = r"""
+const f = document.querySelector('[data-testid="how-flow"]'), rect = e => e.getBoundingClientRect();
+const width = document.documentElement.getBoundingClientRect().width;
+const outside = [...document.querySelectorAll('#how-it-works *')].filter(e => { const b = rect(e);
+  return b.width > 0 && (b.left < -1 || b.right > width + 1) && !e.closest('.m-flow-lid h3'); })
+  .map(e => e.getAttribute('class') || e.nodeName).slice(0, 5);
+const box = n => { const b = rect(f.querySelector(`[data-flow-card="${n}"]`)); return [b.left, b.top, b.right, b.bottom]; };
+const deliver = f.querySelector('.m-wire-deliver');
+const at = (p, t) => { const q = p.getPointAtLength(t * p.getTotalLength()), m = p.getScreenCTM(); return [q.x * m.a + m.e, q.y * m.d + m.f]; };
+return { width, innerWidth, dpr: devicePixelRatio, outer: [outerWidth, outerHeight],
+  wideQuery: matchMedia('(min-width: 1181px)').matches, formerNarrowQuery: matchMedia('(max-width: 1180px)').matches,
+  stageDisplay: getComputedStyle(f.querySelector('.m-flow-stage')).display,
+  spine: getComputedStyle(f.querySelector('.m-flow-spine')).display,
+  stepsBackground: getComputedStyle(f.querySelector('.m-flow-steps')).backgroundImage !== 'none',
+  wires: [...f.querySelectorAll('.m-flow-base path')].map(p => [p.getAttribute('class'), Math.round(p.getTotalLength())]),
+  deliver: deliver ? [at(deliver, 0), at(deliver, 1)] : null,
+  boxes: { prompt: box('prompt'), kalillac: box('kalillac'), openai: box('openai'), response: box('response'), research: box('research') },
+  introRight: rect(f.querySelector('.m-flow-intro')).right,
+  branch: [...f.querySelectorAll('.m-wire-out, .m-wire-back')].map(p => [at(p, 0), at(p, 1)]),
+  overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, outside };
+"""
+FLOW_PRIVACY_FOCUS = r"""
+const link = document.querySelector('[data-testid="link-how-privacy"]'), a = document.activeElement;
+const b = link.getBoundingClientRect(), s = getComputedStyle(link), header = document.querySelector('.site-header');
+const h = header.getBoundingClientRect(), top = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+return { focused: a === link, focusVisible: link.matches(':focus-visible'), outline: [s.outlineStyle, parseFloat(s.outlineWidth), s.outlineColor],
+  rect: [b.left, b.top, b.right, b.bottom], innerWidth, innerHeight, header: [h.top, h.bottom], headerPosition: getComputedStyle(header).position,
+  uncovered: !!top && (top === link || link.contains(top)) };
+"""
+
+
+@pytest.fixture(scope="module", params=list(FLOW_ZOOM_VIEWPORTS))
+def flow_view(request, tmp_path_factory):
+    browser = require_browser_and_build()
+    size, phone, zoom = FLOW_ZOOM_VIEWPORTS[request.param]
+    profile = tmp_path_factory.mktemp(f"edge-flow-{request.param}")
+    site = Site()
+    site.marks = LAUNCH
+    r: dict = {"name": request.param, "zoom": zoom}
+
+    with site.http:
+        with browser_page(browser, profile, size, phone, reduced_motion=True, zoom_percent=zoom) as (devtools, session):
+            page = Page(devtools, session)
+            devtools.call("Page.navigate", {"url": site.http.origin + "/"}, session)
+            time.sleep(0.5)
+            for _ in range(200):
+                try:
+                    if page.eval("return !!document.querySelector('[data-testid=\"how-flow\"]');"):
+                        break
+                except AssertionError:
+                    pass
+                time.sleep(0.05)
+            page.eval("document.getElementById('how-it-works').scrollIntoView({ block: 'start' }); "
+                      "await new Promise(r => setTimeout(r, 500)); return true;")
+            r["layout"] = page.eval(FLOW_LAYOUT)
+            # Keyboard: start from the section's heading, then Tab to the Privacy Policy link.
+            spot = page.eval("""const h = document.getElementById('how-heading');
+              h.scrollIntoView({ block: 'center' }); await new Promise(r => setTimeout(r, 200));
+              const b = h.getBoundingClientRect(); return [b.left + 4, b.top + b.height / 2];""")
+            page.click(*spot)
+            r["tabs"] = 0
+            for _ in range(6):
+                press(page, "Tab", "Tab", 9)
+                r["tabs"] += 1
+                time.sleep(0.15)
+                if page.eval("return document.activeElement?.getAttribute('data-testid') === 'link-how-privacy';"):
+                    break
+            time.sleep(0.3)
+            r["privacy"] = page.eval(FLOW_PRIVACY_FOCUS)
+
+    shutil.rmtree(profile, ignore_errors=True)
+    return r
+
+
+def test_flow_layout_is_continuous_across_the_breakpoint(flow_view):
+    v, name = flow_view["layout"], flow_view["name"]
+    if flow_view["zoom"]:
+        assert v["outer"][0] == FLOW_ZOOM_VIEWPORTS[name][0][0] and abs(v["dpr"] - flow_view["zoom"] / 100) < 0.01, v
+    if name == "window-1329-zoom110":
+        # The width the former pair of queries left without a layout: neither of them matches here.
+        assert 1180 < v["width"] < 1181 and not v["wideQuery"] and not v["formerNarrowQuery"], v
+    if name == "window-1330-zoom110":
+        assert 1181 < v["width"] < 1182 and v["wideQuery"], v
+    wide = v["width"] >= 1181
+    assert v["wideQuery"] == wide, v
+    if wide:
+        assert v["stageDisplay"] == "grid" and v["spine"] == "none" and not v["stepsBackground"], v
+        assert [c for c, _ in v["wires"]] == ["m-wire m-wire-send", "m-wire m-wire-ask", "m-wire m-wire-answer",
+                                             "m-wire m-wire-deliver", "m-wire m-wire-branch m-wire-out",
+                                             "m-wire m-wire-branch m-wire-back"] and all(n > 10 for _, n in v["wires"]), v
+        (sx, sy), (ex, ey) = v["deliver"]
+        kl, kt, kr, kb = v["boxes"]["kalillac"]
+        rl, rt, rr, rb = v["boxes"]["response"]
+        ol, ot, orr, ob = v["boxes"]["openai"]
+        assert kl < sx < kr and sy >= kb - 1 and rl < ex < rr and rb - 1 <= ey <= rb + 24, v
+        assert not (ol - 1 <= sx <= orr + 1)
+        # The research card stands about 8 px clear of the heading's cut-out (owner, 2026-12-04), and both of its
+        # connectors still run straight between Kalillac and the card's lower edge, under the card.
+        sl, st, sr, sb = v["boxes"]["research"]
+        assert 7 <= sl - v["introRight"] <= 9, (sl, v["introRight"])
+        assert len(v["branch"]) == 2, v["branch"]
+        for (ax, ay), (bx, by) in v["branch"]:
+            assert abs(ax - bx) < .5 and sl < ax < sr and kl < ax < kr, v["branch"]
+            assert min(ay, by) >= sb - 1 and min(ay, by) <= sb + 12 and max(ay, by) <= kt + 1, (v["branch"], sb, kt)
+    else:
+        assert v["stageDisplay"] == "block" and v["spine"] == "block" and v["stepsBackground"] and v["wires"] == [], v
+    assert v["overflow"] == 0 and v["outside"] == [], v
+
+
+def test_flow_privacy_link_is_reached_by_keyboard_with_a_visible_uncovered_ring(flow_view):
+    p = flow_view["privacy"]
+    assert p["focused"] and p["focusVisible"], (flow_view["tabs"], p)
+    assert p["outline"][0] != "none" and p["outline"][1] >= 2 and p["outline"][2] == "rgb(255, 255, 255)", p
+    left, top, right, bottom = p["rect"]
+    assert left >= 0 and right <= p["innerWidth"] + 1 and bottom <= p["innerHeight"] + 1, p
+    if p["headerPosition"] in ("sticky", "fixed"):
+        assert top >= p["header"][1] - 1, p                     # not under the sticky header
+    assert p["uncovered"], p
+
 
 
 def test_sample_documents_on_the_page_are_the_published_files():
@@ -1087,7 +1854,7 @@ def test_app_frontend_and_site_dependencies_are_untouched():
 # is on, nothing that clips it, and each ring colour's contrast against every colour of the surfaces it is used on.
 
 FOCUS_RECORDER = r"""
-const DARK = '.site-header-inner, .hero, .m-premium-copy, .m-trust-panel, .m-closing-panel, .m-plan-premium';
+const DARK = '.site-header-inner, .hero, .m-premium-copy, .m-trust-panel, .m-flow-stage, .m-closing-panel, .m-plan-premium';
 const LIGHT_INSIDE_DARK = '.m-gallery, .m-dialog, .mobile-site-menu';
 const surface = el => (el.closest(LIGHT_INSIDE_DARK) ? 'light' : el.closest(DARK) ? 'dark' : 'light');
 const clippedBy = el => { const s = getComputedStyle(el), b = el.getBoundingClientRect();
@@ -1186,7 +1953,9 @@ def contrast(a: str, b: str) -> float:
 DARK_SURFACES = ("#050d2c", "#040a20", "#071538", "#0a2263", "#0e45b1", "#050d2c", "#0a1c52", "#0e2a78", "#0844b1",
                  "#073589", "#0a2a8f", "#0b46d6", "#0069ff",
                  # Owner-approved references 2026-12-03: the Premium and privacy panels and the navy Premium card.
-                 "#040b26", "#08184a", "#0b2266", "#081a4e", "#061133", "#0a1a4a")
+                 "#040b26", "#08184a", "#0b2266", "#081a4e", "#061133", "#0a1a4a",
+                 # How it works route panel (2026-12-04): the narrow layout's panel top.
+                 "#071a4f")
 LIGHT_SURFACES = ("#ffffff", "#f4f7fc", "#f8fafd", "#f1f5fb", "#e6edf7", "#eef2f9", "#e4ebf6", "#f3f6fb", "#eef4ff",
                   "#f2f7ff",
                   # The free card, the example cards and the How it works band (2026-12-03).

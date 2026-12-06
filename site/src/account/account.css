@@ -581,7 +581,10 @@
 .premium-page { padding: 0 0 80px; }
 .premium-page::before, .premium-page::after { display: none; }
 .premium { display: block; }
-.premium-frame { width: min(1160px, calc(100% - 80px)); margin-inline: auto; }
+.premium-frame { width: min(1200px, calc(100% - 80px)); margin-inline: auto; }
+/* The header and footer share the homepage's width here, so nothing shifts between the two pages (2026-12-04). */
+.account-shell:has(.premium-page) .container-wide { width: min(1200px, calc(100% - 80px)); }
+.account-shell:has(.premium-page) .site-footer { padding: 36px 0 28px; background: #fff; }
 .premium-hero { position: relative; isolation: isolate; overflow: hidden; padding: 64px 0 76px; color: #f4f7ff;
   background: radial-gradient(48% 70% at 80% 40%, rgba(18, 104, 255, .5), rgba(18, 104, 255, 0) 70%),
               radial-gradient(34% 50% at 0% 100%, rgba(0, 150, 255, .26), rgba(0, 150, 255, 0) 70%),
@@ -591,35 +594,42 @@
 .premium-hero::after { right: -10%; top: -120%; width: 60%; aspect-ratio: 1; border: 1px solid rgba(120, 180, 255, .14); }
 .premium-hero-inner { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 430px); gap: 64px; align-items: center; }
 .premium-hero-copy { min-width: 0; }
-.acct-title.premium-title { margin-top: 18px; color: #fff; font-size: clamp(40px, 4.2vw, 58px); line-height: 1.04; letter-spacing: -.035em; }
-.premium-title-accent { color: #3f8fff; }
-@supports (-webkit-background-clip: text) or (background-clip: text) {
-  .premium-title-accent { background: linear-gradient(90deg, #2c7cff 0%, #5fb2ff 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
-}
+.acct-title.premium-title { margin-top: 18px; color: #fff; font-size: clamp(40px, 3.4vw, 50px); line-height: 1.04; letter-spacing: -.035em; }
+.premium-title-accent { color: #f7b928; }
 .premium-lede { max-width: 34em; margin: 20px 0 0; color: #c9d5ee; font-size: 18px; line-height: 1.6; }
 .premium-status { gap: 16px; margin-top: 30px; padding: 0; border: 0; border-radius: 0; background: none; }
 .premium-status-paid { background: none; }
 .premium-status-title { display: flex; align-items: center; gap: 10px; color: #fff; font-size: 16px; font-weight: 600; }
 .premium-status-title::before { content: ''; flex: none; width: 9px; height: 9px; border-radius: 50%; background: #5aa2ff; box-shadow: 0 0 0 4px rgba(90, 162, 255, .2); }
-.premium-status-paid .premium-status-title::before { background: #ffd66b; box-shadow: 0 0 0 4px rgba(255, 214, 107, .22); }
-.premium-hero .acct-button-primary { box-shadow: 0 14px 30px -14px rgba(0, 105, 255, 1); }
+.premium-status-paid .premium-status-title::before { background: #f7b928; box-shadow: 0 0 0 4px rgba(247, 185, 40, .24); }
+.premium-hero .acct-button { font-size: 15.5px; font-weight: 600; }
+.premium-hero .acct-button svg { width: 18px; height: 18px; }
+.premium-hero .acct-button-primary { box-shadow: 0 10px 24px -12px rgba(0, 105, 255, .95); }
+.premium-hero .premium-button-gold { background: linear-gradient(180deg, #ffd15a, #f4a91c); color: #0b1737; font-weight: 700;
+  box-shadow: 0 14px 28px -14px rgba(255, 180, 40, .9), inset 0 1px 0 rgba(255, 255, 255, .45); }
+.premium-hero .premium-button-gold:hover { background: linear-gradient(180deg, #ffd96f, #f7b232); box-shadow: 0 14px 28px -14px rgba(255, 180, 40, .9), inset 0 1px 0 rgba(255, 255, 255, .45); }
+.premium-hero .premium-button-gold:active { background: linear-gradient(180deg, #f4bf45, #e99b12); box-shadow: inset 0 1px 2px rgba(80, 50, 0, .3); }
 .premium-hero .acct-button-secondary { border-color: rgba(255, 255, 255, .72); background: rgba(255, 255, 255, .03); color: #fff; box-shadow: none; }
 .premium-hero .acct-button-secondary:hover { border-color: #fff; background: rgba(255, 255, 255, .1); }
 .premium-hero .acct-button-secondary:active { background: rgba(255, 255, 255, .16); }
 .premium-hero .acct-link { color: #a3cdff; text-decoration-color: rgba(163, 205, 255, .5); }
 .premium-hero .acct-quiet-inline { margin: 30px 0 0; color: #c9d5ee; }
 /* The membership card: what the server says Premium includes, and how the price is shown. */
-.premium-card { position: relative; min-width: 0; padding: 28px 28px 26px; border: 1px solid rgba(160, 205, 255, .3); border-radius: 24px;
-  background: linear-gradient(160deg, rgba(255, 255, 255, .13) 0%, rgba(255, 255, 255, .04) 60%), rgba(6, 18, 52, .55);
-  box-shadow: 0 44px 80px -40px rgba(0, 6, 30, .9), inset 0 1px 0 rgba(255, 255, 255, .14); }
+.premium-card { position: relative; isolation: isolate; overflow: hidden; min-width: 0; padding: 28px 28px 26px; border: 1.5px solid #e2ad3d; border-radius: 24px;
+  background: radial-gradient(70% 60% at 100% 0%, rgba(30, 110, 255, .35), rgba(30, 110, 255, 0) 70%), linear-gradient(160deg, #061133 0%, #0a1a4a 100%);
+  box-shadow: 0 0 0 1px rgba(255, 200, 90, .18), 0 44px 80px -40px rgba(0, 6, 30, .9), 0 18px 46px -26px rgba(240, 170, 40, .45); }
+.premium-card::before, .premium-card::after { content: ''; position: absolute; z-index: -1; border-radius: 50%; pointer-events: none; }
+.premium-card::before { right: -34%; top: -58%; width: 92%; height: 112%; border: 1px solid rgba(90, 160, 255, .3); }
+.premium-card::after { right: -44%; top: -50%; width: 96%; height: 110%; border: 1px solid rgba(90, 160, 255, .16); }
 .premium-card-top { display: flex; align-items: center; gap: 12px; }
-.premium-card-mark { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 13px; background: linear-gradient(180deg, #ffd66b, #f3a922); color: #4a2a00; box-shadow: 0 12px 26px -12px rgba(255, 190, 60, .9); }
-.premium-card-mark svg { width: 22px; height: 22px; }
-.premium-card-name { color: #fff; font-size: 19px; font-weight: 700; letter-spacing: -.015em; }
-.premium-card-tag { margin-left: auto; padding: 0; border: 0; border-radius: 0; color: #ffd66b; font-size: 13.5px; font-weight: 650; letter-spacing: 0; text-transform: none; }
+.premium-card-mark { display: grid; place-items: center; flex: none; width: 48px; height: 48px; border-radius: 14px; background: linear-gradient(160deg, #ffd36a 0%, #e9a521 55%, #b9780f 100%); color: #3a2400;
+  box-shadow: 0 14px 30px -12px rgba(255, 190, 60, .75), inset 0 1px 0 rgba(255, 255, 255, .45); }
+.premium-card-mark svg { width: 24px; height: 24px; }
+.premium-card-name { color: #fff; font-size: 20px; font-weight: 800; letter-spacing: -.02em; }
+.premium-card-tag { margin-left: auto; padding: 0; border: 0; border-radius: 0; color: #f7b928; font-size: 13.5px; font-weight: 650; letter-spacing: 0; text-transform: none; }
 .premium-card-list { display: grid; gap: 13px; margin: 24px 0 0; padding: 0; list-style: none; }
 .premium-card-list li { display: flex; align-items: center; gap: 12px; color: #eef3ff; font-size: 15.5px; font-weight: 500; }
-.premium-card-list svg { flex: none; width: 22px; height: 22px; padding: 4px; border-radius: 50%; background: var(--k-blue); color: #fff; stroke-width: 2.6; }
+.premium-card-list svg { flex: none; width: 22px; height: 22px; padding: 4px; border-radius: 50%; background: #f2b230; color: #0b1737; stroke-width: 2.6; }
 .premium-price { margin-top: 24px; padding-top: 20px; border-top: 1px solid rgba(255, 255, 255, .16); }
 .premium-price h2 { margin: 0; color: #fff; font-size: 14px; font-weight: 700; letter-spacing: .01em; }
 .premium-price p { margin: 6px 0 0; color: #c9d5ee; font-size: 14px; line-height: 1.6; }
@@ -627,23 +637,24 @@
 .premium-sections > .acct-quiet, .premium-sections > .acct-inline-problem { margin: 0; }
 .premium-section { min-width: 0; }
 .premium-section-head { margin-bottom: 24px; }
-.premium-h2 { margin: 14px 0 0; color: var(--k-navy); font-size: clamp(27px, 2.5vw, 36px); font-weight: 700; line-height: 1.12; letter-spacing: -.03em; }
+.premium-h2 { margin: 14px 0 0; color: var(--k-navy); font-size: clamp(28px, 2.5vw, 38px); font-weight: 800; line-height: 1.1; letter-spacing: -.03em; }
 .premium-features { grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 20px; }
-.premium-feature { flex-direction: column; gap: 18px; padding: 28px 26px 26px; border-color: var(--acct-line); border-radius: 20px; background: var(--k-surface);
-  box-shadow: 0 24px 44px -36px rgba(4, 16, 60, .55); }
-.premium-feature .acct-premium-icon { width: 48px; height: 48px; border-radius: 14px; background: linear-gradient(160deg, #0a74ff, #0a44c2); color: #fff; box-shadow: 0 12px 22px -12px rgba(0, 105, 255, .85); }
-.premium-feature .acct-premium-icon svg { width: 23px; height: 23px; }
-.premium-feature strong { margin-bottom: 6px; color: var(--k-ink); font-size: 18.5px; letter-spacing: -.015em; }
+.premium-feature { flex-direction: column; gap: 20px; padding: 30px 30px 28px; border-color: var(--acct-line); border-radius: 24px; background: var(--k-surface);
+  box-shadow: 0 24px 48px -34px rgba(4, 16, 60, .35), 0 1px 2px rgba(11, 23, 55, .04); }
+/* The homepage's electric-blue icon tile (its starter cards), white icons. */
+.premium-feature .acct-premium-icon { width: 56px; height: 56px; border-radius: 16px; background: linear-gradient(180deg, #2179ff, #0050d6); color: #fff;
+  box-shadow: 0 10px 20px -10px rgba(0, 80, 220, .85), inset 0 1px 0 rgba(255, 255, 255, .22); }
+.premium-feature .acct-premium-icon svg { width: 26px; height: 26px; }
+.premium-feature strong { margin-bottom: 8px; color: var(--k-ink); font-size: 20px; font-weight: 800; letter-spacing: -.02em; }
 .premium-feature-text { color: var(--k-ink-soft); font-size: 15px; line-height: 1.6; }
 .premium-samples .m-gallery { border: 1px solid var(--acct-line); border-radius: 22px; box-shadow: 0 30px 60px -44px rgba(4, 16, 60, .5); }
-.premium-samples .m-gallery-title { font-size: clamp(22px, 2vw, 27px); letter-spacing: -.025em; }
 .site-shell .premium-samples .m-sample-preview:focus-visible { outline-offset: -5px; }
-.premium-table-wrap { border: 1px solid var(--acct-line); border-radius: 20px; background: var(--k-surface); box-shadow: 0 24px 44px -38px rgba(4, 16, 60, .5); overflow: hidden; overflow-x: auto; }
+.premium-table-wrap { border: 1px solid var(--acct-line); border-radius: 22px; background: var(--k-surface); box-shadow: 0 24px 44px -38px rgba(4, 16, 60, .5); overflow: hidden; overflow-x: auto; }
 .premium-table { font-size: 15px; }
 .premium-table th, .premium-table td { padding: 16px 22px; border-bottom-color: var(--acct-line); }
 .premium-table tbody tr:last-child th, .premium-table tbody tr:last-child td { border-bottom: 0; }
 .premium-table thead th { padding-top: 15px; padding-bottom: 15px; color: var(--k-ink-muted); background: var(--k-surface-inset); }
-.premium-table thead th:last-child { background: linear-gradient(135deg, #071538, #0e2a78); color: #fff; }
+.premium-table thead th:last-child { background: linear-gradient(135deg, #071538, #0e2a78); color: #f7b928; box-shadow: inset 0 2px 0 #e2ad3d; }
 .premium-table tbody th { width: 30%; color: var(--k-ink); }
 .premium-table td:first-of-type { width: 24%; }
 .premium-table td { color: var(--k-ink-2); }
@@ -651,7 +662,7 @@
 .premium-no { color: var(--k-ink-muted); }
 .premium-footnote { max-width: none; margin: 14px 4px 0; color: var(--k-ink-muted); }
 
-@media (max-width: 1100px) { .premium-frame, .acct-wide .acct-frame-wide { width: calc(100% - 56px); } .premium-hero-inner { gap: 40px; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); }
+@media (max-width: 1100px) { .premium-frame, .acct-wide .acct-frame-wide, .account-shell:has(.premium-page) .container-wide { width: calc(100% - 56px); } .premium-hero-inner { gap: 40px; grid-template-columns: minmax(0, 1fr) minmax(0, 380px); }
   .acct-surface-wide .acct-body { padding: 28px 28px 34px; } .acct-focus .acct-primary { padding: 42px 44px 46px; } }
 @media (max-width: 899px) {
   .acct-focus { padding: 44px 0 56px; }
@@ -688,14 +699,16 @@
   .acct-surface-wide .acct-body { margin-top: 22px; padding: 18px 16px 24px; border-radius: 18px; }
   .dash-panel .acct-identity { padding: 18px; }
   .premium-page { padding-bottom: 44px; }
-  .premium-frame { width: calc(100% - 32px); }
+  .premium-frame, .account-shell:has(.premium-page) .container-wide { width: calc(100% - 32px); }
+  .account-shell:has(.premium-page) .site-footer { padding: 28px 0 24px; }
   .premium-hero { padding: 34px 0 40px; }
-  .acct-title.premium-title { font-size: clamp(34px, 10vw, 42px); }
+  .acct-title.premium-title { font-size: clamp(30px, 9vw, 42px); }
+  .premium-h2 { font-size: clamp(27px, 7.4vw, 34px); }
   .premium-lede { font-size: 16.5px; }
   .premium-status .acct-actions .acct-button { flex: 1 1 auto; }
   .premium-card { padding: 22px 20px; border-radius: 20px; }
   .premium-sections { gap: 44px; padding-top: 40px; }
-  .premium-feature { padding: 22px 20px; }
+  .premium-feature { padding: 24px 20px 22px; border-radius: 20px; }
   .premium-table th, .premium-table td { padding: 12px 16px; }
 }
 @media (max-width: 560px) {
@@ -708,8 +721,15 @@
   .premium-table td { display: grid; grid-template-columns: 84px minmax(0, 1fr); column-gap: 8px; }
   .premium-table td:last-child { background: none; color: var(--k-ink); }
   .premium-table td::before { min-width: 0; color: var(--k-ink-muted); }
+  /* Free stays neutral; Premium sits on a light-blue surface with a gold edge, its label and value in bold ink (never
+     gold text on a light surface). Both rows bleed 10 px sideways so their text keeps the category's left edge. */
+  .premium-table td, .premium-table td:first-of-type { width: auto; margin: 0 -10px; padding: 8px 10px; border-radius: 10px; }
+  .premium-table td:last-child { margin-top: 6px; background: var(--k-surface-tint); color: var(--k-ink); font-weight: 700;
+    box-shadow: inset 3px 0 0 #e2ad3d, inset 0 0 0 1px rgba(0, 105, 255, .12); }
+  .premium-table td:last-child::before { color: var(--k-ink); font-weight: 700; }
 }
-@media (max-width: 350px) { .acct-focus .acct-frame { width: calc(100% - 16px); } .acct-focus .acct-primary { padding: 24px 16px 26px; } .premium-frame { width: calc(100% - 24px); } }
+@media (max-width: 350px) { .acct-focus .acct-frame { width: calc(100% - 16px); } .acct-focus .acct-primary { padding: 24px 16px 26px; } .premium-frame, .account-shell:has(.premium-page) .container-wide { width: calc(100% - 28px); } }
+@media (min-width: 1600px) { .premium-frame, .account-shell:has(.premium-page) .container-wide { width: min(1280px, calc(100% - 160px)); } }
 @media (max-height: 500px) and (orientation: landscape) { .acct-focus { padding: 16px 0 24px; } .acct-focus .acct-primary { padding-top: 26px; padding-bottom: 30px; } }
 
 /* --- the dark appearance: the same composition on dark surfaces ---------------------------------------------- */
@@ -763,10 +783,11 @@
 :root[data-theme="dark"] .acct-premium { border-color: var(--k-line); background: var(--k-surface-inset); }
 :root[data-theme="dark"] .acct-premium-title .acct-premium-mark { color: #ffd66b; }
 :root[data-theme="dark"] .acct-premium-icon { background: var(--k-surface-tint); color: var(--k-blue-ink); }
-:root[data-theme="dark"] .premium-feature .acct-premium-icon { background: linear-gradient(160deg, #0a74ff, #0a44c2); color: #fff; }
+:root[data-theme="dark"] .premium-feature .acct-premium-icon { background: linear-gradient(180deg, #2179ff, #0050d6); color: #fff; box-shadow: 0 10px 20px -10px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(255, 255, 255, .22); }
+@media (max-width: 560px) { :root[data-theme="dark"] .premium-table td:last-child { box-shadow: inset 3px 0 0 #e2ad3d, inset 0 0 0 1px rgba(140, 192, 255, .16); } }
 :root[data-theme="dark"] .acct-premium-more { border-top-color: var(--k-line); }
 :root[data-theme="dark"] .premium-feature, :root[data-theme="dark"] .premium-table-wrap { box-shadow: var(--k-shadow-1); }
-:root[data-theme="dark"] .premium-table thead th:last-child { background: linear-gradient(135deg, #0b2466, #1242b8); }
+:root[data-theme="dark"] .premium-table thead th:last-child { background: linear-gradient(135deg, #0b2466, #1242b8); color: #f7b928; }
 :root[data-theme="dark"] .acct-file-meta > span:not(:last-child)::after { color: #5d6f93; }
 /* File formats keep their own hue on a dark tile. */
 :root[data-theme="dark"] .file-badge-doc { border-color: #2b4380; background: #13254d; color: #9fc0ff; }
@@ -1298,3 +1319,108 @@
   :root[data-theme="dark"] .dash-tab[aria-current='page'] { border-color: var(--k-blue-bright);
     box-shadow: inset 0 0 0 1px var(--k-blue-bright); }
 }
+
+/* ==========================================================================================================
+   Settings presentation (2026-12-05): the dashboard in the approved homepage and Premium page's language. The
+   homepage width and heading scale, rounder cards with a soft lift, the homepage's electric-blue icon tiles with white
+   icons, the gold upgrade action (Premium's own, as on the Premium page), and the states shown where a security action
+   isn't (yet) offered. Account actions stay blue; destructive ones keep their red. Scoped to the dashboard
+   (.acct-wide, .dash), so sign in, recovery and the Premium page are unchanged.
+   ========================================================================================================== */
+/* Width: the homepage and Premium page's, header and footer included, so nothing shifts between the three pages. */
+.acct-wide .acct-frame-wide, .account-shell:has(.acct-wide) .container-wide { width: min(1200px, calc(100% - 80px)); }
+@media (max-width: 1100px) { .acct-wide .acct-frame-wide, .account-shell:has(.acct-wide) .container-wide { width: calc(100% - 56px); } }
+@media (min-width: 1600px) { .acct-wide .acct-frame-wide, .account-shell:has(.acct-wide) .container-wide { width: min(1280px, calc(100% - 160px)); } }
+
+/* Headings: the page title at the homepage and Premium scale; section headings at the homepage's h2 weight. */
+.acct-wide .acct-head { padding-top: 52px; }
+.acct-wide .acct-title { font-size: clamp(38px, 3.4vw, 50px); line-height: 1.04; letter-spacing: -.035em; }
+.acct-wide .acct-lede { margin-top: 14px; font-size: 18px; line-height: 1.6; }
+.acct-wide::before { height: 340px; }
+.acct-surface-wide .acct-body { margin-top: 36px; padding: 36px 40px 44px; border-radius: 24px;
+  box-shadow: 0 30px 60px -44px rgba(4, 16, 60, .5), 0 1px 3px rgba(4, 16, 60, .05); }
+.dash-section-head { margin-bottom: 8px; padding-bottom: 24px; }
+.dash-section-title { font-size: 30px; font-weight: 800; line-height: 1.15; letter-spacing: -.03em; }
+.dash-section-lede { margin-top: 10px; font-size: 16px; }
+.dash-panel .acct-section-title { font-size: 17px; font-weight: 700; letter-spacing: -.012em; }
+.dash-group-title { font-size: 16px; font-weight: 800; letter-spacing: -.01em; }
+.acct-setting { gap: 12px 44px; padding: 28px 0; }
+
+/* Cards: the Premium page's radius family and soft lift. */
+.dash-card { padding: 22px 22px 14px; border-color: var(--acct-line); border-radius: 18px;
+  box-shadow: 0 20px 40px -34px rgba(4, 16, 60, .42), 0 1px 2px rgba(11, 23, 55, .04); }
+.dash-card-usage { padding-bottom: 20px; }
+.dash-card-head { gap: 14px; }
+.dash-card-label { color: var(--k-ink); font-size: 16px; font-weight: 700; letter-spacing: -.01em; }
+.dash-panel .dash-hero { border-radius: 20px; }
+.dash-panel .dash-hero:not([data-tier='paid']) { box-shadow: 0 20px 40px -36px rgba(4, 16, 60, .4); }
+.dash-membership { border-radius: 20px; }
+.dash-panel .acct-section.acct-premium, .dash-panel .acct-section.acct-premium:last-child { padding: 22px 24px; border-radius: 18px;
+  box-shadow: 0 20px 40px -36px rgba(4, 16, 60, .4); }
+.dash-storage { padding: 20px 22px; border-radius: 16px; box-shadow: 0 1px 2px rgba(11, 23, 55, .04); }
+.dash-storage-quiet { box-shadow: none; }
+.dash .acct-files { border-radius: 16px; }
+.dash .acct-empty { border-radius: 16px; }
+.dash-problem { border-radius: 12px; }
+
+/* Icon tiles: the homepage's electric blue with a white icon. Premium identity (a paid plan) keeps its gold tile. */
+.dash-card-icon, .dash-panel .acct-premium-icon,
+.dash-membership:not([data-tier='paid']) .dash-membership-mark { width: 40px; height: 40px; border: 0; border-radius: 12px;
+  background: linear-gradient(180deg, #2179ff, #0050d6); color: #fff;
+  box-shadow: 0 8px 16px -8px rgba(0, 80, 220, .85), inset 0 1px 0 rgba(255, 255, 255, .22); }
+.dash-card-icon svg, .dash-panel .acct-premium-icon svg { width: 20px; height: 20px; }
+.dash-membership:not([data-tier='paid']) .dash-membership-mark { width: 44px; height: 44px; }
+.dash-panel .acct-premium-list li { grid-template-columns: 40px minmax(0, 1fr); gap: 14px; }
+.dash-card-plan[data-tier='paid'] .dash-card-icon { background: linear-gradient(180deg, #ffd15a, #f4a91c); color: #0b1737;
+  box-shadow: 0 8px 16px -8px rgba(230, 150, 20, .85), inset 0 1px 0 rgba(255, 255, 255, .45); }
+
+/* Buttons: the Premium page's weight; the upgrade is Premium's gold, as on the Premium page. */
+.dash .acct-button { font-weight: 600; }
+.dash .acct-button-upgrade { background-color: transparent; background-image: linear-gradient(180deg, #ffd15a, #f4a91c); color: #0b1737; font-weight: 700;
+  box-shadow: 0 14px 28px -14px rgba(255, 180, 40, .9), inset 0 1px 0 rgba(255, 255, 255, .45); }
+.dash .acct-button-upgrade:hover { background-color: transparent; background-image: linear-gradient(180deg, #ffd96f, #f7b232);
+  box-shadow: 0 14px 28px -14px rgba(255, 180, 40, .9), inset 0 1px 0 rgba(255, 255, 255, .45); }
+.dash .acct-button-upgrade:active { background-color: transparent; background-image: linear-gradient(180deg, #f4bf45, #e99b12); box-shadow: inset 0 1px 2px rgba(80, 50, 0, .3); }
+.dash .acct-button-upgrade[aria-disabled='true'] { background-color: transparent; background-image: linear-gradient(180deg, #ffe08f, #f6c35a); box-shadow: none; }
+
+/* Where a security action isn't shown: still loading, couldn't be read (with Try again), or not offered here. */
+.dash-capability { padding: 22px 0 4px; }
+.dash-capability .acct-quiet { min-height: 44px; }
+.dash-capability .dash-problem { margin: 0; }
+.dash-capability-unavailable .acct-section-text { margin: 0; }
+/* Plan & billing for an unverified account: the reason, then the way to verify, beside the upgrade it unlocks. */
+.dash-billing-verify .acct-notice { margin: 0 0 14px; }
+.dash-billing-verify .acct-actions { margin: 0 0 4px; }
+/* An account that may not add files: what it holds, and (where files are Premium's) the way to Premium. */
+.dash-storage-locked { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--acct-line); }
+.dash-storage-locked .dash-storage-note { flex: 1 1 260px; margin: 0; color: var(--k-ink-2); font-size: 14px; }
+
+@media (max-width: 1100px) { .acct-surface-wide .acct-body { padding: 30px 30px 36px; } }
+@media (max-width: 899px) {
+  .acct-wide .acct-head { padding-top: 40px; }
+  .dash-section-title { font-size: 26px; }
+}
+@media (max-width: 720px) {
+  .acct-wide::before { height: 200px; }
+  .acct-wide .acct-head { padding: 20px 4px 0; }
+  .acct-wide .acct-title { font-size: clamp(28px, 8.2vw, 34px); }
+  .acct-surface-wide .acct-body { margin-top: 18px; padding: 18px 16px 24px; border-radius: 20px; }
+  .dash-section-head { padding-bottom: 16px; }
+  .dash-section-title { font-size: 24px; }
+  .dash-section-lede { font-size: 15px; }
+  .dash-card { padding: 18px 18px 10px; border-radius: 16px; }
+  .dash-panel .dash-hero, .dash-membership { border-radius: 16px; }
+  .dash-storage { padding: 16px; }
+  /* The upgrade keeps its label on one line on a phone (its mark adds width). */
+  .dash .acct-button-upgrade { gap: 8px; padding-inline: 12px; }
+}
+
+:root[data-theme="dark"] .dash-card { box-shadow: var(--k-shadow-1); }
+:root[data-theme="dark"] .dash-panel .dash-hero:not([data-tier='paid']), :root[data-theme="dark"] .dash-panel .acct-section.acct-premium { box-shadow: none; }
+:root[data-theme="dark"] .dash-card-icon, :root[data-theme="dark"] .dash-panel .acct-premium-icon,
+:root[data-theme="dark"] .dash-membership:not([data-tier='paid']) .dash-membership-mark { border: 0; background: linear-gradient(180deg, #2179ff, #0050d6); color: #fff;
+  box-shadow: 0 8px 16px -8px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(255, 255, 255, .22); }
+:root[data-theme="dark"] .dash-card-plan[data-tier='paid'] .dash-card-icon { background: linear-gradient(180deg, #ffd15a, #f4a91c); color: #0b1737;
+  box-shadow: 0 8px 16px -8px rgba(0, 0, 0, .7), inset 0 1px 0 rgba(255, 255, 255, .45); }
+:root[data-theme="dark"] .acct-surface-wide .acct-body { box-shadow: 0 40px 80px -40px rgba(0, 0, 0, .85), 0 0 0 1px rgba(255, 255, 255, .02); }
+:root[data-theme="dark"] .dash-storage { box-shadow: none; }
