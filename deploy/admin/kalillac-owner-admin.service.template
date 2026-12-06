@@ -1,0 +1,71 @@
+# Kalillac private owner administration server and dashboard (tools/owner_admin_server.py). TEMPLATE: nothing
+# installs it. Copy to /etc/systemd/system/<UNIT_NAME>-owner-admin.service, replace every <PLACEHOLDER>,
+# `systemctl daemon-reload`. The procedure, and what each placeholder is: deploy/admin/README.md.
+#
+# Loopback only (127.0.0.1:<ADMIN_PORT>, default 8070; reach it over an SSH tunnel, never publicly). Its own
+# system user <ADMIN_USER>, which is not the application's user, not in the application's group and not the
+# monitoring user: it cannot read the application's settings, credentials, protected files or FileStore.
+# Its database login is the administration login (a member of the NOLOGIN admin role only; the A6 privilege
+# boundary in docs/OWNER_ADMIN_API.md, checked at every start), handed over as a systemd credential, never as an
+# environment variable. The owner token is never on this host: only its SHA-256 digest, in a root-only file.
+# No Stripe key and no V1 operator credential: reconcile, cancel and closure requests answer `not_configured`
+# (owner decision ADM-1 in the README). Network: loopback only (the database on 127.0.0.1, the ops API).
+
+[Unit]
+Description=Kalillac owner administration (<DEPLOYMENT_ID>)
+After=network-online.target postgresql.service
+Wants=network-online.target
+# A refused start (exit 2: a setting, the database or the privilege boundary) is never retried automatically.
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=<ADMIN_USER>
+Group=<ADMIN_GROUP>
+UMask=0077
+WorkingDirectory=<RELEASE_DIR>/candidate
+Environment=KALILLAC_ADMIN_HOST=127.0.0.1
+Environment=KALILLAC_ADMIN_PORT=<ADMIN_PORT>
+# root:root 0600. KALILLAC_ADMIN_TOKEN_SHA256 (the digest, not the token), KALILLAC_ADMIN_ROLE and the optional
+# settings (deploy/admin/owner-admin.env.template). Never the application's settings file.
+EnvironmentFile=<ADMIN_DIR>/owner-admin.env
+# root:root 0600, one line: postgresql+psycopg://<ADMIN_LOGIN>:<password>@127.0.0.1:<DB_PORT>/<DB_NAME>
+# (read by kalillac_admin.config from $CREDENTIALS_DIRECTORY; visible to this unit only).
+LoadCredential=kalillac_admin_database_url:<ADMIN_DIR>/kalillac_admin_database_url
+ExecStart=<VENV>/bin/python3 -B tools/owner_admin_server.py
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+TimeoutStopSec=30
+MemoryMax=256M
+CPUQuota=25%
+# Hardening: read-only system, no home directories, no devices, no capabilities, no privilege gain.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+# Network: loopback only, in and out. A database on another host needs its address added here (and only it).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+# The application's state (FileStore, ops snapshot) and its private and protected files are not visible at all,
+# in addition to their owners and modes.
+InaccessiblePaths=-<STATE_DIR> -<DIR>/private -<DIR>/protected
+
+[Install]
+WantedBy=multi-user.target

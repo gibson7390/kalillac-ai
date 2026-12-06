@@ -104,12 +104,124 @@ Tests use only injected fake transports (httpx.MockTransport): no API key, DNS l
 Resend account or internet request. The test API key value is an obvious fake.
 tests/conftest.py also blocks every non-loopback connection.
 
-## Prerequisites for any future activation
+## Configuration and verification (Resend)
 
-1. Verify the sending domain in Resend (SPF, DKIM and DMARC records).
-2. Create a sending-only API key restricted to that domain. Never use a full-access key.
-3. Install the key as a staging secret outside the repository.
-4. Run real delivery tests in staging, including failure and timeout behaviour.
-5. Decide a bounce and complaint handling policy (no provider webhooks are processed).
-6. Separately review production activation, together with the reset and verification
-   pages and shared multi-worker throttling.
+This is the procedure for operations requirement OPS-13 (`docs/OPERATIONS_MONITORING.md`): the e-mail provider
+that account recovery (profile C2) and any later e-mail verification depend on. It changes no code. Each
+environment has its own key. Staging is done and verified first.
+
+### 1. The sending domain
+
+The owner chooses `<SENDING_DOMAIN>` (owner decision EMAIL-1, below): the production domain or a subdomain
+of it, used only for this mail. In the Resend dashboard, add the domain under **Domains**. Then publish in
+DNS **exactly** the records Resend shows for it (names and values are copied from there, never retyped from
+here; the forms below are what Resend shows at the time of writing):
+
+| Purpose | Type and name | Value |
+| --- | --- | --- |
+| DKIM (signature) | `TXT resend._domainkey.<SENDING_DOMAIN>` | the public key Resend shows (`p=...`) |
+| SPF (the bounce domain Resend sends from) | `TXT send.<SENDING_DOMAIN>` | `v=spf1 include:amazonses.com ~all` (as shown) |
+| SPF / bounces | `MX send.<SENDING_DOMAIN>` | the `feedback-smtp.<region>.amazonses.com` host shown, priority 10 |
+| DMARC (owner decision EMAIL-2) | `TXT _dmarc.<SENDING_DOMAIN>` | start with `v=DMARC1; p=none; rua=mailto:<owner's report mailbox>` |
+
+Records proxied through Cloudflare must be **DNS only** (grey cloud). Do not add a second SPF record on a name
+that already has one: merge the `include:` into the existing record.
+
+**Confirm:**
+* Resend shows the domain as **Verified**.
+* From any machine, each of these returns the value published above:
+  `dig +short TXT resend._domainkey.<SENDING_DOMAIN>`, `dig +short TXT send.<SENDING_DOMAIN>`,
+  `dig +short MX send.<SENDING_DOMAIN>` and `dig +short TXT _dmarc.<SENDING_DOMAIN>`.
+* The first message received in step 4 shows `spf=pass`, `dkim=pass` (with `d=<SENDING_DOMAIN>`) and
+  `dmarc=pass` in its `Authentication-Results` header. In Gmail, use *Show original*.
+
+### 2. A sending-only API key, outside the repository
+
+In Resend, **API Keys → Create**:
+* permission **Sending access**, never *Full access*;
+* domain restricted to `<SENDING_DOMAIN>`;
+* one key per environment, named for it (`kalillac-staging`, `kalillac-production`).
+
+The value (`re_...`) is shown once. It goes straight into the environment's root-only file and nowhere else:
+not the repository, not a ticket, not a chat, not the evidence.
+
+* **Staging:** `DIR/private/provider-keys.env` (root:root 0600; `deploy/staging/README.md`, step 5), as the
+  line `KALILLAC_RESEND_API_KEY=re_...`. The staging unit loads it as its third `EnvironmentFile`. The
+  staging preflight (`tools/staging_preflight.py`) requires that line, and refuses any key line in
+  `settings.env`.
+* **Production:** profile C2 (`deploy/release/profiles/C2-recovery.env.template`) lists
+  `KALILLAC_RESEND_API_KEY`, `KALILLAC_EMAIL_PROVIDER`, `KALILLAC_EMAIL_FROM` and
+  `KALILLAC_ACCOUNT_RECOVERY_URL` in `PROFILE_CHANGES`. The operator adds these four names, with the owner's
+  values, to the production service's existing `EnvironmentFile` before `reconfigure.sh apply`. The key is
+  therefore an environment variable of the service, read only from its environment
+  (`kalillac_accounts/email_provider.py`). It is not a systemd credential. That file must be root:root 0600.
+  `reconfigure.sh` allows exactly these names to change at the next start. It never prints the value.
+
+Rotation: create the new key, replace the line, restart the unit (staging), or apply the change at the next
+authorized restart (production). Delete the old key in Resend once the new one has delivered a message.
+After any suspected exposure, delete the key in Resend first.
+
+### 3. Settings
+
+* `KALILLAC_EMAIL_PROVIDER=resend`.
+* `KALILLAC_EMAIL_FROM=<address>@<SENDING_DOMAIN>`: one plain address at the verified domain (no display
+  name; messages are sent as `Kalillac AI <address>`). Staging's template placeholder is `HOST_EMAIL_SENDER`.
+* `KALILLAC_ACCOUNT_RECOVERY_URL=https://<host>/account/recovery/confirm`.
+
+With recovery or verification on, start-up refuses an invalid value and names the setting, never the value.
+
+### 4. Staging verification (required before C3)
+
+On staging with profile C2's settings (recovery on), run `deploy/release/recovery_staging.py`. It is
+documented in its docstring and in `deploy/release/README.md`, "Commercial activation":
+
+1. Prepare:
+   * a test customer whose e-mail is **verified** and whose mailbox the owner can read, with its current
+     password;
+   * a closed (deletion-requested) account;
+   * an account whose e-mail is not verified.
+2. `KALILLAC_STAGING_PASSWORD=... python -I -B recovery_staging.py request --base-url https://<staging host>
+   --email <customer> --state <dir> --closed-email <closed> --unverified-email <unverified>`. It must print
+   `RECOVERY_STAGING_REQUESTED`, and every request must answer the same `202`.
+3. Read the customer's reset e-mail:
+   * check its headers (section 1);
+   * check that the link points to `KALILLAC_ACCOUNT_RECOVERY_URL`;
+   * save the token (or the whole link) in a file only the owner can read.
+
+   Confirm that the closed and the unverified account received **nothing**: check their inboxes, and check
+   Resend's log, where no message to them may appear.
+4. `KALILLAC_STAGING_PASSWORD=<old> KALILLAC_STAGING_NEW_PASSWORD=<new> python -I -B recovery_staging.py
+   complete --base-url ... --email <customer> --state <dir> --token-file <file> --release-commit <40 hex>
+   --no-email-for-closed-and-unverified-confirmed`.
+
+**Pass criteria** (all of them):
+* the tool exits 0 and prints `RECOVERY_STAGING_PASSED <base> <commit>` with the attestation line;
+* the domain is Verified, and the three authentication results above are `pass`;
+* the "password changed" notification arrived after the reset;
+* Resend's log shows exactly the messages sent to the customer: the reset and the notification;
+* the key in use has *Sending access* for `<SENDING_DOMAIN>` only.
+
+Any failure line (`RECOVERY_STAGING_FAILED ...`, exit 1) or refusal (exit 2) fails the step.
+
+**Evidence to keep** (outside the repository):
+* the tool's output (it holds no password, token or cookie);
+* the screenshots of the domain's Verified status and the key's permission (the value is never shown again);
+* the `Authentication-Results` header lines;
+* the date, the commit and the staging host.
+
+Then the owner writes the attestation to `$ROLLBACK_PARENT/recovery-staging.approved` (root 600), as the
+tool prints it. Delete the token file and the state directory.
+
+The tool sends no Cloudflare Access credentials. It must run from a machine whose requests reach the staging
+API through the Access policy (`deploy/staging/CLOUDFLARE-ACCESS.md`). Otherwise it fails at the edge.
+
+### Owner decisions
+
+| Id | Decision | Placeholder |
+| --- | --- | --- |
+| EMAIL-1 | The sending domain and the `From` address (production and staging) | `<SENDING_DOMAIN>`, `<address>` |
+| EMAIL-2 | DMARC policy and report mailbox: when to move from `p=none` to `quarantine` or `reject` | `p=none` until reports are clean |
+| EMAIL-3 | **Bounce and complaint policy.** No provider webhook is processed, so the application never learns of a bounce or complaint. Decide who reviews Resend's log and suppression list and how often, what happens to an account whose address hard-bounces or complains (for example a support follow-up, or no action), and whether replies to the `From` address are read. | **OWNER DECISION, not made** |
+
+Still open beyond this procedure: shared multi-worker throttling, which matters only if production ever runs
+more than one worker (`ACCOUNT_RECOVERY.md`, "Throttling").

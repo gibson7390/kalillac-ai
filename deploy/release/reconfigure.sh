@@ -433,6 +433,42 @@ recovery_gate() {
 }
 recovery_gate
 
+# Stripe's secrets reach the service only as systemd credentials. With billing on, the service loads
+# stripe_secret_key and stripe_webhook_secret (LoadCredential=, kalillac_billing/config.py reads them from
+# CREDENTIALS_DIRECTORY), each exactly once from a root-only, non-empty regular file, and no EnvironmentFile of the
+# service names KALILLAC_STRIPE_SECRET_KEY or KALILLAC_STRIPE_WEBHOOK_SECRET (a development fallback only). Neither
+# secret is read here: only the unit's typed entries, the files' type, size, owner and mode, and the settings' names.
+readonly STRIPE_CREDENTIALS="stripe_secret_key stripe_webhook_secret"
+stripe_credentials_ready() {
+    local name entry path n problems=0 envfile
+    for name in $STRIPE_CREDENTIALS; do
+        n=0; path=""
+        for entry in "${SERVICE_CONTEXT[@]}"; do
+            [[ $entry == "LoadCredential=$name:/"* ]] || continue
+            n=$((n + 1)); path=${entry#"LoadCredential=$name:"}
+        done
+        if ((n != 1)); then
+            log "Stripe credential $name: $SERVICE loads it $n times; exactly one LoadCredential=$name:<root-only file> is required"
+            problems=1; continue
+        fi
+        if [[ ! -f $path || -L $path || ! -s $path ]]; then
+            log "Stripe credential $name: $path is not a non-empty regular file"; problems=1; continue
+        fi
+        [[ "$(stat -c '%U %a' -- "$path")" =~ ^root\ [46]00$ ]] \
+            || { log "Stripe credential $name: $path must be owned by root with mode 600 or 400"; problems=1; }
+    done
+    for entry in "${SERVICE_CONTEXT[@]}"; do
+        [[ $entry == EnvironmentFile=* ]] || continue
+        envfile=${entry#EnvironmentFile=}; envfile=${envfile#-}
+        [[ -e $envfile ]] || continue
+        if grep -qE '^[[:space:]]*(export[[:space:]]+)?KALILLAC_STRIPE_(SECRET_KEY|WEBHOOK_SECRET)[[:space:]]*=' -- "$envfile"; then
+            log "Stripe secret setting in $envfile: Stripe's secrets are systemd credentials only"; problems=1
+        fi
+    done
+    ((problems == 0)) || return 1
+    log "Stripe credentials: $STRIPE_CREDENTIALS loaded from root-only files (not read); none in the environment"
+}
+
 # The running release, exactly as identify_live proves it, except that the operator's added settings
 # (PROFILE_CHANGES) may already be pending for the next start.
 ENV_ALLOW_CHANGES=$PROFILE_CHANGES
@@ -448,6 +484,9 @@ verify_process_isolation "$OLD_PID" required
 traffic_fence_ready
 db_check
 service_context || die "the service's execution context could not be read"
+if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
+    stripe_credentials_ready || die "billing requires Stripe's secrets as systemd credentials of $SERVICE (above)"
+fi
 
 # The V1 latch the profile needs, and whether this run moves it.
 if is_on PROFILE_POLICY_ "$V1_FLAG"; then

@@ -27,6 +27,7 @@ web root, and never deletes a release or rollback directory.
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
 | `restore-handoff.sh` | Puts a qualified restore back into service, fenced: rotation, rebind, payments reconciled, qualified startup, then exposure. |
 | `restore_binding.py` | What the restore handoff accepts as recovery authority: a live qualification, the live fence and per-account reconciliation, each judged whole. |
+| `STAGING_REHEARSAL.md` | The real-server staging rehearsal (G4, RH-1, RS-1): its own server and `ENVIRONMENT_KIND=staging`, forced failures from real conditions, a restore through the handoff with a verified halt, real password recovery. |
 | `recovery_staging.py` | The staging exercise of customer account recovery through the public API; required (by the owner's attestation) before billing (C3). Not packaged; never production. |
 | `credential_probe.py` | Typed systemd (D-Bus) evidence of how a unit loads its runtime credential, and the application's actual login. |
 | `rehearsalcheck.py` | Requires a signed, successful restoration-and-migration rehearsal before `window.sh` fences anything. |
@@ -621,6 +622,13 @@ plus Stripe billing). It moves no code, no schema and no release pointer.
   * the route is probed again on the running process before anything changes, and on the restarted billing
     process before the edge is opened.
 
+**Stripe's secrets are systemd credentials only.** No profile names `KALILLAC_STRIPE_SECRET_KEY` or
+`KALILLAC_STRIPE_WEBHOOK_SECRET`. With billing on, the preflight (`stripe_credentials_ready`, on the service's own
+execution context) requires `LoadCredential=stripe_secret_key:<file>` and `LoadCredential=stripe_webhook_secret:<file>`
+exactly once each, each a non-empty regular file (not a link) owned by root with mode 600 or 400, and neither name
+assigned in any of the service's environment files. It never reads either file. The drop-in and the files are the
+operator's, before C3 (`profiles/C3-billing.env.template`, `docs/STRIPE_TEST_MODE_SETUP.md`).
+
 The verified-email requirement, one-time tokens, session invalidation and closed-account restrictions are the
 existing V1 recovery's (`v1_issue_reset_token`, `v1_reset_password`); the profiles change no recovery behaviour.
 
@@ -736,3 +744,11 @@ real Git clones of f347e50f and 54e38ecf, a launcher that execs a stand-in uvico
 like production's with provider-ceilings.conf after the pointer; the packaged
 scripts run unmodified, pointed at a `disposable-test` environment file that `lib.sh` refuses to accept
 with production names or paths. `.github/workflows/deploy-tooling-verification.yml` runs both suites.
+
+A **staging** environment file (`ENVIRONMENT_KIND=staging`, through `KALILLAC_DEPLOY_ENV` only) is production's
+configuration with nothing of production's: a `kalillac-rehearsal-*` service, a `kalillac_rehearsal*` database, a
+`rehearsal-*` deployment, an https origin that is not a production host, files under `/srv/kalillac-rehearsal`,
+settings, credentials and recovery keys under `/etc/kalillac-rehearsal`, on a server where the production unit is
+not installed. Every production safeguard stays required: the traffic fence, process isolation, verified
+encryption, the import preflight and the peer database check (`staging_environment_ok`, `strict_environment`;
+`tests/test_staging_environment.py`). The procedure is `STAGING_REHEARSAL.md`.

@@ -156,3 +156,59 @@ def test_completion_refuses_without_its_evidence(tmp_path, capsys, change, reaso
     assert run(tmp_path, service, "complete", *extra, environ=environ) == 2
     assert reason in capsys.readouterr().out
     assert service.password == OLD                                      # nothing was reset
+
+
+ACCESS = {"KALILLAC_STAGING_ACCESS_CLIENT_ID": "0123abcd.access", "KALILLAC_STAGING_ACCESS_CLIENT_SECRET": "ACCESS_SECRET_NEVER_PRINTED"}
+
+
+def test_the_real_client_sends_the_access_service_token_on_every_request(monkeypatch):
+    sent = []
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    class Opener:
+        def open(self, request, timeout):
+            sent.append(request)
+            return Response()
+
+    monkeypatch.setattr(staging.urllib.request, "build_opener", lambda *handlers: Opener())
+    client = staging.Client("https://rehearsal.example.net", access=("0123abcd.access", "ACCESS_SECRET"))
+    client.send("POST", "/api/account/login", {"email": "a@example.test"})
+    client.send("GET", "/api/account/me", cookie=("kalillac_session", "s1"))
+    staging.Client("https://rehearsal.example.net").send("GET", "/api/account/me")
+    assert [(r.get_header("Cf-access-client-id"), r.get_header("Cf-access-client-secret")) for r in sent] == [
+        ("0123abcd.access", "ACCESS_SECRET"), ("0123abcd.access", "ACCESS_SECRET"), (None, None)]
+
+
+def test_the_exercise_passes_through_access_and_never_prints_the_service_token(tmp_path, capsys):
+    service, given = Service(), []
+
+    def factory(base, access=None):
+        given.append(access)
+        return FakeClient(service, base)
+
+    environ = {"KALILLAC_STAGING_PASSWORD": OLD, "KALILLAC_STAGING_NEW_PASSWORD": NEW, **ACCESS}
+    argv = ["request", "--base-url", BASE, "--email", "a@example.test", "--state", str(tmp_path / "state")]
+    assert staging.main(argv, environ=environ, client_factory=factory) == 0
+    assert given == [("0123abcd.access", "ACCESS_SECRET_NEVER_PRINTED")]
+    assert "ACCESS_SECRET_NEVER_PRINTED" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("missing", sorted(ACCESS))
+def test_half_an_access_service_token_is_refused_before_any_request(tmp_path, capsys, missing):
+    environ = {"KALILLAC_STAGING_PASSWORD": OLD, **{k: v for k, v in ACCESS.items() if k != missing}}
+    argv = ["request", "--base-url", BASE, "--email", "a@example.test", "--state", str(tmp_path / "state")]
+    assert staging.main(argv, environ=environ, client_factory=lambda *a, **k: pytest.fail("no request")) == 2
+    out = capsys.readouterr().out
+    assert "set both KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET" in out
+    assert "ACCESS_SECRET_NEVER_PRINTED" not in out

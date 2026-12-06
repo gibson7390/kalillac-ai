@@ -54,3 +54,7 @@ then open `http://127.0.0.1:8070/admin/dashboard`. Do not expose the port public
 
 Settings (owner decisions): `KALILLAC_ADMIN_PLAN_PRICE_USD` for the revenue estimate and
 `KALILLAC_ADMIN_OPS_URL=http://127.0.0.1:8071` for the operations panels.
+
+The service definition, its own user and database login, token creation and rotation:
+`deploy/admin/README.md`. The owner's staging acceptance, including which figures are actual, projected or
+estimated: `docs/OWNER_DASHBOARD_ACCEPTANCE.md`.

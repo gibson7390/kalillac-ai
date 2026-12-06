@@ -29,6 +29,12 @@ announces changes), update the IP ranges; until then a delivery from a new addre
 and Stripe retries it, so nothing is lost or wrongly accepted. Cloudflare Zero Trust's free plan covers
 this (up to 50 users); enabling it is the owner's account decision.
 
+For the staging recovery exercise only (`deploy/release/STAGING_REHEARSAL.md` §5), the owner adds to the Staging
+application a second policy, **Service Auth**, including one service token made for it (a short duration, named
+for the exercise). `recovery_staging.py` sends it from the operator's environment
+(`KALILLAC_STAGING_ACCESS_CLIENT_ID`, `KALILLAC_STAGING_ACCESS_CLIENT_SECRET`) and never prints it. Remove the
+policy and revoke the token when the exercise is done. Never add a service token to the webhook bypass.
+
 ## 2. Nginx on the staging origin
 
 Start from the reviewed site file (runbook section 9), then for this hostname:

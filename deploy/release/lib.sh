@@ -20,9 +20,17 @@ umask 077
 KD_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 readonly KD_DIR
 readonly PRODUCTION_SERVICE=kalillac-ai-fastapi-staging.service
+# A staging environment (ENVIRONMENT_KIND=staging, named by KALILLAC_DEPLOY_ENV) rehearses production on a server
+# of its own: every production safeguard applies (traffic fence, process isolation, encryption at rest), and
+# everything it owns is its own (service, paths, credentials, database, deployment, public origin).
+readonly STAGING_SERVICE_RE='^kalillac-rehearsal-[a-z0-9-]+\.service$'
+readonly STAGING_FILES=/srv/kalillac-rehearsal STAGING_SECRETS=/etc/kalillac-rehearsal
+readonly PRODUCTION_HOSTS_RE='^(www\.)?kalillac\.(ai|com)$'
 readonly CONFIG_VARS='^(KALILLAC_|OPENAI_|BRAVE_|TAVILY_|GROQ_|STRIPE_|RESEND_|CREDENTIALS_DIRECTORY=)'
 
 log()  { printf '[%s] %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
+# Production and staging require every safeguard; only a disposable test environment may go without them.
+strict_environment() { [[ $ENVIRONMENT_KIND == production || $ENVIRONMENT_KIND == staging ]]; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 truthy() { case "${1,,}" in 1|true|yes|on) return 0 ;; *) return 1 ;; esac; }
 expect_dir()  { [[ -d $1 && ! -L $1 ]] || die "expected a real directory: $1"; }
@@ -90,14 +98,57 @@ readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMI
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
     ?PREVIOUS_DB_REVISION ?WEBROOT_POLICY)
 
+# staging_environment_ok: a staging environment is production's configuration with nothing of production's: its
+# own kalillac-rehearsal-* service, files under $STAGING_FILES, secrets under $STAGING_SECRETS, a kalillac_rehearsal*
+# database, a rehearsal-* deployment and an https origin that is not a production host, on a server where the
+# production service is not installed. The production safeguards are required as in production (EDGE_USER for the
+# traffic fence, the import preflight, the peer database check); none is skipped.
+staging_environment_ok() {
+    local key value entry host
+    [[ $SERVICE =~ $STAGING_SERVICE_RE && $SERVICE != "$PRODUCTION_SERVICE" ]] \
+        || die "a staging environment must use its own kalillac-rehearsal-* service (got $SERVICE)"
+    [[ $APP_PREFLIGHT == import && $DB_CHECK == psql-peer ]] \
+        || die "staging requires APP_PREFLIGHT=import and DB_CHECK=psql-peer, as production does"
+    [[ -n $EDGE_USER ]] || die "staging requires EDGE_USER (the web server's worker user): the traffic fence is never skipped"
+    [[ $PUBLIC_BASE =~ ^https://([a-z0-9.-]+)(:[0-9]+)?$ ]] || die "staging requires PUBLIC_BASE=https://<its own host>"
+    host=${BASH_REMATCH[1]}
+    [[ ! $host =~ $PRODUCTION_HOSTS_RE ]] || die "staging PUBLIC_BASE must not be a production host ($host)"
+    [[ $DB_NAME =~ ^kalillac_rehearsal[a-z0-9_]{0,40}$ ]] || die "staging DB_NAME must be its own kalillac_rehearsal* database"
+    [[ $DEPLOYMENT_ID =~ ^rehearsal-[A-Za-z0-9._-]{1,54}$ ]] || die "staging DEPLOYMENT_ID must be its own rehearsal-* identifier"
+    for key in RELEASE_PARENT ROLLBACK_PARENT VENV WEBROOT OPS_STATE_DIR BACKUP_FILES_ROOT BACKUP_RO_MOUNT RECOVERY_COLLECTION                REHEARSAL_RECEIPT; do
+        value=${!key}
+        [[ -z $value && $key != RELEASE_PARENT && $key != ROLLBACK_PARENT && $key != VENV && $key != WEBROOT ]] && continue
+        [[ $value == "$STAGING_FILES"/* && $value != *..* ]] || die "staging $key must lie under $STAGING_FILES (got ${value:-nothing})"
+    done
+    # Its own recovery keys, signers and backup source: a staging recovery point can never be read or signed with
+    # production's, and production's can never be restored here.
+    for key in MIGRATION_ENV_FILE V1_TRANSITION_ENV_FILE RECOVERY_IDENTITY RECOVERY_CUSTODY RECOVERY_ALLOWED_SIGNERS                RECOVERY_OPERATOR_SIGNERS BACKUP_SOURCE_PROFILE BACKUP_RECIPIENTS BACKUP_SIGNING_KEY BACKUP_ATTESTATION_KEY; do
+        value=${!key}
+        [[ -z $value || ( $value == "$STAGING_SECRETS"/* && $value != *..* ) ]] || die "staging $key must lie under $STAGING_SECRETS"
+    done
+    for entry in $RUNTIME_CREDENTIALS; do
+        [[ ${entry#*:} == "$STAGING_SECRETS"/* ]] || die "staging RUNTIME_CREDENTIALS must lie under $STAGING_SECRETS (got $entry)"
+    done
+    staging_host_isolated
+}
+# The production service must not be installed where staging runs (a unit file or a loaded unit of that name).
+staging_host_isolated() {
+    local state
+    state=$(systemctl show -p LoadState --value -- "$PRODUCTION_SERVICE" 2>/dev/null) \
+        || die "staging: cannot ask systemd whether $PRODUCTION_SERVICE is installed on this host"
+    [[ $state == not-found ]] || die "staging must run on a server of its own: $PRODUCTION_SERVICE is $state on this host"
+}
+
 load_all_conf() {
     local env_file=${KALILLAC_DEPLOY_ENV:-$KD_DIR/production.env}
     load_conf "$env_file" "${ENV_KEYS[@]}"
     load_conf "$KD_DIR/release.env" "${RELEASE_KEYS[@]}"
     ENV_FILE=$env_file
     # A test environment can never be mistaken for production and vice versa.
-    if [[ -n ${KALILLAC_DEPLOY_ENV:-} ]]; then
-        [[ $ENVIRONMENT_KIND == disposable-test ]] || die "KALILLAC_DEPLOY_ENV may only name a disposable-test environment"
+    if [[ -n ${KALILLAC_DEPLOY_ENV:-} && $ENVIRONMENT_KIND == staging ]]; then
+        staging_environment_ok
+    elif [[ -n ${KALILLAC_DEPLOY_ENV:-} ]]; then
+        [[ $ENVIRONMENT_KIND == disposable-test ]] || die "KALILLAC_DEPLOY_ENV may only name a disposable-test or staging environment"
         [[ $SERVICE =~ ^kalillac-deploytest-[a-z0-9-]+\.service$ ]] || die "a test environment must use a kalillac-deploytest-* service"
         [[ $RELEASE_PARENT != /opt && $ROLLBACK_PARENT != /opt/* && $VENV != /opt/* && $WEBROOT != /var/www/* ]] \
             || die "a test environment must not use production paths"
@@ -1234,7 +1285,7 @@ readonly TRAFFIC_TABLE=kalillac_traffic_fence
 TRAFFIC_FENCED=0
 traffic_fence_ready() {   # preflight: the edge user and nft exist, and no fence is left from an earlier run
     if [[ -z $EDGE_USER ]]; then
-        [[ $ENVIRONMENT_KIND != production ]] || die "production.env: EDGE_USER (the web server's worker user) is not set: the traffic fence needs it"
+        ! strict_environment || die "$(basename "$ENV_FILE"): EDGE_USER (the web server's worker user) is not set: the traffic fence needs it"
         log "traffic fence: SKIPPED (EDGE_USER is empty in this $ENVIRONMENT_KIND environment)"; return 0
     fi
     command -v nft >/dev/null || die "missing tool: nft (the traffic fence)"
@@ -1313,7 +1364,7 @@ verify_process_isolation() {   # verify_process_isolation <application pid> [req
     done
     if ((${#problems[@]})); then
         for p in "${problems[@]}"; do log "isolation: $p"; done
-        [[ $mode != required || $ENVIRONMENT_KIND != production ]] \
+        [[ $mode != required ]] || ! strict_environment \
             || die "process isolation is not established (above): the application, monitoring and backups must run as separate unprivileged identities"
         log "process isolation: NOT established (not required in this $ENVIRONMENT_KIND environment)"
         return 0
@@ -1367,16 +1418,16 @@ storage_paths() {   # storage_paths <application pid>: "<what> <path>" lines; fa
 #   configured list only, and said so. Elsewhere: ENCRYPTED_PATHS only (empty: not required, and said so).
 verify_volume_encryption() {
     local mode=${1:-} pid=${2:-} lines paths out what path
-    if [[ $ENVIRONMENT_KIND == production && -n $pid ]]; then
+    if strict_environment && [[ -n $pid ]]; then
         lines=$(storage_paths "$pid") || {
             [[ $mode != required ]] || die "volume encryption: the storage this deployment uses could not be determined"
             log "volume encryption: storage could not be determined (not required here)"; return 0; }
     elif [[ -n $ENCRYPTED_PATHS ]]; then
         lines=$(for path in $ENCRYPTED_PATHS; do echo "configured $path"; done)
-        [[ $ENVIRONMENT_KIND != production ]] || log "volume encryption: no application process given: the configured paths only"
+        ! strict_environment || log "volume encryption: no application process given: the configured paths only"
     else
-        [[ $mode != required || $ENVIRONMENT_KIND != production ]] \
-            || die "volume encryption: no application process to derive the storage from; production launch requires verified encryption at rest"
+        [[ $mode != required ]] || ! strict_environment \
+            || die "volume encryption: no application process to derive the storage from; $ENVIRONMENT_KIND requires verified encryption at rest"
         log "volume encryption: not required (ENCRYPTED_PATHS is empty in $ENV_FILE)"; return 0
     fi
     paths=$(cut -d' ' -f2- <<<"$lines" | LC_ALL=C sort -u | tr '\n' ' ')

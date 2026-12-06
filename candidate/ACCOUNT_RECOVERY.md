@@ -113,6 +113,53 @@ The limiter is single-process and loses state on restart. Replace it with a shar
 atomic implementation before scaling beyond one worker; it is not distributed enforcement.
 Existing login and anonymous-allowance limiters and all production defaults are unchanged.
 
+### Evaluation against the production topology (2026-12-06)
+
+The recovery windows above, the login failure limiter (`kalillac_accounts/rate_limit.py`), the
+e-mail verification limiter and the password-work permit are all in-memory. They hold only
+when one process serves all traffic.
+
+**Production serves all traffic from one process with one worker, on one host.** Single-process
+throttling therefore matches it. The evidence:
+* Production runs `uvicorn app_fastapi_candidate:api --host 127.0.0.1 --port 8001 --workers 1`,
+  exec'd by its launcher (`deploy/release/README.md`, "Process identity"; the note at the end of
+  `app_fastapi_candidate.py`).
+* The release tooling requires the main process's argv to be exactly `PROCESS_ARGV`, argument by
+  argument (`deploy/release/lib.sh`, `proc_argv_ok`, used by `verify_running`). That check runs in
+  `activate.sh`, `window.sh`, `reconfigure.sh`, `backup-window.sh`, `restore-handoff.sh` and
+  `check.sh`. The disposable systemd test proves that a launcher passing `--workers 2` is refused
+  (`deploy/release/tests/disposable-systemd.sh`, the `badargs` case).
+* Staging uses the controlled launcher `kalillac_server.py`:
+  * it starts uvicorn with `workers=1`;
+  * it refuses `WEB_CONCURRENCY`, `UVICORN_WORKERS`, a gunicorn `-w`/`--workers` and reload
+    (`settings()`; `tests/test_kalillac_server.py`,
+    `test_unsupported_or_missing_configuration_is_refused` and
+    `test_launcher_configures_one_worker_and_always_cleans_up`);
+  * it holds a per-deployment singleton: a PostgreSQL advisory lock plus a host file lock. A second
+    instance, even on another host sharing the database, exits instead of serving.
+
+  Whether production adopts that launcher is owner decision OPS-8 (`docs/OPERATIONS_MONITORING.md`).
+
+**What would break it:**
+* more than one uvicorn or gunicorn worker;
+* a second process or host behind a load balancer;
+* a blue-green overlap that serves from two processes at once.
+
+Each process would count separately, so the effective limits would multiply by the number of
+processes. Restarts already reset the windows, which only shortens an active block. The V1 authority's own per-account budget for resets
+(`too_many_operations`, migration 0019) is enforced in the database and is unaffected.
+
+**Guards that exist:**
+* The production argv check. It runs at deployment and check time, not continuously.
+* On staging, the controlled launcher's refusal and its singleton.
+
+**Guard that does not exist:** the application (`app_fastapi_candidate.py`) has no start-up refusal
+when more than one worker or process serves. In production, a hand-edited `ExecStart` with
+`--workers 2` would start and serve. `check.sh` would report it, but nothing would stop it. Before
+any scaling beyond one process, either production adopts the controlled launcher (OPS-8), or such a
+start-up guard is added. In both cases the in-memory stores are then replaced with a shared atomic
+store.
+
 ## Verification and activation boundary
 
 SQLite/API tests cover persistence, paid-identity preservation, session revocation,
@@ -129,7 +176,8 @@ per-run tagged users (which cascade). CI performs migration 0008 downgrade/upgra
 the separate migration role. The verifier has 14 fixed checks and must end with exactly:
 RESULT: 14/14 checks passed.
 
-This slice has no retention/pruning job or production rollout. The Resend activation
-prerequisites in EMAIL_DELIVERY.md, a reset UI, an activation/retention plan and shared
-throttling before multi-worker scaling remain prerequisites for future production
-recovery.
+This slice has no retention/pruning job or production rollout. Production recovery is
+activated by profile C2 (`deploy/release/profiles/C2-recovery.env.template`) after the Resend
+configuration and staging verification in EMAIL_DELIVERY.md. A token retention plan is still
+open. Shared throttling is required only before any scaling beyond one process (see "Evaluation
+against the production topology").

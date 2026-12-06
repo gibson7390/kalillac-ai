@@ -23,6 +23,10 @@ closed (deletion-requested) account and an account whose email is not verified.
        in; the same token is refused (one-time); the session from step 1 is ended; the old password is refused; the
        new password signs in. Prints RECOVERY_STAGING_PASSED and the attestation line for the owner.
 
+Staging behind Cloudflare Access: set KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET
+(an Access service token the owner issued for this exercise only, allowed by staging's Access policy; both or
+neither). Every request then carries them as CF-Access-Client-Id and CF-Access-Client-Secret; they are never printed.
+
 The state directory (mode 700) holds the step-1 session cookie: a staging secret, deleted by `complete`. Nothing
 printed holds a password, a token or a cookie. Exit codes: 0 passed; 2 refused (arguments, production); 1 a check
 failed (the line names it).
@@ -56,8 +60,9 @@ class Failed(Exception):
 class Client:
     """JSON over HTTPS with one cookie jar (the customer's browser)."""
 
-    def __init__(self, base_url, cookie=None):
+    def __init__(self, base_url, cookie=None, access=None):
         self.base = base_url.rstrip("/")
+        self.access = access            # (client id, client secret) of a Cloudflare Access service token, or None
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
         self.cookie = cookie            # (name, value) restored from step 1, sent as a header
@@ -66,6 +71,9 @@ class Client:
         data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(self.base + path, data=data, method=method)
         request.add_header("Origin", self.base)
+        if self.access is not None:
+            request.add_header("CF-Access-Client-Id", self.access[0])
+            request.add_header("CF-Access-Client-Secret", self.access[1])
         if data is not None:
             request.add_header("Content-Type", "application/json")
         if cookie is not None:
@@ -96,6 +104,16 @@ def _base_url(value):
     if parsed.hostname.lower() in PRODUCTION_HOSTS:
         raise Refused("this exercise never runs against production")
     return f"https://{parsed.netloc}"
+
+
+def _access(environ):
+    client_id = environ.get("KALILLAC_STAGING_ACCESS_CLIENT_ID", "")
+    secret = environ.get("KALILLAC_STAGING_ACCESS_CLIENT_SECRET", "")
+    if bool(client_id) != bool(secret):
+        raise Refused("set both KALILLAC_STAGING_ACCESS_CLIENT_ID and KALILLAC_STAGING_ACCESS_CLIENT_SECRET, or neither")
+    if client_id and any(c.isspace() or not c.isprintable() for value in (client_id, secret) for c in value):
+        raise Refused("the Access service token must be printable, without spaces")
+    return (client_id, secret) if client_id else None
 
 
 def _token(text):
@@ -185,11 +203,13 @@ def main(argv=None, environ=None, client_factory=Client):
         return 0 if stop.code == 0 else 2
     try:
         base = _base_url(args.base_url)
+        access = _access(environ)
+        factory = client_factory if access is None else (lambda url: client_factory(url, access=access))
         password = environ.get("KALILLAC_STAGING_PASSWORD", "")
         if not password:
             raise Refused("KALILLAC_STAGING_PASSWORD (the customer's current password) is required")
         if args.phase == "request":
-            request_phase(client_factory(base), args.email, password, Path(args.state), args.closed_email,
+            request_phase(factory(base), args.email, password, Path(args.state), args.closed_email,
                           args.unverified_email)
             return 0
         if not COMMIT.fullmatch(args.release_commit):
@@ -200,7 +220,7 @@ def main(argv=None, environ=None, client_factory=Client):
         if not new_password or new_password == password:
             raise Refused("KALILLAC_STAGING_NEW_PASSWORD must be set and differ from the current password")
         token = _token(Path(args.token_file).read_text(encoding="utf-8"))
-        complete_phase(client_factory(base), args.email, password, new_password, Path(args.state), token,
+        complete_phase(factory(base), args.email, password, new_password, Path(args.state), token,
                        args.release_commit)
         return 0
     except Refused as refused:

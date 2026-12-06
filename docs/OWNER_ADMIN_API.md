@@ -10,6 +10,10 @@ From `candidate/`, in the private deployment context:
 python tools/owner_admin_server.py
 ```
 
+As a service: `deploy/admin/` holds the unit template and the settings template. Its README covers
+installation, the database login (including the grants 0034 adds to 0032's) and token rotation. Acceptance on
+staging: `docs/OWNER_DASHBOARD_ACCEPTANCE.md`.
+
 | Setting | Meaning |
 | --- | --- |
 | `KALILLAC_ADMIN_TOKEN_SHA256` | Required. The SHA-256 hex digest (64 lowercase characters) of the owner token. The token itself is never configured. |

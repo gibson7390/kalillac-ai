@@ -380,6 +380,7 @@ Deferred because it would touch protected paths:
 | OPS-10 | Notification flood cap | 6 per hour |
 | OPS-11 | External availability check from outside the host (the host down sends nothing) | any owner-controlled checker of `/api/health` |
 | OPS-12 | Who holds the recovery operator key (attests verification and restore outcomes) | the owner, on the DR host only |
+| OPS-13 | The e-mail provider for account recovery (profile C2) and any later e-mail verification: a Resend sending domain verified with SPF, DKIM and DMARC; one sending-only key per environment, installed outside the repository; `KALILLAC_EMAIL_FROM`; a bounce and complaint policy. Required before C2, and C3 needs C2. Procedure and staging pass criteria: [EMAIL_DELIVERY.md](../candidate/EMAIL_DELIVERY.md), "Configuration and verification (Resend)". Monitoring does not watch delivery: no provider webhook is processed. | Resend, staging verified first; the bounce and complaint policy (EMAIL-3) is still the owner's |
 
 Incident-response decisions IR-1…IR-14 are in [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md) §6.
 

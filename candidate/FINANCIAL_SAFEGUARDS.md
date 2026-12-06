@@ -201,53 +201,86 @@ Migration `0015_finance_ledger` (in production): `finance_ledger_buckets`, `fina
 reference `users` (deleting an account deletes its buckets and detaches its reservations). With
 the flag on, every admission is refused until `0031` is applied.
 
-## Activation proposal
+## Activation (production: profile C1 through `reconfigure.sh`)
 
-Nothing below has been done. Each numbered step is an owner approval gate.
+Production turns Financial Safeguards on only as part of the commercial profile C1, applied by
+`deploy/release/reconfigure.sh` to the running launch release N1 (`deploy/release/README.md`, "Commercial
+activation N1 → C1 → C2 → C3"; the template is `deploy/release/profiles/C1-commercial.env.template`). There
+is no separate financial drop-in and no separate financial migration step. Nothing here has been done in
+production. Each step needs the owner's authorization.
 
 **Decisions needed from the owner first**
 
-1. The fifteen budget values above. No amount has been chosen or suggested in source.
-2. Confirmation that the configured prices match the providers' current published prices on the
-   day of activation, and the OpenAI overhead and Tavily credit maxima.
-3. Approval to apply migrations `0016` and `0031` to the production database, and whether to set
-   the account ceilings (`KALILLAC_FINANCE_ACCOUNT_*`).
-4. Approval of a release-tooling update (below) and an activation window.
+1. Every ceiling: the fifteen budget values above **and** the four account ceilings
+   `KALILLAC_FINANCE_ACCOUNT_{DAY,MONTH}_{FREE,PAID}_LIMIT_USD`. The account ceilings are mandatory in
+   production. No amount has been chosen or suggested in source.
+2. Confirmation that the configured prices match the providers' published prices on the day of
+   activation, and the OpenAI overhead, image-input bound and Tavily credit maxima.
+3. Authorization of the C1 activation and its window (C1 also turns on accounts with V1 account security,
+   metering and enforcement, Spaces, support requests and operational metrics).
 
-**Prerequisite engineering, not yet done**
+**Preconditions, verified by the tooling**
 
-The reviewed release tooling (`deploy/release`, commit `184ee0a`) assumes Financial Safeguards are
-off: `preflight.py` requires no financial configuration, release facts list the flag under
-`FLAGS_OFF`, and the database check requires the three ledger tables to be empty. Activating
-enforcement needs a reviewed tooling change that (a) carries release facts for the new application
-commit with `MIGRATION_HEAD` and `DB_REVISION` at `0016` and five financial tables, (b) lets a
-release declare the flag on and verifies the complete financial configuration by name and hash,
-never by value, and (c) accepts a non-empty ledger once the flag is on.
+* N1 is active: the database is at `0039_billing_closure_guard`, so `0016` (provider buckets) and `0031`
+  (spending hold, account buckets) are applied, and every financial table is still empty
+  (`deploy/release/releases/N1-0034.env.template`, `EMPTY_TABLES`). N1 itself runs with the flag off.
+* The commercial catalog and the spending-hold routine are exactly this release's (`commercialcheck.py
+  catalog`, through the migration login).
 
-**Procedure**
+**Procedure** (as root, on the production host, inside `tmux`)
 
-1. Apply migration `0016` with the migration login. The running release (`54e38ecf`, flag off)
-   ignores the new tables. Confirm revision `0016_finance_provider_budgets` and five empty tables.
-2. Stage and activate the new application release **with the flag still off**, using the release
-   tooling. Confirm `ACTIVE_<short>` and an end-to-end Free Chat response.
-3. Add one systemd drop-in holding the complete financial configuration and the flag. No secret
-   is involved.
-4. Restart once through the release tooling. Start-up refuses on any configuration error, which the
-   tooling treats as a failed activation and rolls back.
-5. Verify: `finance_ledger_admin.py report` exits 0 with ceilings shown; one Free Chat request
-   produces settled rows; no `WARN: FINANCE_` line other than expected ceiling refusals.
-6. For the first days, run `report` daily and compare the ledger with the providers' own usage
-   pages.
+1. Copy `profiles/C1-commercial.env.template` to `profiles/C1-<first 8 hex>.env` and set `PROFILE_RELEASE`
+   to N1's `RELEASE_COMMIT`.
+2. Add every name in the profile's `PROFILE_CHANGES` to the service's `EnvironmentFile`, with the owner's
+   values. For the safeguards this means every `KALILLAC_PRICE_*` and `KALILLAC_FINANCE_*` setting listed
+   there, including `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true` and the four account ceilings. Also add
+   `KALILLAC_RELEASE_SHA` (N1's commit) and `KALILLAC_DEPLOYMENT_ID` (`production.env`'s `DEPLOYMENT_ID`), and
+   create `V1_TRANSITION_ENV_FILE` (root 600) as the template describes. No secret belongs to the
+   safeguards. The flag itself is not added by hand: the profile drop-in turns it on.
+3. `bash reconfigure.sh check profiles/C1-<8 hex>.env`, read-only, must end `READY_TO_RECONFIGURE C1`.
+4. `bash reconfigure.sh apply profiles/C1-<8 hex>.env` must end `KALILLAC_PROFILE_C1_ACTIVE`. Behind the
+   traffic fence, the restarted process must pass `commercialcheck.py app` before any customer reaches it:
+   * bound to this release and deployment;
+   * `KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED` on, with a configuration that loads;
+   * `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS` on.
 
-**Never enable the flag on release `54e38ecf`.** That release predates provider buckets; with
-migration `0016` applied it would write reservations without them.
+   Start-up itself refuses any missing, malformed or inconsistent price or ceiling. Any failure rolls the
+   profile back automatically (`RECONFIGURE_ROLLED_BACK`) and the process runs as before.
+5. Verify:
+   * `finance_ledger_admin.py report` exits 0 with every ceiling shown;
+   * one Free Chat request produces settled rows;
+   * no `WARN: FINANCE_` line other than expected ceiling refusals;
+   * the owner dashboard's spending hold shows protection `enabled` from the serving process's own evidence
+     (`docs/OWNER_DASHBOARD.md`).
+6. For the first days, run `report` daily and `compare-provider` per provider for each closed UTC day
+   against the providers' own usage pages.
+
+**What stays fail-closed**
+
+* With the flag on, a missing, malformed or inconsistent setting stops start-up. Nothing has defaults.
+* `KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true` makes the four account ceilings mandatory, and refuses
+  start-up with Financial Safeguards off. A signed-in request whose account is unknown is refused.
+* An unreadable spending hold admits nothing, and a latched scope admits nothing until an operator clears it.
+* The provider attempt ceilings stay in force beside the ledger. Their settings may not change in the same
+  run (`reconfigure.sh` refuses any ceiling change).
+
+**Never enable the flag on release `54e38ecf`.** That release predates provider buckets and account
+ceilings. It is enabled only on N1 or later, through a profile.
+
+Staging carries the same settings (`deploy/staging/settings.env.template`, including the account ceilings and
+`KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true`). Its acceptance is `docs/OWNER_DASHBOARD_ACCEPTANCE.md`.
 
 ## Rollback
 
-* **Disable enforcement:** remove the financial drop-in (flag off) and restart once. The
-  application returns to exactly the attempt-ceiling behaviour. Ledger rows stay as history.
-* **Roll back the release:** `rollback.sh`, as today. Do this only with the flag off.
-* **Database:** do not downgrade `0016`. The additional tables are unused while the flag is off,
-  and a downgrade would discard financial history.
-* Re-enabling later is safe: buckets are only written while the flag is on, so they stay
-  consistent with the reservation rows. Run `report` first.
+* **Stop spending now:** the spending hold (`finance_ledger_admin.py pause-spending --apply`, or the owner
+  dashboard). It refuses every new admission and keeps the ledger consistent. This is the emergency stop,
+  not a configuration change.
+* **A failed activation** is rolled back by `reconfigure.sh` itself: the previous drop-in is restored and the
+  previous policy is restarted and verified behind the fence.
+* **Turning enforcement off after C1 is active** is not a supported step. C1, C2 and C3 all require it,
+  and no profile without it is templated. Any such change would be a separate owner-authorized
+  `reconfigure.sh` run. Once billing has been exposed, every profile without billing is refused.
+* **Database:** never downgrade `0016` or `0031`. The tables are unused while the flag is off, and a
+  downgrade would discard financial history.
+* Re-enabling later is safe: buckets are only written while the flag is on, so they stay consistent with the
+  reservation rows. Run `report` first.
