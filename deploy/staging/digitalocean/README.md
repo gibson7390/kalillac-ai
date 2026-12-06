@@ -96,6 +96,8 @@ documentation as of 2026-12-06.
     (keep its token for step C4; do not run it yet);
   * the two Access applications and the Service Auth token from `CLOUDFLARE-ACCESS.md` section 1.
 * **A4, owner, Resend:** reuse the verified domain `mail.kalillac.ai` and the sender `accounts@mail.kalillac.ai`.
+  **Done 2026-12-06:** the domain is verified; the existing staging key was left untouched (its value could not be
+  shown again), and a new sending-only key was made for this rehearsal, to be deleted in phase F.
   * Confirm the domain still shows **Verified**.
   * Confirm the existing staging key has **Sending access**, is restricted to `mail.kalillac.ai`, is not used by
     production, and is stored where you can retrieve it.
@@ -159,7 +161,7 @@ recovery from a point through the restore handoff, with its deliberate halt and 
   * delete the staging webhook endpoint;
   * delete the restricted key `kalillac-staging-temp`, so the copy that was on the server is dead (no shared key
     was ever installed there, so none needs rolling).
-* **Resend:** delete the staging key only if it was created for this rehearsal (otherwise keep it).
+* **Resend:** delete the staging key created for this rehearsal (2026-12-06); keep the older `kalillac-staging-email`.
 * **AI providers:** delete the staging keys or projects.
 
 ### Phase G: destroy everything (before the deadline)
@@ -209,7 +211,7 @@ Price, portal and endpoint: test objects do not carry over.
    the portal; disable the `/webhook-staging` endpoint; add the new endpoint; decide whether to reuse or roll the
    test key.~~ Done 2026-12-06 (section 5).
 3. ~~Cloudflare: Zero Trust on, the tunnel, two Access applications, the Service Auth token.~~ Done 2026-12-06.
-4. Resend: confirm the domain and the staging key (no new key unless a check fails).
+4. ~~Resend: confirm the domain and the staging key (no new key unless a check fails).~~ Done 2026-12-06.
 5. AI keys: staging-only, with the hard limits in section 3.
 6. Name the two test mailboxes and the never-verified address.
 7. Authorize: spending of at most $5, Stripe test mode, email and AI use. Set the DigitalOcean spend alert.
