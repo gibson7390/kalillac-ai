@@ -452,6 +452,9 @@
     });
   }
 
+  // The browser's own fetch, kept for the harness's real round trips to its server (never for the page's requests).
+  var serverFetch = window.fetch.bind(window);
+
   window.fetch = function (url, init) {
     if (init && init.priority === "low" && /^\/api\/spaces(\?|\/)/.test(String(url))) {
       // The navigation scenarios' lists are in place before the page's first read (it may come before the scenario runs).
@@ -4665,14 +4668,39 @@
   // the account's: no second request until its outcome is known and, being uncertain (its answer arrived after the
   // content was withheld), until the Space's list has been read again and shown.
   // Another tab's sign-in/sign-out notice, on the app's same-origin channel. The channel stays open for the page's life,
-  // as another tab's does: an unreferenced one may be collected before its message is delivered (an intermittent
-  // "never appeared: asked").
+  // as another tab's does: an unreferenced one may be collected before its message is delivered.
+  // The scenarios run under --virtual-time-budget: their timers and clocks are virtual, and virtual time runs ahead
+  // whenever the page is idle. A BroadcastChannel message travels through the browser process in REAL time, so while
+  // it is on its way virtual time can pass the whole of until()'s 3 s (measured: delivery seen 20 to 2740 virtual ms
+  // after posting, and past 3000 in 1 of 200; the intermittent "never appeared: asked" / "account asked"). So the
+  // notice is first seen delivered -- by a second channel of this page, open before it is posted, which receives what
+  // the page's own channel receives -- while real round trips to the harness server hold virtual time (a pending fetch
+  // pauses it); a few more let the page's channel take its copy. Only then does the scenario's virtual wait for the
+  // page's question begin, unchanged. Not delivered after 400 round trips is reported as exactly that.
   var otherTab = null;
-  function announceFromOtherTab() {
-    if (!otherTab) otherTab = new BroadcastChannel("kalillac-account");
+  var otherTabSeen = null;
+  var otherTabDelivered = 0;
+  function openOtherTab() {
+    if (otherTab) return;
+    otherTabSeen = new BroadcastChannel("kalillac-account");
+    otherTabSeen.onmessage = function () { otherTabDelivered += 1; };
+    otherTab = new BroadcastChannel("kalillac-account");
+  }
+  async function serverRoundTrip() {
+    await serverFetch("/__harness__/tick", { cache: "no-store" });
+  }
+  async function announceFromOtherTab() {
+    openOtherTab();
+    var before = otherTabDelivered;
     otherTab.postMessage("auth-changed");
+    for (var trips = 0; otherTabDelivered === before; trips++) {
+      if (trips >= 400) throw new Error("HARNESS: the other tab's notice was not delivered");
+      await serverRoundTrip();
+    }
+    for (var more = 0; more < 3; more++) await serverRoundTrip();
   }
   SCENARIOS.spaces_greeting_creation_return = async function (a) {
+    openOtherTab();
     await settled();
     await toPlan(a);
     a.type("Draft kept for this account");
@@ -4681,7 +4709,7 @@
     await a.wait(20);
     creationState(a, "pending");
     meHold = "me1";
-    announceFromOtherTab();
+    await announceFromOtherTab();
     await until(function () { return deferred.me1; }, "asked");
     meHold = null;
     creationState(a, "withheld");
@@ -5622,10 +5650,11 @@
   // recorded; the same account's answer reads Plan again (a read answered before the deletion committed) and never
   // enters it. The draft is given back, unsent.
   SCENARIOS.spaces_delete_active_while_withheld_1280x800 = async function (a) {
+    openOtherTab();
     await researchDialog(a);
     await deletePlan(a);
     meHold = "me1";
-    announceFromOtherTab();
+    await announceFromOtherTab();
     await until(function () { return deferred.me1; }, "account asked");
     meHold = null;
     await a.wait(40);

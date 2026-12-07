@@ -317,7 +317,7 @@ class Harness:
 
     ALLOWED = re.compile(
         r"^(/app/(\?scenario=[a-z0-9_]+)?|/app/[A-Za-z0-9_./-]+(\?v=[A-Za-z0-9._-]+)?"
-        r"|/__harness__/harness\.js|/__harness__/runner\?scenarios=[a-z0-9_,]+"
+        r"|/__harness__/harness\.js|/__harness__/runner\?scenarios=[a-z0-9_,]+|/__harness__/tick"
         # Phase 4C.1: the navy header shows the reversed logo.
         r"|/favicon\.ico|/assets/kalillac-ai-logo(-reversed)?\.png\?v=[A-Za-z0-9-]+)$"
     )
@@ -373,6 +373,11 @@ class Harness:
 
         if path == "/__harness__/harness.js":
             return 200, "text/javascript", HARNESS_JS.read_bytes()
+
+        if path == "/__harness__/tick":
+            # A real round trip for the harness: while it is pending, the page's virtual time waits (see harness.js,
+            # announceFromOtherTab).
+            return 200, "text/plain", b""
 
         if path == "/__harness__/runner":
             page = ('<!DOCTYPE html><html><body><pre id="results">PENDING</pre>'

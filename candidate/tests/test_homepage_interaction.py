@@ -1625,10 +1625,11 @@ def test_phone_plays_the_vertical_pass_once_and_the_menu_keeps_its_entrance(flow
 
 
 # ---- How it works at the breakpoint, at real browser zoom and on phones; keyboard to its Privacy Policy link -------
-# Real page zoom (no emulation) gives fractional CSS widths: a 1329 px window at 110% is 1180.9 CSS px (the window keeps
-# 30 device px for itself), where the former
-# max-width: 1180px / min-width: 1181px pair matched neither layout; 1330 px is 1181.8. 200% in 1440 x 900 is the
-# accessibility zoom, with the sticky header present. The Privacy Policy link is reached with the keyboard from the
+# Real page zoom (no emulation) gives fractional CSS widths: a viewport 1299 window px wide at 110% is 1180.9 CSS px,
+# where the former max-width: 1180px / min-width: 1181px pair matched neither layout; 1300 px is 1181.8. 200% at 1410
+# px is the accessibility zoom, with the sticky header present. A zoom case gives the viewport's width in window pixels
+# (its name keeps the 1329/1330/1440 px Windows window it was first measured in, whose frame took 30 px); the window
+# is sized to it by measurement (fit_viewport), because the frame a window keeps differs by platform (Linux: 8 px). The Privacy Policy link is reached with the keyboard from the
 # section (a click on its heading sets the focus start point), and must show its ring, uncovered by the header.
 FLOW_ZOOM_VIEWPORTS = {
     # name: (size, phone, real zoom percent or None)
@@ -1638,9 +1639,9 @@ FLOW_ZOOM_VIEWPORTS = {
     "1181x800": ((1181, 800), False, None),
     "1440x900": ((1440, 900), False, None),
     "1920x1080": ((1920, 1080), False, None),
-    "window-1329-zoom110": ((1329, 900), False, 110),
-    "window-1330-zoom110": ((1330, 900), False, 110),
-    "window-1440-zoom200": ((1440, 900), False, 200),
+    "window-1329-zoom110": ((1299, 900), False, 110),
+    "window-1330-zoom110": ((1300, 900), False, 110),
+    "window-1440-zoom200": ((1410, 900), False, 200),
 }
 FLOW_LAYOUT = r"""
 const f = document.querySelector('[data-testid="how-flow"]'), rect = e => e.getBoundingClientRect();
@@ -1673,6 +1674,27 @@ return { focused: a === link, focusVisible: link.matches(':focus-visible'), outl
 """
 
 
+def fit_viewport(devtools, session, page, width: int):
+    """Size the browser window so the page's viewport is exactly `width` window pixels wide (CSS width x zoom). The
+    window's own frame is measured from the page, never assumed, so the same case gives the same CSS width on every
+    platform."""
+    target = devtools.call("Target.getTargetInfo", {}, session)["targetInfo"]["targetId"]
+    window = devtools.call("Browser.getWindowForTarget", {"targetId": target})["windowId"]
+    seen = None
+    for _ in range(4):
+        seen = page.eval("return document.documentElement.getBoundingClientRect().width * devicePixelRatio;")
+        if abs(seen - width) < 0.5:
+            return
+        bounds = devtools.call("Browser.getWindowBounds", {"windowId": window})["bounds"]
+        devtools.call("Browser.setWindowBounds",
+                      {"windowId": window, "bounds": {"width": round(bounds["width"] + width - seen)}})
+        for _ in range(40):
+            time.sleep(0.05)
+            if page.eval("return document.documentElement.getBoundingClientRect().width * devicePixelRatio;") != seen:
+                break
+    raise AssertionError(f"the viewport could not be sized to {width} window px (last {seen})")
+
+
 @pytest.fixture(scope="module", params=list(FLOW_ZOOM_VIEWPORTS))
 def flow_view(request, tmp_path_factory):
     browser = require_browser_and_build()
@@ -1694,6 +1716,8 @@ def flow_view(request, tmp_path_factory):
                 except AssertionError:
                     pass
                 time.sleep(0.05)
+            if zoom:
+                fit_viewport(devtools, session, page, size[0])
             page.eval("document.getElementById('how-it-works').scrollIntoView({ block: 'start' }); "
                       "await new Promise(r => setTimeout(r, 500)); return true;")
             r["layout"] = page.eval(FLOW_LAYOUT)
@@ -1719,7 +1743,9 @@ def flow_view(request, tmp_path_factory):
 def test_flow_layout_is_continuous_across_the_breakpoint(flow_view):
     v, name = flow_view["layout"], flow_view["name"]
     if flow_view["zoom"]:
-        assert v["outer"][0] == FLOW_ZOOM_VIEWPORTS[name][0][0] and abs(v["dpr"] - flow_view["zoom"] / 100) < 0.01, v
+        # Real zoom at the case's viewport: its width in window pixels, whatever the platform's window frame.
+        assert abs(v["width"] * v["dpr"] - FLOW_ZOOM_VIEWPORTS[name][0][0]) < 0.5, v
+        assert abs(v["dpr"] - flow_view["zoom"] / 100) < 0.01, v
     if name == "window-1329-zoom110":
         # The width the former pair of queries left without a layout: neither of them matches here.
         assert 1180 < v["width"] < 1181 and not v["wideQuery"] and not v["formerNarrowQuery"], v
