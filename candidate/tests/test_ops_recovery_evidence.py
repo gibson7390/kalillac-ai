@@ -94,6 +94,11 @@ def record(w, operation, line, *, evidence=True, attestation=None, attested_at=N
                                     io.StringIO(), clock=lambda: now, verify=w["sig"])
 
 
+def at(hour, minute):
+    """A recording time on the test day (the recorder's clock when a line is recorded)."""
+    return NOW.replace(hour=hour, minute=minute)
+
+
 def status(w):
     return recovery_status.read_status(w["state"] / collect.LEDGER_NAME)
 
@@ -243,14 +248,14 @@ def test_a_qualification_without_independent_evidence_is_refused(world, case):
 def test_a_failed_rehearsal_is_cleared_only_by_a_later_qualified_one(world):
     make_point(world, POINT, "2026-12-20T03:00:00Z")
     assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
-    assert record(world, "qualify", qualified(POINT, "restore_refused"), evidence=False) == 0
+    assert record(world, "qualify", qualified(POINT, "restore_refused"), evidence=False, now=at(3, 22)) == 0
     assert status(world).rehearsal_failed_since_success is True
     # Another isolated restore does not clear it ...
     assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:24:00Z") == 0
     assert status(world).rehearsal_failed_since_success is True
     # ... an interrupted qualification (no outcome line at all) keeps it failed ...
     assert ops_record_recovery.main(["qualify"], {"KALILLAC_OPS_STATE_DIR": str(world["state"])}, io.StringIO(""),
-                                    io.StringIO(), clock=lambda: NOW, verify=world["sig"]) == 0
+                                    io.StringIO(), clock=lambda: at(3, 25), verify=world["sig"]) == 0
     assert status(world).rehearsal_failed_since_success is True
     # ... and only a qualified, attested rehearsal of the restored point does.
     assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:26:00Z") == 0
@@ -301,7 +306,7 @@ def test_ledger_entries_without_evidence_are_ignored_for_freshness(world):
 
 def test_a_backup_created_alone_is_credited_with_nothing_not_even_clearing_a_failure(world):
     make_point(world, POINT, "2026-12-20T03:00:00Z")
-    assert record(world, "create", json.dumps({"status": "failed"}), evidence=False) == 0
+    assert record(world, "create", json.dumps({"status": "failed"}), evidence=False, now=at(2, 50)) == 0
     assert record(world, "create", created(POINT)) == 0
     found = status(world)
     assert found.last_created_at is None and found.failed_since_success is True
@@ -435,7 +440,7 @@ def test_a_replayed_backup_success_never_clears_a_newer_backup_failure(world):
     assert record(world, "create", created(POINT)) == 0
     assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z") == 0
     assert status(world).failed_since_success is False
-    assert record(world, "create", FAILED, evidence=False) == 0               # a newer backup fails
+    assert record(world, "create", FAILED, evidence=False, now=at(3, 5)) == 0  # a newer backup fails
     assert record(world, "create", created(POINT)) == 0                       # the old success, replayed
     found = status(world)
     assert found.failed_since_success is True and found.last_created_at == "2026-12-20T03:00:00Z"
@@ -459,7 +464,7 @@ def test_a_replayed_verification_never_clears_a_newer_verification_failure(world
     line = verified(POINT, "2026-12-20T03:00:00Z")
     attestation = attest(world, "inspect", line, "2026-12-20T03:25:00Z")
     assert record(world, "inspect", line, attestation=attestation, attested_at="2026-12-20T03:25:00Z") == 0
-    assert record(world, "inspect", FAILED, evidence=False) == 0
+    assert record(world, "inspect", FAILED, evidence=False, now=at(3, 20)) == 0
     assert status(world).verification_failed_since_success is True
     # The same verification, replayed with its own attestation: nothing clears.
     assert record(world, "inspect", line, attestation=attestation, attested_at="2026-12-20T03:25:00Z") == 0
@@ -484,10 +489,65 @@ def test_a_replayed_qualification_never_clears_a_newer_failed_rehearsal(world):
         return record(world, "qualify", line, attestation=attestation, attested_at="2026-12-20T03:21:00Z")
     assert qualify() == 0
     assert status(world).rehearsal_failed_since_success is False
-    assert record(world, "qualify", qualified(POINT, "restore_refused"), evidence=False) == 0
+    assert record(world, "qualify", qualified(POINT, "restore_refused"), evidence=False, now=at(3, 22)) == 0
     assert qualify() == 0                                                     # the old qualification, replayed
     found = status(world)
     assert found.rehearsal_failed_since_success is True and found.last_rehearsal_at == "2026-12-20T03:21:00Z"
     assert attested_record(world, "qualify", line, "2026-12-20T03:24:00Z") == 0     # a new qualified rehearsal
     found = status(world)
     assert found.rehearsal_failed_since_success is False and found.last_rehearsal_at == "2026-12-20T03:24:00Z"
+
+
+# --- delayed success evidence: older than the failure, it clears nothing (SG-5 execution review) ---------------
+
+def test_delayed_backup_evidence_older_than_the_failure_never_clears_it(world):
+    assert record(world, "create", FAILED, evidence=False, now=at(3, 30)) == 0       # the failure, at 03:30
+    late = "d4" * 16                    # a point created at 03:10, before the failure, delivered only afterwards
+    make_point(world, late, "2026-12-20T03:10:00Z")
+    assert record(world, "create", created(late), now=at(3, 40)) == 0
+    assert bound_inspect(world, late, "2026-12-20T03:10:00Z", at="2026-12-20T03:39:00Z", now=at(3, 40)) == 0
+    found = status(world)
+    assert found.failed_since_success is True and found.last_created_at == "2026-12-20T03:10:00Z"
+    same = "e5" * 16                    # created in the very second the failure was recorded: ambiguous
+    make_point(world, same, "2026-12-20T03:30:00Z")
+    assert record(world, "create", created(same), now=at(3, 41)) == 0
+    assert bound_inspect(world, same, "2026-12-20T03:30:00Z", at="2026-12-20T03:41:00Z", now=at(3, 42)) == 0
+    assert status(world).failed_since_success is True
+    new = "f6" * 16                     # created after the failure: it clears
+    make_point(world, new, "2026-12-20T03:35:00Z")
+    assert record(world, "create", created(new), now=at(3, 45)) == 0
+    assert bound_inspect(world, new, "2026-12-20T03:35:00Z", at="2026-12-20T03:44:00Z", now=at(3, 45)) == 0
+    found = status(world)
+    assert found.failed_since_success is False and found.last_created_at == "2026-12-20T03:35:00Z"
+
+
+def test_a_delayed_verification_attested_before_the_failure_never_clears_it(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert record(world, "inspect", FAILED, evidence=False, now=at(3, 30)) == 0      # the failure, at 03:30
+    # A verification of the newest point, attested at 03:27, delivered after the failure: it predates it.
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z", at="2026-12-20T03:27:00Z", now=at(3, 31)) == 0
+    found = status(world)
+    assert found.verification_failed_since_success is True and found.last_verified_at == "2026-12-20T03:00:00Z"
+    # Attested in the failure's own second: ambiguous, so nothing clears.
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z", at="2026-12-20T03:30:00Z", now=at(3, 32)) == 0
+    assert status(world).verification_failed_since_success is True
+    assert bound_inspect(world, POINT, "2026-12-20T03:00:00Z", at="2026-12-20T03:33:00Z", now=at(3, 34)) == 0
+    assert status(world).verification_failed_since_success is False
+
+
+def test_a_delayed_qualification_attested_before_the_failed_rehearsal_never_clears_it(world):
+    make_point(world, POINT, "2026-12-20T03:00:00Z")
+    assert attested_record(world, "restore", restored(POINT), "2026-12-20T03:20:00Z") == 0
+    assert record(world, "qualify", qualified(POINT, "restore_refused"), evidence=False, now=at(3, 30)) == 0
+    # A qualification attested at 03:25, delivered after the 03:30 refusal: it predates it.
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:25:00Z", now=at(3, 31)) == 0
+    found = status(world)
+    assert found.rehearsal_failed_since_success is True and found.last_rehearsal_at == "2026-12-20T03:25:00Z"
+    # A failed restore is a failed rehearsal too: a qualification attested before it clears nothing either.
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:35:00Z", now=at(3, 36)) == 0
+    assert status(world).rehearsal_failed_since_success is False
+    assert record(world, "restore", FAILED, evidence=False, now=at(3, 40)) == 0
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:38:00Z", now=at(3, 41)) == 0
+    assert status(world).rehearsal_failed_since_success is True
+    assert attested_record(world, "qualify", qualified(POINT), "2026-12-20T03:42:00Z", now=at(3, 43)) == 0
+    assert status(world).rehearsal_failed_since_success is False

@@ -138,6 +138,9 @@ restore=(restore --target "$dst" --target-id "$target_id" --collection "$collect
 "${dr[@]}" "${restore[@]}" --apply --authorize "$(authorize "${restore[@]}")" > "$evidence/restore.json"
 [[ $("${pgdst[@]}" -At -d "$target_db" -c 'SELECT label FROM kalillac.users WHERE id = 1') == synthetic-recovery-row ]]
 [[ $("${pgdst[@]}" -At -d "$target_db" -c "SELECT has_table_privilege('kalillac_dr_read','kalillac.users','SELECT')") == t ]]
+# The receipt records exactly the restored database (cluster and oid), as restorecheck.py qualifies it.
+live_identity=$("${pgdst[@]}" -At -d "$target_db" -c "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
+[[ $(python -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["identity"])' "$dst/restore/restored.json") == "$live_identity" ]]
 cmp "$src/files/$owner/$file_id.bin" "$dst/restore/files/$owner/$file_id.bin"
 cmp "$src/files/$owner/$file_id.json" "$dst/restore/files/$owner/$file_id.json"
 "${dr[@]}" "${inspect[@]}" > "$evidence/preservation.json"

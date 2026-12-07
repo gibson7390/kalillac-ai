@@ -373,6 +373,9 @@ def restore(args):
             with archive.decrypted(verified / "database.age", identity) as stream:
                 database.restore(config, socket, stream)
             require(database.contents(connection) == private["database"], "restored_database_mismatch")
+            # The exact restored database (cluster and oid), recorded for the handoff to require.
+            restored_identity = database.identity(connection)
+            require(restored_identity.split(":")[0] == config["system_id"], "wrong_database_identity")
             require(archive.files_summary({
                 name: file_record(path) for name, path in archive.file_paths(files)
             }) == private["files"], "restored_file_store_mismatch")
@@ -381,6 +384,7 @@ def restore(args):
             require(file_record(point / archive.MANIFEST)["sha256"] == manifest_sha, "source_manifest_changed")
             connection.commit()
             receipt = {"status": "restored_isolated_review_required", "point": point.name, "target": config["id"],
+                       "identity": restored_identity,
                        "revision": private["database"]["revision"], "source_sha": private["source_sha"]}
             write_new(state / "restored.json", encode(receipt))
         except (Exception, KeyboardInterrupt):

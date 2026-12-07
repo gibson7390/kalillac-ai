@@ -408,12 +408,15 @@ redoes the rebind with the same release, target and credential files.
 
 **One point, database and FileStore together.** The handoff requires `RECOVERY_TARGET`, the target
 deploy/recovery registered and restored into, and `RECOVERY_FILES_ROOT`, the copy of the FileStore the service
-is given. In the preflight, `restore_binding.py restored` checks four things:
+is given. In the preflight, `restore_binding.py restored` checks five things:
 * the target's identity file names exactly `DB_NAME` (`kalillac_dr_` + the first 16 hex of the target id);
 * the live qualified database (`--identity`, `<system identifier>:<oid>` from `restorecheck.py`) is in the
   cluster deploy/recovery registered for the target (its `system_id`; recovery.py enforces that cluster with
   the target's own data directory on every connection), so a same-named database in another cluster is refused;
 * its receipt is this point's complete restore;
+* the receipt's `identity` (`<system identifier>:<oid>`, which recovery.py reads from the restored database itself
+  and requires to be in the registered cluster) equals the live qualified identity exactly, so another database of
+  the same cluster, or a receipt that records no identity, is refused;
 * `RECOVERY_FILES_ROOT` holds exactly the entries and bytes of `restore/files`. After the start, the
 process's `KALILLAC_FILES_ROOT` must be that very directory (device and inode). A release without a FileStore is
 accepted only when the point restored no file.

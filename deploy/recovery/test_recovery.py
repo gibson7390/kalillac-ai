@@ -236,6 +236,32 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse((state / "restored.json").exists())
         self.assertEqual(before, {p.name: guard.file_record(p) for p in self.point.iterdir()})
 
+    def test_the_receipt_records_the_restored_databases_cluster_and_oid(self):
+        class Connection:
+            def __init__(self, row):
+                self.row = row
+
+            def execute(self, sql):
+                self.sql = sql
+                return self
+
+            def fetchone(self):
+                return self.row
+
+        connection = Connection(("7312345678901234567:16384",))
+        self.assertEqual(recovery.database.identity(connection), "7312345678901234567:16384")
+        self.assertIn("pg_control_system", connection.sql)
+        self.assertIn("current_database()", connection.sql)
+        for row in (None, ("0:16384",), ("7:0",), ("7",), ("7:1:2",), ("x:1",), (None,)):
+            with self.assertRaises(guard.Refused):
+                recovery.database.identity(Connection(row))
+        # The receipt carries it, from the restored database itself, checked against the registered cluster.
+        import inspect
+        source = inspect.getsource(recovery.restore)
+        self.assertIn('restored_identity = database.identity(connection)', source)
+        self.assertIn('"identity": restored_identity', source)
+        self.assertLess(source.index("restored_database_mismatch"), source.index("database.identity(connection)"))
+
     def test_retention_is_read_only_and_does_not_expire_incomplete_points(self):
         manifest = self.mocked_ciphertext()
         older, incomplete = "5" * 32, "6" * 32

@@ -28,7 +28,8 @@ whole output of the step it judges and accepts it only if every part agrees with
       cluster deploy/recovery registered for this target (its `system_id`, which recovery.py enforces with the
       target's own data directory on every connection), and the database and the FileStore the service is given
       come from the same verified point:
-      the receipt restore/restored.json is P's complete restore into this target (no restore/failed.json), and
+      the receipt restore/restored.json is P's complete restore into this target (no restore/failed.json), of
+      exactly the database I (the identity deploy/recovery recorded from the restored database itself), and
       F, the served copy of the FileStore outside the target, holds exactly the entries and bytes of
       restore/files (no link, no special file). Prints `files=<n> bytes=<b> tree=<sha256>` (never a name).
 
@@ -291,6 +292,9 @@ def restored(directory, *, point, database, identity, files_root):
     if (receipt.get("status"), receipt.get("point"), receipt.get("target")) != (
             "restored_isolated_review_required", point, target_id):
         raise Refused("the restore receipt is not this point's complete restore into this target")
+    if receipt.get("identity") != identity:
+        raise Refused("the restore receipt records another database than the qualified one (system identifier "
+                      "and oid must match exactly)")
     source, served = state / "files", Path(files_root)
     if source.is_symlink() or not source.is_dir():
         raise Refused("the restored FileStore (restore/files) is missing")

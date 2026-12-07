@@ -67,6 +67,19 @@ def connect(config, root=None):
         raise
 
 
+IDENTITY_FORM = re.compile(r"[1-9][0-9]{0,19}:[1-9][0-9]{0,9}")
+
+
+def identity(connection):
+    """`<cluster system identifier>:<database oid>` of the connected database: the same form restorecheck.py
+    qualifies (target_identity), so the handoff can require exactly the restored database."""
+    value = connection.execute(
+        "SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text"
+        " FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()").fetchone()
+    match(IDENTITY_FORM, value[0] if value else "", "invalid_database_identity")
+    return value[0]
+
+
 def no_other_sessions(connection):
     other = connection.execute("""
         SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity

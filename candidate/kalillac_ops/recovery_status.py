@@ -31,7 +31,9 @@ maintenance id the point was taken under, and the recorder compared them with th
                           keys, files: `contents_verified`, bound; `ciphertext_verified` alone does not count);
   * failed_since_success  a backup failed after the last successful one. Only FRESH success evidence clears a
                           failure: a credited point never credited before, whose signed creation time is not older
-                          than the newest credited point. A replayed backup_created (a point already credited, or an
+                          than the newest credited point AND strictly later than the latest failure's recorded time
+                          (evidence delivered late, of a point created before the failure, clears nothing; equal
+                          times are ambiguous and clear nothing). A replayed backup_created (a point already credited, or an
                           older one) is still credited for freshness, which takes the newest signed time anyway,
                           but clears nothing;
   * last_restore_at       the attestation time of the newest isolated restore (`restored_isolated_review_required`).
@@ -43,10 +45,12 @@ maintenance id the point was taken under, and the recorder compared them with th
                           after an attested restore of the SAME point INTO THE SAME TARGET (matched by `binding`).
                           A restore or qualification failure since the last qualified rehearsal is a failed
                           rehearsal; only a later qualified rehearsal clears it: its signed attestation is newer than
-                          every rehearsal credited before (a replayed qualification clears nothing);
+                          every rehearsal credited before (a replayed qualification clears nothing) and strictly
+                          later than the latest restore or qualification failure's recorded time;
   * verification_failed_since_success  a verification failed since the last bound contents_verified that is fresh:
                           attested later than every verification credited before, of a point not older than the
-                          newest verified one (a replayed or older verification clears nothing);
+                          newest verified one (a replayed or older verification clears nothing), and the
+                          attestation strictly later than the latest verification failure's recorded time.
   * restore_awaiting_qualification  an isolated restore newer than the last qualified rehearsal.
 Ledger entries written before evidence was required (no "evidence": true) count as failures of nothing and
 successes of nothing: they are ignored for freshness.
@@ -245,37 +249,48 @@ def read_status(ledger) -> RecoveryStatus | None:
     bound_points = {item["point_ref"] for item in entries if item["operation"] == "inspect" and success(item, "inspect")
                     and item.get("bound") is True and _stamp(item.get("attested_at")) is not None}
     create_failed = False
+    # The recorded time of the latest failure of each kind still outstanding: success evidence clears it only when
+    # its own signed time (creation or attestation) is strictly later.
+    create_failed_at = verify_failed_at = rehearsal_failed_at = None
     credited_points = set()          # point_ref of every backup_created already credited
     verified_attested = None         # the newest attestation of a credited, bound verification
     restored = set()                 # binding digests (point, target) of attested isolated restores
+    def later(value, failed_at):
+        return failed_at is None or value > failed_at
+
+    def latest(failed_at, recorded):
+        return recorded if failed_at is None or recorded > failed_at else failed_at
+
     for item in entries:
         operation, status = item["operation"], item.get("status")
         point, attested = _stamp(item.get("point_created_at")), _stamp(item.get("attested_at"))
+        recorded = item["recorded_at"]
         ok = success(item, operation)
         failed = status in failures(operation)
         if operation == "create":
             if ok and item["point_ref"] in bound_points:
                 # Fresh evidence only clears a failure: replayed success evidence (a point already credited, or
                 # older than the newest credited one) cannot clear a failure recorded after it.
-                if item["point_ref"] not in credited_points and (last_created is None or point >= last_created):
-                    create_failed = False
+                if (item["point_ref"] not in credited_points and (last_created is None or point >= last_created)
+                        and later(point, create_failed_at)):
+                    create_failed, create_failed_at = False, None
                 credited_points.add(item["point_ref"])
                 if last_created is None or point > last_created:
                     last_created = point
             elif failed:
-                create_failed = True
+                create_failed, create_failed_at = True, latest(create_failed_at, recorded)
             # A backup_created whose binding was never verified is credited with nothing.
         elif operation == "inspect":
             if ok and attested is not None and item.get("bound") is True:
                 if ((verified_attested is None or attested > verified_attested)
-                        and (last_verified is None or point >= last_verified)):
-                    verify_failed = False
+                        and (last_verified is None or point >= last_verified) and later(attested, verify_failed_at)):
+                    verify_failed, verify_failed_at = False, None
                 if verified_attested is None or attested > verified_attested:
                     verified_attested = attested
                 if last_verified is None or point > last_verified:
                     last_verified = point
             elif failed:
-                verify_failed = True
+                verify_failed, verify_failed_at = True, latest(verify_failed_at, recorded)
         elif operation == "restore":
             # Isolated restore completion: recorded, never a rehearsal, never clears a failed one.
             binding = digest(item.get("binding"))
@@ -284,16 +299,17 @@ def read_status(ledger) -> RecoveryStatus | None:
                 if last_restore is None or attested > last_restore:
                     last_restore = attested
             elif failed:
-                rehearsal_failed = True
+                rehearsal_failed, rehearsal_failed_at = True, latest(rehearsal_failed_at, recorded)
         elif operation == "qualify":
             # Only an attested qualification of exactly the point AND target an attested restore produced.
             binding = digest(item.get("binding"))
             if ok and attested is not None and binding is not None and binding in restored:
                 if last_rehearsal is None or attested > last_rehearsal:    # not a replayed qualification
-                    rehearsal_failed = False
+                    if later(attested, rehearsal_failed_at):
+                        rehearsal_failed, rehearsal_failed_at = False, None
                     last_rehearsal = attested
-            elif failed:
-                rehearsal_failed = True      # restorecheck refused, or the qualification was interrupted
+            elif failed:                     # restorecheck refused, or the qualification was interrupted
+                rehearsal_failed, rehearsal_failed_at = True, latest(rehearsal_failed_at, recorded)
             # A qualification of another point or another target counts for nothing either way.
     awaiting = last_restore is not None and (last_rehearsal is None or last_restore > last_rehearsal)
     return RecoveryStatus(last_created, last_verified, create_failed, last_rehearsal, rehearsal_failed,

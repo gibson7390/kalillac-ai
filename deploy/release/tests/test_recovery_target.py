@@ -39,7 +39,7 @@ def target_dir(tmp_path, *, files=None, identity=None, receipt=None):
              "inode": info.st_ino, "database": DATABASE, "port": 55491, "user": "postgres", "system_id": "7"}
     value.update(identity or {})
     (root / ".kalillac-dr-target.json").write_text(json.dumps(value), encoding="utf-8")
-    done = {"status": "restored_isolated_review_required", "point": POINT, "target": TARGET_ID,
+    done = {"status": "restored_isolated_review_required", "point": POINT, "target": TARGET_ID, "identity": IDENTITY,
             "revision": "0039_billing_closure_guard", "source_sha": "b" * 40}
     done.update(receipt or {})
     (root / "restore" / "restored.json").write_text(json.dumps(done), encoding="utf-8")
@@ -276,3 +276,24 @@ def test_the_restored_command_requires_the_qualified_identity(tmp_path):
     assert binding.main(base) == 2                            # argparse: --identity is required
     assert binding.main(base + ["--identity", IDENTITY]) == 0
     assert binding.main(base + ["--identity", "8:16384"]) == 2
+
+
+@pytest.mark.parametrize("receipt, reason", [
+    ({"identity": "7:16385"}, "records another database"),       # same cluster, another database oid
+    ({"identity": None}, "records another database"),            # a receipt from before identities were recorded
+    ({"identity": "8:16384"}, "records another database"),       # (the cluster check refuses this one already)
+], ids=["same-cluster-other-oid", "no-identity", "other-cluster"])
+def test_the_receipt_must_name_exactly_the_qualified_database(tmp_path, receipt, reason):
+    root = target_dir(tmp_path, receipt=receipt)
+    served = served_copy(tmp_path, root)
+    with pytest.raises(binding.Refused, match=reason):
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served))
+
+
+def test_another_database_of_the_registered_cluster_is_refused_against_this_receipt(tmp_path):
+    """Negative control: the cluster matches (system_id 7), only the oid differs from the restored database."""
+    root = target_dir(tmp_path)
+    served = served_copy(tmp_path, root)
+    assert binding.restored(str(root), point=POINT, database=DATABASE, identity="7:16384", files_root=str(served))
+    with pytest.raises(binding.Refused, match="records another database"):
+        binding.restored(str(root), point=POINT, database=DATABASE, identity="7:24576", files_root=str(served))
