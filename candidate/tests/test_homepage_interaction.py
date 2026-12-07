@@ -1314,6 +1314,17 @@ fm.timer = setInterval(() => { for (const a of document.getAnimations()) {
   const t = a.effect && a.effect.target, k = `${a.animationName}|${owner(t)}|${a.effect.getComputedTiming().iterations}`;
   if (!fm.samples.includes(k)) fm.samples.push(k); } }, 50);
 fm.flow = () => document.querySelector('[data-testid="how-flow"]');
+// The moment a pass ends (the is-playing class leaves the element) and, two frames later, once that change has reached
+// the styles: what was still running then and how many of the sequence's animations had started by then. An
+// animationstart already queued in the frame that ended the pass is delivered after the change event, so that frame,
+// not the change event, is where "nothing starts any more" begins.
+fm.ends = []; fm.wasPlaying = false;
+new MutationObserver(() => { const f = fm.flow(), playing = f.classList.contains('is-playing');
+  if (fm.wasPlaying && !playing) { const at = performance.now();
+    requestAnimationFrame(() => requestAnimationFrame(() => fm.ends.push({ at, settled: performance.now(),
+      running: f.getAnimations({ subtree: true }).filter(a => a.playState === 'running').length,
+      starts: fm.starts.filter(s => s[1] === 'flow').length }))); }
+  fm.wasPlaying = playing; }).observe(fm.flow(), { attributes: true, attributeFilter: ['class', 'data-flow-motion'] });
 fm.state = () => { const f = fm.flow();
   return { motion: f.getAttribute('data-flow-motion'), playing: f.classList.contains('is-playing'),
     running: f.getAnimations({ subtree: true }).filter(a => a.playState === 'running').length,
@@ -1426,6 +1437,7 @@ def flow_motion(tmp_path_factory):
             r["B_playing"] = until("playing", 3000)
             time.sleep(0.6)
             r["B_before"] = state()
+            r["B_asked"] = page.eval("return performance.now();")     # Just before the layout is changed.
             metrics(1100)
             time.sleep(0.5)
             r["B_cancelled"] = state()
@@ -1437,12 +1449,14 @@ def flow_motion(tmp_path_factory):
             time.sleep(1)
             r["B_back"] = state()
             r["B_starts"], r["B_changes"] = starts(), page.eval("return window.__fm.changes;")
+            r["B_ends"] = page.eval("return window.__fm.ends;")
 
             # C. Reduced motion turned on mid-sequence ends it for good; turning it off does not restart it.
             fresh()
             show()
             r["C_playing"] = until("playing", 3000)
             time.sleep(0.6)
+            r["C_asked"] = page.eval("return performance.now();")     # Just before reduced motion is asked for.
             preference("reduce")
             time.sleep(0.5)
             r["C_cancelled"] = state()
@@ -1450,6 +1464,7 @@ def flow_motion(tmp_path_factory):
             time.sleep(5)
             r["C_later"] = state()
             r["C_starts"], r["C_changes"] = starts(), page.eval("return window.__fm.changes;")
+            r["C_ends"] = page.eval("return window.__fm.ends;")
 
             # D. Reduced motion when the section is first seen: it never plays, even after the preference changes.
             fresh(value="reduce")
@@ -1551,12 +1566,25 @@ def test_flow_cancelled_mid_sequence_never_restarts(flow_motion):
         assert changed, (case, r[f"{case}_changes"])
         played = flow_starts(r[f"{case}_starts"])
         assert played and played[0][4] < changed[0], (case, played, changed)
-        # Nothing of the sequence -- of either layout -- started from that moment on, and it is over for good.
-        assert [s for s in played if s[4] >= changed[0]] == [], (case, played, changed)
         assert len(played) < len(FLOW_SEQUENCE["desktop"]), (case, played)
+        # The pass ended once, because of that change: not before the test asked for it (it was still playing then),
+        # and promptly. With reduced motion the stylesheet can cancel the animations, and so end the pass, a moment
+        # before the page delivers the change event; either way the end lies between the request and that event's
+        # first half second.
+        ends = r[f"{case}_ends"]
+        assert len(ends) == 1, (case, ends)
+        end = ends[0]
+        assert r[f"{case}_asked"] <= end["at"] < changed[0] + 500, (case, r[f"{case}_asked"], changed, end)
+        # Once the end reached the styles, no flow animation was running, and nothing of the sequence -- of either
+        # layout -- started again: no start after that point, and no element of the flow ever started twice.
+        assert end["running"] == 0, (case, end)
+        assert [s for s in played if s[4] > end["settled"]] == [], (case, played, end)
+        assert end["starts"] == len(played), (case, end, played)
+        assert len({(s[0], s[2], s[3]) for s in played}) == len(played), (case, played)
     for label in ("B_cancelled", "B_later", "B_back", "C_cancelled", "C_later"):
         st = r[label]
         assert st["motion"] == "done" and not st["playing"] and st["running"] == 0, (label, st)
+        assert st["flowStarts"] == r[f"{label[0]}_ends"][0]["starts"], (label, st)
     assert r["B_back"]["wires"] == 6 and r["B_back"]["flowStarts"] == len(flow_starts(r["B_starts"]))
 
 
@@ -2083,6 +2111,12 @@ def inside(inner: dict, outer: dict, slack: float = 0.5) -> bool:
             and inner["top"] >= outer["top"] - slack and inner["bottom"] <= outer["bottom"] + slack)
 
 
+def intersects(a: dict, b: dict, slack: float = 0.5) -> bool:
+    """The two boxes share some area (edges that merely touch do not count)."""
+    return (min(a["right"], b["right"]) - max(a["left"], b["left"]) > slack
+            and min(a["bottom"], b["bottom"]) - max(a["top"], b["top"]) > slack)
+
+
 def test_erase_label_is_visible_text_that_fits_beside_the_composer(erase_control):
     s = erase_control["draft"]
     assert s["embedded"] is False and erase_control["path"] == "/app/"
@@ -2091,16 +2125,20 @@ def test_erase_label_is_visible_text_that_fits_beside_the_composer(erase_control
     assert float(s["labelOpacity"]) == 1 and s["labelClip"] in ("auto", "") and s["labelClipPath"] == "none"
     assert s["labelFontSize"] >= 12 and s["label"]["width"] >= 40 and s["labelTruncated"] is False
     assert inside(s["label"], s["button"]) and inside(s["button"], s["shell"])
-    # A comfortable control that never overlaps the message field or Send. In
-    # a phone-width frame the field takes the first row and End & erase and
-    # Send share the second; otherwise all three share one row.
+    # A comfortable control that never overlaps the message field or Send. In a phone-width frame (the owner-approved
+    # /app/ layout, 51a8e0d) End & erase takes its own row above the message field and Send, which share the row
+    # below it; otherwise all three share one row.
     assert s["button"]["height"] >= 36
-    assert inside(s["send"], s["shell"]) and s["button"]["right"] < s["send"]["left"]
+    assert inside(s["send"], s["shell"]) and inside(s["input"], s["shell"])
+    for a, b in (("button", "input"), ("button", "send"), ("input", "send")):
+        assert not intersects(s[a], s[b]), (a, b, s[a], s[b])
     if s["childInnerWidth"] <= 400:
-        assert s["input"]["bottom"] <= s["button"]["top"] and s["input"]["bottom"] <= s["send"]["top"]
-        assert abs(s["button"]["top"] - s["send"]["top"]) <= 1
-        assert s["input"]["width"] >= s["shell"]["width"] - 40, s["input"]
+        assert s["button"]["bottom"] <= s["input"]["top"] and s["button"]["bottom"] <= s["send"]["top"], s
+        assert s["input"]["right"] <= s["send"]["left"], (s["input"], s["send"])
+        assert s["send"]["top"] < s["input"]["bottom"] and s["input"]["top"] < s["send"]["bottom"], s   # one row
+        assert s["input"]["width"] >= s["shell"]["width"] - s["send"]["width"] - 40, s["input"]
     else:
+        assert s["button"]["right"] < s["send"]["left"]
         assert s["button"]["right"] <= s["input"]["left"] and s["input"]["right"] <= s["send"]["left"]
         assert s["input"]["width"] >= 200, s["input"]
     assert s["button"]["top"] >= 0 and s["button"]["bottom"] <= s["innerHeight"]   # on screen
@@ -2707,9 +2745,13 @@ return {
   logoAlt: logo.alt, wordmarkShown: getComputedStyle(q('#brand-name')).display !== 'none',
   status: visibleText(status), statusTitle: status.title, pill: !!q('.session-pill'),
   headerControls: [...header.querySelectorAll('a, button, input, select')].length,
-  unsupported: document.querySelectorAll('input[type="file"], [accept], [capture]').length
-    + [...document.querySelectorAll('button, a')].filter(e => /attach|upload|image|photo|voice|microphone|upgrade|\bplan\b|free plan/
-        .test(named(e))).length,
+  accountsMark: document.documentElement.getAttribute('data-kalillac-accounts'),
+  fileInputs: document.querySelectorAll('input[type="file"], [accept], [capture]').length,
+  unsupported: [...document.querySelectorAll('button, a')].filter(e => e.id !== 'spaces-drawer-upgrade'
+    && /attach|upload|image|photo|voice|microphone|upgrade|\bplan\b|free plan/.test(named(e))).map(named),
+  spacesUpgrade: (() => { const e = q('#spaces-drawer-upgrade');
+    return e && { hidden: e.hidden, rendered: e.getClientRects().length > 0, display: getComputedStyle(e).display,
+      href: e.getAttribute('href') }; })(),
   title: rect(q('.empty-title')), shell: rect(q('#composer-shell')), footer: rect(q('.app-footer')),
   cards: [...document.querySelectorAll('.hint')].map(rect),
   order: (() => { const t = q('.empty-title'), s = q('#composer-shell'), h = [...document.querySelectorAll('.hint')];
@@ -2748,7 +2790,15 @@ def test_app_empty_state_groups_heading_composer_and_examples(app_composer):
 
 
 def test_app_exposes_no_unsupported_control(app_composer):
-    assert app_composer["chrome"]["unsupported"] == 0
+    chrome = app_composer["chrome"]
+    # No way to pick a file at all: no file input, nothing that accepts or captures one.
+    assert chrome["fileInputs"] == 0
+    # No control named for an unsupported feature or a plan. The one exception is checked on its own below.
+    assert chrome["unsupported"] == [], chrome["unsupported"]
+    # My Spaces' upgrade link (owner-approved /app/, 51a8e0d) is in the page but shown only to a free account; with no
+    # accounts offered it stays hidden and takes no space.
+    assert chrome["accountsMark"] is None
+    assert chrome["spacesUpgrade"] == {"hidden": True, "rendered": False, "display": "none", "href": "/account/premium"}
 
 
 def test_composer_padding_shows_text_cursor_and_focuses_the_field_on_direct_app(app_composer):
