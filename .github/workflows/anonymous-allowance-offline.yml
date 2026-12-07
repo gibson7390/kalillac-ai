@@ -178,6 +178,9 @@ jobs:
           # reasoning (temporary chat, End & erase, Spaces, late and other-account answers, lapsed and Premium modes).
           # 766 (FAQ): the homepage harness's same-origin request check also covers /faq (test_homepage_handoff.py +1).
           # 765 (FAQ withheld from the commercial release pending acceptance): /faq is not served, so that case goes.
-          if totals != {"tests": 765, "skipped": 0, "failures": 0, "errors": 0}:
+          # 825 (website integration, 2026-12-07): test_frontend_error_contract.py 226 -> 286 with the integrated
+          # website work (Spaces navigation, conversation lifecycle, Settings and the password form); the other four
+          # files are unchanged (55 + 135 + 67 + 286 + 282). Hosted run 47785456453 at a593e29e collected exactly 825.
+          if totals != {"tests": 825, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the focused anonymous allowance verification did not run completely")
           PY
