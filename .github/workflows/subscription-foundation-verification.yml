@@ -638,7 +638,9 @@ jobs:
           # 877 -> 973: +96 from the closure, account-support and rebind/refence work (test_v1_account_routes.py 5,
           # test_v1_account_support.py 10, test_v1_transition.py 52 and test_v1_transition_postgres.py 29); none
           # removed (two refusal cases only renamed by their expected message).
-          assert totals == {"tests": 973, "skipped": 0, "failures": 0, "errors": 0}
+          # 973 -> 977: the password change refuses a new password identical to the current one
+          # (password_unchanged): test_v1_account_routes.py 3, test_v1_account_routes_postgres.py 1.
+          assert totals == {"tests": 977, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an
