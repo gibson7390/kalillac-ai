@@ -659,7 +659,11 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
     assert app.count("const ACCOUNTS_OFFERED = document.documentElement.getAttribute('data-kalillac-accounts') === 'on';") == 1
     for part in (home, header, footer):
         assert "/account" not in part                               # Paths come from ACCOUNT_PATHS only.
-    assert "ACCOUNT_PATHS" not in footer and "ACCOUNTS_OFFERED" not in footer
+    # The footer's one account link, Premium, renders only inside the switch and goes to the Premium page.
+    footer_premium = "{ACCOUNTS_OFFERED && <Link href={ACCOUNT_PATHS.premium} data-testid=\"link-footer-premium\">Premium</Link>}"
+    assert footer.count(footer_premium) == 1
+    assert footer.count("ACCOUNT_PATHS") == 1 and footer.count("ACCOUNTS_OFFERED") == 1
+    assert "  premium: '/account/premium'," in (ACCOUNT_SRC / "account-routes.ts").read_text(encoding="utf-8")
     # Every account link in the header and on the homepage sits inside an ACCOUNTS_OFFERED block.
     for part, expected in ((header, 4), (home, 1)):
         assert len(re.findall(r"<Link href=\{ACCOUNT_PATHS\.(?:signIn|create)\}", part)) == expected
@@ -671,7 +675,7 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
     # (site/src/home/home-sections.tsx reads both from OFFER, built here from the page's own marks).
     assert "{ACCOUNTS_OFFERED && <PremiumSection offer={OFFER} viewer={viewer}/>}" in home
     assert "const OFFER: Offer = { accounts: ACCOUNTS_OFFERED, files: ACCOUNTS_OFFERED && FILES_OFFERED," in app
-    assert app.count("ACCOUNT_PATHS.premium") == 1 and "premiumHref: ACCOUNT_PATHS.premium" in app
+    assert app.count("ACCOUNT_PATHS.premium") == 2 and "premiumHref: ACCOUNT_PATHS.premium" in app   # + the footer's
     # A signed-in customer's header exists only on an accounts deployment, once an account page has asked.
     assert "const signedIn = ACCOUNTS_OFFERED && presence === 'signed-in';" in app
     assert "lazy(() => import('@/account/account-pages'))" in app
@@ -751,6 +755,7 @@ def test_without_the_accounts_mark_no_page_offers_an_account_entry(page):
                 page.click_selector("[data-testid='button-mobile-menu']")
                 page.wait_for("document.querySelector('#mobile-site-menu')")
             assert [t for t in ENTRY_IDS if page.eval(f"return !!document.querySelector('[data-testid=\"{t}\"]');")] == []
+            assert page.eval("return !!document.querySelector('[data-testid=\"link-footer-premium\"]');") is False, path
             assert page.eval("return document.querySelectorAll('a[href^=\"/account\"]').length;") == 0, path
 
 
@@ -763,6 +768,8 @@ def test_with_accounts_offered_the_homepage_asks_only_who_is_signed_in(page):
     page.wait_for("document.readyState === 'complete'")
     time.sleep(1.5)
     assert shown(page, "link-sign-in-nav") and shown(page, "link-create-account-nav")
+    assert page.eval("return document.querySelector('[data-testid=\"link-footer-premium\"]').getAttribute('href');") \
+        == "/account/premium"
     assert [(c["method"], c["path"]) for c in api_calls(page)] == [("GET", "/api/account/me")]
     assert not any("account-pages" in url for url in page.requests())      # No account page code or styles.
     assert page.eval("return document.querySelector('meta[name=robots]').content;") == "index, follow"
