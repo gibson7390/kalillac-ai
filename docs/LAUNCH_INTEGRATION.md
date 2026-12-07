@@ -622,7 +622,8 @@ push again at the new commit, with authorization.
     * the expired-checkout closure tests (`test_billing_closure_account_wide.py`, `test_billing_closure.py`);
     * the interrupted-rebind tests (`test_v1_transition.py`, `test_v1_transition_postgres.py`: migration-recovery,
       sf-v1-02d);
-  * manifest digest `42c59bb53cbaada5bd701047bc1f492d0391ce2091675056d4a8305126686463` (§0h);
+  * manifest digest `8f0783fab61e4aeba2d4ae4ea4c337686de07f673e7a725962c011d9080789c5` (§0h, plus the password
+    guard's four cases in closure-wiring and sf-v1-02d);
   * no skip in no-skip files or outside `skip-allowlist.txt`;
   * pytest exit 0;
   * negative controls and evidence sanitization as before.
