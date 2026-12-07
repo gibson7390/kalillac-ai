@@ -1827,6 +1827,7 @@ def test_a_credential_source_replaced_during_the_verification_is_refused(tmp_pat
         real(*args, **kwargs)
         source = paths["stripe_secret_key"]
         Path(source + ".new").write_bytes(Path(source).read_bytes())
+        os.chmod(source + ".new", 0o600)                    # root-only like the original: only its identity differs
         os.replace(source + ".new", source)                                        # same content, another file
     monkeypatch.setattr(gate, "handed_credentials_match", then_replaced)
     with pytest.raises(gate.Refused, match="sources changed during the verification"):

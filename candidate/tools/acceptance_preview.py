@@ -262,7 +262,8 @@ def supervise(args):
 #   * the OpenAI key, read without echo, kept in this preview's own root only (secrets/, root-only) and never printed.
 # It sets the preview's spending ceilings to REAL_MODEL_PLAN (at most $3.00 in all, of which at most $2.70 for OpenAI;
 # a FREE scope of $0.05 with a $0.05 request ceiling, below what any single chat reserves, so anonymous and Free
-# requests are refused and only Premium can reach the real model), checked by the application's own loader before
+# requests are refused and only Premium can reach the real model; the four per-account ceilings, which the staging
+# settings require, no higher than their scope's), checked by the application's own loader before
 # anything is written. The ceilings are enforced by the application's database ledger (kalillac_db finance ledger):
 # an attempt is admitted only if its worst-case cost fits, under row locks, before it is sent.
 # `real-model-off` removes the key and restores the simulator's settings. A preview that holds an OpenAI key with
@@ -273,6 +274,9 @@ REAL_MODEL_PLAN = {
     **{f"KALILLAC_FINANCE_{period}_GLOBAL_LIMIT_USD": "3.00" for period in ("DAY", "MONTH")},
     **{f"KALILLAC_FINANCE_{period}_PAID_LIMIT_USD": "2.65" for period in ("DAY", "MONTH")},
     **{f"KALILLAC_FINANCE_{period}_FREE_LIMIT_USD": "0.05" for period in ("DAY", "MONTH")},
+    # Per signed-in account (all four, or the loader refuses): never above the scope's own ceiling.
+    **{f"KALILLAC_FINANCE_ACCOUNT_{period}_PAID_LIMIT_USD": "2.65" for period in ("DAY", "MONTH")},
+    **{f"KALILLAC_FINANCE_ACCOUNT_{period}_FREE_LIMIT_USD": "0.05" for period in ("DAY", "MONTH")},
     **{f"KALILLAC_FINANCE_{period}_OPENAI_LIMIT_USD": "2.70" for period in ("DAY", "MONTH")},
     **{f"KALILLAC_FINANCE_{period}_{provider}_LIMIT_USD": "0.10" for period in ("DAY", "MONTH")
        for provider in ("BRAVE", "TAVILY")},

@@ -341,4 +341,7 @@ def test_the_plan_never_lets_spending_exceed_three_dollars():
         assert plan[f"KALILLAC_FINANCE_{period}_OPENAI_LIMIT_USD"] <= global_limit
         # Free (anonymous and signed-in Free) can never take more than a few cents of the real model.
         assert plan[f"KALILLAC_FINANCE_{period}_FREE_LIMIT_USD"] <= 0.05
+        # Every account ceiling is set and within its scope's ceiling (the staging settings require all four).
+        for scope in ("FREE", "PAID"):
+            assert plan[f"KALILLAC_FINANCE_ACCOUNT_{period}_{scope}_LIMIT_USD"] <= plan[f"KALILLAC_FINANCE_{period}_{scope}_LIMIT_USD"]
     assert plan["KALILLAC_FINANCE_MAX_REQUEST_FREE_USD"] <= plan["KALILLAC_FINANCE_DAY_FREE_LIMIT_USD"]
