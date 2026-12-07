@@ -1021,7 +1021,8 @@ class FakeSystem:
             env = " ".join(f'"{e}"' if " " in e else e for e in system.environment)
             Out.stdout = f"EnvironmentFiles={files}\nEnvironment={env}\nDropInPaths=\n"
         elif argv[1] == "show":
-            Out.stdout = f"LoadState=loaded\nActiveState=active\nMainPID={system.pids.pop(0)}\n"
+            pid = system.pids.pop(0) if len(system.pids) > 1 else system.pids[0]     # the last one stays
+            Out.stdout = f"LoadState=loaded\nActiveState=active\nMainPID={pid}\n"
         return Out()
 
     def bus(self, *args):
@@ -1735,10 +1736,87 @@ def test_the_main_process_must_stay_the_same_throughout_the_verification(tmp_pat
     with pytest.raises(gate.Refused, match="changed during the verification"):
         system.verify_detached()
     system, _ = _detached(tmp_path / "reused")                                    # the PID reused by a new process
-    times = iter(["777", "888"])
-    monkeypatch.setattr(gate, "_start_time", lambda proc, pid: next(times))
+    reads = []
+    monkeypatch.setattr(gate, "_start_time", lambda proc, pid: "777" if not reads.append(1) and len(reads) == 1
+                        else "888")
     with pytest.raises(gate.Refused, match="changed during the verification"):
         system.verify_detached()
+
+
+def _replace_process(system, pid="5151"):
+    """The PID now names another process: same PID, same unit, a later start time."""
+    (system.proc / pid / "stat").write_bytes(f"{pid} (python3) S {' '.join(['0'] * 18)} 888 0\n".encode())
+
+
+def test_a_pid_reused_while_its_environment_is_read_is_refused(tmp_path, portable, monkeypatch):
+    """The environment read must be the process whose identity was captured before it: here the process is
+    replaced (same PID, a new start time) right after its environment was read."""
+    system, _ = _detached(tmp_path)
+    real_open = open
+
+    def opening(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        if str(path).endswith("/5151/environ") and not getattr(opening, "done", False):
+            opening.done = True
+            _replace_process(system)
+        return handle
+    monkeypatch.setattr(gate, "open", opening, raising=False)
+    with pytest.raises(gate.Refused, match="changed during the verification"):
+        system.verify_detached()
+
+
+def test_a_process_replaced_during_the_credential_inspection_stops_it_at_once(tmp_path, portable, monkeypatch):
+    system, _ = _detached(tmp_path)
+    probe = gate._credential_probe()
+    monkeypatch.setattr(gate, "_credential_probe", lambda: probe)
+    copies = []
+    real = probe.handed_copy
+
+    def copy_then_replaced(*args):
+        copies.append(args[1])
+        value = real(*args)
+        _replace_process(system)
+        return value
+    monkeypatch.setattr(probe, "handed_copy", copy_then_replaced)
+    with pytest.raises(gate.Refused, match="changed during the verification"):
+        system.verify_detached()
+    assert len(copies) == 1                       # revalidated after the first copy, not only at the end
+
+
+def _in_place(path, text):
+    with open(path, "r+b") as handle:             # the same file (same inode), new content
+        handle.truncate(0)
+        handle.write(text.encode())
+
+
+@pytest.mark.parametrize("when,match", [
+    ("after-the-copies", "sources changed during the verification"),       # the source edited after the copy check
+    ("source-and-copy", "not the content reviewed before"),                # both edited after the first snapshot
+], ids=["after-the-copies", "source-and-copy"])
+def test_a_credential_changed_in_place_during_the_verification_is_refused(tmp_path, portable, monkeypatch, when,
+                                                                          match):
+    import hashlib
+    system, paths = _detached(tmp_path)
+    source = paths["stripe_secret_key"]
+    before, after = Path(source).read_text(), "stripe_secret_key-rotated\n"
+    identity = (os.stat(source).st_dev, os.stat(source).st_ino)
+    copy = system.proc / "5151" / "root" / "run" / "credentials" / gate.UNIT / "stripe_secret_key"
+    real = gate.handed_credentials_match
+
+    def around(*args, **kwargs):
+        if when == "source-and-copy":
+            _in_place(source, after)
+            _in_place(copy, after)
+        real(*args, **kwargs)
+        if when == "after-the-copies":
+            _in_place(source, after)
+    monkeypatch.setattr(gate, "handed_credentials_match", around)
+    with pytest.raises(gate.Refused, match=match) as refused:
+        system.verify_detached()
+    assert (os.stat(source).st_dev, os.stat(source).st_ino) == identity      # same file: only the content changed
+    shown = str(refused.value)
+    for text in (before, after):
+        assert text.strip() not in shown and hashlib.sha256(text.strip().encode()).hexdigest() not in shown
 
 
 def test_a_credential_source_replaced_during_the_verification_is_refused(tmp_path, portable, monkeypatch):

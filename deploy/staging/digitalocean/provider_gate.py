@@ -38,6 +38,7 @@ The approved values are fixed here (owner approval 2026-12-06, staging settings 
 process could change. Lower ceilings and higher prices are accepted: both make the application refuse sooner.
 Output names settings, never a key. Application behaviour is unchanged: this only decides whether keys are present.
 """
+import hashlib
 import hmac
 import os
 import re
@@ -141,18 +142,23 @@ def running_environ(unit=UNIT, run=subprocess.run, proc="/proc"):
     with open(f"{proc}/{pid}/cgroup", "rb") as handle:
         if not any(line.rstrip().endswith(b"/" + unit.encode()) for line in handle):
             raise Refused(f"the main process does not belong to {unit}")
+    environ = _process_environ(proc, pid)
+    if _service(unit, run) != pid:
+        raise Refused(f"{unit} restarted while it was read")
+    return pid, environ
+
+
+def _process_environ(proc, pid):
     with open(f"{proc}/{pid}/environ", "rb") as handle:
         raw = handle.read(MAX_ENV + 1)
     if len(raw) > MAX_ENV:
         raise Refused("the environment is larger than expected")
-    if _service(unit, run) != pid:
-        raise Refused(f"{unit} restarted while it was read")
     environ = {}
     for entry in raw.split(b"\0"):
         name, sep, value = entry.partition(b"=")
         if sep:
             environ[name.decode("ascii", "replace")] = value.decode("utf-8", "replace")
-    return pid, environ
+    return environ
 
 
 def keys_file_ok(path, owner=0):
@@ -340,7 +346,9 @@ def _credential_file(path, owner):
 def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys=KEYS_FILE, proc="/proc"):
     """Every LoadCredential= of the next start is one reviewed purpose, from exactly its reviewed file, once; no
     source is (or lies under) a mount point, none is the provider key file under another name (a bind mount
-    resolves to the identity of its source), and none holds a provider key. Returns {id: (source, identity)}."""
+    resolves to the identity of its source), and none holds a provider key. Returns the snapshot
+    {id: (source, identity, content digest)}: the digest catches an in-place change the identity cannot. Never
+    printed."""
     seen, points, installed, probe = {}, None, None, None
     key_identity = _identity(keys)
     for entry in entries:
@@ -350,7 +358,7 @@ def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys
         if name not in credentials or source != credentials[name]:
             raise Refused("an unreviewed LoadCredential= credential source for the next start")
         identity = _credential_file(source, owner)
-        if name in seen or identity in [known for _, known in seen.values()]:
+        if name in seen or identity in [known for _, known, _ in seen.values()]:
             raise Refused("a reviewed credential is loaded twice (a duplicate or an alias)")
         if points is None:
             points, installed, probe = _mount_points(proc), _installed_key_values(keys), _credential_probe()
@@ -364,14 +372,19 @@ def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys
             raise Refused(str(error)) from None
         if _carries_provider_key(content, installed):
             raise Refused("a reviewed credential file holds a provider key")
-        seen[name] = (source, identity)
+        seen[name] = (source, identity, _digest(content))
     return seen
 
 
-def handed_credentials_match(unit, pid, environ, sources, keys=KEYS_FILE, proc="/proc"):
+def _digest(content):
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def handed_credentials_match(unit, pid, environ, sources, keys=KEYS_FILE, proc="/proc", still=lambda: None):
     """After the restart, through credential_probe's process-specific check: the process's own credential directory
     (CREDENTIALS_DIRECTORY, read in its mount namespace; missing is refused) holds exactly the reviewed sources'
-    names, each copy equal to its source (by digest; never shown) and none a provider key."""
+    names, each copy equal to its source now and to the content snapshotted before (by digest; never shown), and
+    none a provider key. still() revalidates the process after the listing and after each copy."""
     probe = _credential_probe()
     try:
         folder = probe.handed_directory(unit, pid, environ, own_view_only=True, proc=proc)
@@ -383,10 +396,16 @@ def handed_credentials_match(unit, pid, environ, sources, keys=KEYS_FILE, proc="
             raise Refused("the restarted process holds an unreviewed credential")
         if set(sources) - names:
             raise Refused("the restarted process lacks a credential its configuration loads (a stale process)")
+        still()
         installed = _installed_key_values(keys)
-        for name, (source, _identity_) in sorted(sources.items()):
-            if _carries_provider_key(probe.handed_copy(folder, name, source, pid), installed):
+        for name, (source, _identity_, digest) in sorted(sources.items()):
+            copy = probe.handed_copy(folder, name, source, pid)
+            if not hmac.compare_digest(_digest(copy), digest):
+                raise Refused(f"the copy of {name} handed to process {pid} is not the content reviewed before: a "
+                              "credential changed during the verification")
+            if _carries_provider_key(copy, installed):
                 raise Refused("a credential handed to the restarted process holds a provider key")
+            still()
     except probe.Refused as error:
         raise Refused(str(error)) from None
 
@@ -399,6 +418,14 @@ def _start_time(proc, pid):
         return fields[19].decode("ascii")
     except (OSError, IndexError, UnicodeError):
         raise Refused("the main process's identity cannot be read") from None
+
+
+def _main_process(unit, run, proc):
+    """(pid, start time) of the unit's main process, captured before anything is read from it."""
+    pid = _service(unit, run)
+    started = _start_time(proc, pid)
+    _same_process(unit, run, proc, pid, started)
+    return pid, started
 
 
 def _same_process(unit, run, proc, pid, started):
@@ -458,24 +485,30 @@ def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
 def verify_detached(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=STATE_FILE,
                     credentials=ALLOWED_CREDENTIALS, owner=0):
     """After detach and a restart: a new main process with none of the three names in its environment at all, and
-    whose own credential directory holds exactly copies of the reviewed sources; the same process (PID and start
-    time, in the unit) from the first read to the last, and the same reviewed sources."""
+    whose own credential directory holds exactly copies of the reviewed sources. The process's identity (PID,
+    start time, cgroup) is captured before its environment is read and revalidated after that read, during the
+    credential inspection and immediately before success; the sources' identities and content digests must be the
+    same before and after."""
     with open(state) as handle:
         recorded = handle.read().split()
     if len(recorded) != 2 or recorded[0] != "detached" or not recorded[1].isdigit():
         raise Refused("no detach record: run provider_gate.py detach first")
     sources = effective_absent(unit, keys, credentials, owner, proc)   # after the restart: the configuration ...
-    pid, environ = running_environ(unit, run, proc)
-    started = _start_time(proc, pid)
+    pid, started = _main_process(unit, run, proc)            # identity first: PID, start time, cgroup
+
+    def still():
+        _same_process(unit, run, proc, pid, started)
+    environ = _process_environ(proc, pid)
+    still()                                                   # the environment read is this process's
     if pid == recorded[1]:
         raise Refused("the main process is still the one that held the keys: restart it, then verify again")
     present = [name for name in PROVIDER_KEYS if name in environ]
     if present:
         raise Refused("the running process still has " + ", ".join(present))
-    handed_credentials_match(unit, pid, environ, sources, keys, proc)  # ... and what the new process received
-    if effective_absent(unit, keys, credentials, owner, proc) != sources:
+    handed_credentials_match(unit, pid, environ, sources, keys, proc, still)   # ... what the process received
+    if effective_absent(unit, keys, credentials, owner, proc) != sources:  # identities and content digests
         raise Refused("the unit's credential sources changed during the verification")
-    _same_process(unit, run, proc, pid, started)
+    still()                                                   # immediately before reporting success
     return "PROVIDER_KEYS_ABSENT: the restarted process and systemd's configuration hold no provider key"
 
 
