@@ -23,8 +23,11 @@ whole output of the step it judges and accepts it only if every part agrees with
       deploy/recovery registered <directory> as the recovery target of database D (recovery.py register-target:
       its identity file, format 1, `isolated-rehearsal`, D = `kalillac_dr_` + the first 16 hex of the target id,
       the directory's device and inode). Prints `target=<id>`.
-  restored <directory> --point P --database D --files-root F
-      as `target`, and the database and the FileStore the service is given come from the same verified point:
+  restored <directory> --point P --database D --identity I --files-root F
+      as `target`, and the live qualified database I (`<system identifier>:<oid>`, from `qualified`) is in the
+      cluster deploy/recovery registered for this target (its `system_id`, which recovery.py enforces with the
+      target's own data directory on every connection), and the database and the FileStore the service is given
+      come from the same verified point:
       the receipt restore/restored.json is P's complete restore into this target (no restore/failed.json), and
       F, the served copy of the FileStore outside the target, holds exactly the entries and bytes of
       restore/files (no link, no special file). Prints `files=<n> bytes=<b> tree=<sha256>` (never a name).
@@ -226,6 +229,11 @@ def _small_json(path, what):
 def target(directory, *, database):
     """deploy/recovery's registration of the target (recovery.py register-target): its identity file names this
     very database, `kalillac_dr_` and the first 16 hex of the target id, for this directory (device and inode)."""
+    root, identity = _registration(directory, database=database)
+    return root, identity["id"]
+
+
+def _registration(directory, *, database):
     root = Path(directory)
     if not root.is_absolute() or root.is_symlink() or not root.is_dir():
         raise Refused("the recovery target is not an absolute directory")
@@ -239,7 +247,7 @@ def target(directory, *, database):
     info = root.stat()
     if (identity.get("device"), identity.get("inode")) != (info.st_dev, info.st_ino):
         raise Refused("the identity file was registered for another directory")
-    return root, target_id
+    return root, identity
 
 
 def _tree(root):
@@ -264,11 +272,18 @@ def _tree(root):
     return entries
 
 
-def restored(directory, *, point, database, files_root):
+def restored(directory, *, point, database, identity, files_root):
     """The restored database and the served FileStore come from the same verified recovery point: the target is
-    registered for DB_NAME, its receipt says this point was restored there completely, and the FileStore the service
-    is given (files_root, a copy the service user owns) holds exactly the restored FileStore's entries and bytes."""
-    root, target_id = target(directory, database=database)
+    registered for DB_NAME, the live qualified database (identity) is in the cluster registered for that target, its
+    receipt says this point was restored there completely, and the FileStore the service is given (files_root, a
+    copy the service user owns) holds exactly the restored FileStore's entries and bytes."""
+    root, registration = _registration(directory, database=database)
+    target_id = registration["id"]
+    match = re.fullmatch(r"([1-9][0-9]{0,19}):([1-9][0-9]{0,9})", identity or "")
+    if not match:
+        raise Refused("the qualified database identity is not <system identifier>:<oid>")
+    if not (isinstance(registration.get("system_id"), str) and registration["system_id"] == match.group(1)):
+        raise Refused("the qualified database is not in the cluster registered for this recovery target")
     state = root / "restore"
     if (state / "failed.json").exists() or (state / "failed.json").is_symlink():
         raise Refused("the restore into this target failed (restore/failed.json)")
@@ -325,6 +340,7 @@ def main(argv=None):
     s.add_argument("directory")
     s.add_argument("--point", required=True)
     s.add_argument("--database", required=True)
+    s.add_argument("--identity", required=True)
     s.add_argument("--files-root", required=True)
     try:
         args = parser.parse_args(argv)
@@ -334,7 +350,8 @@ def main(argv=None):
         if args.command == "target":
             print("target=" + target(args.directory, database=args.database)[1])
         elif args.command == "restored":
-            print(restored(args.directory, point=args.point, database=args.database, files_root=args.files_root))
+            print(restored(args.directory, point=args.point, database=args.database, identity=args.identity,
+                           files_root=args.files_root))
         elif args.command == "qualified":
             print("identity=" + qualified(_read(args.output), point=args.point, database=args.database,
                                           revision=args.revision))

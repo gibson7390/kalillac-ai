@@ -364,6 +364,7 @@ def test_the_restore_handoff_order_fenced_until_verified():
         "v1_latch", "acquire_deploy_lock",
         'restorecheck "${fenced[@]}"', "restore_binding qualified",      # the live qualification, judged whole
         'restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME"',
+        '--identity "$IDENTITY" --files-root "$RECOVERY_FILES_ROOT"',     # the qualified database's own cluster
         "traffic_fence_on",                                              # 1. nothing public from here
         "restore_fence_holds rotation $POST_MIGRATION_LOGIN_ROLES",       # the actual fence, before any change
         "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",

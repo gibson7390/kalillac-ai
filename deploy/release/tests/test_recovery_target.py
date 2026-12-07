@@ -27,6 +27,7 @@ _spec.loader.exec_module(binding)
 TARGET_ID = "0123456789abcdef" + "fedcba9876543210"
 DATABASE = "kalillac_dr_0123456789abcdef"
 POINT = "a" * 32
+IDENTITY = "7:16384"           # the registered cluster (system_id "7"), the database oid
 
 
 def target_dir(tmp_path, *, files=None, identity=None, receipt=None):
@@ -80,7 +81,7 @@ def test_anything_but_deploy_recoverys_registration_of_db_name_is_refused(tmp_pa
 def test_the_database_and_the_served_filestore_come_from_the_same_point(tmp_path):
     root = target_dir(tmp_path)
     served = served_copy(tmp_path, root)
-    out = binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(served))
+    out = binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served))
     assert re.fullmatch(r"files=2 bytes=303 tree=[0-9a-f]{64}", out)
     assert "blob" not in out                                     # counts and a digest, never a name
 
@@ -88,7 +89,7 @@ def test_the_database_and_the_served_filestore_come_from_the_same_point(tmp_path
 def test_an_empty_filestore_binds_as_empty(tmp_path):
     root = target_dir(tmp_path, files={})
     served = served_copy(tmp_path, root)
-    assert binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(served)).startswith("files=0 ")
+    assert binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served)).startswith("files=0 ")
 
 
 def _change(served, how):
@@ -108,7 +109,7 @@ def test_a_filestore_that_is_not_exactly_the_points_is_refused(tmp_path, how):
     served = served_copy(tmp_path, root)
     _change(served, how)
     with pytest.raises(binding.Refused, match="is not the restored point's FileStore"):
-        binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(served))
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served))
 
 
 def test_the_live_filestore_of_the_lost_system_is_refused(tmp_path):
@@ -118,7 +119,7 @@ def test_the_live_filestore_of_the_lost_system_is_refused(tmp_path):
     shutil.copytree(root / "restore" / "files", live)
     (live / "ab" / "cd" / "blob-3").write_bytes(b"uploaded after the point")
     with pytest.raises(binding.Refused, match=r"\(1 differing entries\)"):
-        binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(live))
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(live))
 
 
 @pytest.mark.parametrize("receipt, failed, reason", [
@@ -133,13 +134,13 @@ def test_a_receipt_that_is_not_this_points_complete_restore_is_refused(tmp_path,
         (root / "restore" / "failed.json").write_text("{}", encoding="utf-8")
     served = served_copy(tmp_path, root)
     with pytest.raises(binding.Refused, match=reason):
-        binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(served))
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served))
 
 
 def test_the_served_filestore_is_a_copy_outside_the_target(tmp_path):
     root = target_dir(tmp_path)
     with pytest.raises(binding.Refused, match="a copy outside the recovery target"):
-        binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(root / "restore" / "files"))
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(root / "restore" / "files"))
 
 
 def test_a_link_in_the_served_filestore_is_refused(tmp_path):
@@ -150,7 +151,7 @@ def test_a_link_in_the_served_filestore_is_refused(tmp_path):
     except OSError:
         pytest.skip("symbolic links are not available")
     with pytest.raises(binding.Refused, match="symbolic link"):
-        binding.restored(str(root), point=POINT, database=DATABASE, files_root=str(served))
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served))
 
 
 # --- staging accepts the registered kalillac_dr_* name, and nothing that weakens its isolation ----------------------
@@ -245,3 +246,33 @@ def test_the_started_process_must_serve_the_filestore_restored_with_its_database
                                                                                   restored_files, result, reason):
     out = _served(tmp_path, process_root, restored_files)
     assert out.splitlines()[-1] == result and reason in out, out
+
+
+@pytest.mark.parametrize("identity, reason", [
+    ("8:16384", "not in the cluster registered"),             # a same-named database in another cluster
+    ("70:16384", "not in the cluster registered"),
+    ("7", "not <system identifier>:<oid>"), ("", "not <system identifier>:<oid>"),
+    ("7:16384:1", "not <system identifier>:<oid>"), ("07:16384", "not <system identifier>:<oid>"),
+], ids=["other-cluster", "prefix-cluster", "no-oid", "empty", "extra-field", "leading-zero"])
+def test_the_qualified_database_must_be_in_the_targets_registered_cluster(tmp_path, identity, reason):
+    root = target_dir(tmp_path)
+    served = served_copy(tmp_path, root)
+    with pytest.raises(binding.Refused, match=reason):
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=identity, files_root=str(served))
+
+
+@pytest.mark.parametrize("registered", [None, 7, ""], ids=["missing", "not-a-string", "empty"])
+def test_a_registration_without_its_cluster_binds_nothing(tmp_path, registered):
+    root = target_dir(tmp_path, identity={"system_id": registered})
+    served = served_copy(tmp_path, root)
+    with pytest.raises(binding.Refused, match="not in the cluster registered"):
+        binding.restored(str(root), point=POINT, database=DATABASE, identity=IDENTITY, files_root=str(served))
+
+
+def test_the_restored_command_requires_the_qualified_identity(tmp_path):
+    root = target_dir(tmp_path)
+    served = served_copy(tmp_path, root)
+    base = ["restored", str(root), "--point", POINT, "--database", DATABASE, "--files-root", str(served)]
+    assert binding.main(base) == 2                            # argparse: --identity is required
+    assert binding.main(base + ["--identity", IDENTITY]) == 0
+    assert binding.main(base + ["--identity", "8:16384"]) == 2

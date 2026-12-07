@@ -510,12 +510,12 @@ else
     IDENTITY=${BASH_REMATCH[1]}
 fi
 # The database and the FileStore from the same verified point: deploy/recovery's target registered for DB_NAME,
-# its receipt this point's complete restore, and RECOVERY_FILES_ROOT (the copy the service is given) exactly the
+# the qualified database (IDENTITY) in the cluster registered for that target, its receipt this point's complete restore, and RECOVERY_FILES_ROOT (the copy the service is given) exactly the
 # FileStore restored with it. The running process is then shown to use that copy (step 5).
 [[ -n $RECOVERY_TARGET && -n $RECOVERY_FILES_ROOT ]] \
     || die "RECOVERY_TARGET (the registered recovery target) and RECOVERY_FILES_ROOT (the served copy of its FileStore) are required"
 FILESTORE=$(restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME" \
-            --files-root "$RECOVERY_FILES_ROOT") \
+            --identity "$IDENTITY" --files-root "$RECOVERY_FILES_ROOT") \
     || die "the FileStore is not bound to this restore: $FILESTORE"
 [[ $FILESTORE =~ ^files=([0-9]+)\ bytes=[0-9]+\ tree=[0-9a-f]{64}$ ]] || die "the FileStore binding is unreadable"
 RESTORED_FILES=${BASH_REMATCH[1]}

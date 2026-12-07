@@ -396,6 +396,9 @@ test_ops_recovery_evidence::test_a_qualification_without_independent_evidence_is
 test_ops_recovery_evidence::test_a_qualification_without_independent_evidence_is_refused[no_attestation]
 test_ops_recovery_evidence::test_a_qualification_without_independent_evidence_is_refused[no_point]
 test_ops_recovery_evidence::test_a_qualified_rehearsal_counts_only_after_an_attested_restore_of_the_same_point
+test_ops_recovery_evidence::test_a_replayed_backup_success_never_clears_a_newer_backup_failure
+test_ops_recovery_evidence::test_a_replayed_qualification_never_clears_a_newer_failed_rehearsal
+test_ops_recovery_evidence::test_a_replayed_verification_never_clears_a_newer_verification_failure
 test_ops_recovery_evidence::test_a_restore_or_qualification_without_its_target_is_refused[qualify-{"point": "0123456789abcdef0123456789abcdef", "revision": "0034_commercial_checkout_fence", "status": "restore_qualified"}]
 test_ops_recovery_evidence::test_a_restore_or_qualification_without_its_target_is_refused[qualify-{"point": "0123456789abcdef0123456789abcdef", "target": "kalillac", "revision": "0034_commercial_checkout_fence", "status": "restore_qualified"}]
 test_ops_recovery_evidence::test_a_restore_or_qualification_without_its_target_is_refused[qualify-{"point": "0123456789abcdef0123456789abcdef", "target": "kalillac_dr_BBBBBBBBBBBBBBBB", "revision": "0034_commercial_checkout_fence", "status": "restore_qualified"}]
