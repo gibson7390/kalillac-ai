@@ -22,9 +22,12 @@ billable provider key in such a process could spend without the approved $0.50 c
                                   Environment=, every EnvironmentFile), refusing PassEnvironment=,
                                   UnsetEnvironment=, PAMName=, an unreviewed ExecStartPre= and every systemd
                                   credential source except the unit's three reviewed LoadCredential= entries
-                                  (ALLOWED_CREDENTIALS: own ID, own root-only regular file, no link or directory)
+                                  (ALLOWED_CREDENTIALS: own ID, own root-only regular file, no link, directory or
+                                  mount point, not the provider key file's identity, no provider key inside)
     provider_gate.py verify-detached  after the next start: the credentials checked again, a new main process
-                                  with none of the three names and no unreviewed credential in /run/credentials
+                                  with none of the three names whose own credential directory (credential_probe's
+                                  process-specific check) holds exactly copies equal to the reviewed sources; the
+                                  same process (PID, start time, cgroup) and sources from first read to last
 
 There is no rollback below C1: once N1 has migrated the schema and the V1 latch is active, rollback.sh to an earlier
 release is unsupported and is never used. Recovery to an earlier release or database state is the fenced recovery
@@ -232,22 +235,87 @@ ALLOWED_CREDENTIALS = {"kalillac_db_password": PRIVATE + "app",                 
                        "stripe_secret_key": PRIVATE + "stripe_secret_key",        # Stripe test mode, C3
                        "stripe_webhook_secret": PRIVATE + "stripe_webhook_secret"}
 UNNEEDED_CREDENTIAL_PROPS = ("LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted", "ImportCredential")
-RUN_CREDENTIALS = "/run/credentials"
 SYSTEMD = "org.freedesktop.systemd1"
 
 
-def _envcheck():
-    """The release tooling's envcheck.py (installed beside this file in step B4; in the repository, in
-    deploy/release), loaded by path: its typed composition of the next start is reused, not re-implemented."""
+def _release_module(name):
+    """A release-tooling module (installed beside this file in step B4; in the repository, in deploy/release),
+    loaded by path: reused, not re-implemented."""
     import importlib.util
     here = os.path.dirname(os.path.abspath(__file__))
-    for path in (os.path.join(here, "envcheck.py"), os.path.join(here, "..", "..", "release", "envcheck.py")):
+    for path in (os.path.join(here, name + ".py"), os.path.join(here, "..", "..", "release", name + ".py")):
         if os.path.isfile(path):
-            spec = importlib.util.spec_from_file_location("envcheck", path)
+            spec = importlib.util.spec_from_file_location(name, path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module
-    raise Refused("envcheck.py is not installed beside provider_gate.py")
+    raise Refused(f"{name}.py is not installed beside provider_gate.py")
+
+
+def _envcheck():
+    """envcheck.py: its typed composition of the next start."""
+    return _release_module("envcheck")
+
+
+def _credential_probe():
+    """credential_probe.py: its process-specific check of the copies systemd handed a process."""
+    return _release_module("credential_probe")
+
+
+def _identity(path):
+    """(device, inode) that path resolves to (a bind mount resolves to its source), None when it does not exist."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Refused("a credential or the provider key file cannot be examined") from None
+    return st.st_dev, st.st_ino
+
+
+def _mount_points(proc):
+    """Every mount point of systemd's own mount namespace (PID 1, the one that resolves LoadCredential= paths)."""
+    try:
+        with open(f"{proc}/1/mountinfo", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except (OSError, UnicodeError):
+        raise Refused("systemd's mounts cannot be read: a bind-mounted credential cannot be excluded") from None
+    points = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5:
+            raise Refused("systemd's mounts cannot be read: a bind-mounted credential cannot be excluded")
+        points.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
+    points.discard("/")
+    return points
+
+
+def _under_mount_point(path, points):
+    while True:
+        if path in points:
+            return True
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+
+
+def _installed_key_values(keys):
+    """The provider key values of the key file, if it is there (read as root; compared, never shown)."""
+    if not os.path.isfile(keys):
+        return []
+    return [value.strip() for value in read_keys(keys).values() if value.strip()]
+
+
+KEY_NAME = re.compile(r"(?<![A-Za-z0-9_])(" + "|".join(PROVIDER_KEYS) + r")(?![A-Za-z0-9_])")
+
+
+def _carries_provider_key(text, installed):
+    """A credential's content names a provider key or holds one of the installed values (a copy of the key file)."""
+    if KEY_NAME.search(text):
+        return True
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return any(hmac.compare_digest(line.encode(), value.encode()) for line in lines for value in installed)
 
 
 def _credential_file(path, owner):
@@ -269,9 +337,12 @@ def _credential_file(path, owner):
     return st.st_dev, st.st_ino
 
 
-def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0):
-    """Every LoadCredential= of the next start is one reviewed purpose, from exactly its reviewed file, once."""
-    seen_ids, seen_files = set(), set()
+def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys=KEYS_FILE, proc="/proc"):
+    """Every LoadCredential= of the next start is one reviewed purpose, from exactly its reviewed file, once; no
+    source is (or lies under) a mount point, none is the provider key file under another name (a bind mount
+    resolves to the identity of its source), and none holds a provider key. Returns {id: (source, identity)}."""
+    seen, points, installed, probe = {}, None, None, None
+    key_identity = _identity(keys)
     for entry in entries:
         if not (isinstance(entry, list) and len(entry) == 2 and all(isinstance(part, str) for part in entry)):
             raise Refused("a LoadCredential= entry of the next start cannot be read")
@@ -279,33 +350,72 @@ def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0):
         if name not in credentials or source != credentials[name]:
             raise Refused("an unreviewed LoadCredential= credential source for the next start")
         identity = _credential_file(source, owner)
-        if name in seen_ids or identity in seen_files:
+        if name in seen or identity in [known for _, known in seen.values()]:
             raise Refused("a reviewed credential is loaded twice (a duplicate or an alias)")
-        seen_ids.add(name)
-        seen_files.add(identity)
+        if points is None:
+            points, installed, probe = _mount_points(proc), _installed_key_values(keys), _credential_probe()
+        if _under_mount_point(source, points):
+            raise Refused("a reviewed credential file is (or lies under) a mount point: a possible bind-mounted alias")
+        if key_identity is not None and identity == key_identity:
+            raise Refused("a reviewed credential file is the provider key file (an alias)")
+        try:
+            content = probe._secret(probe.Path(source), "a reviewed credential file")
+        except probe.Refused as error:
+            raise Refused(str(error)) from None
+        if _carries_provider_key(content, installed):
+            raise Refused("a reviewed credential file holds a provider key")
+        seen[name] = (source, identity)
+    return seen
 
 
-def running_credentials_reviewed(unit=UNIT, run_credentials=RUN_CREDENTIALS, credentials=ALLOWED_CREDENTIALS):
-    """After the restart: the credentials systemd actually gave the process are reviewed purposes only."""
-    folder = os.path.join(run_credentials, unit)
+def handed_credentials_match(unit, pid, environ, sources, keys=KEYS_FILE, proc="/proc"):
+    """After the restart, through credential_probe's process-specific check: the process's own credential directory
+    (CREDENTIALS_DIRECTORY, read in its mount namespace; missing is refused) holds exactly the reviewed sources'
+    names, each copy equal to its source (by digest; never shown) and none a provider key."""
+    probe = _credential_probe()
     try:
-        names = os.listdir(folder)
-    except FileNotFoundError:
-        return
-    except OSError:
-        raise Refused("the restarted process's credentials cannot be listed") from None
-    unreviewed = [name for name in names if name not in credentials]
-    if unreviewed:
-        raise Refused("the restarted process holds an unreviewed credential")
+        folder = probe.handed_directory(unit, pid, environ, own_view_only=True, proc=proc)
+        try:
+            names = set(os.listdir(folder))
+        except OSError:
+            raise Refused("the restarted process's credentials cannot be listed") from None
+        if names - set(sources):
+            raise Refused("the restarted process holds an unreviewed credential")
+        if set(sources) - names:
+            raise Refused("the restarted process lacks a credential its configuration loads (a stale process)")
+        installed = _installed_key_values(keys)
+        for name, (source, _identity_) in sorted(sources.items()):
+            if _carries_provider_key(probe.handed_copy(folder, name, source, pid), installed):
+                raise Refused("a credential handed to the restarted process holds a provider key")
+    except probe.Refused as error:
+        raise Refused(str(error)) from None
 
 
-def effective_absent(unit=UNIT, keys=KEYS_FILE, credentials=ALLOWED_CREDENTIALS, owner=0):
+def _start_time(proc, pid):
+    """The process's start time (field 22 of /proc/<pid>/stat): with the PID, its identity (a reused PID differs)."""
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as handle:
+            fields = handle.read().rsplit(b")", 1)[1].split()
+        return fields[19].decode("ascii")
+    except (OSError, IndexError, UnicodeError):
+        raise Refused("the main process's identity cannot be read") from None
+
+
+def _same_process(unit, run, proc, pid, started):
+    if _service(unit, run) != pid or _start_time(proc, pid) != started:
+        raise Refused(f"{unit}'s main process changed during the verification")
+    with open(f"{proc}/{pid}/cgroup", "rb") as handle:
+        if not any(line.rstrip().endswith(b"/" + unit.encode()) for line in handle):
+            raise Refused(f"{unit}'s main process changed during the verification")
+
+
+def effective_absent(unit=UNIT, keys=KEYS_FILE, credentials=ALLOWED_CREDENTIALS, owner=0, proc="/proc"):
     """Complete absence for the next start, from systemd's loaded state over D-Bus (envcheck): the key file is not
     named; the composed environment (manager environment, Environment=, every EnvironmentFile, typed and strictly
     parsed) holds none of the three names; no PassEnvironment=, UnsetEnvironment=, PAMName= or unreviewed
     ExecStartPre= could change it; no credential source but the reviewed LoadCredential= files (purpose and
     resolved file identity: reviewed_credentials), and no encrypted, inline or imported credential at all.
-    Anything that cannot be modelled is refused."""
+    Anything that cannot be modelled is refused. Returns the reviewed sources {id: (source, identity)}."""
     envcheck = _envcheck()
     try:
         path = envcheck.bus("call", SYSTEMD, "/org/freedesktop/systemd1", SYSTEMD + ".Manager", "GetUnit", "s",
@@ -323,7 +433,7 @@ def effective_absent(unit=UNIT, keys=KEYS_FILE, credentials=ALLOWED_CREDENTIALS,
         for name in UNNEEDED_CREDENTIAL_PROPS:
             if prop(name):
                 raise Refused(f"unsupported credential source for the next start: {name}= (not needed; refused)")
-        reviewed_credentials(prop("LoadCredential"), credentials, owner)
+        return reviewed_credentials(prop("LoadCredential"), credentials, owner, keys, proc)
     except envcheck.Refuse as error:
         raise Refused("the next start cannot be shown to be free of provider keys: " + str(error)) from None
 
@@ -338,7 +448,7 @@ def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
     except FileNotFoundError:
         pass
     run(["systemctl", "daemon-reload"], check=True, timeout=60)
-    effective_absent(unit, keys, credentials, owner)  # before the restart: complete absence, then recorded
+    effective_absent(unit, keys, credentials, owner, proc)  # before the restart: complete absence, then recorded
     with open(state, "w") as handle:
         handle.write(f"detached {pid}\n")
     return ("PROVIDER_KEYS_DETACHED: systemd's next start holds no provider key (the running process keeps its "
@@ -346,20 +456,26 @@ def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
 
 
 def verify_detached(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=STATE_FILE,
-                    credentials=ALLOWED_CREDENTIALS, owner=0, run_credentials=RUN_CREDENTIALS):
-    """After detach and a restart: a new main process with none of the three names in its environment at all."""
+                    credentials=ALLOWED_CREDENTIALS, owner=0):
+    """After detach and a restart: a new main process with none of the three names in its environment at all, and
+    whose own credential directory holds exactly copies of the reviewed sources; the same process (PID and start
+    time, in the unit) from the first read to the last, and the same reviewed sources."""
     with open(state) as handle:
         recorded = handle.read().split()
     if len(recorded) != 2 or recorded[0] != "detached" or not recorded[1].isdigit():
         raise Refused("no detach record: run provider_gate.py detach first")
-    effective_absent(unit, keys, credentials, owner)  # after the restart: the configuration again ...
+    sources = effective_absent(unit, keys, credentials, owner, proc)   # after the restart: the configuration ...
     pid, environ = running_environ(unit, run, proc)
-    running_credentials_reviewed(unit, run_credentials, credentials)   # ... and what the new process received
+    started = _start_time(proc, pid)
     if pid == recorded[1]:
         raise Refused("the main process is still the one that held the keys: restart it, then verify again")
     present = [name for name in PROVIDER_KEYS if name in environ]
     if present:
         raise Refused("the running process still has " + ", ".join(present))
+    handed_credentials_match(unit, pid, environ, sources, keys, proc)  # ... and what the new process received
+    if effective_absent(unit, keys, credentials, owner, proc) != sources:
+        raise Refused("the unit's credential sources changed during the verification")
+    _same_process(unit, run, proc, pid, started)
     return "PROVIDER_KEYS_ABSENT: the restarted process and systemd's configuration hold no provider key"
 
 

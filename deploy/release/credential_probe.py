@@ -455,6 +455,33 @@ def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(hashlib.sha256(a.encode()).digest(), hashlib.sha256(b.encode()).digest())
 
 
+def handed_directory(unit_name: str, pid: str, env: dict[str, str], *, own_view_only: bool = False,
+                     proc: str | Path | None = None) -> Path:
+    """The directory of the copies systemd handed process <pid>: its CREDENTIALS_DIRECTORY must be systemd's
+    directory for the unit, read through the process's own mount namespace (/proc/<pid>/root). own_view_only: only
+    that view counts (no fallback to this namespace's /run/credentials), and a missing directory is refused."""
+    if env.get("CREDENTIALS_DIRECTORY") != f"/run/credentials/{unit_name}":
+        raise Refused(f"process {pid} does not read its credentials from systemd's directory for {unit_name}")
+    mounted = Path(proc if proc is not None else PROC) / pid / "root" / "run" / "credentials" / unit_name
+    if own_view_only:
+        if mounted.is_symlink() or not mounted.is_dir():
+            raise Refused(f"process {pid} has no credential directory of its own for {unit_name}")
+        return mounted
+    if not mounted.is_dir():
+        mounted = RUN_CREDENTIALS / unit_name
+    return mounted
+
+
+def handed_copy(directory: Path, name: str, source: str, pid: str) -> str:
+    """The copy of <name> handed to the process, refused unless it equals its source file (by digest; never
+    printed): a copy from before the source changed is a stale copy."""
+    copy = _secret(directory / name, f"the copy of {name} handed to process {pid}")
+    if not _same(copy, _secret(Path(source), f"the source of {name}")):
+        raise Refused(f"the copy of {name} handed to process {pid} is not its source file: the process runs on "
+                      "another secret (restart it after the credential changed)")
+    return copy
+
+
 def stripe_confirmed(evidence_path: str, fingerprint: str) -> None:
     """Stripe's own answer that this exact key is a test-mode key: the evidence of candidate/tools/stripe_probes.py
     run with it (its first call answered livemode:false, and no object it saw was live), root's alone."""
@@ -508,20 +535,13 @@ def cmd_stripe_process(args: list[str]) -> str:
     if fallback:
         raise Refused(f"process {pid} has {', '.join(fallback)} in its environment: a fallback competing with the "
                       "systemd credential")
-    if env.get("CREDENTIALS_DIRECTORY") != f"/run/credentials/{unit_name}":
-        raise Refused(f"process {pid} does not read its credentials from systemd's directory for {unit_name}")
+    # The copies the restarted process was handed, as its own mount namespace shows them.
+    mounted = handed_directory(unit_name, pid, env)
     if env.get("KALILLAC_STRIPE_MODE", "").strip() != mode:
         raise Refused(f"process {pid} does not run with KALILLAC_STRIPE_MODE={mode}")
-    # The copies the restarted process was handed, as its own mount namespace shows them.
-    mounted = PROC / pid / "root" / "run" / "credentials" / unit_name
-    if not mounted.is_dir():
-        mounted = RUN_CREDENTIALS / unit_name
     copies = {}
     for name in STRIPE_CREDENTIALS:
-        copy = _secret(mounted / name, f"the copy of {name} handed to process {pid}")
-        if not _same(copy, _secret(Path(paths[name]), f"the source of {name}")):
-            raise Refused(f"the copy of {name} handed to process {pid} is not its source file: the process runs on "
-                          "another secret (restart it after the credential changed)")
+        copy = handed_copy(mounted, name, paths[name], pid)
         if not STRIPE_FORMATS[name].fullmatch(copy):
             raise Refused(f"{name} has an invalid format")
         copies[name] = copy

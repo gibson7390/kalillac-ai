@@ -977,7 +977,7 @@ class FakeSystem:
     """systemd for the application unit: `systemctl show` for the running process, and the D-Bus properties that
     envcheck.next_start_environment composes the next start from."""
     def __init__(self, tmp_path, environ, cgroup_unit=gate.UNIT, pids=("4242", "4242"), env_files=(),
-                 environment=(), manager=(), props=None, credentials=None, run_credentials=None):
+                 environment=(), manager=(), props=None, credentials=None, handed=None, mounts=()):
         self.proc, self.pids, self.calls = tmp_path / "proc", list(pids), []
         self.env_files, self.environment, self.manager = list(env_files), list(environment), list(manager)
         self.props = {"PassEnvironment": [], "UnsetEnvironment": [], "PAMName": "", "LoadCredential": [],
@@ -986,14 +986,24 @@ class FakeSystem:
                       "ExecStartPre": [[argv[0], argv, False, 0, 0, 0, 0, 0, 0, 0] for argv in GUARD_PRE],
                       "ExecStartPreEx": [[argv[0], argv, ["privileged"], 0, 0, 0, 0, 0, 0, 0] for argv in GUARD_PRE],
                       **(props or {})}
-        self.credentials, self.run_credentials = credentials, run_credentials
+        self.credentials, self.gate_keys = credentials, gate.KEYS_FILE
         tmp_path.mkdir(parents=True, exist_ok=True)
+        (self.proc / "1").mkdir(parents=True, exist_ok=True)              # systemd's mounts (bind mounts show here)
+        escape = lambda p: str(p).replace("\\", "\\134").replace(" ", "\\040")      # noqa: E731  (mountinfo)
+        (self.proc / "1" / "mountinfo").write_bytes("".join(
+            f"{n} 1 8:1 / {escape(point)} rw - ext4 /dev/vda1 rw\n" for n, point in enumerate(["/", *mounts], 20)).encode())
         self.keys = tmp_path / "provider-keys.env"
         self.keys.write_bytes("".join(f"{k}={v}\n" for k, v in KEYS.items()).encode())
         for pid in set(pids):
             (self.proc / pid).mkdir(parents=True, exist_ok=True)
             (self.proc / pid / "cgroup").write_bytes(f"0::/system.slice/{cgroup_unit}\n".encode())
             (self.proc / pid / "environ").write_bytes(b"\0".join(f"{k}={v}".encode() for k, v in environ.items()))
+            (self.proc / pid / "stat").write_bytes(f"{pid} (python3) S {' '.join(['0'] * 18)} 777 0\n".encode())
+            if handed is not None:                    # the copies systemd handed it, in its own mount namespace
+                folder = self.proc / pid / "root" / "run" / "credentials" / gate.UNIT
+                folder.mkdir(parents=True, exist_ok=True)
+                for name, content in handed.items():
+                    (folder / name).write_bytes(content.encode())
         self.base, self.state = tmp_path / "systemd", str(tmp_path / "gate.pid")
         (self.base / (gate.UNIT + ".d")).mkdir(parents=True)
         self.envcheck = _load(RELEASE / "envcheck.py", "envcheck_for_gate")
@@ -1047,16 +1057,16 @@ class FakeSystem:
         """The allowlist, owner and credentials directory of this fake, where the gate accepts them."""
         import inspect
         accepted = inspect.signature(function).parameters
-        extra = {"credentials": self.credentials, "owner": OWNER, "run_credentials": self.run_credentials}
+        extra = {"credentials": self.credentials, "owner": OWNER}
         return {k: v for k, v in extra.items() if k in accepted and v is not None}
 
     def detach(self):
-        return self._with_envcheck(lambda: gate.detach(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc),
+        return self._with_envcheck(lambda: gate.detach(keys=self.gate_keys, run=self.run, proc=str(self.proc),
                                                        base=str(self.base), state=self.state,
                                                        **self._extra(gate.detach)))
 
     def verify_detached(self):
-        return self._with_envcheck(lambda: gate.verify_detached(keys=gate.KEYS_FILE, run=self.run,
+        return self._with_envcheck(lambda: gate.verify_detached(keys=self.gate_keys, run=self.run,
                                                                 proc=str(self.proc), state=self.state,
                                                                 **self._extra(gate.verify_detached)))
 
@@ -1183,9 +1193,13 @@ def test_the_gate_reuses_the_release_tooling_s_envcheck_and_b4_installs_it():
     module = gate._envcheck()
     assert Path(module.__file__).resolve() == (RELEASE / "envcheck.py").resolve()
     assert "reviewed_pre" in module.next_start_environment.__code__.co_varnames
+    probe = gate._credential_probe()             # the process-specific copy check, shared with stripe-process
+    assert Path(probe.__file__).resolve() == (RELEASE / "credential_probe.py").resolve()
+    assert "handed_copy" in probe.cmd_stripe_process.__code__.co_names
     install = [line for line in (KIT / "README.md").read_text(encoding="utf-8").splitlines()
                if "/usr/local/lib/kalillac-staging/" in line and line.strip().startswith("install -o root")]
     assert install and "../../release/envcheck.py" in install[0] and "provider_gate.py" in install[0]
+    assert "../../release/credential_probe.py" in install[0]
 
 
 def test_a_commented_key_name_in_another_env_file_is_not_a_key(tmp_path):
@@ -1214,7 +1228,7 @@ def test_verify_detached_needs_a_detach_record(tmp_path):
         system.verify_detached()
 
 
-def test_the_whole_provider_sequence_from_n1_to_detached(tmp_path):
+def test_the_whole_provider_sequence_from_n1_to_detached(tmp_path, portable):
     """N1 (no keys) -> C1b -> attach -> the tooling's restart under C1-staging-providers -> verify -> later starts
     (C2/C3, the fenced restore handoff) admitted with the safeguards -> detach -> restart -> verify-detached; a start
     without the safeguards that still has the keys is refused at every point."""
@@ -1233,7 +1247,9 @@ def test_the_whole_provider_sequence_from_n1_to_detached(tmp_path):
     with pytest.raises(gate.Refused):
         gate.startcheck({**N1, **KEYS})                                              # no safeguards: refused
     assert restarted.detach().startswith("PROVIDER_KEYS_DETACHED")
-    clean = FakeSystem(tmp_path / "clean", C1, pids=("6161", "6161"))
+    paths = _creds(tmp_path / "c")
+    clean = FakeSystem(tmp_path / "clean", {**C1, "CREDENTIALS_DIRECTORY": f"/run/credentials/{gate.UNIT}"},
+                       pids=("6161",) * 3, props=_load_creds(paths), credentials=paths, handed=_contents(paths))
     clean.state = restarted.state
     assert clean.verify_detached().startswith("PROVIDER_KEYS_ABSENT")
 
@@ -1539,10 +1555,38 @@ def _creds(tmp_path, mode=0o600):
     paths = {}
     for name in CRED_IDS:
         path = folder / name
-        path.write_bytes(b"x\n")
+        path.write_bytes(f"{name}-value\n".encode())
         os.chmod(path, mode)
         paths[name] = os.path.abspath(path)
     return paths
+
+
+def _contents(paths):
+    return {name: Path(path).read_text() for name, path in paths.items()}
+
+
+@pytest.fixture
+def portable():
+    """Windows has no POSIX owner or mode bits: there, and only there, the root-only check is relaxed; every other
+    check of a credential file (link, type, hard link, identity, mounts, content) runs as on Linux."""
+    if os.name == "posix":
+        yield
+        return
+    real = gate._credential_file
+
+    def credential_file(path, owner):
+        try:
+            return real(path, owner)
+        except gate.Refused as error:
+            if "not root-only" not in str(error):
+                raise
+            st = os.stat(path)
+            return st.st_dev, st.st_ino
+    gate._credential_file = credential_file
+    try:
+        yield
+    finally:
+        gate._credential_file = real
 
 
 def _load_creds(paths, **override):
@@ -1609,30 +1653,147 @@ def test_detach_accepts_exactly_the_reviewed_credentials(tmp_path):
     assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
 
 
-def _running_credentials(tmp_path, names):
-    folder = tmp_path / "run-credentials" / gate.UNIT
-    folder.mkdir(parents=True)
-    for name in names:
-        (folder / name).write_bytes(b"x")
-    return str(tmp_path / "run-credentials")
+CRED_DIR = {"CREDENTIALS_DIRECTORY": f"/run/credentials/{gate.UNIT}"}
 
 
-@pytest.mark.parametrize("names", [["openai_api_key"], ["kalillac_db_password", "brave"], ["provider-keys.env"]])
-def test_after_the_restart_the_process_holds_no_unreviewed_credential(tmp_path, names):
+def _detached(tmp_path, paths=None, handed="same", environ=CRED_DIR, pids=("5151",) * 3, **kwargs):
+    """After detach and the restart: the next start loads `paths`; the new process (5151) was handed `handed`."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     Path(tmp_path / "gate.pid").write_text("detached 4242\n")
-    system = FakeSystem(tmp_path / "s", C1, pids=("5151", "5151"),
-                        run_credentials=_running_credentials(tmp_path, names))
+    paths = paths or _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path / "s", {**C1, **environ}, pids=pids, props=_load_creds(paths), credentials=paths,
+                        handed=_contents(paths) if handed == "same" else handed, **kwargs)
     system.state = str(tmp_path / "gate.pid")
-    with pytest.raises(gate.Refused, match="credential"):
+    return system, paths
+
+
+def test_after_the_restart_copies_of_exactly_the_reviewed_sources_are_accepted(tmp_path, portable):
+    system, _ = _detached(tmp_path)
+    assert system.verify_detached().startswith("PROVIDER_KEYS_ABSENT")
+    paths = _creds(tmp_path / "db-only")
+    only_db = {"kalillac_db_password": paths["kalillac_db_password"]}            # before C3: the database only
+    system, _ = _detached(tmp_path / "db", paths=only_db)
+    assert system.verify_detached().startswith("PROVIDER_KEYS_ABSENT")
+
+
+def _stale(p):
+    return {**_contents(p), "kalillac_db_password": "the password before the rotation\n"}
+
+
+def _without(p, name):
+    return {n: c for n, c in _contents(p).items() if n != name}
+
+
+@pytest.mark.parametrize("handed,environ,match", [
+    (None, CRED_DIR, "no credential directory"),                                     # no directory of its own
+    ("same", {"CREDENTIALS_DIRECTORY": "/tmp/elsewhere"}, "systemd's directory"),
+    ("same", {}, "systemd's directory"),
+    (_stale, CRED_DIR, "is not its source file"),                                    # a stale copy
+    (lambda p: {**_contents(p), "openai_api_key": "x"}, CRED_DIR, "unreviewed credential"),
+    (lambda p: {**_contents(p), "provider-keys.env": "x"}, CRED_DIR, "unreviewed credential"),
+    (lambda p: _without(p, "stripe_webhook_secret"), CRED_DIR, "lacks a credential"),
+    (lambda p: {**_contents(p), "stripe_secret_key": "OPENAI_API_KEY=sk-test\n"}, CRED_DIR, "not its source"),
+], ids=["no-directory", "other-directory", "no-credentials-directory", "stale-copy", "unexpected",
+        "key-file-name", "missing-copy", "copy-is-not-the-source"])
+def test_after_the_restart_the_process_s_own_copies_must_be_exactly_the_reviewed_sources(tmp_path, portable,
+                                                                                         handed, environ, match):
+    paths = _creds(tmp_path / "c")
+    system, _ = _detached(tmp_path, paths, handed(paths) if callable(handed) else handed, environ)
+    with pytest.raises(gate.Refused, match=match) as refused:
+        system.verify_detached()
+    shown = str(refused.value)                       # names may appear; no value (one-letter fakes aside) does
+    assert not any(value.strip() in shown for value in (*_contents(paths).values(), *KEYS.values()) if len(value) > 3)
+
+
+def test_a_host_view_of_the_copies_does_not_stand_in_for_the_process_s_own(tmp_path, portable, monkeypatch):
+    paths = _creds(tmp_path / "c")
+    host = tmp_path / "run-credentials" / gate.UNIT                       # what this namespace sees, not the process
+    host.mkdir(parents=True)
+    for name, content in _contents(paths).items():
+        (host / name).write_bytes(content.encode())
+    probe = gate._credential_probe()
+    monkeypatch.setattr(gate, "_credential_probe", lambda: probe)
+    monkeypatch.setattr(probe, "RUN_CREDENTIALS", tmp_path / "run-credentials")
+    system, _ = _detached(tmp_path, paths, handed=None)
+    with pytest.raises(gate.Refused, match="no credential directory"):
         system.verify_detached()
 
 
-def test_after_the_restart_reviewed_credentials_only_are_accepted(tmp_path):
-    Path(tmp_path / "gate.pid").write_text("detached 4242\n")
-    system = FakeSystem(tmp_path / "s", C1, pids=("5151", "5151"),
-                        run_credentials=_running_credentials(tmp_path, ["kalillac_db_password", "stripe_secret_key"]))
-    system.state = str(tmp_path / "gate.pid")
-    assert system.verify_detached().startswith("PROVIDER_KEYS_ABSENT")
+@pytest.mark.parametrize("value", ["sk-test", "tvly-x"])
+def test_a_credential_carrying_an_installed_provider_key_is_refused(tmp_path, portable, value):
+    paths = _creds(tmp_path / "c")
+    Path(paths["stripe_webhook_secret"]).write_text(value + "\n")               # a copy of a key, at a reviewed path
+    system, _ = _detached(tmp_path, paths)
+    system.gate_keys = str(system.keys)                                           # the installed provider key file
+    with pytest.raises(gate.Refused, match="holds a provider key") as refused:
+        system.verify_detached()
+    assert value not in str(refused.value)
+
+
+def test_the_main_process_must_stay_the_same_throughout_the_verification(tmp_path, portable, monkeypatch):
+    system, _ = _detached(tmp_path, pids=("5151", "5151", "6161"))                # restarted before the last read
+    with pytest.raises(gate.Refused, match="changed during the verification"):
+        system.verify_detached()
+    system, _ = _detached(tmp_path / "reused")                                    # the PID reused by a new process
+    times = iter(["777", "888"])
+    monkeypatch.setattr(gate, "_start_time", lambda proc, pid: next(times))
+    with pytest.raises(gate.Refused, match="changed during the verification"):
+        system.verify_detached()
+
+
+def test_a_credential_source_replaced_during_the_verification_is_refused(tmp_path, portable, monkeypatch):
+    system, paths = _detached(tmp_path)
+    real = gate.handed_credentials_match
+
+    def then_replaced(*args, **kwargs):
+        real(*args, **kwargs)
+        source = paths["stripe_secret_key"]
+        Path(source + ".new").write_bytes(Path(source).read_bytes())
+        os.replace(source + ".new", source)                                        # same content, another file
+    monkeypatch.setattr(gate, "handed_credentials_match", then_replaced)
+    with pytest.raises(gate.Refused, match="sources changed during the verification"):
+        system.verify_detached()
+
+
+def test_detach_refuses_a_reviewed_source_that_is_the_provider_key_file(tmp_path, portable):
+    paths = _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths)
+    system.gate_keys = paths["stripe_secret_key"]          # the key file resolves to it: a bind mount of one onto the other
+    with pytest.raises(gate.Refused, match="provider key file"):
+        system.detach()
+    assert not Path(system.state).exists()
+
+
+@pytest.mark.parametrize("mounted", [lambda p: p["stripe_secret_key"], lambda p: os.path.dirname(p["stripe_secret_key"])],
+                         ids=["the-file", "its-directory"])
+def test_detach_refuses_a_bind_mounted_credential_source(tmp_path, portable, mounted):
+    paths = _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths, mounts=[mounted(paths)])
+    with pytest.raises(gate.Refused, match="mount point"):
+        system.detach()
+    assert not Path(system.state).exists()
+
+
+def test_detach_refuses_when_systemd_s_mounts_cannot_be_read(tmp_path, portable):
+    paths = _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths)
+    (system.proc / "1" / "mountinfo").unlink()
+    with pytest.raises(gate.Refused, match="mounts cannot be read"):
+        system.detach()
+
+
+def test_detach_refuses_a_reviewed_source_holding_a_provider_key(tmp_path, portable):
+    paths = _creds(tmp_path / "c")
+    Path(paths["stripe_secret_key"]).write_text("OPENAI_API_KEY=sk-other\n")      # a key file copied over it
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths)
+    with pytest.raises(gate.Refused, match="holds a provider key"):
+        system.detach()
+
+
+def test_detach_accepts_the_reviewed_sources_on_any_platform(tmp_path, portable):
+    paths = _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths, mounts=["/boot", "/run"])
+    assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
 
 
 # ======================================================== admin: rename(2) of two names for one inode does nothing

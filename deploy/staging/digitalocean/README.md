@@ -145,7 +145,7 @@ documentation as of 2026-12-06.
 
    ```
    install -d -o root -g root -m 755 /usr/local/lib/kalillac-staging
-   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py staging_deadline.py ../../release/envcheck.py /usr/local/lib/kalillac-staging/
+   install -o root -g root -m 644 staging_isolation.py provider_gate.py install_credential.py staging_deadline.py ../../release/envcheck.py ../../release/credential_probe.py /usr/local/lib/kalillac-staging/
    install -o root -g root -m 644 units/staging-isolation.service units/cloudflared-staging.service units/staging-deadline.service units/staging-deadline.timer /etc/systemd/system/
    install -d -o root -g root -m 700 /etc/staging-isolation
    python3 -I /usr/local/lib/kalillac-staging/install_credential.py production-origins /etc/staging-isolation/production-origins
@@ -243,10 +243,13 @@ must print `PROVIDER_KEYS_DETACHED` (the next start composed by the release tool
 environment, `Environment=` and every `EnvironmentFile`, holds no provider key; `PassEnvironment=`,
 `UnsetEnvironment=`, `PAMName=` and an unreviewed `ExecStartPre=` are refused; of systemd credentials only the
 unit's three reviewed `LoadCredential=` entries are admitted, each its own ID at its own root-only regular file
-under `/etc/kalillac-rehearsal/private/`, so a directory, link, hard link, credstore name or any other credential
-source is refused); restart the application; then `provider_gate.py
-verify-detached` must print `PROVIDER_KEYS_ABSENT` (the unit's credentials are checked again, then a new main process with none
-of the three names and no credential beyond the reviewed three in `/run/credentials/<unit>`).
+under `/etc/kalillac-rehearsal/private/`, so a directory, link, hard link, mount point (a bind-mounted alias), the
+provider key file under another name, a file holding a provider key, a credstore name or any other credential
+source is refused); restart the application; then `provider_gate.py verify-detached` must print
+`PROVIDER_KEYS_ABSENT` (the unit's credentials are checked again; a new main process has none of the three names;
+its own credential directory, read through `/proc/<pid>/root` with `credential_probe.py`'s check, holds exactly
+the reviewed credentials, each equal to its source; a missing directory, a stale or unexpected copy, or a process
+or source that changes during the check is refused).
 
 The migration, backup and configuration-change windows with their forced failures; then real password recovery
 by email and Stripe billing in test mode (including the test-mode confirmation and the webhook rotation); then
