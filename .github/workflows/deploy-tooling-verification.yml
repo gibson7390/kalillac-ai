@@ -88,6 +88,12 @@ jobs:
           sudo bash deploy/release/tests/disposable-systemd.sh "$RUNNER_TEMP/package" "$RUNNER_TEMP/evidence"
           "$RUNNER_TEMP/probe-venv/bin/python" "$GITHUB_WORKSPACE/candidate"
 
+      # envcheck's staging admission against this runner's own systemd (ubuntu-24.04, as on the staging server):
+      # the typed ExecStartPreEx shape and "+" flag it relies on, the exact drop-in admitted, every variant refused.
+      - name: The staging guard drop-in against real systemd (typed ExecStartPreEx, exact ordered guards)
+        if: ${{ !cancelled() }}
+        run: sudo python3 -I deploy/staging/digitalocean/tests/real_systemd_guards.py
+
       - name: Keep the logs
         if: always()
         uses: actions/upload-artifact@v4

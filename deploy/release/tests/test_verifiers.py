@@ -245,8 +245,28 @@ def fake_bus(pre, manager=()):
     return bus
 
 
-def _compose(monkeypatch, pre, service, reviewed):
+EX_TYPE = "a(sasasttttuii)"
+
+
+def ex_of(pre):
+    """ExecStartPreEx for the same entries: flags instead of the ignore-failure bool; "+" is "privileged"."""
+    return [[e[0], e[1], ["privileged"] + (["ignore-failure"] if e[2] else []), 0, 0, 0, 0, 0, 0, 0] for e in pre]
+
+
+def fake_bus_typed(ex, ex_type=EX_TYPE):
+    def bus_typed(*args):
+        if args[-1] != "ExecStartPreEx":
+            raise AssertionError("only ExecStartPreEx is read typed")
+        if ex is None:
+            raise envcheck.Refuse("cannot read systemd state over D-Bus (busctl)")
+        return {"type": ex_type, "data": ex}
+    return bus_typed
+
+
+def _compose(monkeypatch, pre, service, reviewed, ex="same", ex_type=EX_TYPE):
     monkeypatch.setattr(envcheck, "bus", fake_bus(pre))
+    monkeypatch.setattr(envcheck, "bus_typed", fake_bus_typed(ex_of(pre) if ex == "same" else ex, ex_type),
+                        raising=False)
     return envcheck.next_start_environment(service, envcheck.reviewed_set(reviewed, service))
 
 
@@ -293,6 +313,7 @@ def test_no_other_reviewed_set_exists(name):
 
 def _cli(monkeypatch, capsys, service, *extra):
     monkeypatch.setattr(envcheck, "bus", fake_bus([_pre(g) for g in GUARDS], ["%s=%s" % kv for kv in GOOD.items()]))
+    monkeypatch.setattr(envcheck, "bus_typed", fake_bus_typed(ex_of([_pre(g) for g in GUARDS])), raising=False)
     code = envcheck.main(["--service", service, "--flags-off", ARGS.flags_off, "--flags-on", ARGS.flags_on,
                           "--flag-values", ARGS.flag_values, "--model", ARGS.model, *extra])
     return code, capsys.readouterr().out.strip().splitlines()[-1]
@@ -304,3 +325,54 @@ def test_the_command_line_admits_the_guards_only_for_staging(monkeypatch, capsys
     for service, extra in ((REHEARSAL, ()), (PRODUCTION, ()), (PRODUCTION, ("--reviewed-pre", "staging-guards"))):
         code, line = _cli(monkeypatch, capsys, service, *extra)
         assert code == 1 and line.startswith("ENV_CHECK_FAILED")
+
+
+GOOD_PRE = [_pre(g) for g in GUARDS]
+
+
+@pytest.mark.parametrize("pre", [
+    GOOD_PRE[:2],                                                                  # a subset
+    GOOD_PRE[1:],
+    GOOD_PRE[:1],                                                                  # one guard only
+    [GOOD_PRE[1], GOOD_PRE[0], GOOD_PRE[2]],                                       # reordered
+    [*GOOD_PRE, GOOD_PRE[2]],                                                      # a duplicate
+    [GOOD_PRE[0], GOOD_PRE[0], GOOD_PRE[2]],                                       # a duplicate replacing one
+], ids=["first-two", "last-two", "one", "reordered", "duplicate-added", "duplicate-replacing"])
+def test_staging_requires_the_complete_ordered_list_of_the_three_guards(monkeypatch, pre):
+    with pytest.raises(envcheck.Refuse, match="ExecStartPre"):
+        _compose(monkeypatch, pre, REHEARSAL, "staging-guards")
+
+
+def _flags(*flags):
+    return [[g[0], list(g), list(f), 0, 0, 0, 0, 0, 0, 0] for g, f in zip(GUARDS, flags)]
+
+
+@pytest.mark.parametrize("ex,ex_type", [
+    (_flags([], ["privileged"], ["privileged"]), EX_TYPE),                         # "+" missing on one
+    (_flags(["privileged", "ignore-failure"], ["privileged"], ["privileged"]), EX_TYPE),   # "-+"
+    (_flags(["privileged"], ["privileged", "no-setuid"], ["privileged"]), EX_TYPE),
+    (_flags(["privileged"], ["privileged"], ["no-setuid"]), EX_TYPE),              # "!" instead of "+"
+    (_flags(["privileged"], ["privileged"], ["privileged", "privileged"]), EX_TYPE),
+    (_flags(["privileged"], ["privileged"], ["privileged"]), "a(sasbttttuii)"),    # the untyped form
+    (None, EX_TYPE),                                                               # property not available
+    ([[g[0], list(g), ["privileged"]] for g in GUARDS], EX_TYPE),                  # truncated entries
+    ([[g[0], list(g), "privileged", 0, 0, 0, 0, 0, 0, 0] for g in GUARDS], EX_TYPE),   # flags not an array
+    (_flags(["privileged"], ["privileged"]), EX_TYPE),                             # Ex lists fewer than ExecStartPre
+], ids=["not-privileged", "ignore-failure", "extra-flag", "no-setuid", "repeated-flag", "untyped",
+        "missing-property", "truncated", "flags-not-array", "ex-disagrees"])
+def test_staging_verifies_the_privilege_flags_from_typed_exec_start_pre_ex(monkeypatch, ex, ex_type):
+    with pytest.raises(envcheck.Refuse):
+        _compose(monkeypatch, GOOD_PRE, REHEARSAL, "staging-guards", ex=ex, ex_type=ex_type)
+
+
+def test_staging_accepts_the_exact_guards_with_exactly_the_privileged_flag(monkeypatch):
+    env, _ = _compose(monkeypatch, GOOD_PRE, REHEARSAL, "staging-guards",
+                      ex=_flags(["privileged"], ["privileged"], ["privileged"]))
+    assert env == {}
+
+
+def test_production_never_reads_exec_start_pre_ex_and_refuses_as_before(monkeypatch):
+    monkeypatch.setattr(envcheck, "bus", fake_bus(GOOD_PRE))
+    monkeypatch.setattr(envcheck, "bus_typed", fake_bus_typed(None), raising=False)
+    with pytest.raises(envcheck.Refuse, match="unsupported: the unit has ExecStartPre="):
+        envcheck.next_start_environment(PRODUCTION, envcheck.reviewed_set("", PRODUCTION))

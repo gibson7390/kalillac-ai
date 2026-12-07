@@ -241,9 +241,12 @@ refused rather than allowed to spend.
 **Removing the keys** (end of phase D, or before any start that must run without them): `provider_gate.py detach`
 must print `PROVIDER_KEYS_DETACHED` (the next start composed by the release tooling's `envcheck.py`, manager
 environment, `Environment=` and every `EnvironmentFile`, holds no provider key; `PassEnvironment=`,
-`UnsetEnvironment=`, `PAMName=`, an unreviewed `ExecStartPre=` and any credential naming a provider key are
-refused); restart the application; then `provider_gate.py
-verify-detached` must print `PROVIDER_KEYS_ABSENT` (a new main process with none of the three names).
+`UnsetEnvironment=`, `PAMName=` and an unreviewed `ExecStartPre=` are refused; of systemd credentials only the
+unit's three reviewed `LoadCredential=` entries are admitted, each its own ID at its own root-only regular file
+under `/etc/kalillac-rehearsal/private/`, so a directory, link, hard link, credstore name or any other credential
+source is refused); restart the application; then `provider_gate.py
+verify-detached` must print `PROVIDER_KEYS_ABSENT` (the unit's credentials are checked again, then a new main process with none
+of the three names and no credential beyond the reviewed three in `/run/credentials/<unit>`).
 
 The migration, backup and configuration-change windows with their forced failures; then real password recovery
 by email and Stripe billing in test mode (including the test-mode confirmation and the webhook rotation); then

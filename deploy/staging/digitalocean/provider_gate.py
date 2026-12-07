@@ -20,9 +20,11 @@ billable provider key in such a process could spend without the approved $0.50 c
     provider_gate.py detach       removes the drop-in and proves complete absence for the next start with the
                                   release tooling's typed composition (envcheck.py: manager environment,
                                   Environment=, every EnvironmentFile), refusing PassEnvironment=,
-                                  UnsetEnvironment=, PAMName=, an unreviewed ExecStartPre= and any systemd
-                                  credential that names a provider key or the key file
-    provider_gate.py verify-detached  after the next start: a new main process with none of the three names
+                                  UnsetEnvironment=, PAMName=, an unreviewed ExecStartPre= and every systemd
+                                  credential source except the unit's three reviewed LoadCredential= entries
+                                  (ALLOWED_CREDENTIALS: own ID, own root-only regular file, no link or directory)
+    provider_gate.py verify-detached  after the next start: the credentials checked again, a new main process
+                                  with none of the three names and no unreviewed credential in /run/credentials
 
 There is no rollback below C1: once N1 has migrated the schema and the V1 latch is active, rollback.sh to an earlier
 release is unsupported and is never used. Recovery to an earlier release or database state is the fenced recovery
@@ -36,6 +38,7 @@ Output names settings, never a key. Application behaviour is unchanged: this onl
 import hmac
 import os
 import re
+import stat
 import subprocess
 import sys
 from decimal import Decimal, InvalidOperation
@@ -222,8 +225,14 @@ def verify(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=ST
             "BRAVE_API_KEY and TAVILY_API_KEY equal the installed values; the approved ceilings are in force")
 
 
-CREDENTIAL_PROPS = ("LoadCredential", "LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted")
-PROVIDER_WORDS = ("openai", "brave", "tavily", "provider")
+# The rehearsal unit's only systemd credentials (STAGING_REHEARSAL.md section 1 step 4 and section 4 step 4;
+# staging.env.draft RUNTIME_CREDENTIALS): purpose (credential ID) -> the exact file. Any other source is refused.
+PRIVATE = "/etc/kalillac-rehearsal/private/"
+ALLOWED_CREDENTIALS = {"kalillac_db_password": PRIVATE + "app",                   # the application's database login
+                       "stripe_secret_key": PRIVATE + "stripe_secret_key",        # Stripe test mode, C3
+                       "stripe_webhook_secret": PRIVATE + "stripe_webhook_secret"}
+UNNEEDED_CREDENTIAL_PROPS = ("LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted", "ImportCredential")
+RUN_CREDENTIALS = "/run/credentials"
 SYSTEMD = "org.freedesktop.systemd1"
 
 
@@ -241,12 +250,62 @@ def _envcheck():
     raise Refused("envcheck.py is not installed beside provider_gate.py")
 
 
-def effective_absent(unit=UNIT, keys=KEYS_FILE):
+def _credential_file(path, owner):
+    """(device, inode) of a reviewed credential file: an absolute path that resolves to itself (no symlink anywhere
+    on it), a regular file (never a directory of credentials), its only name (no hard-link alias, such as of the
+    provider key file), owned by root and readable by no one else."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Refused("a reviewed credential file is missing") from None
+    if stat.S_ISLNK(st.st_mode) or os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.abspath(path)):
+        raise Refused("a reviewed credential is loaded through a symbolic link (an alias)")
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused("a reviewed credential is loaded from a directory or a non-regular file")
+    if st.st_nlink != 1:
+        raise Refused("a reviewed credential file has another name (a hard-link alias)")
+    if st.st_uid != owner or st.st_mode & 0o077:
+        raise Refused("a reviewed credential file is not root-only")
+    return st.st_dev, st.st_ino
+
+
+def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0):
+    """Every LoadCredential= of the next start is one reviewed purpose, from exactly its reviewed file, once."""
+    seen_ids, seen_files = set(), set()
+    for entry in entries:
+        if not (isinstance(entry, list) and len(entry) == 2 and all(isinstance(part, str) for part in entry)):
+            raise Refused("a LoadCredential= entry of the next start cannot be read")
+        name, source = entry
+        if name not in credentials or source != credentials[name]:
+            raise Refused("an unreviewed LoadCredential= credential source for the next start")
+        identity = _credential_file(source, owner)
+        if name in seen_ids or identity in seen_files:
+            raise Refused("a reviewed credential is loaded twice (a duplicate or an alias)")
+        seen_ids.add(name)
+        seen_files.add(identity)
+
+
+def running_credentials_reviewed(unit=UNIT, run_credentials=RUN_CREDENTIALS, credentials=ALLOWED_CREDENTIALS):
+    """After the restart: the credentials systemd actually gave the process are reviewed purposes only."""
+    folder = os.path.join(run_credentials, unit)
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise Refused("the restarted process's credentials cannot be listed") from None
+    unreviewed = [name for name in names if name not in credentials]
+    if unreviewed:
+        raise Refused("the restarted process holds an unreviewed credential")
+
+
+def effective_absent(unit=UNIT, keys=KEYS_FILE, credentials=ALLOWED_CREDENTIALS, owner=0):
     """Complete absence for the next start, from systemd's loaded state over D-Bus (envcheck): the key file is not
     named; the composed environment (manager environment, Environment=, every EnvironmentFile, typed and strictly
     parsed) holds none of the three names; no PassEnvironment=, UnsetEnvironment=, PAMName= or unreviewed
-    ExecStartPre= could change it; and no systemd credential carries a provider key or the key file. Anything that
-    cannot be modelled is refused."""
+    ExecStartPre= could change it; no credential source but the reviewed LoadCredential= files (purpose and
+    resolved file identity: reviewed_credentials), and no encrypted, inline or imported credential at all.
+    Anything that cannot be modelled is refused."""
     envcheck = _envcheck()
     try:
         path = envcheck.bus("call", SYSTEMD, "/org/freedesktop/systemd1", SYSTEMD + ".Manager", "GetUnit", "s",
@@ -261,18 +320,16 @@ def effective_absent(unit=UNIT, keys=KEYS_FILE):
         present = [name for name in PROVIDER_KEYS if name in env]
         if present:
             raise Refused("systemd's next start would still receive " + ", ".join(present))
-        if prop("ImportCredential"):
-            raise Refused("unsupported credential source for the next start: ImportCredential=")
-        for name in CREDENTIAL_PROPS:
-            for entry in prop(name):
-                words = " ".join(str(part) for part in entry[:2] if isinstance(part, str)).lower()
-                if keys in entry or any(word in words for word in PROVIDER_WORDS):
-                    raise Refused(f"a {name}= credential of the next start names a provider key or the key file")
+        for name in UNNEEDED_CREDENTIAL_PROPS:
+            if prop(name):
+                raise Refused(f"unsupported credential source for the next start: {name}= (not needed; refused)")
+        reviewed_credentials(prop("LoadCredential"), credentials, owner)
     except envcheck.Refuse as error:
         raise Refused("the next start cannot be shown to be free of provider keys: " + str(error)) from None
 
 
-def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DROPIN_DIR, state=STATE_FILE):
+def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DROPIN_DIR, state=STATE_FILE,
+           credentials=ALLOWED_CREDENTIALS, owner=0):
     """Removes the drop-in, proves the next start's whole effective environment holds no key, and records the
     running process so verify-detached can prove the next start happened without them."""
     pid = _service(unit, run)
@@ -281,21 +338,23 @@ def detach(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", base=DRO
     except FileNotFoundError:
         pass
     run(["systemctl", "daemon-reload"], check=True, timeout=60)
-    effective_absent(unit, keys)                      # complete absence first; only then is detachment recorded
+    effective_absent(unit, keys, credentials, owner)  # before the restart: complete absence, then recorded
     with open(state, "w") as handle:
         handle.write(f"detached {pid}\n")
     return ("PROVIDER_KEYS_DETACHED: systemd's next start holds no provider key (the running process keeps its "
             "keys until it restarts); then provider_gate.py verify-detached")
 
 
-def verify_detached(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=STATE_FILE):
+def verify_detached(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=STATE_FILE,
+                    credentials=ALLOWED_CREDENTIALS, owner=0, run_credentials=RUN_CREDENTIALS):
     """After detach and a restart: a new main process with none of the three names in its environment at all."""
     with open(state) as handle:
         recorded = handle.read().split()
     if len(recorded) != 2 or recorded[0] != "detached" or not recorded[1].isdigit():
         raise Refused("no detach record: run provider_gate.py detach first")
-    effective_absent(unit, keys)
+    effective_absent(unit, keys, credentials, owner)  # after the restart: the configuration again ...
     pid, environ = running_environ(unit, run, proc)
+    running_credentials_reviewed(unit, run_credentials, credentials)   # ... and what the new process received
     if pid == recorded[1]:
         raise Refused("the main process is still the one that held the keys: restart it, then verify again")
     present = [name for name in PROVIDER_KEYS if name in environ]

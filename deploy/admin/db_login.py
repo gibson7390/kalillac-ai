@@ -140,6 +140,13 @@ def _hold():
         signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
 
 
+def _same_file(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def _unlink(path):
     try:
         os.unlink(path)
@@ -247,7 +254,13 @@ def restore_previous(path, run=subprocess.run, owner=0, scram=None):
     if not (set_verifier(previous, previous[1], run, scram)
             and attempt(previous, previous[1], run) == AUTHENTICATED):
         raise RestoreFailed("the previous password could not be set again; both files are unchanged")
-    os.replace(path + ".previous", path)
+    if _same_file(path + ".previous", path):
+        # Interrupted after keeping .previous, before promotion: both names are one inode, and rename(2) of a name
+        # onto another name of the same file does nothing and succeeds (man 2 rename). The working credential is
+        # already in place; only the redundant name is removed, now that it is proven.
+        os.unlink(path + ".previous")
+    else:
+        os.replace(path + ".previous", path)
     return "ADMIN_LOGIN_PREVIOUS_RESTORED: the previous password is set, authenticates and is back in place; restart"
 
 

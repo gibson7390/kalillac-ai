@@ -977,14 +977,16 @@ class FakeSystem:
     """systemd for the application unit: `systemctl show` for the running process, and the D-Bus properties that
     envcheck.next_start_environment composes the next start from."""
     def __init__(self, tmp_path, environ, cgroup_unit=gate.UNIT, pids=("4242", "4242"), env_files=(),
-                 environment=(), manager=(), props=None):
+                 environment=(), manager=(), props=None, credentials=None, run_credentials=None):
         self.proc, self.pids, self.calls = tmp_path / "proc", list(pids), []
         self.env_files, self.environment, self.manager = list(env_files), list(environment), list(manager)
         self.props = {"PassEnvironment": [], "UnsetEnvironment": [], "PAMName": "", "LoadCredential": [],
                       "LoadCredentialEncrypted": [], "SetCredential": [], "SetCredentialEncrypted": [],
                       "ImportCredential": [],
                       "ExecStartPre": [[argv[0], argv, False, 0, 0, 0, 0, 0, 0, 0] for argv in GUARD_PRE],
+                      "ExecStartPreEx": [[argv[0], argv, ["privileged"], 0, 0, 0, 0, 0, 0, 0] for argv in GUARD_PRE],
                       **(props or {})}
+        self.credentials, self.run_credentials = credentials, run_credentials
         tmp_path.mkdir(parents=True, exist_ok=True)
         self.keys = tmp_path / "provider-keys.env"
         self.keys.write_bytes("".join(f"{k}={v}\n" for k, v in KEYS.items()).encode())
@@ -996,6 +998,7 @@ class FakeSystem:
         (self.base / (gate.UNIT + ".d")).mkdir(parents=True)
         self.envcheck = _load(RELEASE / "envcheck.py", "envcheck_for_gate")
         self.envcheck.bus = self.bus
+        self.envcheck.bus_typed = lambda *args: {"type": "a(sasasttttuii)", "data": self.props[args[-1]]}
 
     def run(self, argv, **kwargs):
         self.calls.append(argv)
@@ -1040,13 +1043,22 @@ class FakeSystem:
         return gate.verify(keys=str(self.keys), run=self.run, proc=str(self.proc), state=self.state,
                            check_keys=lambda path: None)
 
+    def _extra(self, function):
+        """The allowlist, owner and credentials directory of this fake, where the gate accepts them."""
+        import inspect
+        accepted = inspect.signature(function).parameters
+        extra = {"credentials": self.credentials, "owner": OWNER, "run_credentials": self.run_credentials}
+        return {k: v for k, v in extra.items() if k in accepted and v is not None}
+
     def detach(self):
         return self._with_envcheck(lambda: gate.detach(keys=gate.KEYS_FILE, run=self.run, proc=str(self.proc),
-                                                       base=str(self.base), state=self.state))
+                                                       base=str(self.base), state=self.state,
+                                                       **self._extra(gate.detach)))
 
     def verify_detached(self):
         return self._with_envcheck(lambda: gate.verify_detached(keys=gate.KEYS_FILE, run=self.run,
-                                                                proc=str(self.proc), state=self.state))
+                                                                proc=str(self.proc), state=self.state,
+                                                                **self._extra(gate.verify_detached)))
 
 
 def test_attach_refuses_while_the_running_process_is_n1_and_attaches_nothing(tmp_path):
@@ -1129,9 +1141,14 @@ def _other_env(tmp_path, text):
     (lambda t: {"props": {"LoadCredential": [["k", gate.KEYS_FILE]]}}, "credential"),
     (lambda t: {"props": {"SetCredential": [["tavily", [1, 2]]]}}, "credential"),
     (lambda t: {"props": {"ImportCredential": ["brave*"]}}, "credential"),
+    (lambda t: {"props": {"LoadCredential": [["db_backup", "/etc/kalillac-rehearsal/private/app"]]}}, "credential"),
+    (lambda t: {"props": {"SetCredential": [["kalillac_db_password", [1]]]}}, "credential"),
+    (lambda t: {"props": {"LoadCredentialEncrypted": [["stripe_secret_key", "/etc/x.cred"]]}}, "credential"),
+    (lambda t: {"props": {"ImportCredential": ["kalillac_db_password"]}}, "credential"),
 ], ids=["key-file", "key-file-optional", "environment", "environment-quoted", "env-file-syntax", "env-file-spaces",
         "manager-environment", "pass-environment", "unset-environment", "pam", "unreviewed-pre",
-        "credential-id", "credential-key-file", "set-credential", "import-credential"])
+        "credential-id", "credential-key-file", "set-credential", "import-credential", "unreviewed-id",
+        "set-credential-reviewed-id", "encrypted-credential", "import-reviewed-id"])
 def test_detach_refuses_while_any_part_of_the_next_start_still_carries_a_key(tmp_path, make, match):
     system = FakeSystem(tmp_path, C1, **make(tmp_path / "x"))
     with pytest.raises(gate.Refused, match=match):
@@ -1143,8 +1160,7 @@ def test_detach_reports_success_only_with_the_complete_next_start_composed(tmp_p
     """The reviewed guard commands, other settings, the manager's own environment and unrelated credentials are
     all accepted; the result is the composed environment, not a text search."""
     other = _other_env(tmp_path / "x", "LANG=C\nKALILLAC_DB_ENABLED=true\n")
-    system = FakeSystem(tmp_path, C1, env_files=[other], environment=["TZ=UTC"], manager=["PATH=/usr/bin"],
-                        props={"LoadCredential": [["stripe_secret_key", "/etc/kalillac-rehearsal/private/stripe"]]})
+    system = FakeSystem(tmp_path, C1, env_files=[other], environment=["TZ=UTC"], manager=["PATH=/usr/bin"])
     assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
 
 
@@ -1509,3 +1525,166 @@ def test_a_record_missing_a_key_is_refused():
     del broken["free"]
     with pytest.raises(td.Refused, match="exactly"):
         td.verify(broken, LATER)
+
+
+
+# ============================================================ SG-3: credential sources, reviewed by purpose and identity
+CRED_IDS = ("kalillac_db_password", "stripe_secret_key", "stripe_webhook_secret")
+
+
+def _creds(tmp_path, mode=0o600):
+    """The three reviewed credentials as real files: {id: absolute path}."""
+    folder = tmp_path / "private"
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name in CRED_IDS:
+        path = folder / name
+        path.write_bytes(b"x\n")
+        os.chmod(path, mode)
+        paths[name] = os.path.abspath(path)
+    return paths
+
+
+def _load_creds(paths, **override):
+    return {"LoadCredential": [[name, override.get(name, path)] for name, path in paths.items()]}
+
+
+def test_the_gate_reviews_exactly_the_rehearsal_unit_s_three_credentials():
+    assert sorted(gate.ALLOWED_CREDENTIALS) == sorted(CRED_IDS)
+    assert gate.ALLOWED_CREDENTIALS["kalillac_db_password"] == "/etc/kalillac-rehearsal/private/app"
+    draft = (KIT / "staging.env.draft").read_text(encoding="utf-8")
+    assert "kalillac_app:/etc/kalillac-rehearsal/private/app" in draft
+
+
+@pytest.mark.parametrize("make,match", [
+    (lambda p, t: {"LoadCredential": [["stripe_secret_key", "stripe_secret_key"]]}, "credential"),     # credstore name
+    (lambda p, t: {"LoadCredential": [["stripe_secret_key", p["stripe_webhook_secret"]]]}, "credential"),
+    (lambda p, t: {"LoadCredential": [*_load_creds(p)["LoadCredential"], ["stripe_secret_key",
+                                                                       p["stripe_secret_key"]]]}, "credential"),
+    (lambda p, t: {"LoadCredential": [["kalillac_db_password", os.path.dirname(p["stripe_secret_key"])]]},
+     "credential"),                                                                # a directory of credentials
+    (lambda p, t: _load_creds(p, kalillac_db_password=p["stripe_secret_key"]), "credential"),   # one file, two ids
+], ids=["credstore-name", "another-id-s-file", "duplicate-id", "directory", "same-file-twice"])
+def test_detach_refuses_unreviewed_aliases_and_directory_loading(tmp_path, make, match):
+    paths = _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path, C1, props=make(paths, tmp_path), credentials=paths)
+    with pytest.raises(gate.Refused, match=match):
+        system.detach()
+    assert not Path(system.state).exists()
+
+
+def test_detach_refuses_a_hard_linked_alias_of_a_reviewed_credential(tmp_path):
+    paths = _creds(tmp_path / "c")
+    os.link(paths["stripe_secret_key"], str(tmp_path / "c" / "alias"))
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths)
+    with pytest.raises(gate.Refused, match="credential"):
+        system.detach()
+
+
+@linux_only
+def test_detach_refuses_a_symlinked_credential(tmp_path):
+    paths = _creds(tmp_path / "c")
+    link = tmp_path / "c" / "link"
+    os.symlink(tmp_path / "elsewhere", link)
+    (tmp_path / "elsewhere").write_bytes(b"x")
+    os.chmod(tmp_path / "elsewhere", 0o600)
+    reviewed = {**paths, "stripe_secret_key": str(link)}       # reviewed path and source agree: only the link differs
+    system = FakeSystem(tmp_path, C1, props=_load_creds(reviewed), credentials=reviewed)
+    with pytest.raises(gate.Refused, match="symbolic link"):
+        system.detach()
+
+
+@linux_only
+def test_detach_refuses_a_credential_file_others_could_read(tmp_path):
+    paths = _creds(tmp_path / "c", mode=0o640)
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths)
+    with pytest.raises(gate.Refused, match="credential"):
+        system.detach()
+
+
+@linux_only
+def test_detach_accepts_exactly_the_reviewed_credentials(tmp_path):
+    paths = _creds(tmp_path / "c")
+    system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths)
+    assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
+
+
+def _running_credentials(tmp_path, names):
+    folder = tmp_path / "run-credentials" / gate.UNIT
+    folder.mkdir(parents=True)
+    for name in names:
+        (folder / name).write_bytes(b"x")
+    return str(tmp_path / "run-credentials")
+
+
+@pytest.mark.parametrize("names", [["openai_api_key"], ["kalillac_db_password", "brave"], ["provider-keys.env"]])
+def test_after_the_restart_the_process_holds_no_unreviewed_credential(tmp_path, names):
+    Path(tmp_path / "gate.pid").write_text("detached 4242\n")
+    system = FakeSystem(tmp_path / "s", C1, pids=("5151", "5151"),
+                        run_credentials=_running_credentials(tmp_path, names))
+    system.state = str(tmp_path / "gate.pid")
+    with pytest.raises(gate.Refused, match="credential"):
+        system.verify_detached()
+
+
+def test_after_the_restart_reviewed_credentials_only_are_accepted(tmp_path):
+    Path(tmp_path / "gate.pid").write_text("detached 4242\n")
+    system = FakeSystem(tmp_path / "s", C1, pids=("5151", "5151"),
+                        run_credentials=_running_credentials(tmp_path, ["kalillac_db_password", "stripe_secret_key"]))
+    system.state = str(tmp_path / "gate.pid")
+    assert system.verify_detached().startswith("PROVIDER_KEYS_ABSENT")
+
+
+# ======================================================== admin: rename(2) of two names for one inode does nothing
+def _linux_rename(monkeypatch):
+    """os.replace as Linux performs it: when both names already refer to the same inode, rename(2) does nothing
+    and succeeds (man 2 rename), so the source name remains."""
+    real = os.replace
+
+    def replace(src, dst):
+        if os.path.exists(src) and os.path.exists(dst) and os.path.samefile(src, dst):
+            return
+        real(src, dst)
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def test_restore_previous_removes_the_redundant_name_and_rotation_works_again(admin, monkeypatch):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation_files(admin)
+    _interrupt(monkeypatch, "_promote")                  # .previous is a second name of the current file
+    with pytest.raises(Interrupted):
+        db.rotate(url, pg.run, OWNER)
+    monkeypatch.undo()
+    if not hasattr(os, "getuid"):
+        monkeypatch.setattr(db, "_private_ok", lambda st, owner: True)
+    _linux_rename(monkeypatch)
+    assert os.path.samefile(url, url + ".previous")
+    assert db.restore_previous(url, pg.run, OWNER).startswith("ADMIN_LOGIN_PREVIOUS_RESTORED")
+    assert not os.path.exists(url + ".previous") and Path(url).read_text() == _url(OLD) and pg.accepts(OLD)
+    assert db.rotate(url, pg.run, OWNER).startswith("ADMIN_LOGIN_ROTATED")        # the next rotation still works
+    assert _files(url) == FINAL and pg.accepts(NEW) and not pg.accepts(OLD)
+
+
+def test_restore_previous_keeps_the_redundant_name_when_authentication_fails(admin, monkeypatch):
+    pg = FakePostgres(OLD)
+    url, _ = _rotation_files(admin)
+    _interrupt(monkeypatch, "_promote")
+    with pytest.raises(Interrupted):
+        db.rotate(url, pg.run, OWNER)
+    monkeypatch.undo()
+    if not hasattr(os, "getuid"):
+        monkeypatch.setattr(db, "_private_ok", lambda st, owner: True)
+    _linux_rename(monkeypatch)
+    pg.down = True
+    with pytest.raises(db.RestoreFailed):
+        db.restore_previous(url, pg.run, OWNER)
+    assert os.path.samefile(url, url + ".previous")      # nothing removed before authentication
+
+
+def test_hosted_verification_runs_the_guard_drop_in_against_real_systemd_and_these_tests_on_linux():
+    workflow = (ROOT / ".github/workflows/deploy-tooling-verification.yml").read_text(encoding="utf-8")
+    job = workflow[workflow.index("  disposable-systemd:"):workflow.index("  preflight-real-application:")]
+    assert "sudo python3 -I deploy/staging/digitalocean/tests/real_systemd_guards.py" in job
+    assert "deploy/staging/digitalocean/tests/test_rehearsal_guards.py" in workflow      # incl. the admin tests
+    script = (KIT / "tests/real_systemd_guards.py").read_text(encoding="utf-8")
+    assert "10-staging-guards.conf" in script and "REAL_SYSTEMD_GUARDS_OK" in script

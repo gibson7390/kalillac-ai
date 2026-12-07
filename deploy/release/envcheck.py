@@ -13,11 +13,14 @@ PAMName= (pam_env), ExecStartPre= (could rewrite an EnvironmentFile just before 
 EnvironmentFile paths, and EnvironmentFile syntax outside a strict subset (quotes without escapes;
 no backslash, $, backtick or continuation lines).
 
-The one reviewed exception: --reviewed-pre staging-guards admits exactly the three read-only checks of
-the staging guard drop-in (deploy/staging/digitalocean/units/10-staging-guards.conf), each with this exact
-executable and argv and without "-" (ignored failure), and only for a kalillac-rehearsal-* service. lib.sh
-passes it only in a staging environment validated by staging_environment_ok. Production passes nothing:
-any ExecStartPre= is refused there, as before.
+The one reviewed exception: --reviewed-pre staging-guards requires exactly the three read-only checks of
+the staging guard drop-in (deploy/staging/digitalocean/units/10-staging-guards.conf): the complete list, in
+order, no more, no fewer, no repeats; each with this exact executable and argv; and, from the typed
+ExecStartPreEx property (signature a(sasasttttuii), systemd 245 and later; Ubuntu 24.04 has 255), exactly
+the flag "privileged" ("+"): never "ignore-failure" ("-") or any other. Missing or differently typed data
+is refused. Only for a kalillac-rehearsal-* service; lib.sh passes it only in a staging environment
+validated by staging_environment_ok. Production passes nothing and never reads ExecStartPreEx: any
+ExecStartPre= is refused there, as before.
 
 Checks, by mode:
   --pid P        the next-start environment equals process P's environment, except names systemd
@@ -98,13 +101,43 @@ def allowed_changes(names):
     return changes
 
 
-def bus(*args):
+def bus_typed(*args):
+    """busctl --json=short output as it is: {"type": <D-Bus signature>, "data": ...}."""
     try:
         out = subprocess.run(["busctl", "--json=short", *args], stdin=subprocess.DEVNULL,
                              capture_output=True, text=True, timeout=30, check=True).stdout
-    except (subprocess.SubprocessError, OSError):
+        typed = json.loads(out)
+    except (subprocess.SubprocessError, OSError, ValueError):
         raise Refuse("cannot read systemd state over D-Bus (busctl)") from None
-    return json.loads(out)["data"]
+    if not isinstance(typed, dict) or "data" not in typed:
+        raise Refuse("unexpected D-Bus reply from busctl")
+    return typed
+
+
+def bus(*args):
+    return bus_typed(*args)["data"]
+
+
+EXEC_EX_SIGNATURE = "a(sasasttttuii)"     # (path, argv, flags, 4 timestamps, pid, code, status)
+
+
+def exact_guards(unit, reviewed, plain):
+    """The unit's ExecStartPre= is exactly `reviewed`, in order, each privileged ("+") and nothing else."""
+    if [entry[1] if isinstance(entry, list) and len(entry) >= 2 else None for entry in plain] != reviewed \
+            or any(not (isinstance(e, list) and len(e) >= 3 and e[0] == e[1][0] and e[2] is False) for e in plain):
+        raise Refuse("unsupported: the unit's ExecStartPre= is not exactly the reviewed staging guards, in order")
+    typed = bus_typed("get-property", "org.freedesktop.systemd1", unit, "org.freedesktop.systemd1.Service",
+                      "ExecStartPreEx")
+    data = typed.get("data")
+    if typed.get("type") != EXEC_EX_SIGNATURE or not isinstance(data, list):
+        raise Refuse("unsupported: ExecStartPreEx is missing or not typed " + EXEC_EX_SIGNATURE)
+    if len(data) != len(reviewed):
+        raise Refuse("unsupported: ExecStartPreEx does not list exactly the reviewed staging guards")
+    for entry, argv in zip(data, reviewed):
+        if not (isinstance(entry, list) and len(entry) == 10 and entry[1] == argv and entry[0] == argv[0]
+                and isinstance(entry[2], list) and entry[2] == ["privileged"]):
+            raise Refuse("unsupported: an ExecStartPreEx guard is not exactly the reviewed command with only the "
+                         "privileged (+) flag")
 
 
 def assignments(entries, where):
@@ -150,9 +183,9 @@ def parse_env_file(path):
 
 
 def next_start_environment(service, reviewed_pre=()):
-    """(environment, sources) of the next start. reviewed_pre: exact ExecStartPre argv lists (reviewed_set) that
-    cannot change the environment; each entry must be one of them, run that exact executable, and not ignore its
-    failure. Empty (production, and every caller that names no set): any ExecStartPre= is refused, as before."""
+    """(environment, sources) of the next start. reviewed_pre (reviewed_set): the exact ordered ExecStartPre
+    commands the unit must have (exact_guards). Empty (production, and every caller that names no set): any
+    ExecStartPre= is refused, as before."""
     unit = bus("call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                "org.freedesktop.systemd1.Manager", "GetUnit", "s", service)[0]
 
@@ -165,9 +198,10 @@ def next_start_environment(service, reviewed_pre=()):
     if prop("PAMName"):
         raise Refuse("unsupported: the unit sets PAMName= (pam_env can change the environment)")
     reviewed = [list(argv) for argv in reviewed_pre]
-    if any(not (isinstance(entry, list) and len(entry) >= 3 and entry[1] in reviewed and entry[0] == entry[1][0]
-                and entry[2] is False)
-           for entry in prop("ExecStartPre")):
+    plain = prop("ExecStartPre")
+    if reviewed:
+        exact_guards(unit, reviewed, plain)
+    elif plain:
         raise Refuse("unsupported: the unit has ExecStartPre= (it could rewrite an EnvironmentFile before the start)")
     manager = bus("get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
                   "org.freedesktop.systemd1.Manager", "Environment")
