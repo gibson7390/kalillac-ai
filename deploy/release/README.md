@@ -543,6 +543,28 @@ The checker refuses a receipt that:
 The window then decrypts the rehearsed point and binds it to this cluster and database. After a `migrated`
 outcome, production's schema must equal `release_schema` exactly.
 
+**Why a restored copy digests like the live database.** PostgreSQL prints a CHECK `col IN ('a', 'b')` on a
+`character varying` column differently once it has been dumped and restored:
+`= ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])` as created, and
+`= ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text])` after the restore. Both compare the
+column with the same text values. `schema_digest_sql` therefore rewrites exactly that restored form of a CHECK
+constraint into the created form (`check_canonical_sql` in `lib.sh`) before digesting it. Nothing else is
+canonicalized, so any other difference still makes the digests differ and the window refuses. A database that was never
+restored digests as before. The M1 staging rehearsal (2026-12-08) found this: without it, the restored 0015 copy never
+matched the live schema, so no receipt could be accepted, and a committed migration would have been settled as
+`unknown`. Forms that are not canonicalized, such as `NOT IN` (`<> ALL`) on a `character varying` column, would also
+print differently after a restore. They stay fail-closed: if a later migration adds one, its rehearsal digests differ
+and the window refuses before fencing. `tests/schema-digest-roundtrip.sh` (a real PostgreSQL 16 dump and restore) and
+step 7a of `tests/launch-schema-rehearsal.sh` (the real 0015 to 0039 migration, then the signed receipt verified)
+prove both sides.
+
+**The system interpreter.** The DR tool and the recovery checks run with `SYSTEM_PYTHON=/usr/bin/python3`. On Ubuntu
+24.04 that path is the distribution's symlink to `python3.12`, which the `python3-minimal` package owns. Do not replace
+it by hand: a package upgrade restores it. The preflight accepts the symlink when the path is root's alone
+(`root_interpreter_ok`): at most 8 links, each owned by root; every directory holding a link or the interpreter,
+resolved, owned by root and writable by nobody else, up to `/`; and the interpreter a regular file that only root can
+write. Anything else refuses before the fence.
+
 ### Scheduled encrypted backups (`backup-window.sh`)
 
 A recovery point needs every writer stopped (deploy/recovery/README.md), so a scheduled backup is a short scheduled

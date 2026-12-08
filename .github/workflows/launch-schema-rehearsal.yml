@@ -3,8 +3,10 @@ name: launch-schema-rehearsal
 # The launch database path on the real schema with synthetic data, in window.sh's order: every mandatory role, 0015
 # built by the previous release, the login fence BEFORE the migration, a fenced DR point at 0015, the migration's
 # lock timeout, 0015 -> 0034 with schema digests, the production commercial-catalog check, a fenced DR point at
-# 0034, and both points restored and qualified with signed reconciliation evidence before any service
-# (deploy/release/tests/launch-schema-rehearsal.sh).
+# 0034, and both points restored and qualified with signed reconciliation evidence before any service; then the
+# restored 0015 copy digests like the source before and after the migration and its signed restoration receipt verifies
+# (deploy/release/tests/launch-schema-rehearsal.sh step 7a; the digest itself across a real dump and restore:
+# schema-digest-roundtrip.sh).
 # Needs deploy/recovery in the tree (the DR tool, merged by separate authorization); it stops at once otherwise.
 # Manual or verify-branch push only: every run spends hosted minutes (about 12 expected, 30 at most).
 on:
@@ -85,9 +87,18 @@ jobs:
           set -o pipefail
           status=0
           python -m pytest deploy/release/tests/test_window_helpers.py deploy/release/tests/test_migration_outcome.py \
-            -q -rfE -p no:cacheprovider 2>&1 | sed -E "$REDACT" | tee "$EVIDENCE/setup/unit-tests.txt" || status=$?
+            deploy/release/tests/test_schema_digest.py -q -rfE -p no:cacheprovider 2>&1 | sed -E "$REDACT" | tee "$EVIDENCE/setup/unit-tests.txt" || status=$?
           printf 'units_exit=%s\n' "$status" | tee -a "$EVIDENCE/setup/unit-tests.txt"
           exit "$status"
+      # lib.sh's schema digest across a real PostgreSQL 16 pg_dump and pg_restore (one throwaway cluster, private socket):
+      # equivalent schemas digest alike, changed constraints differently, the recorded staging definitions canonicalize.
+      - name: Schema digest across a real dump and restore
+        id: digest
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          timeout --signal=TERM --kill-after=30s 4m bash deploy/release/tests/schema-digest-roundtrip.sh 2>&1 \
+            | sed -E "$REDACT" | tee "$EVIDENCE/setup/schema-digest-roundtrip.txt"
       # Bounded inside the 30-minute job: every internal wait has its own limit; the outer timeout (TERM at 20 min,
       # KILL 60 s later) makes the script collect its sanitized diagnostics and still leaves the upload its time.
       # Never raised to hide a blocking defect.
@@ -103,7 +114,7 @@ jobs:
           printf '%s\n' \
             "checkout=${{ steps.checkout.outcome }}" "evidence=${{ steps.evidence.outcome }}" \
             "python=${{ steps.python.outcome }}" "install=${{ steps.install.outcome }}" \
-            "postgres=${{ steps.postgres.outcome }}" "units=${{ steps.units.outcome }}" \
+            "postgres=${{ steps.postgres.outcome }}" "units=${{ steps.units.outcome }}" "digest=${{ steps.digest.outcome }}" \
             "rehearsal=${{ steps.rehearsal.outcome }}" >"$EVIDENCE/setup/steps-outcome.txt"
           cat "$EVIDENCE/setup/steps-outcome.txt"
       - name: Upload sanitized evidence (counts, statuses, receipts and failure diagnostics only)

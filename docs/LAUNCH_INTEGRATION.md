@@ -762,6 +762,11 @@ PR #40.
    * record `source_schema`, migrate with `$V`'s migrations, run `restorecheck.py` at 0034, and record
      `release_schema`;
    * sign the v2 receipt (`deploy/release/README.md`) and set `REHEARSAL_RECEIPT`.
+   * Both digests come from the restored copy, and the window compares them with the live database. This works
+     because `schema_digest_sql` canonicalizes the one CHECK form that PostgreSQL prints differently after a restore
+     (M1-08, found by the M1 staging rehearsal on 2026-12-08; `deploy/release/README.md`, "Why a restored copy
+     digests like the live database"). The recovery preflight accepts Ubuntu's `/usr/bin/python3` symlink when it
+     is root's alone; never replace that symlink by hand.
 6. **Staging rehearsal** of the full sequence on a server of its own, with synthetic data only
    (`deploy/release/STAGING_REHEARSAL.md`; `ENVIRONMENT_KIND=staging`, enforced by `lib.sh`):
    * `stage.sh`, `check.sh` (`READY_FOR_WINDOW`), `window.sh` with `MIGRATE <point>`, and

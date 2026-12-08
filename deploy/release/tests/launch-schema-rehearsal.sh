@@ -167,7 +167,7 @@ GRANT USAGE ON SCHEMA kalillac TO kalillac_app;
 SQL
 migration_env() {
     env -i PATH=/usr/bin:/bin HOME="$work" PYTHONDONTWRITEBYTECODE=1 ${PGOPTIONS:+PGOPTIONS="$PGOPTIONS"} \
-        KALILLAC_DB_ENABLED=1 KALILLAC_DATABASE_URL="postgresql+psycopg://kalillac_migrate:$password@127.0.0.1:$src_port/$db" \
+        KALILLAC_DB_ENABLED=1 KALILLAC_DATABASE_URL="${MIGRATION_URL:-postgresql+psycopg://kalillac_migrate:$password@127.0.0.1:$src_port/$db}" \
         KALILLAC_MIGRATION_OWNER_ROLE=kalillac_owner KALILLAC_MIGRATION_APP_ROLE=kalillac_app \
         KALILLAC_MIGRATION_REGISTRATION_ROLE=kalillac_registration KALILLAC_V1_SECURITY_SERVICE_ROLE=kalillac_v1_service \
         KALILLAC_V1_SECURITY_EXECUTOR_ROLE=kalillac_v1_executor KALILLAC_V1_SECURITY_OPERATOR_ROLE=kalillac_v1_operator \
@@ -886,6 +886,77 @@ if [[ -s $work/deferred ]]; then   # the checks run before the rebind, reported 
     echo "step 7: refused:"; sed 's/^/  /' "$work/deferred"; cat "$evidence"/renderings-*.txt; exit 1
 fi
 echo "step 7: the activated 0039 point restored in isolation and QUALIFIED with its obligations reconciled; refused for other evidence, tampering, unreconciled or mismatched obligations, an open login, S able to log in and a SET ROLE-only path to P; recovered by rotation and the audited rebind (interrupted after its commit: fenced again, redone, then resumed unchanged), every restored credential refused, the outstanding payments listed through R alone, P reinstating only the changed customer, who signs in again only after a one-time password reset (the closed customer issued nothing)" | tee -a "$evidence/steps.txt"
+
+# ---------------------------------------------------------------- 7a. the restoration receipt, taken from the restore
+# The receipt window.sh requires (README "Restoration rehearsal before the migration window") is read from the
+# RESTORED copy, the window's checks from the live database: rehearsalcheck requires the receipt's source_schema to
+# equal the live schema before the fence, and migration_outcome requires the migrated live schema to equal its
+# release_schema. PostgreSQL prints some CHECK definitions differently after a restore (M1 staging, 2026-12-08), so
+# this binds both sides on a real restore: the restored 0015 copy, then that copy migrated by this release's own
+# migrations as the migration login, must digest exactly like the source before and after step 4's migration.
+progress "step 7a: started"
+db15=kalillac_dr_${target15:0:16}
+digest15() { "${bounded[@]}" "${pg15[@]}" -At -d "$db15" -c "$digest_sql"; }
+restored_source=$(digest15)
+[[ $restored_source == "$source_schema" ]] \
+    || { echo "the restored 0015 copy digests $restored_source, not the live source's $source_schema"; exit 1; }
+# The source's roles and memberships (no verifier; missing roles NOLOGIN), then the migration login for the
+# migration alone, on the private socket only.
+"$bin/pg_dumpall" -h "$src/socket" -p "$src_port" -U "$OS_USER" --roles-only --no-role-passwords >"$work/roles-restored15.sql"
+existing=" $("${pg15[@]}" -At -d postgres -c "SELECT string_agg(rolname, ' ') FROM pg_roles") "
+for role in $(sed -nE 's/^CREATE ROLE ([a-z_][a-z0-9_]*);$/\1/p' "$work/roles-restored15.sql"); do
+    [[ $existing == *" $role "* ]] || "${pg15[@]}" -d postgres -c "CREATE ROLE $role NOLOGIN" >/dev/null
+done
+grep '^GRANT ' "$work/roles-restored15.sql" | "${pg15[@]}" -d postgres -f - >/dev/null
+printf "ALTER ROLE kalillac_migrate LOGIN PASSWORD '%s';\n" "$password" | "${pg15[@]}" -d postgres -f - >/dev/null
+sed -i "1i local $db15 kalillac_migrate scram-sha-256" "$dst15/pg/pg_hba.conf"
+"$bin/pg_ctl" -D "$dst15/pg" reload >/dev/null
+MIGRATION_URL="postgresql+psycopg://kalillac_migrate:$password@/$db15?host=$dst15/socket&port=$dst15_port" \
+    PGOPTIONS="-c lock_timeout=30s -c statement_timeout=0" ALEMBIC_LIMIT=600s alembic_at "$release" upgrade 0039_billing_closure_guard \
+    >"$work/migrate-restored15.log" 2>&1
+"${pg15[@]}" -d postgres -c "ALTER ROLE kalillac_migrate NOLOGIN PASSWORD NULL" >/dev/null
+sed -i "1{/^local $db15 kalillac_migrate scram-sha-256\$/d}" "$dst15/pg/pg_hba.conf"
+"$bin/pg_ctl" -D "$dst15/pg" reload >/dev/null
+[[ $("${pg15[@]}" -At -d "$db15" -c "SELECT version_num FROM kalillac.alembic_version") == 0039_billing_closure_guard ]]
+restored_release=$(digest15)
+[[ $restored_release == "$release_schema" ]] \
+    || { echo "the restored copy, migrated, digests $restored_release, not the migrated source's $release_schema"; exit 1; }
+python -I -B deploy/release/restorecheck.py --socket "$dst15/socket" --port "$dst15_port" --database "$db15" \
+    --revision 0039_billing_closure_guard --fenced-role kalillac_app --fenced-role kalillac_registration \
+    --fenced-role kalillac_migrate --point "$point15" --operator-signers "$vault/operator_signers" \
+    --reconciliation "$vault/reconciliation-$point15.json" --empty-table finance_ledger_buckets \
+    --empty-table finance_reservations --empty-table finance_spending_holds --empty-table billing_cases \
+    | tee "$evidence/qualify-$point15-migrated.txt"
+grep -qx RESTORE_QUALIFIED "$evidence/qualify-$point15-migrated.txt"
+# The signed v2 receipt from those values, verified exactly as window.sh's preflight does (the LIVE source schema).
+receipt=$work/rehearsal-receipt
+printf '%s\n' "kalillac-restore-rehearsal v2" "point=$point15" "target=$target15" "source_sha=$PREVIOUS" \
+    "source_revision=0015_finance_ledger" "source_system_id=$system_id" "source_schema=$restored_source" \
+    "restore=restored_isolated_review_required" "source_qualified=RESTORE_QUALIFIED" "release_commit=$GITHUB_SHA" \
+    "release_revision=0039_billing_closure_guard" "release_schema=$restored_release" "release_qualified=RESTORE_QUALIFIED" \
+    "completed_at=$(now)" >"$receipt"
+printf 'kalillac-recovery-operator namespaces="kalillac-restore-rehearsal" %s\n' "$(cut -d' ' -f1,2 "$vault/operator.pub")" \
+    >"$vault/rehearsal_signers"
+ssh-keygen -q -Y sign -n kalillac-restore-rehearsal -f "$vault/operator" "$receipt" >/dev/null 2>&1
+rehearsal_check() {
+    python -I -B deploy/release/rehearsalcheck.py --receipt "$receipt" --signature "$receipt.sig" \
+        --operator-signers "$vault/rehearsal_signers" --collection "$collection" --allowed-signers "$vault/allowed_signers" \
+        --source-sha "$PREVIOUS" --source-revision 0015_finance_ledger --release-commit "$GITHUB_SHA" \
+        --release-revision 0039_billing_closure_guard --source-system-id "$system_id" "$@"
+}
+rehearsal_check --source-schema "$source_schema" | tee "$evidence/rehearsal-verified.txt"
+grep -qx "REHEARSAL_VERIFIED $point15 $release_schema" "$evidence/rehearsal-verified.txt"
+# Fail-closed: another live schema; the receipt edited after signing.
+if rehearsal_check --source-schema "$release_schema" >"$evidence/rehearsal-other-schema.txt" 2>&1; then
+    echo "a receipt was accepted for another live schema"; exit 1
+fi
+grep -q '^REFUSED' "$evidence/rehearsal-other-schema.txt"
+sed -i "s/^release_schema=.*/release_schema=$source_schema/" "$receipt"
+if rehearsal_check --source-schema "$source_schema" >"$evidence/rehearsal-edited.txt" 2>&1; then
+    echo "a receipt edited after signing was accepted"; exit 1
+fi
+grep -q '^REFUSED' "$evidence/rehearsal-edited.txt"
+echo "step 7a: the restored 0015 copy digests like the live source, and migrated by this release like the migrated source ($release_schema); its signed receipt verified as window.sh does, refused for another live schema and after an edit" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release
 progress "step 8: started"

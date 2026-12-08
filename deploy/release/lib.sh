@@ -1226,6 +1226,34 @@ identity_field() { local -a f; read -r -a f <<<"$1"; printf '%s' "${f[$2]}"; }  
 # DB_SCHEMA. Owners, grants and data are not part of it (they differ between production and an isolated
 # rehearsal cluster); the revision is read separately. The rehearsal records it before and after the migration,
 # and the migration window accepts no other schema on either side.
+#
+# The rehearsal digests a RESTORED copy, the window the live database, so one representation that PostgreSQL itself
+# changes on restore is canonicalized (check_canonical_sql); nothing else is. A CHECK `col IN ('a', 'b')` on a
+# character varying column is printed, as created, as
+#   ((col)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[]))
+# and, after pg_dump and restore, as
+#   ((col)::text = ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text]))
+# because restore re-parses the dumped cast of the whole array and applies it to each element. Both compare the
+# column with the same text values. Only that second form, exactly `ANY (ARRAY[...])` with every element a string
+# literal cast to character varying and then to text, is rewritten into the first; any other text, and any
+# definition holding the control characters U+0001 or U+0002 (the markers used below), is digested exactly as
+# printed. A definition already in the first form is unchanged, so the digest of a database that was never restored
+# is unchanged too. A literal's contents cannot form the pattern: PostgreSQL doubles every quote inside a literal.
+# check_canonical_sql <SQL text expression>: that expression, canonicalized (three passes: mark each matching array
+# with U+0001 ... U+0002, drop the per-element ::text cast only inside a marked array, then restore the array cast).
+sql_literal() { local quote="'"; printf "'%s'" "${1//$quote/$quote$quote}"; }
+check_canonical_sql() {
+    local lit="'(?:[^']|'')*'"
+    local elem="\\(${lit}::character varying\\)::text"
+    local array="ANY \\(ARRAY\\[${elem}(?:, ${elem})*\\]\\)"
+    local inner="\\((${lit})::character varying\\)::text"
+    printf '%s' "CASE WHEN pg_catalog.strpos($1, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos($1, pg_catalog.chr(2)) > 0 THEN $1
+         ELSE pg_catalog.replace(pg_catalog.replace(pg_catalog.regexp_replace(
+                pg_catalog.regexp_replace($1, $(sql_literal "$array"), pg_catalog.chr(1) || '\\&' || pg_catalog.chr(2), 'g'),
+                $(sql_literal "$inner") || '(?=[^' || pg_catalog.chr(1) || pg_catalog.chr(2) || ']*' || pg_catalog.chr(2) || ')',
+                '\\1::character varying', 'g'),
+              pg_catalog.chr(1) || 'ANY (ARRAY[', 'ANY ((ARRAY['), '])' || pg_catalog.chr(2), '])::text[])') END"
+}
 schema_digest_sql() {
     cat <<SQL
 WITH n AS (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = '$DB_SCHEMA'),
@@ -1240,8 +1268,10 @@ items AS (
    WHERE c.relnamespace = (SELECT oid FROM n) AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND a.attnum > 0
      AND NOT a.attisdropped
   UNION ALL
-  SELECT 'constraint ' || c.relname::text || ' ' || k.conname::text || ' ' || pg_catalog.pg_get_constraintdef(k.oid)
+  SELECT 'constraint ' || c.relname::text || ' ' || k.conname::text || ' '
+         || CASE WHEN k.contype = 'c' THEN $(check_canonical_sql g.def) ELSE g.def END
     FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+    CROSS JOIN LATERAL (SELECT pg_catalog.pg_get_constraintdef(k.oid) AS def) g
    WHERE k.connamespace = (SELECT oid FROM n)
   UNION ALL
   SELECT 'index ' || pg_catalog.pg_get_indexdef(i.indexrelid)
@@ -1589,6 +1619,38 @@ lines=[l for l in sys.stdin.read().splitlines() if l.strip()]
 try: v=json.loads(lines[-1]); print(v.get("status","")+" "+str(v.get(sys.argv[1],"")))
 except Exception: print("unreadable ")' "$1"; }
 
+# SYSTEM_PYTHON runs the DR tool as the recovery user and the recovery checks as root, so its path must be root's
+# alone. It may be the distribution's own symlink: Ubuntu 24.04 ships /usr/bin/python3 -> python3.12, owned by its
+# python3-minimal package, and replacing that link by hand is not a supported fix (a package upgrade restores it).
+# root_interpreter_ok <absolute path>: following at most 8 links, every link is owned by root, every directory that
+# holds a link or the interpreter (resolved) is root's and writable by nobody else up to /, and the interpreter is a
+# regular file owned by root and writable by nobody else. Returns 0, or 1 with the reason on stderr.
+root_owned_dirs() {   # root_owned_dirs <resolved directory>
+    local dir=$1
+    while :; do
+        [[ -d $dir && ! -L $dir && $(stat -c '%u' -- "$dir") == 0 && -z "$(find "$dir" -maxdepth 0 -perm /022)" ]] || return 1
+        [[ $dir == / ]] && return 0
+        dir=$(dirname -- "$dir")
+    done
+}
+root_interpreter_ok() {
+    local path=$1 next dir hops=0
+    while :; do
+        [[ $path == /* ]] || { echo "$1: $path is not an absolute path" >&2; return 1; }
+        dir=$(readlink -e -- "$(dirname -- "$path")") || { echo "$1: the directory of $path does not exist" >&2; return 1; }
+        root_owned_dirs "$dir" || { echo "$1: $dir, or a directory above it, is not root's alone" >&2; return 1; }
+        [[ $(stat -c '%u' -- "$path" 2>/dev/null) == 0 ]] || { echo "$1: $path is missing or not owned by root" >&2; return 1; }
+        [[ -L $path ]] || break
+        hops=$((hops + 1))
+        ((hops <= 8)) || { echo "$1: more than 8 links" >&2; return 1; }
+        next=$(readlink -- "$path")
+        [[ $next == /* ]] || next=$dir/$next
+        path=$next
+    done
+    [[ -f $path && -z "$(find "$path" -maxdepth 0 -perm /022)" ]] \
+        || { echo "$1: $path is not a regular file that only root can write" >&2; return 1; }
+}
+
 # Read-only checks of everything a recovery point under the fence needs (window.sh, backup-window.sh preflight).
 dr_inputs_ok() {
     local key
@@ -1605,7 +1667,8 @@ dr_inputs_ok() {
     for key in mount umount findmnt mountpoint od timeout; do command -v "$key" >/dev/null || die "missing tool: $key"; done
     recovery_user_ok
     expect_file "$RECOVERY_TOOL"; expect_file "$RECOVERY_ALLOWED_SIGNERS"; expect_file "$RECOVERY_OPERATOR_SIGNERS"
-    expect_file "$SYSTEM_PYTHON"; expect_file "$BACKUP_SOURCE_PROFILE"
+    root_interpreter_ok "$SYSTEM_PYTHON" || die "SYSTEM_PYTHON $SYSTEM_PYTHON must be root's alone through every link (above)"
+    expect_file "$BACKUP_SOURCE_PROFILE"
     [[ "$(stat -c '%U' -- "$BACKUP_SOURCE_PROFILE")" == root && -z "$(find "$BACKUP_SOURCE_PROFILE" -maxdepth 0 -perm /077)" ]] \
         || die "BACKUP_SOURCE_PROFILE must be owned by root with mode 600 or stricter"
     for key in RECOVERY_IDENTITY RECOVERY_CUSTODY BACKUP_RECIPIENTS BACKUP_SIGNING_KEY; do

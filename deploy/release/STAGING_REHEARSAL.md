@@ -120,6 +120,13 @@ rehearsal. Every outcome line below is evidence.
 Run each script from the uploaded package, after `sha256sum -c SHA256SUMS`. Run every forced failure **before**
 the success it protects, so the success is shown on a server that already survived the failure.
 
+W0's point is taken with `backup-window.sh --live previous`, which loads its monitoring recorder from the staged
+release. Run W1's `stage.sh` first. Then run W0, and then W1's `check.sh`, which needs `REHEARSAL_RECEIPT`. The receipt's
+two schema digests come from the restored copy. They match the live database only through `schema_digest_sql`'s
+canonicalization of the restored CHECK form (README, "Why a restored copy digests like the live database"). If a
+restored digest still differs from the live one, stop and record it, as the M1 rehearsal did. Never write the live
+digest into a receipt.
+
 | # | Action | Real condition that causes the failure | Expected last line(s) |
 | --- | --- | --- | --- |
 | W0 | Restoration receipt for this cluster: README "Restoration rehearsal before the migration window", steps 1–6, using staging's **own** point. Restore into a second, temporary cluster `16/receipt` on another port, then discard it | none | `RESTORE_QUALIFIED` twice; `rehearsalcheck.py` accepts the signed v2 receipt; set `REHEARSAL_RECEIPT` |
