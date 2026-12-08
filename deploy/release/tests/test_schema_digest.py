@@ -40,7 +40,7 @@ def run(script, *args):
     return subprocess.run([BASH, "-c", script, "_", *args], capture_output=True, text=True, timeout=30)
 
 
-DIGEST = lib_functions("sql_literal", "check_rewrite_sql", "check_canonical_sql", "schema_digest_sql")
+DIGEST = lib_functions("sql_literal", "check_unplain_sql", "check_rewrite_sql", "check_canonical_sql", "schema_digest_sql")
 INTERPRETER = lib_functions("root_parents_ok", "root_interpreter_ok")
 
 
@@ -48,7 +48,7 @@ INTERPRETER = lib_functions("root_parents_ok", "root_interpreter_ok")
 def test_only_check_constraints_are_canonicalized_and_only_the_restored_in_list_form():
     sql = run(DIGEST + "\nDB_SCHEMA=kalillac schema_digest_sql").stdout
     assert sql.count("CASE WHEN k.contype = 'c' THEN CASE WHEN") == 1
-    assert sql.count("regexp_replace") == 3 and sql.count("regexp_count") == 4
+    assert sql.count("regexp_replace") == 4 and sql.count("regexp_count") == 5
     # Every other item is digested exactly as PostgreSQL prints it.
     for item in ("pg_catalog.pg_get_indexdef(i.indexrelid)", "pg_catalog.pg_get_triggerdef(t.oid)",
                  "pg_catalog.md5(pg_catalog.pg_get_viewdef(c.oid))", "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)"):
@@ -89,16 +89,25 @@ def test_the_stored_coercion_is_the_evidence_not_the_printed_definition():
     lit = "''[A-Za-z0-9_ .-]*''"
     elem = rf"\({lit}::character varying\)::text"
     # First, whatever the definition prints: an array of character varying literals that is not the argument of the
-    # ordinary per-element cast to text[] (a function-backed cast prints identically) gets a suffix no canonicalized
-    # definition can hold. A tree with an escaped token is never evidence.
+    # ordinary per-element cast to text[] (a function-backed cast prints identically, and so do two different
+    # functions) has no digest at all: the query fails, naming the constraint. A tree with an escaped token is never
+    # evidence.
+    refuse = "CAST(CAST('schema digest refused: CHECK ' || c.relname::text || '.' || k.conname::text || ': "
     assert (f"CASE WHEN pg_catalog.regexp_count(g.tree, '{literals}') <> pg_catalog.regexp_count(g.tree, '{created}')\n"
             "              OR (pg_catalog.strpos(g.tree, '\\') > 0 AND pg_catalog.strpos(g.tree, '{ARRAYEXPR :array_typeid 1015 ') > 0)\n"
-            "           THEN g.def || pg_catalog.chr(1) || 'character varying[] literals not stored under the ordinary cast to text[]'\n") in sql
-    # Then the restored form is rewritten only when as many arrays are stored as explicit per-element relabels of
-    # character varying literals as are printed in that form; otherwise the definition is digested as printed.
-    assert ("         WHEN pg_catalog.strpos(g.tree, '\\') > 0\n"
-            f"              OR pg_catalog.regexp_count(g.tree, '{restored}') <> pg_catalog.regexp_count(g.def, 'ARRAY\\[{elem}(?:, {elem})*\\]') THEN g.def\n"
+            f"           THEN {refuse}character varying[] literals are not stored under the ordinary cast to text[]'"
+            " AS pg_catalog.int4) AS pg_catalog.text)\n") in sql
+    # Then, under the literal rule, the restored form is rewritten only when as many arrays are stored as explicit
+    # per-element relabels of character varying literals as are printed in that form; otherwise, again, no digest.
+    printed = f"'ARRAY\\[{elem}(?:, {elem})*\\]'"
+    assert ("              AND CASE WHEN pg_catalog.strpos(g.tree, '\\') > 0 THEN pg_catalog.regexp_count(g.def, " + printed + ") > 0\n"
+            f"                       ELSE pg_catalog.regexp_count(g.tree, '{restored}') <> pg_catalog.regexp_count(g.def, {printed}) END\n"
+            f"           THEN {refuse}an array printed in the restored form is not stored as per-element relabels of character"
+            " varying literals' AS pg_catalog.int4) AS pg_catalog.text)\n"
             "         ELSE CASE WHEN pg_catalog.strpos(g.def, pg_catalog.chr(1)) > 0") in sql
+    # No unsupported definition is given a text to digest: the only results are the error, the definition as printed
+    # (outside the literal rule) and the rewrite.
+    assert "pg_catalog.chr(1) || 'character varying" not in sql and sql.count("schema digest refused: CHECK ") == 2
     # The stored patterns match PostgreSQL 16's output for the ordinary constraint, created and restored, and not a
     # function-backed cast (trees recorded from PostgreSQL 16.x; schema-digest-roundtrip.sh proves it on a server).
     def c(location, *value):
@@ -121,6 +130,28 @@ def test_the_stored_coercion_is_the_evidence_not_the_printed_definition():
     assert (count(literals, function_backed), count(created, function_backed)) == (1, 0)
     assert (count(literals, as_restored), count(created, as_restored), count(restored, as_restored)) == (0, 0, 1)
     assert count(restored, as_restored.replace(":relabelformat 1", ":relabelformat 2")) == 0   # only an explicit relabel
+
+
+@needs_bash
+@pytest.mark.parametrize("answer, status", [("ok", 0), ("error", 1), ("empty", 1), ("text", 1), ("two", 1)])
+def test_schema_digest_fails_unless_the_query_returns_exactly_one_digest(answer, status):
+    """window.sh dies before the fence on a failed schema_digest, re-checks it under the fence, and migration_outcome
+    settles `unknown` on one (test_migration_outcome: 'schema unreadable'). A refused coercion is a failed query."""
+    script = lib_functions("schema_digest") + r'''
+psql_ro() {
+    case $ANSWER in
+        ok) printf '%064d\n' 0 ;;
+        error) echo 'ERROR:  invalid input syntax for type integer: "schema digest refused: CHECK plans.ck: x"' >&2; return 1 ;;
+        empty) : ;;
+        text) echo 'schema digest refused: CHECK plans.ck: x' ;;
+        two) printf '%064d\n%064d\n' 0 0 ;;
+    esac
+}
+schema_digest_sql() { echo "SELECT 1"; }
+schema_digest'''
+    result = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30, env=dict(os.environ, ANSWER=answer))
+    assert result.returncode == status
+    assert result.stdout == ("0" * 64 if status == 0 else "")
 
 
 @needs_bash
@@ -168,6 +199,30 @@ def test_an_interpreter_path_that_is_not_written_plainly_is_refused(path):
 
 
 @needs_bash
+@pytest.mark.parametrize("escaped", [r"/usr/bin/python3\n", r"/usr/bin/python3\n\n", r"/usr/bin\n/python3", "/usr/bin/python 3",
+                                     r"/usr/bin/python3\t", r"/usr/bin/pyth\0303\0266n3", "/usr/bin/python3;x"])
+def test_an_interpreter_path_with_unsupported_bytes_is_refused_before_any_traversal(escaped):
+    # bash itself decodes the path (printf %b): a newline in an argument does not survive every platform's process
+    # creation. No filesystem is consulted: stat, find and readlink would mark the output if they were called.
+    result = run("stat() { echo CALLED >&2; }; find() { echo CALLED >&2; }; readlink() { echo CALLED >&2; }\n"
+                 + INTERPRETER + '\nprintf -v path "%b" "$1"\n[[ ${#path} -le ${#1} ]] || exit 9\nroot_interpreter_ok "$path"',
+                 escaped)
+    assert result.returncode == 1 and "the interpreter path has a character other than" in result.stderr, result.stderr
+    assert "CALLED" not in result.stderr and "\n" not in result.stderr.rstrip("\n")     # the bytes are not echoed
+
+
+@needs_bash
+def test_a_link_target_is_read_whole_and_never_through_a_command_substitution():
+    body = lib_functions("root_interpreter_ok")
+    assert "IFS= read -r -d '' next < <(readlink -z -- \"$path\")" in body
+    assert "$(readlink" not in body and "`readlink" not in body
+    # The target's bytes are checked before it is joined to a path or anything is followed.
+    read_at = body.index("readlink -z")
+    check_at = body.index("[[ -n $next && $next != *[!A-Za-z0-9._/+-]* ]]")
+    assert read_at < check_at < body.index("path=$next")
+
+
+@needs_bash
 @linux_only
 def test_a_symlinked_directory_in_the_interpreter_path_is_refused_before_it_is_resolved():
     # Merged-/usr distributions (Ubuntu 24.04): /bin -> usr/bin, root's own link, and /bin/python3 is the very same
@@ -196,6 +251,11 @@ def test_link_targets_are_held_to_the_same_rule_with_root_owned_links():
     try:
         as_root("chmod", "755", base)
         name = os.path.basename(real)
+        # Ubuntu's own shape, python3 -> python3.12 (a sibling, a root-owned regular file), in a root-only directory.
+        as_root("cp", "-a", real, f"{base}/python3.12")
+        as_root("ln", "-s", "python3.12", f"{base}/python3")
+        result = interpreter(f"{base}/python3")
+        assert result.returncode == 0, result.stderr
         for link, target in (("absolute", "/usr/bin/python3"), ("relative", "absolute"), ("second", f"{base}/relative"),
                              ("through-bin", f"/bin/{name}"), ("bindir", "/usr/bin"),
                              ("through-bindir", f"{base}/bindir/{name}"), ("relative-through-bindir", f"bindir/{name}"),
@@ -215,6 +275,16 @@ def test_link_targets_are_held_to_the_same_rule_with_root_owned_links():
                              (f"{base}/loop", "more than 8 links")):
             result = interpreter(path)
             assert result.returncode == 1 and reason in result.stderr, (path, result.stderr)
+        # Refused: a target that a command substitution would have read as another name (trailing newlines), and any
+        # other byte outside the supported set, before anything is followed. "absolute" itself is accepted above.
+        for link, target in (("trailing-newline", "absolute\n"), ("trailing-newlines", "absolute\n\n"),
+                             ("embedded-newline", "abso\nlute"), ("absolute-trailing-newline", "/usr/bin/python3\n"),
+                             ("space", "abso lute"), ("tab", "absolute\t")):
+            as_root("ln", "-s", target, f"{base}/{link}")
+            result = interpreter(f"{base}/{link}")
+            assert result.returncode == 1 and (f"the target of the link {base}/{link} is empty or has a character other than"
+                                               in result.stderr), (link, result.stderr)
+            assert "\n" not in result.stderr.rstrip("\n")
         # The ownership rule still holds below a checked path: a directory others can write is refused.
         as_root("mkdir", "-m", "775", f"{base}/shared")
         as_root("ln", "-s", "/usr/bin/python3", f"{base}/shared/python3")
@@ -230,3 +300,4 @@ def test_the_recovery_preflight_uses_the_interpreter_check_and_no_longer_refuses
     assert 'expect_file "$SYSTEM_PYTHON"' not in text
     assert "readonly SYSTEM_PYTHON=/usr/bin/python3" in text
     assert "readlink -e" not in lib_functions("root_parents_ok", "root_interpreter_ok")   # nothing resolves a directory
+    assert "LC_ALL=C" in lib_functions("root_parents_ok") and "LC_ALL=C" in lib_functions("root_interpreter_ok")

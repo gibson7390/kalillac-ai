@@ -16,10 +16,11 @@
 #      definition with a literal that is not plain (a quote, a comma, the pattern's own text inside a literal)
 #      digest differently after a restore; and a definition crafted so that the pattern would run across a
 #      literal's boundary is never rewritten (it would otherwise digest like a different constraint).
-#   5. the stored coercion decides, not the printed SQL: with a user-defined cast of character varying[] to text[]
-#      (function-backed; PostgreSQL allows no array cast WITHOUT FUNCTION) the constraint prints like the ordinary
-#      one and its restored copy like an ordinary restored one, but it digests like neither, and still does once
-#      the cast is dropped.
+#   5. the stored coercion decides, not the printed SQL: with a user-defined function-backed cast of character
+#      varying[] to text[] (PostgreSQL allows no array cast WITHOUT FUNCTION) the constraint prints like the
+#      ordinary one, and two different functions like each other. Such a schema has NO digest: the query fails,
+#      naming the constraint, and lib.sh schema_digest fails, also once the cast is dropped. Its restored copy
+#      stores the ordinary cast and digests like the ordinary schema.
 # Every digest and every printed definition is assigned before it is compared, so a failing psql stops the test
 # (set -e) instead of making a `!=` comparison pass on empty text.
 set -Eeuo pipefail
@@ -154,32 +155,59 @@ echo "4. NOT IN, a definition holding a marker character, and literals that are 
 # ---------------------------------------------------------------- 5. the stored coercion decides, not the printed SQL
 # PostgreSQL resolves character varying[] -> text[] through pg_cast first. With such a cast the constraint prints
 # exactly like the ordinary one but compares with the function's result, and a restore stores the ordinary
-# per-element cast instead. Neither may digest like the other.
-upper_cast="CREATE FUNCTION public.varchar_array_upper(character varying[]) RETURNS text[] LANGUAGE sql IMMUTABLE
-    AS 'SELECT array_agg(upper(x) ORDER BY n) FROM unnest(\$1) WITH ORDINALITY AS u(x, n)';
-CREATE CAST (character varying[] AS text[]) WITH FUNCTION public.varchar_array_upper(character varying[]) AS IMPLICIT"
-create castfn "tier IN ('free', 'paid')" "$upper_cast"
-p1=$(checks castfn)
-[[ $p1 == "$printed_src" ]] || fail "the function-backed constraint no longer prints like the ordinary one: this test no longer shows the collision"
-stored=$(pg -At -d castfn -c "SELECT conbin::text FROM pg_catalog.pg_constraint WHERE conname = 'ck_plans_tier'")
-[[ $stored == *"{FUNCEXPR "* && $stored != *"{ARRAYCOERCEEXPR "* ]] || fail "the function-backed cast is not stored as a function call"
-# It is a different constraint: the ordinary one accepts 'free', this one only what the function returns.
+# per-element cast instead. Two different functions print alike too. None of them may have a digest at all.
+cast_with() {   # cast_with <SQL expression over x>: a function-backed cast applying it to every element
+    printf '%s' "CREATE FUNCTION public.varchar_array_cast(character varying[]) RETURNS text[] LANGUAGE sql IMMUTABLE
+    AS 'SELECT array_agg($1 ORDER BY n) FROM unnest(\$1) WITH ORDINALITY AS u(x, n)';
+CREATE CAST (character varying[] AS text[]) WITH FUNCTION public.varchar_array_cast(character varying[]) AS IMPLICIT"
+}
+refused() {   # refused <database>: the digest query fails, naming the constraint, and prints no digest
+    local out
+    if out=$(pg -At -d "$1" -c "$digest_sql" 2>&1); then fail "$1 has a schema digest ($out): an unsupported coercion was fingerprinted"; fi
+    [[ $out == *'invalid input syntax for type integer: "schema digest refused: CHECK plans.ck_plans_tier: character varying[] literals are not stored under the ordinary cast to text[]"'* ]] \
+        || fail "$1: the digest failed for another reason: $out"
+    [[ ! $out =~ [0-9a-f]{64} ]] || fail "$1: a digest was printed with the refusal"
+    # lib.sh's own schema_digest (psql_ro pointed at this cluster): it fails and prints nothing.
+    if out=$(cd "$root" && SOCKET=$work/socket PORT=$port DIGEST_USER=$user PSQL=$bin/psql TARGET=$1 bash -c 'source deploy/release/lib.sh
+            psql_ro() { "$PSQL" -X -A -t -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U "$DIGEST_USER" -d "$TARGET" -c "SET default_transaction_read_only = on" -c "$1" 2>/dev/null; }
+            DB_SCHEMA=kalillac; schema_digest'); then fail "$1: lib.sh schema_digest succeeded ($out)"; fi
+    [[ -z $out ]] || fail "$1: lib.sh schema_digest failed but printed '$out'"
+}
+create castupper "tier IN ('free', 'paid')" "$(cast_with 'upper(x)')"
+create castreverse "tier IN ('free', 'paid')" "$(cast_with 'reverse(x)')"
+p1=$(checks castupper); p2=$(checks castreverse)
+[[ $p1 == "$printed_src" && $p2 == "$printed_src" ]] || fail "a function-backed constraint no longer prints like the ordinary one: this test no longer shows the collision"
+for d in castupper castreverse; do
+    stored=$(pg -At -d "$d" -c "SELECT conbin::text FROM pg_catalog.pg_constraint WHERE conname = 'ck_plans_tier'")
+    [[ $stored == *"{FUNCEXPR "* && $stored != *"{ARRAYCOERCEEXPR "* ]] || fail "$d: the function-backed cast is not stored as a function call"
+done
+# Three different constraints behind one printed definition: the ordinary one accepts 'free', the others only what
+# their own function returns.
 pg -d src -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null
-if pg -d castfn -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null 2>&1; then fail "the function-backed constraint accepted 'free'"; fi
-pg -d castfn -c "INSERT INTO kalillac.plans VALUES ('FREE')" >/dev/null
-pg -d castfn -c "DELETE FROM kalillac.plans" >/dev/null
-d1=$(digest castfn)
-[[ $d1 != "$source_digest" ]] || fail "a function-backed cast digests like the ordinary constraint it prints as"
-roundtrip castfn castfn_restored
-p2=$(checks castfn_restored)
+for d in castupper castreverse; do
+    if pg -d "$d" -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null 2>&1; then fail "$d accepted 'free'"; fi
+done
+pg -d castupper -c "INSERT INTO kalillac.plans VALUES ('FREE')" >/dev/null
+pg -d castreverse -c "INSERT INTO kalillac.plans VALUES ('eerf')" >/dev/null
+if pg -d castupper -c "INSERT INTO kalillac.plans VALUES ('eerf')" >/dev/null 2>&1; then fail "the two function-backed constraints are not distinct"; fi
+pg -d castupper -c "DELETE FROM kalillac.plans" >/dev/null
+pg -d castreverse -c "DELETE FROM kalillac.plans" >/dev/null
+refused castupper
+refused castreverse
+# lib.sh's schema_digest still answers for the ordinary schema, with the same digest.
+d1=$(cd "$root" && SOCKET=$work/socket PORT=$port DIGEST_USER=$user PSQL=$bin/psql bash -c 'source deploy/release/lib.sh
+    psql_ro() { "$PSQL" -X -A -t -q -v ON_ERROR_STOP=1 -h "$SOCKET" -p "$PORT" -U "$DIGEST_USER" -d restored -c "SET default_transaction_read_only = on" -c "$1" 2>/dev/null; }
+    DB_SCHEMA=kalillac; schema_digest')
+[[ $d1 == "$source_digest" ]] || fail "lib.sh schema_digest of the ordinary restored schema is not the source digest"
+# The restore stored the ordinary cast in the function's place: that copy is the ordinary schema, and digests so.
+roundtrip castupper castupper_restored
+p2=$(checks castupper_restored)
 [[ $p2 == "$printed_restored" ]] || fail "the restored function-backed constraint does not print like an ordinary restored one"
-pg -d castfn_restored -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null   # the restore stored the ordinary cast
-d2=$(digest castfn_restored)
-[[ $d2 != "$d1" ]] || fail "a function-backed cast digests like its restored copy, which no longer calls the function"
+pg -d castupper_restored -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null
+d2=$(digest castupper_restored)
 [[ $d2 == "$source_digest" ]] || fail "the restored copy stores the ordinary cast but does not digest like the ordinary schema"
 # The evidence is the stored expression, not the catalog: the cast dropped, the constraint still calls the function.
-pg -d castfn -c "DROP CAST (character varying[] AS text[])" >/dev/null
-d3=$(digest castfn)
-[[ $d3 == "$d1" && $d3 != "$source_digest" ]] || fail "dropping the cast changed the digest of a constraint that still calls its function"
-echo "5. a function-backed cast of character varying[] to text[]: printed like the ordinary constraint, stored differently, digested differently from it and from its own restored copy; the cast dropped, still differently"
+pg -d castupper -c "DROP CAST (character varying[] AS text[])" >/dev/null
+refused castupper
+echo "5. two different function-backed casts of character varying[] to text[]: printed like the ordinary constraint and like each other, stored and behaving differently, and neither has a digest (the query and lib.sh schema_digest fail, naming the constraint), also once the cast is dropped; the restored copy, which stores the ordinary cast, digests like the ordinary schema"
 echo "SCHEMA_DIGEST_ROUNDTRIP_OK"

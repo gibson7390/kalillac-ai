@@ -1247,48 +1247,64 @@ identity_field() { local -a f; read -r -a f <<<"$1"; printf '%s' "${f[$2]}"; }  
 #
 # Printed SQL alone does not say what a cast does: PostgreSQL resolves the cast of a character varying[] to text[]
 # through pg_cast first, so with a user-defined function-backed cast the first form above prints identically while
-# the stored constraint calls that function; and a restore then stores the ordinary per-element cast in its place. So the stored expression (pg_constraint.conbin) must prove the ordinary coercion on both sides:
-#   * as created: every array of character varying literals in the tree is the argument of an ArrayCoerceExpr to
-#     text[] whose per-element expression is the binary relabel of character varying to text. A tree with such an
-#     array stored any other way (a function-backed cast, even one since dropped; no cast at all) is digested with a suffix after U+0001 that no canonicalized definition can hold, so it never digests
-#     like the ordinary constraint it prints as, nor like its own restored copy;
-#   * as restored: the second form is rewritten only when every array printed that way is stored as a text[]
-#     ArrayExpr whose every element is an explicit binary relabel to text of a character varying literal (as many
-#     such stored arrays as printed ones). Otherwise it is digested exactly as printed.
+# the stored constraint calls that function; and a restore then stores the ordinary per-element cast in its place.
+# Two different functions print alike too. So the stored expression (pg_constraint.conbin) must prove the ordinary
+# coercion, and where it does not there is NO digest: the query itself fails (an error naming the constraint), so
+# schema_digest fails and nothing can record, compare or settle on a fingerprint of a schema it cannot vouch for.
+#   * as created: every array of character varying literals in the tree must be the argument of an ArrayCoerceExpr
+#     to text[] whose per-element expression is the binary relabel of character varying to text. Stored any other
+#     way (a function-backed cast, even one since dropped; no cast at all), or in a tree that cannot be read as
+#     evidence, the digest is refused;
+#   * as restored: in a definition under the literal rule, every array printed in the second form must be stored as
+#     a text[] ArrayExpr whose every element is an explicit binary relabel to text of a character varying literal
+#     (as many such stored arrays as printed ones); then it is rewritten. Otherwise the digest is refused.
 # The node patterns are PostgreSQL 16's own output (outfuncs); a tree holding a backslash (an escaped token) is
-# never taken as evidence. On any other output the evidence fails and the digests differ (fail-closed).
-# check_rewrite_sql <SQL text expression>: the textual rewrite alone, under the literal rule (three passes: mark each
-# matching array with U+0001 ... U+0002, drop the per-element ::text cast only inside a marked array, then restore
-# the array cast). check_canonical_sql <definition expression> <conbin::text expression>: the digested text.
+# never taken as evidence. The refusal is raised in plain SQL, by casting its message to an integer:
+#   ERROR:  invalid input syntax for type integer: "schema digest refused: CHECK <table>.<constraint>: <reason>"
+# (psql_ro discards it; run schema_digest_sql through psql by hand to read it). A definition outside the literal
+# rule is still digested exactly as printed once its literal arrays passed the first test (a restore then prints,
+# and digests, it differently).
+# check_unplain_sql <SQL text expression>: true when the literal rule does not hold. check_rewrite_sql <SQL text
+# expression>: the textual rewrite alone, under the literal rule (three passes: mark each matching array with
+# U+0001 ... U+0002, drop the per-element ::text cast only inside a marked array, then restore the array cast).
+# check_canonical_sql <definition expression> <conbin::text expression> <name expression>: the digested text, or
+# the error.
 sql_literal() { local quote="'"; printf "'%s'" "${1//$quote/$quote$quote}"; }
+check_unplain_sql() {
+    local lit="'[A-Za-z0-9_ .-]*'"
+    printf '%s' "pg_catalog.strpos($1, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos($1, pg_catalog.chr(2)) > 0
+              OR pg_catalog.strpos($1, '\"') > 0 OR pg_catalog.strpos($1, '''''') > 0
+              OR pg_catalog.strpos(pg_catalog.regexp_replace($1, $(sql_literal "$lit"), '', 'g'), '''') > 0"
+}
 check_rewrite_sql() {
     local lit="'[A-Za-z0-9_ .-]*'"
-    local elem="\(${lit}::character varying\)::text"
-    local array="ANY \(ARRAY\[${elem}(?:, ${elem})*\]\)"
-    local inner="\((${lit})::character varying\)::text"
-    printf '%s' "CASE WHEN pg_catalog.strpos($1, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos($1, pg_catalog.chr(2)) > 0
-              OR pg_catalog.strpos($1, '\"') > 0 OR pg_catalog.strpos($1, '''''') > 0
-              OR pg_catalog.strpos(pg_catalog.regexp_replace($1, $(sql_literal "$lit"), '', 'g'), '''') > 0 THEN $1
+    local elem="\\(${lit}::character varying\\)::text"
+    local array="ANY \\(ARRAY\\[${elem}(?:, ${elem})*\\]\\)"
+    local inner="\\((${lit})::character varying\\)::text"
+    printf '%s' "CASE WHEN $(check_unplain_sql "$1") THEN $1
          ELSE pg_catalog.replace(pg_catalog.replace(pg_catalog.regexp_replace(
-                pg_catalog.regexp_replace($1, $(sql_literal "$array"), pg_catalog.chr(1) || '\&' || pg_catalog.chr(2), 'g'),
+                pg_catalog.regexp_replace($1, $(sql_literal "$array"), pg_catalog.chr(1) || '\\&' || pg_catalog.chr(2), 'g'),
                 $(sql_literal "$inner") || '(?=[^' || pg_catalog.chr(1) || pg_catalog.chr(2) || ']*' || pg_catalog.chr(2) || ')',
-                '\1::character varying', 'g'),
+                '\\1::character varying', 'g'),
               pg_catalog.chr(1) || 'ANY (ARRAY[', 'ANY ((ARRAY['), '])' || pg_catalog.chr(2), '])::text[])') END"
 }
 check_canonical_sql() {
     local lit="'[A-Za-z0-9_ .-]*'" num="-?[0-9]+"
-    local elem="\(${lit}::character varying\)::text"
-    local printed="ARRAY\[${elem}(?:, ${elem})*\]"
-    local const="\{CONST :consttype 1043 :consttypmod -1 :constcollid ${num} :constlen -1 :constbyval false :constisnull false :location ${num} :constvalue [0-9]+ \[[ 0-9-]*\]\}"
-    local literals="\{ARRAYEXPR :array_typeid 1015 :array_collid ${num} :element_typeid 1043 :elements \(${const}(?: ${const})*\) :multidims false :location ${num}\}"
-    local created="\{ARRAYCOERCEEXPR :arg ${literals} :elemexpr \{RELABELTYPE :arg \{CASETESTEXPR :typeId 1043 :typeMod -1 :collation ${num}\} :resulttype 25 :resulttypmod -1 :resultcollid ${num} :relabelformat ${num} :location ${num}\} :resulttype 1009 :resulttypmod -1 :resultcollid ${num} :coerceformat ${num} :location ${num}\}"
-    local relabel="\{RELABELTYPE :arg ${const} :resulttype 25 :resulttypmod -1 :resultcollid ${num} :relabelformat 1 :location ${num}\}"
-    local restored="\{ARRAYEXPR :array_typeid 1009 :array_collid ${num} :element_typeid 25 :elements \(${relabel}(?: ${relabel})*\) :multidims false :location ${num}\}"
+    local elem="\\(${lit}::character varying\\)::text"
+    local printed="ARRAY\\[${elem}(?:, ${elem})*\\]"
+    local const="\\{CONST :consttype 1043 :consttypmod -1 :constcollid ${num} :constlen -1 :constbyval false :constisnull false :location ${num} :constvalue [0-9]+ \\[[ 0-9-]*\\]\\}"
+    local literals="\\{ARRAYEXPR :array_typeid 1015 :array_collid ${num} :element_typeid 1043 :elements \\(${const}(?: ${const})*\\) :multidims false :location ${num}\\}"
+    local created="\\{ARRAYCOERCEEXPR :arg ${literals} :elemexpr \\{RELABELTYPE :arg \\{CASETESTEXPR :typeId 1043 :typeMod -1 :collation ${num}\\} :resulttype 25 :resulttypmod -1 :resultcollid ${num} :relabelformat ${num} :location ${num}\\} :resulttype 1009 :resulttypmod -1 :resultcollid ${num} :coerceformat ${num} :location ${num}\\}"
+    local relabel="\\{RELABELTYPE :arg ${const} :resulttype 25 :resulttypmod -1 :resultcollid ${num} :relabelformat 1 :location ${num}\\}"
+    local restored="\\{ARRAYEXPR :array_typeid 1009 :array_collid ${num} :element_typeid 25 :elements \\(${relabel}(?: ${relabel})*\\) :multidims false :location ${num}\\}"
+    local refuse="CAST(CAST('schema digest refused: CHECK ' || $3 || ': "
     printf '%s' "CASE WHEN pg_catalog.regexp_count($2, $(sql_literal "$literals")) <> pg_catalog.regexp_count($2, $(sql_literal "$created"))
-              OR (pg_catalog.strpos($2, '\') > 0 AND pg_catalog.strpos($2, '{ARRAYEXPR :array_typeid 1015 ') > 0)
-           THEN $1 || pg_catalog.chr(1) || 'character varying[] literals not stored under the ordinary cast to text[]'
-         WHEN pg_catalog.strpos($2, '\') > 0
-              OR pg_catalog.regexp_count($2, $(sql_literal "$restored")) <> pg_catalog.regexp_count($1, $(sql_literal "$printed")) THEN $1
+              OR (pg_catalog.strpos($2, '\\') > 0 AND pg_catalog.strpos($2, '{ARRAYEXPR :array_typeid 1015 ') > 0)
+           THEN ${refuse}character varying[] literals are not stored under the ordinary cast to text[]' AS pg_catalog.int4) AS pg_catalog.text)
+         WHEN NOT ($(check_unplain_sql "$1"))
+              AND CASE WHEN pg_catalog.strpos($2, '\\') > 0 THEN pg_catalog.regexp_count($1, $(sql_literal "$printed")) > 0
+                       ELSE pg_catalog.regexp_count($2, $(sql_literal "$restored")) <> pg_catalog.regexp_count($1, $(sql_literal "$printed")) END
+           THEN ${refuse}an array printed in the restored form is not stored as per-element relabels of character varying literals' AS pg_catalog.int4) AS pg_catalog.text)
          ELSE $(check_rewrite_sql "$1") END"
 }
 schema_digest_sql() {
@@ -1306,7 +1322,7 @@ items AS (
      AND NOT a.attisdropped
   UNION ALL
   SELECT 'constraint ' || c.relname::text || ' ' || k.conname::text || ' '
-         || CASE WHEN k.contype = 'c' THEN $(check_canonical_sql g.def g.tree) ELSE g.def END
+         || CASE WHEN k.contype = 'c' THEN $(check_canonical_sql g.def g.tree "c.relname::text || '.' || k.conname::text") ELSE g.def END
     FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
     CROSS JOIN LATERAL (SELECT pg_catalog.pg_get_constraintdef(k.oid) AS def, k.conbin::text AS tree) g
    WHERE k.connamespace = (SELECT oid FROM n)
@@ -1661,15 +1677,20 @@ except Exception: print("unreadable ")' "$1"; }
 # python3-minimal package, and replacing that link by hand is not a supported fix (a package upgrade restores it).
 # Only the LAST component of a path may be a link. Every directory component, of the path itself and of each link
 # target followed, is checked exactly as written, from / downwards and before anything resolves it: it must not be a
-# symbolic link, and must be a directory owned by root that nobody else can write. A path with an empty, '.' or '..'
-# component is refused, so "as written" is unambiguous (a relative link target is taken from the link's own, already
-# checked, directory). /usr/bin/python3 -> python3.12 passes; /bin/python3 does not where /bin is a link to usr/bin.
+# symbolic link, and must be a directory owned by root that nobody else can write. "As written" must be what the
+# kernel follows, so a link's target is read whole (NUL-terminated: a command substitution would drop trailing
+# newlines and check another name than the one the kernel resolves), and a path or target is refused before any
+# traversal unless it is made only of letters, digits, '.', '_', '+', '-' and '/', with no empty, '.' or '..'
+# component (a relative target is taken from the link's own, already checked, directory).
+# /usr/bin/python3 -> python3.12 passes; /bin/python3 does not where /bin is a link to usr/bin.
 # root_parents_ok <label> <absolute path>: the directory components. root_interpreter_ok <absolute path>: following
 # at most 8 links, each with checked directories and owned by root, the interpreter is a regular file owned by root
-# that nobody else can write. Both return 0, or 1 with the reason on stderr.
+# that nobody else can write. Both return 0, or 1 with the reason on stderr (never the unsupported bytes themselves).
 root_parents_ok() {
-    local label=$1 path=$2 dir=/ rest
-    [[ $path == /* ]] || { echo "$label: $path is not an absolute path" >&2; return 1; }
+    local label=$1 path=$2 dir=/ rest LC_ALL=C
+    [[ $path == /* ]] || { echo "$label: not an absolute path" >&2; return 1; }
+    [[ $path != *[!A-Za-z0-9._/+-]* ]] \
+        || { echo "$label: a path has a character other than letters, digits, '.', '_', '+', '-' and '/'" >&2; return 1; }
     case "$path/" in
         *//* | */./* | */../*) echo "$label: $path has an empty, '.' or '..' component" >&2; return 1 ;;
     esac
@@ -1683,14 +1704,19 @@ root_parents_ok() {
     done
 }
 root_interpreter_ok() {
-    local path=$1 next hops=0
+    local path=$1 next hops=0 LC_ALL=C
+    [[ $1 != *[!A-Za-z0-9._/+-]* ]] \
+        || { echo "the interpreter path has a character other than letters, digits, '.', '_', '+', '-' and '/'" >&2; return 1; }
     while :; do
         root_parents_ok "$1" "$path" || return 1
         [[ $(stat -c '%u' -- "$path" 2>/dev/null) == 0 ]] || { echo "$1: $path is missing or not owned by root" >&2; return 1; }
         [[ -L $path ]] || break
         hops=$((hops + 1))
         ((hops <= 8)) || { echo "$1: more than 8 links" >&2; return 1; }
-        next=$(readlink -- "$path") && [[ -n $next ]] || { echo "$1: the link $path cannot be read" >&2; return 1; }
+        next=""
+        IFS= read -r -d '' next < <(readlink -z -- "$path") || { echo "$1: the link $path cannot be read" >&2; return 1; }
+        [[ -n $next && $next != *[!A-Za-z0-9._/+-]* ]] \
+            || { echo "$1: the target of the link $path is empty or has a character other than letters, digits, '.', '_', '+', '-' and '/'" >&2; return 1; }
         [[ $next == /* ]] || next=${path%/*}/$next
         path=$next
     done

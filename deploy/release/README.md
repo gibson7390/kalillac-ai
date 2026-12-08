@@ -517,8 +517,11 @@ isolated host or cluster with no production credentials, providers or traffic:
 3. Run `restorecheck.py --revision $PREVIOUS_DB_REVISION --point <point> --reconciliation ... --operator-signers ...`
    against the restored database. Expect `RESTORE_QUALIFIED`. Then record its schema digest as `source_schema`:
    ```
-   bash -c 'source lib.sh; DB_SCHEMA=kalillac; schema_digest_sql' | psql -X -At -d <restored database>
+   bash -c 'source lib.sh; DB_SCHEMA=kalillac; schema_digest_sql' | psql -X -At -v ON_ERROR_STOP=1 -d <restored database>
    ```
+   It prints exactly one line of 64 hexadecimal digits. An error `schema digest refused: CHECK <table>.<constraint>:
+   ...` means that the schema has no digest (see "Why a restored copy digests like the live database"): stop, no
+   receipt can be written.
 4. From a clean checkout of `RELEASE_COMMIT`, with the fence still holding (application roles NOLOGIN), run
    `alembic upgrade $DB_REVISION` against the restored database as the migration login, with the window's
    `PGOPTIONS` timeouts. It must reach `DB_REVISION`.
@@ -556,9 +559,15 @@ to `text[]` through `pg_cast` first, so with a user-defined function-backed cast
 while the stored constraint calls that function, and a restore stores the ordinary per-element cast in its place. The
 stored expression (`pg_constraint.conbin`) must therefore prove the ordinary coercion. The restored form is rewritten
 only when every array printed that way is stored as explicit per-element relabels of `character varying` literals.
-A constraint whose array of `character varying` literals is stored any other way than under the ordinary
-per-element cast is digested with a suffix that no canonicalized definition can hold, so it never digests like the
-ordinary constraint it prints as, nor like its own restored copy. Nothing else is canonicalized, so any other
+Where the stored expression does not prove it, there is no digest at all. This covers an array of `character varying`
+literals stored any other way than under the ordinary per-element cast (a function-backed cast, even one since
+dropped), and an array printed in the restored form that is not stored as those relabels. The digest query itself
+then fails with `schema digest refused: CHECK <table>.<constraint>: <reason>`, and `schema_digest` fails. Two
+different function-backed casts print alike, so no text of theirs is ever fingerprinted. The failure is fail-closed
+everywhere the digest is used: no receipt can be written (`rehearsalcheck.py` accepts only 64 hexadecimal digits);
+`window.sh` stops before fencing ("the schema digest cannot be read") and again under the fence before migrating;
+and after a migration `migration_outcome` settles `unknown`, which halts the window. `psql_ro` discards the error
+text: run the command of step 3 above by hand to read the reason. Nothing else is canonicalized, so any other
 difference still makes the digests differ and the window refuses. A database that was never
 restored digests as before. The M1 staging rehearsal (2026-12-08) found this: without it, the restored 0015 copy never
 matched the live schema, so no receipt could be accepted, and a committed migration would have been settled as
@@ -574,8 +583,10 @@ it by hand: a package upgrade restores it. The preflight accepts the symlink whe
 (`root_interpreter_ok`): at most 8 links, each owned by root; and the interpreter a regular file that only root can
 write. Only the last component of a path may be a link. Every directory component, of the path itself and of each
 link target followed, is checked as written, from `/` downwards and before anything resolves it: it must not be a
-symbolic link, and must be a directory owned by root that nobody else can write. A path or link target with an empty,
-`.` or `..` component is refused. So `/usr/bin/python3 -> python3.12` passes, and `/bin/python3` does not where
+symbolic link, and must be a directory owned by root that nobody else can write. A link's target is read whole
+(NUL-terminated, so a trailing newline is not lost and the name checked is the name the kernel follows). A path or
+link target is refused before any traversal unless it is made only of letters, digits, `.`, `_`, `+`, `-` and `/`,
+with no empty, `.` or `..` component. So `/usr/bin/python3 -> python3.12` passes, and `/bin/python3` does not where
 `/bin` is a link to `usr/bin`. Anything else refuses before the fence.
 
 ### Scheduled encrypted backups (`backup-window.sh`)
