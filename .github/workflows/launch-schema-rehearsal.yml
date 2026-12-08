@@ -8,7 +8,7 @@ name: launch-schema-rehearsal
 # (deploy/release/tests/launch-schema-rehearsal.sh step 7a; the digest itself across a real dump and restore:
 # schema-digest-roundtrip.sh).
 # Needs deploy/recovery in the tree (the DR tool, merged by separate authorization); it stops at once otherwise.
-# Manual or verify-branch push only: every run spends hosted minutes (about 12 expected, 30 at most).
+# Manual or verify-branch push only: every run spends hosted minutes (about 13 expected, 30 at most).
 on:
   workflow_dispatch:
   push:
@@ -92,12 +92,13 @@ jobs:
           exit "$status"
       # lib.sh's schema digest across a real PostgreSQL 16 pg_dump and pg_restore (one throwaway cluster, private socket):
       # equivalent schemas digest alike, changed constraints differently, the recorded staging definitions canonicalize.
+      # Seconds when it passes; bounded at 3 minutes so the rehearsal's own 23 still fit the job's 30.
       - name: Schema digest across a real dump and restore
         id: digest
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: |
           set -o pipefail
-          timeout --signal=TERM --kill-after=30s 4m bash deploy/release/tests/schema-digest-roundtrip.sh 2>&1 \
+          timeout --signal=TERM --kill-after=30s 2m bash deploy/release/tests/schema-digest-roundtrip.sh 2>&1 \
             | sed -E "$REDACT" | tee "$EVIDENCE/setup/schema-digest-roundtrip.txt"
       # Bounded inside the 30-minute job: every internal wait has its own limit; the outer timeout (TERM at 20 min,
       # KILL 60 s later) makes the script collect its sanitized diagnostics and still leaves the upload its time.

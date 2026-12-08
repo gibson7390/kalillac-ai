@@ -46,21 +46,26 @@ INTERPRETER = lib_functions("root_owned_dirs", "root_interpreter_ok")
 def test_only_check_constraints_are_canonicalized_and_only_the_restored_in_list_form():
     sql = run(DIGEST + "\nDB_SCHEMA=kalillac schema_digest_sql").stdout
     assert sql.count("CASE WHEN k.contype = 'c' THEN CASE WHEN") == 1
-    assert sql.count("regexp_replace") == 2
+    assert sql.count("regexp_replace") == 3
     # Every other item is digested exactly as PostgreSQL prints it.
     for item in ("pg_catalog.pg_get_indexdef(i.indexrelid)", "pg_catalog.pg_get_triggerdef(t.oid)",
                  "pg_catalog.md5(pg_catalog.pg_get_viewdef(c.oid))", "pg_catalog.pg_get_expr(ad.adbin, ad.adrelid)"):
         assert sql.count(item) == 1
-    # The exact patterns: an array directly under ANY whose every element is a literal cast to character varying
-    # and then to text; nothing broader (no bare parentheses, casts or operators).
-    lit = "''(?:[^'']|'''')*''"
+    # The exact patterns: an array directly under ANY whose every element is a plain literal cast to character
+    # varying and then to text; nothing broader (no bare parentheses, casts or operators).
+    lit = "''[A-Za-z0-9_ .-]*''"
     elem = rf"\({lit}::character varying\)::text"
     assert f"'ANY \\(ARRAY\\[{elem}(?:, {elem})*\\]\\)'" in sql
     assert rf"'\(({lit})::character varying\)::text'" in sql
     assert "'\\1::character varying'" in sql and "'\\&'" in sql
     assert "'ANY ((ARRAY['" in sql and "'])::text[])'" in sql
-    # A definition holding a marker character is never rewritten.
-    assert "strpos(g.def, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos(g.def, pg_catalog.chr(2)) > 0 THEN g.def" in sql
+    # Never rewritten: a definition holding a marker character, a double quote (a quoted identifier), a doubled
+    # quote (a quote inside a literal, an empty literal) or any literal that is not plain. Then every quote delimits a
+    # plain literal and the pattern cannot be matched across a literal's boundary.
+    guard = ("CASE WHEN pg_catalog.strpos(g.def, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos(g.def, pg_catalog.chr(2)) > 0\n"
+             "              OR pg_catalog.strpos(g.def, '\"') > 0 OR pg_catalog.strpos(g.def, '''''') > 0\n"
+             f"              OR pg_catalog.strpos(pg_catalog.regexp_replace(g.def, '{lit}', '', 'g'), '''') > 0 THEN g.def\n")
+    assert guard in sql
 
 
 @needs_bash

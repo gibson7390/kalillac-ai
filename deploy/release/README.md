@@ -548,12 +548,15 @@ outcome, production's schema must equal `release_schema` exactly.
 `= ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])` as created, and
 `= ANY (ARRAY[('a'::character varying)::text, ('b'::character varying)::text])` after the restore. Both compare the
 column with the same text values. `schema_digest_sql` therefore rewrites exactly that restored form of a CHECK
-constraint into the created form (`check_canonical_sql` in `lib.sh`) before digesting it. Nothing else is
-canonicalized, so any other difference still makes the digests differ and the window refuses. A database that was never
+constraint into the created form (`check_canonical_sql` in `lib.sh`) before digesting it, and only in a definition
+whose every literal is plain (letters, digits, space, `_`, `.`, `-`; no quoted identifier, no quote inside a
+literal, no empty literal), so the pattern can never be matched across a literal's boundary and make two different
+constraints digest alike. Nothing else is canonicalized, so any other difference still makes the digests differ and
+the window refuses. A database that was never
 restored digests as before. The M1 staging rehearsal (2026-12-08) found this: without it, the restored 0015 copy never
 matched the live schema, so no receipt could be accepted, and a committed migration would have been settled as
 `unknown`. Forms that are not canonicalized, such as `NOT IN` (`<> ALL`) on a `character varying` column, would also
-print differently after a restore. They stay fail-closed: if a later migration adds one, its rehearsal digests differ
+print differently after a restore, as would an IN-list with a literal that is not plain. They stay fail-closed: if a later migration adds one, its rehearsal digests differ
 and the window refuses before fencing. `tests/schema-digest-roundtrip.sh` (a real PostgreSQL 16 dump and restore) and
 step 7a of `tests/launch-schema-rehearsal.sh` (the real 0015 to 0039 migration, then the signed receipt verified)
 prove both sides.

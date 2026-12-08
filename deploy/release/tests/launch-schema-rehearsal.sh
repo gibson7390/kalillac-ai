@@ -102,7 +102,7 @@ diagnose() {   # sanitized failure evidence: states, waits and locks, never quer
             ORDER BY l.granted, l.pid" >"$out/locks.txt" 2>&1 || true
     fi
     local log
-    for log in blocked migrate holder; do
+    for log in blocked migrate holder migrate-restored15; do
         [[ -f $work/$log.log ]] || continue
         grep -Ei 'error|timeout|lock|cancel|fatal|running upgrade' "$work/$log.log" | redact | tail -n 40 >"$out/$log.txt" || true
     done
@@ -946,16 +946,19 @@ rehearsal_check() {
 }
 rehearsal_check --source-schema "$source_schema" | tee "$evidence/rehearsal-verified.txt"
 grep -qx "REHEARSAL_VERIFIED $point15 $release_schema" "$evidence/rehearsal-verified.txt"
-# Fail-closed: another live schema; the receipt edited after signing.
+# Fail-closed, each for its own reason: another live schema; the receipt edited after signing (release_schema made
+# another well-formed digest, so the receipt still parses and only the signature can refuse it).
 if rehearsal_check --source-schema "$release_schema" >"$evidence/rehearsal-other-schema.txt" 2>&1; then
     echo "a receipt was accepted for another live schema"; exit 1
 fi
-grep -q '^REFUSED' "$evidence/rehearsal-other-schema.txt"
-sed -i "s/^release_schema=.*/release_schema=$source_schema/" "$receipt"
+grep -qx 'REFUSED: the rehearsal covered another transition (source_schema)' "$evidence/rehearsal-other-schema.txt"
+if [[ ${restored_release: -1} == 0 ]]; then edited_release=${restored_release%?}1; else edited_release=${restored_release%?}0; fi
+sed -i "s/^release_schema=.*/release_schema=$edited_release/" "$receipt"
+grep -qx "release_schema=$edited_release" "$receipt"
 if rehearsal_check --source-schema "$source_schema" >"$evidence/rehearsal-edited.txt" 2>&1; then
     echo "a receipt edited after signing was accepted"; exit 1
 fi
-grep -q '^REFUSED' "$evidence/rehearsal-edited.txt"
+grep -qx 'REFUSED: the receipt is not signed by the recovery operator' "$evidence/rehearsal-edited.txt"
 echo "step 7a: the restored 0015 copy digests like the live source, and migrated by this release like the migrated source ($release_schema); its signed receipt verified as window.sh does, refused for another live schema and after an edit" | tee -a "$evidence/steps.txt"
 
 # ---------------------------------------------------------------- 8. runtime access bound to the release

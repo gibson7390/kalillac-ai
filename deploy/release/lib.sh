@@ -1238,16 +1238,23 @@ identity_field() { local -a f; read -r -a f <<<"$1"; printf '%s' "${f[$2]}"; }  
 # literal cast to character varying and then to text, is rewritten into the first; any other text, and any
 # definition holding the control characters U+0001 or U+0002 (the markers used below), is digested exactly as
 # printed. A definition already in the first form is unchanged, so the digest of a database that was never restored
-# is unchanged too. A literal's contents cannot form the pattern: PostgreSQL doubles every quote inside a literal.
+# is unchanged too. The pattern must never be matched across a literal's boundary (a crafted literal could otherwise
+# make two different constraints digest alike), so a definition is rewritten only when every quote in it delimits a
+# plain literal: no double quote (no quoted identifier), no doubled quote (no quote inside a literal, no empty
+# literal), and every literal's contents only letters, digits, space, '_', '.' or '-'. Then each quote alternately
+# opens and closes a literal, and no part of the pattern ('(', '[', ':', ',') can lie inside one. Anything else is
+# digested exactly as printed (fail-closed).
 # check_canonical_sql <SQL text expression>: that expression, canonicalized (three passes: mark each matching array
 # with U+0001 ... U+0002, drop the per-element ::text cast only inside a marked array, then restore the array cast).
 sql_literal() { local quote="'"; printf "'%s'" "${1//$quote/$quote$quote}"; }
 check_canonical_sql() {
-    local lit="'(?:[^']|'')*'"
+    local lit="'[A-Za-z0-9_ .-]*'"
     local elem="\\(${lit}::character varying\\)::text"
     local array="ANY \\(ARRAY\\[${elem}(?:, ${elem})*\\]\\)"
     local inner="\\((${lit})::character varying\\)::text"
-    printf '%s' "CASE WHEN pg_catalog.strpos($1, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos($1, pg_catalog.chr(2)) > 0 THEN $1
+    printf '%s' "CASE WHEN pg_catalog.strpos($1, pg_catalog.chr(1)) > 0 OR pg_catalog.strpos($1, pg_catalog.chr(2)) > 0
+              OR pg_catalog.strpos($1, '\"') > 0 OR pg_catalog.strpos($1, '''''') > 0
+              OR pg_catalog.strpos(pg_catalog.regexp_replace($1, $(sql_literal "$lit"), '', 'g'), '''') > 0 THEN $1
          ELSE pg_catalog.replace(pg_catalog.replace(pg_catalog.regexp_replace(
                 pg_catalog.regexp_replace($1, $(sql_literal "$array"), pg_catalog.chr(1) || '\\&' || pg_catalog.chr(2), 'g'),
                 $(sql_literal "$inner") || '(?=[^' || pg_catalog.chr(1) || pg_catalog.chr(2) || ']*' || pg_catalog.chr(2) || ')',
