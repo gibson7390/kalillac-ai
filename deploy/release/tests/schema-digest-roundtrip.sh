@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# The schema digest across a real PostgreSQL 16 dump and restore (lib.sh schema_digest_sql, check_canonical_sql).
+# The schema digest across a real PostgreSQL 16 dump and restore (lib.sh schema_digest_sql, check_canonical_sql,
+# check_rewrite_sql).
 #
 # The M1 staging rehearsal (2026-12-08) found that a restored copy of the 0015 schema never digested like its source:
 # PostgreSQL prints a CHECK `col IN (...)` on a character varying column differently after pg_dump and restore, so
 # the restoration receipt could not match the live database before the migration window, nor the migrated one after
 # it. Hosted only (launch-schema-rehearsal.yml): it needs /usr/lib/postgresql/16/bin, starts one throwaway cluster on
 # a private socket (no TCP) and removes it. It proves:
-#   1. the 18 definitions recorded on staging: check_canonical_sql, run by PostgreSQL, maps each restored one exactly
+#   1. the 18 definitions recorded on staging: check_rewrite_sql, run by PostgreSQL, maps each restored one exactly
 #      to the one created and leaves each created one unchanged;
 #   2. a schema with those constraint forms digests the same before and after a dump and restore, and after a
 #      second one, although PostgreSQL prints its CHECK definitions differently after the restore;
@@ -15,6 +16,10 @@
 #      definition with a literal that is not plain (a quote, a comma, the pattern's own text inside a literal)
 #      digest differently after a restore; and a definition crafted so that the pattern would run across a
 #      literal's boundary is never rewritten (it would otherwise digest like a different constraint).
+#   5. the stored coercion decides, not the printed SQL: with a user-defined cast of character varying[] to text[]
+#      (function-backed; PostgreSQL allows no array cast WITHOUT FUNCTION) the constraint prints like the ordinary
+#      one and its restored copy like an ordinary restored one, but it digests like neither, and still does once
+#      the cast is dropped.
 # Every digest and every printed definition is assigned before it is compared, so a failing psql stops the test
 # (set -e) instead of making a `!=` comparison pass on empty text.
 set -Eeuo pipefail
@@ -35,7 +40,7 @@ mkdir -p "$work/socket"
 "$bin/pg_ctl" -D "$work/pg" -l "$work/pg.log" -o "-c listen_addresses='' -k $work/socket -p $port" -w start >/dev/null
 pg() { "$bin/psql" -X -q -v ON_ERROR_STOP=1 -h "$work/socket" -p "$port" -U "$user" "$@"; }
 digest_sql=$(cd "$root" && bash -c 'source deploy/release/lib.sh; DB_SCHEMA=kalillac; schema_digest_sql')
-canon_sql=$(cd "$root" && bash -c 'source deploy/release/lib.sh; check_canonical_sql v')
+canon_sql=$(cd "$root" && bash -c 'source deploy/release/lib.sh; check_rewrite_sql v')
 canon() { pg -At -d postgres -v v="$1" <<<"SELECT $canon_sql FROM (SELECT :'v'::text AS v) s;"; }
 digest() {   # assign it (d=$(digest db)): a failing psql or anything but a digest then stops the test
     local d
@@ -53,9 +58,11 @@ roundtrip() {   # roundtrip <from> <to>: a new database <to>, restored from a cu
     "$bin/pg_dump" -Fc -h "$work/socket" -p "$port" -U "$user" -d "$1" \
         | "$bin/pg_restore" --exit-on-error --single-transaction -h "$work/socket" -p "$port" -U "$user" -d "$2"
 }
-# create <database> <CHECK of kalillac.plans.tier>: the demonstrated forms around one variable constraint
+# create <database> <CHECK of kalillac.plans.tier> [SQL to run first]: the demonstrated forms around one variable
+# constraint
 create() {
     pg -d postgres -c "CREATE DATABASE $1" >/dev/null
+    [[ -z ${3:-} ]] || pg -d "$1" -c "$3" >/dev/null
     pg -d "$1" <<SQL >/dev/null
 CREATE SCHEMA kalillac;
 CREATE TABLE kalillac.plans (tier varchar(16) NOT NULL, CONSTRAINT ck_plans_tier CHECK ($2));
@@ -144,4 +151,35 @@ roundtrip quoted quoted_restored
 p1=$(checks quoted); p2=$(checks quoted_restored); d1=$(digest quoted); d2=$(digest quoted_restored)
 [[ $p1 != "$p2" && $d1 != "$d2" ]] || fail "a CHECK with literals that are not plain was canonicalized"
 echo "4. NOT IN, a definition holding a marker character, and literals that are not plain: restored copies digest differently (fail-closed, not canonicalized)"
+# ---------------------------------------------------------------- 5. the stored coercion decides, not the printed SQL
+# PostgreSQL resolves character varying[] -> text[] through pg_cast first. With such a cast the constraint prints
+# exactly like the ordinary one but compares with the function's result, and a restore stores the ordinary
+# per-element cast instead. Neither may digest like the other.
+upper_cast="CREATE FUNCTION public.varchar_array_upper(character varying[]) RETURNS text[] LANGUAGE sql IMMUTABLE
+    AS 'SELECT array_agg(upper(x) ORDER BY n) FROM unnest(\$1) WITH ORDINALITY AS u(x, n)';
+CREATE CAST (character varying[] AS text[]) WITH FUNCTION public.varchar_array_upper(character varying[]) AS IMPLICIT"
+create castfn "tier IN ('free', 'paid')" "$upper_cast"
+p1=$(checks castfn)
+[[ $p1 == "$printed_src" ]] || fail "the function-backed constraint no longer prints like the ordinary one: this test no longer shows the collision"
+stored=$(pg -At -d castfn -c "SELECT conbin::text FROM pg_catalog.pg_constraint WHERE conname = 'ck_plans_tier'")
+[[ $stored == *"{FUNCEXPR "* && $stored != *"{ARRAYCOERCEEXPR "* ]] || fail "the function-backed cast is not stored as a function call"
+# It is a different constraint: the ordinary one accepts 'free', this one only what the function returns.
+pg -d src -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null
+if pg -d castfn -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null 2>&1; then fail "the function-backed constraint accepted 'free'"; fi
+pg -d castfn -c "INSERT INTO kalillac.plans VALUES ('FREE')" >/dev/null
+pg -d castfn -c "DELETE FROM kalillac.plans" >/dev/null
+d1=$(digest castfn)
+[[ $d1 != "$source_digest" ]] || fail "a function-backed cast digests like the ordinary constraint it prints as"
+roundtrip castfn castfn_restored
+p2=$(checks castfn_restored)
+[[ $p2 == "$printed_restored" ]] || fail "the restored function-backed constraint does not print like an ordinary restored one"
+pg -d castfn_restored -c "INSERT INTO kalillac.plans VALUES ('free')" >/dev/null   # the restore stored the ordinary cast
+d2=$(digest castfn_restored)
+[[ $d2 != "$d1" ]] || fail "a function-backed cast digests like its restored copy, which no longer calls the function"
+[[ $d2 == "$source_digest" ]] || fail "the restored copy stores the ordinary cast but does not digest like the ordinary schema"
+# The evidence is the stored expression, not the catalog: the cast dropped, the constraint still calls the function.
+pg -d castfn -c "DROP CAST (character varying[] AS text[])" >/dev/null
+d3=$(digest castfn)
+[[ $d3 == "$d1" && $d3 != "$source_digest" ]] || fail "dropping the cast changed the digest of a constraint that still calls its function"
+echo "5. a function-backed cast of character varying[] to text[]: printed like the ordinary constraint, stored differently, digested differently from it and from its own restored copy; the cast dropped, still differently"
 echo "SCHEMA_DIGEST_ROUNDTRIP_OK"

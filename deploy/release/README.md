@@ -551,8 +551,15 @@ column with the same text values. `schema_digest_sql` therefore rewrites exactly
 constraint into the created form (`check_canonical_sql` in `lib.sh`) before digesting it, and only in a definition
 whose every literal is plain (letters, digits, space, `_`, `.`, `-`; no quoted identifier, no quote inside a
 literal, no empty literal), so the pattern can never be matched across a literal's boundary and make two different
-constraints digest alike. Nothing else is canonicalized, so any other difference still makes the digests differ and
-the window refuses. A database that was never
+constraints digest alike. Printed SQL alone is not enough either: PostgreSQL resolves a cast of `character varying[]`
+to `text[]` through `pg_cast` first, so with a user-defined function-backed cast the created form prints identically
+while the stored constraint calls that function, and a restore stores the ordinary per-element cast in its place. The
+stored expression (`pg_constraint.conbin`) must therefore prove the ordinary coercion. The restored form is rewritten
+only when every array printed that way is stored as explicit per-element relabels of `character varying` literals.
+A constraint whose array of `character varying` literals is stored any other way than under the ordinary
+per-element cast is digested with a suffix that no canonicalized definition can hold, so it never digests like the
+ordinary constraint it prints as, nor like its own restored copy. Nothing else is canonicalized, so any other
+difference still makes the digests differ and the window refuses. A database that was never
 restored digests as before. The M1 staging rehearsal (2026-12-08) found this: without it, the restored 0015 copy never
 matched the live schema, so no receipt could be accepted, and a committed migration would have been settled as
 `unknown`. Forms that are not canonicalized, such as `NOT IN` (`<> ALL`) on a `character varying` column, would also
@@ -564,9 +571,12 @@ prove both sides.
 **The system interpreter.** The DR tool and the recovery checks run with `SYSTEM_PYTHON=/usr/bin/python3`. On Ubuntu
 24.04 that path is the distribution's symlink to `python3.12`, which the `python3-minimal` package owns. Do not replace
 it by hand: a package upgrade restores it. The preflight accepts the symlink when the path is root's alone
-(`root_interpreter_ok`): at most 8 links, each owned by root; every directory holding a link or the interpreter,
-resolved, owned by root and writable by nobody else, up to `/`; and the interpreter a regular file that only root can
-write. Anything else refuses before the fence.
+(`root_interpreter_ok`): at most 8 links, each owned by root; and the interpreter a regular file that only root can
+write. Only the last component of a path may be a link. Every directory component, of the path itself and of each
+link target followed, is checked as written, from `/` downwards and before anything resolves it: it must not be a
+symbolic link, and must be a directory owned by root that nobody else can write. A path or link target with an empty,
+`.` or `..` component is refused. So `/usr/bin/python3 -> python3.12` passes, and `/bin/python3` does not where
+`/bin` is a link to `usr/bin`. Anything else refuses before the fence.
 
 ### Scheduled encrypted backups (`backup-window.sh`)
 

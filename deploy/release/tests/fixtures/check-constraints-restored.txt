@@ -1,7 +1,7 @@
 # The 18 CHECK constraints whose definitions PostgreSQL 16 printed differently after the M1 staging restore
 # (2026-12-08: the 0015_finance_ledger schema of the live staging database, and the same schema restored from DR point
 # 62600d16... by deploy/recovery). Pairs, in order: "created: " is the live database's schema_digest item, "restored: "
-# the restored database's. schema-digest-roundtrip.sh requires check_canonical_sql to map each restored line exactly
+# the restored database's. schema-digest-roundtrip.sh requires check_rewrite_sql to map each restored line exactly
 # to its created line and to leave each created line unchanged.
 created: constraint account_entitlements ck_account_entitlements_tier_valid CHECK (((tier)::text = ANY ((ARRAY['free'::character varying, 'paid'::character varying])::text[])))
 restored: constraint account_entitlements ck_account_entitlements_tier_valid CHECK (((tier)::text = ANY (ARRAY[('free'::character varying)::text, ('paid'::character varying)::text])))
