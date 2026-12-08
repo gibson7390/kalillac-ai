@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
+import kalillac_accounts.v1_schema as v1_schema
 from kalillac_db.migration_roles import InvalidRoleName
 from test_billing_closure_postgres import BEFORE, HEAD, account, set_billing, world
 from test_commercial_release_preflight import preflight
@@ -138,3 +139,88 @@ def test_role_set_upgrade_is_atomic_and_a_matched_backup_restores(world, monkeyp
         # Remove only the per-test role on the disposable cluster.
         admin_sql(world, f"DROP OWNED BY {name}", f"DROP ROLE {name}",
                   f"DROP OWNED BY {reader}", f"DROP ROLE {reader}")
+
+
+SOURCE = "0015_finance_ledger"                                     # The revision the launch window migrates from.
+EVENT_TYPES = "account_security_events.ck_account_security_events_type"
+CHECKS = text("""SELECT c.relname || '.' || k.conname, pg_catalog.pg_get_constraintdef(k.oid), k.conbin::text
+                 FROM pg_catalog.pg_constraint k JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = 'kalillac' AND k.contype = 'c' AND k.convalidated ORDER BY 1""")
+
+
+def _checks(engine):
+    with engine.connect() as connection:
+        return {name: (printed, stored) for name, printed, stored in connection.execute(CHECKS)}
+
+
+def test_a_restored_0015_database_migrates_to_the_head_as_the_database_it_was_dumped_from_does(world, tmp_path):
+    """The launch transition, 0015 to the head, on a database and on a pg_restore of its dump. PostgreSQL 16 rebuilds
+    an IN-list CHECK on a character varying column from the dump's text, stores it as another expression and prints
+    it another way. Migration 0020 compared that print with the as-built one and refused every restored database
+    (hosted launch-schema-rehearsal run 48016290338, step 7a)."""
+    log = Path(os.environ.get("KALILLAC_GOVERNED_SERVER_LOG", "no-disposable-cluster"))
+    url = make_url(os.environ["KALILLAC_REGISTRATION_TEST_POSTGRES_URL"])
+    if not log.parent.name.startswith("kalillac-e0x-s2-") or url.host != "127.0.0.1" or url.port in (5432, 8060):
+        pytest.fail("the commercial recovery test requires the disposable PostgreSQL harness")
+    pgbin = Path(os.environ["KALILLAC_GOVERNED_PGBIN"])
+    pg_env = {key: value for key, value in os.environ.items() if not key.startswith("PG")}
+    pg_env.update(PGHOST=url.host, PGPORT=str(url.port), PGUSER=url.username, PGPASSWORD=url.password,
+                  PGCONNECT_TIMEOUT="5")
+
+    migrate(world, SOURCE, down=True)
+    assert version(world) == SOURCE
+    database = world.migration.url.database
+    dump = tmp_path / "source.dump"
+    subprocess.run([pgbin / "pg_dump", "--format=custom", "--file", dump, database],
+                   env=pg_env, check=True, timeout=60)
+    restored = "commercial_restore_" + uuid.uuid4().hex[:12]
+    with world.admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        # A dump carries no database-level grant: the copy gets the source's own.
+        allowed = connection.scalars(text("""SELECT r.rolname FROM pg_catalog.pg_database d
+                                             CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) a
+                                             JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+                                             WHERE d.datname = :d AND a.privilege_type = 'CONNECT'
+                                             AND r.oid <> d.datdba ORDER BY 1"""), {"d": database}).all()
+        assert world.names["migrate"] in allowed and world.names["owner"] not in allowed
+        connection.exec_driver_sql(f"CREATE DATABASE {restored} OWNER {world.names['owner']}")
+        connection.exec_driver_sql(f"REVOKE CONNECT ON DATABASE {restored} FROM PUBLIC")
+        connection.exec_driver_sql(f"GRANT CONNECT ON DATABASE {restored} TO {', '.join(allowed)}")
+    migration = create_engine(world.migration.url.set(database=restored), hide_parameters=True)
+    observer = create_engine(world.admin_engine.url.set(database=restored), hide_parameters=True)
+    try:
+        subprocess.run([pgbin / "pg_restore", "--exit-on-error", "--dbname", restored, dump],
+                       env=pg_env, check=True, timeout=60)
+        recovered = SimpleNamespace(migration=migration, names=world.names)
+        assert version(recovered) == SOURCE
+        built, rebuilt = _checks(world.admin_engine), _checks(observer)
+        assert built.keys() == rebuilt.keys() and EVENT_TYPES in built
+        # The restore really did change the stored and printed form of the constraint 0020 examines, and of nothing
+        # but IN-list checks.
+        assert built[EVENT_TYPES][0] == v1_schema._among("event_type", v1_schema.EVENT_TYPES)
+        assert rebuilt[EVENT_TYPES][0] == v1_schema._among_restored("event_type", v1_schema.EVENT_TYPES)
+        assert "{ARRAYCOERCEEXPR " in built[EVENT_TYPES][1] and "{ARRAYCOERCEEXPR " not in rebuilt[EVENT_TYPES][1]
+        reprinted = sorted(name for name in built if built[name][0] != rebuilt[name][0])
+        assert EVENT_TYPES in reprinted
+        for name in reprinted:
+            assert "::character varying])::text[])" in built[name][0], name
+            assert "::character varying)::text])" in rebuilt[name][0], name
+
+        migrate(recovered, HEAD)
+        migrate(world, HEAD)
+        assert version(recovered) == version(world) == HEAD
+        migrated, recovered_checks = _checks(world.admin_engine), _checks(observer)
+        assert migrated.keys() == recovered_checks.keys()
+        # 0020 and its successors rebuild the event-type constraint: both databases hold the same one.
+        assert recovered_checks[EVENT_TYPES][0] == migrated[EVENT_TYPES][0]
+        assert "'password_change'::character varying" in migrated[EVENT_TYPES][0]
+        # Whatever no migration rebuilt keeps its restored form, and nothing else differs.
+        for name in migrated:
+            if migrated[name][0] != recovered_checks[name][0]:
+                assert name in reprinted and recovered_checks[name][0] == rebuilt[name][0], name
+        print(f"restored launch transition verified: {SOURCE} -> {HEAD}; the restore reprinted {len(reprinted)} checks")
+    finally:
+        migration.dispose()
+        observer.dispose()
+        with world.admin_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {restored}")

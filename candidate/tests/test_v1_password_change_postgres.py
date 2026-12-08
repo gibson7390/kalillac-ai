@@ -19,7 +19,7 @@ import kalillac_accounts.v1_schema as v1_schema
 from test_v1_issuance_postgres import account, authorized, epoch, issue, key, sessions
 from test_v1_password_reset_postgres import new_hash, stored
 from test_v1_revocation_postgres import admin_sql, revoke, security_state, set_user
-from test_v1_schema_postgres import classify, migrate, refused, sqlstate
+from test_v1_schema_postgres import classify, migrate, refused, sqlstate, version
 from test_v1_session_end_postgres import head_world
 
 HEAD = "0020_v1_password_change"
@@ -241,3 +241,96 @@ def test_the_upgrade_refuses_a_preexisting_change_function(world):
         c.exec_driver_sql("DROP FUNCTION kalillac.v1_change_password(uuid)")
     migrate(w, HEAD)
     assert classify(w.owner_factory) == v1_schema.PREPARED
+
+
+EVENTS = "kalillac.account_security_events"
+CONSTRAINT = "ck_account_security_events_type"
+DROP = f"ALTER TABLE {EVENTS} DROP CONSTRAINT {CONSTRAINT}"
+BUILT = "CHECK (event_type IN ('session_revoke_others','session_revoke_all','password_reset'))"   # As 0012 writes it.
+AS_BUILT = v1_schema._among("event_type", v1_schema.EVENT_TYPES)
+AS_RESTORED = v1_schema._among_restored("event_type", v1_schema.EVENT_TYPES)
+
+
+def replaced(check, valid=True):
+    return (f"ALTER TABLE {EVENTS} DROP CONSTRAINT IF EXISTS {CONSTRAINT}",
+            f"ALTER TABLE {EVENTS} ADD CONSTRAINT {CONSTRAINT} {check}" + ("" if valid else " NOT VALID"))
+
+
+def event_constraint(w):
+    """The event-type constraint's printed definition, stored expression and validation."""
+    with w.admin_engine.connect() as c:
+        return tuple(c.execute(text("SELECT pg_get_constraintdef(oid), conbin::text, convalidated FROM pg_constraint"
+                                    " WHERE conrelid = CAST(:t AS regclass) AND conname = :n"),
+                               {"t": EVENTS, "n": CONSTRAINT}).one())
+
+
+def test_the_upgrade_accepts_0012s_constraint_as_built_and_as_a_restore_stores_it(world):
+    w = world
+    migrate(w, PREVIOUS, down=True)
+    printed, stored, validated = event_constraint(w)
+    assert printed == AS_BUILT and validated and "{ARRAYCOERCEEXPR " in stored and "FUNCEXPR" not in stored
+    migrate(w, HEAD)                                                       # As the migrations built it.
+    assert present(w) and classify(w.owner_factory) == v1_schema.PREPARED
+    migrate(w, PREVIOUS, down=True)
+    # pg_restore runs the dump's text, which is the printed definition; PostgreSQL 16 stores that text as another
+    # expression and prints it another way (M1 staging, 2026-12-08). The restriction is the same one.
+    admin_sql(w, *replaced(AS_BUILT))
+    printed, stored, validated = event_constraint(w)
+    assert printed == AS_RESTORED and validated and "ARRAYCOERCEEXPR" not in stored and "FUNCEXPR" not in stored
+    admin_sql(w, *replaced(AS_RESTORED))                                   # A restore of a restore: unchanged.
+    assert event_constraint(w)[0] == AS_RESTORED
+    assert version(w) == PREVIOUS and classify(w.owner_factory) == v1_schema.PREPARED
+    migrate(w, HEAD)
+    assert present(w) and version(w) == HEAD and classify(w.owner_factory) == v1_schema.PREPARED
+    printed, stored, validated = event_constraint(w)                       # 0020 builds its own; never the old one.
+    assert printed == v1_schema._among("event_type", v1_schema.EVENT_TYPES_V2) and validated
+    assert "{ARRAYCOERCEEXPR " in stored
+    migrate(w, PREVIOUS, down=True)                                        # And its downgrade leaves 0012's, as built.
+    assert event_constraint(w)[0] == AS_BUILT and not present(w)
+
+
+@pytest.mark.parametrize("tamper", [
+    (DROP,),
+    replaced(BUILT[:-2] + ",'x'))"),
+    replaced("CHECK (event_type IN ('session_revoke_others','session_revoke_all'))"),
+    replaced("CHECK (event_type IN ('session_revoke_all','session_revoke_others','password_reset'))"),
+    replaced("CHECK (event_type IN ('session_revoke_others','session_revoke_all','password_resat'))"),
+    replaced(BUILT[:-1] + " OR true)"),
+    replaced("CHECK (event_type::text LIKE ANY (ARRAY['session_revoke_others','session_revoke_all','password_reset']))"),
+    replaced(BUILT, valid=False),
+    replaced(AS_RESTORED[:-4] + ", ('x'::character varying)::text])))"),
+    replaced(AS_RESTORED, valid=False),
+], ids=["missing", "one more value", "one value fewer", "another order", "another value", "always true",
+        "another operator", "not validated", "restored with one more value", "restored and not validated"])
+def test_the_upgrade_refuses_a_missing_altered_or_unvalidated_event_constraint(world, tamper):
+    w = world
+    migrate(w, PREVIOUS, down=True)
+    admin_sql(w, *tamper)
+    with pytest.raises(DBAPIError, match="V1_PASSWORD_CHANGE_PREREQUISITE_INVALID"):
+        migrate(w, HEAD)
+    assert not present(w) and version(w) == PREVIOUS
+    admin_sql(w, *replaced(BUILT))                                         # The constraint was the only obstacle.
+    migrate(w, HEAD)
+    assert present(w) and classify(w.owner_factory) == v1_schema.PREPARED
+
+
+def test_the_upgrade_refuses_a_constraint_that_only_prints_like_0012s(world):
+    """While an implicit character varying[] -> text[] cast resolves through a function, `IN (...)` stores a call of
+    that function and still prints as 0012's constraint does. The printed definition cannot tell them apart; the
+    stored expression does, and the upgrade refuses what the classifier (which reads the print) cannot see."""
+    w = world
+    migrate(w, PREVIOUS, down=True)
+    admin_sql(w, "CREATE FUNCTION public.widened(character varying[]) RETURNS text[] LANGUAGE sql IMMUTABLE"
+                 " AS $$ SELECT ARRAY(SELECT upper(x) FROM unnest($1) x) $$",
+              "CREATE CAST (character varying[] AS text[]) WITH FUNCTION public.widened(character varying[]) AS IMPLICIT",
+              *replaced(BUILT),
+              "DROP CAST (character varying[] AS text[])")
+    printed, stored, validated = event_constraint(w)
+    assert printed == AS_BUILT and validated and "{FUNCEXPR " in stored
+    with pytest.raises(DBAPIError, match="V1_PASSWORD_CHANGE_PREREQUISITE_INVALID"):
+        migrate(w, HEAD)
+    assert not present(w) and version(w) == PREVIOUS
+    admin_sql(w, *replaced(BUILT), "DROP FUNCTION public.widened(character varying[])")
+    assert event_constraint(w)[0] == AS_BUILT and "{FUNCEXPR " not in event_constraint(w)[1]
+    migrate(w, HEAD)
+    assert present(w) and classify(w.owner_factory) == v1_schema.PREPARED

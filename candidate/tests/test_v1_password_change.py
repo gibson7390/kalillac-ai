@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
 from alembic.script import ScriptDirectory
+from sqlalchemy import text as sql_text
 
 import kalillac_accounts.v1_schema as v1_schema
 from test_account_migration import _config
@@ -118,3 +120,145 @@ def test_offline_downgrade_is_refused(monkeypatch):
     monkeypatch.setattr(module.op, "get_context", lambda: Context())
     with pytest.raises(RuntimeError, match="V1_PASSWORD_CHANGE_OFFLINE_DOWNGRADE_UNSUPPORTED"):
         module.downgrade()
+
+
+# What PostgreSQL 16 stored for 0012's constraint on a disposable cluster (pg_constraint.conbin, 2026-12-08): as the
+# migration built it, as pg_restore rebuilt it from a dump of that, and as `IN (...)` is stored while an implicit
+# character varying[] -> text[] cast resolves through a function, which prints exactly like the first.
+def _constant(location, *header_then_bytes):
+    return ("{CONST :consttype 1043 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false :constisnull false"
+            f" :location {location} :constvalue {len(header_then_bytes)} [ " + " ".join(map(str, header_then_bytes)) + " ]}")
+
+
+def _bytes(value):
+    return ((len(value) + 4) * 4, 0, 0, 0, *value.encode())
+
+
+def _comparison(relabelformat, location, array):
+    return ("{SCALARARRAYOPEXPR :opno 98 :opfuncid 67 :hashfuncid 0 :negfuncid 0 :useOr true :inputcollid 100 :args"
+            " ({RELABELTYPE :arg {VAR :varno 1 :varattno 3 :vartype 1043 :vartypmod 36 :varcollid 100 :varnullingrels (b)"
+            " :varlevelsup 0 :varnosyn 1 :varattnosyn 3 :location 495} :resulttype 25 :resulttypmod -1 :resultcollid 100"
+            f" :relabelformat {relabelformat} :location {location}}} {array}) :location 506}}")
+
+
+def _literals(values):
+    return ("{ARRAYEXPR :array_typeid 1015 :array_collid 100 :element_typeid 1043 :elements ("
+            + " ".join(_constant(510 + 24 * i, *_bytes(v)) for i, v in enumerate(values))
+            + ") :multidims false :location -1}")
+
+
+def stored_as_built(values):
+    return _comparison(2, -1, (
+        "{ARRAYCOERCEEXPR :arg " + _literals(values) + " :elemexpr {RELABELTYPE :arg {CASETESTEXPR :typeId 1043"
+        " :typeMod -1 :collation 0} :resulttype 25 :resulttypmod -1 :resultcollid 100 :relabelformat 2 :location -1}"
+        " :resulttype 1009 :resulttypmod -1 :resultcollid 100 :coerceformat 2 :location -1}"))
+
+
+def stored_as_restored(values):
+    return _comparison(1, 272, (
+        "{ARRAYEXPR :array_typeid 1009 :array_collid 100 :element_typeid 25 :elements ("
+        + " ".join("{RELABELTYPE :arg " + _constant(293 + 44 * i, *_bytes(v)) + " :resulttype 25 :resulttypmod -1"
+                   " :resultcollid 100 :relabelformat 1 :location -1}" for i, v in enumerate(values))
+        + ") :multidims false :location 287}"))
+
+
+def stored_through_a_function(values):
+    return _comparison(2, -1, (
+        "{FUNCEXPR :funcid 16897 :funcresulttype 1009 :funcretset false :funcvariadic false :funcformat 2"
+        " :funccollid 100 :inputcollid 100 :args (" + _literals(values) + ") :location -1}"))
+
+
+def _matches(pattern, stored):
+    # PostgreSQL's bracket expressions as Python reads them: only its `[[]` needs another spelling.
+    return re.search(pattern.replace("[[]", r"\["), stored) is not None
+
+
+def test_the_fixtures_are_what_postgresql_16_stored():
+    built = stored_as_built(v1_schema.EVENT_TYPES)
+    assert built.startswith("{SCALARARRAYOPEXPR :opno 98 :opfuncid 67 ") and built.count("{CONST ") == 3
+    assert (":constvalue 25 [ 100 0 0 0 115 101 115 115 105 111 110 95 114 101 118 111 107 101 95 111 116 104 101 114 115 ]"
+            in built)                                                      # session_revoke_others
+    assert ":constvalue 18 [ 72 0 0 0 112 97 115 115 119 111 114 100 95 114 101 115 101 116 ]}) :multidims" in built
+    restored = stored_as_restored(v1_schema.EVENT_TYPES)
+    assert restored.count("{RELABELTYPE :arg {CONST ") == 3 and "ARRAYCOERCEEXPR" not in restored
+    assert "{FUNCEXPR " in stored_through_a_function(v1_schema.EVENT_TYPES)
+
+
+def test_the_prerequisite_accepts_0012s_constraint_as_built_or_as_restored_each_with_its_stored_expression():
+    module = _module()
+    before = module.EVENT_TYPES_BEFORE
+    assert module._rendered(before) == v1_schema._among("event_type", v1_schema.EVENT_TYPES)
+    assert module._rendered_restored(before) == v1_schema._among_restored("event_type", v1_schema.EVENT_TYPES)
+    absent = module.upgrade_statements(NAMES)[1]
+
+    def literal(value):
+        return "'" + value.replace("'", "''") + "'"
+    one = ("(pg_catalog.pg_get_constraintdef(c.oid, false) = " + literal(module._rendered(before)) + "\n"
+           "              AND c.conbin::pg_catalog.text OPERATOR(pg_catalog.~) " + literal(module._stored(before)) + ")")
+    other = ("(pg_catalog.pg_get_constraintdef(c.oid, false) = " + literal(module._rendered_restored(before)) + "\n"
+             "              AND c.conbin::pg_catalog.text OPERATOR(pg_catalog.~) "
+             + literal(module._stored_restored(before)) + ")")
+    # One validated CHECK of that name on that table, in one of exactly two forms; each form is a pair.
+    assert ("    OR (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint c\n"
+            "        WHERE c.conrelid = 'kalillac.account_security_events'::pg_catalog.regclass\n"
+            "        AND c.conname = 'ck_account_security_events_type' AND c.contype = 'c' AND c.convalidated\n"
+            "        AND (" + one + "\n          OR " + other + ")) <> 1 THEN\n"
+            "  RAISE EXCEPTION USING MESSAGE = 'V1_PASSWORD_CHANGE_PREREQUISITE_INVALID';") in absent
+    assert absent.count("pg_get_constraintdef") == 2 and absent.count("conbin") == 2 and absent.count(" OR ") == 2
+    assert absent.startswith("DO $v1_password_change_absent$\nBEGIN\n IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p")
+    # Nothing the statement's two readers would take for their own: alembic binds `:name`, and a backslash's
+    # meaning inside a literal is a server setting.
+    assert not sql_text(absent)._bindparams and "\\" not in absent and "%" not in absent
+    # The downgrade ends on the same proof, under its own message.
+    again = module.downgrade_statements(NAMES)[-1]
+    assert again == absent.replace("V1_PASSWORD_CHANGE_PREREQUISITE_INVALID", "V1_PASSWORD_CHANGE_DOWNGRADE_INVALID")
+
+
+def test_each_stored_expression_is_matched_whole_and_only_by_its_own_form():
+    module = _module()
+    before = module.EVENT_TYPES_BEFORE
+    built, restored = stored_as_built(before), stored_as_restored(before)
+    as_built, as_restored = module._stored(before), module._stored_restored(before)
+    for pattern in (as_built, as_restored):
+        assert pattern.startswith("^[{]SCALARARRAYOPEXPR [:]opno 98 [:]opfuncid 67 ") and pattern.endswith("[}]$")
+        assert " :" not in pattern and "." not in pattern and "*" not in pattern and "|" not in pattern
+        assert "FUNCEXPR" not in pattern
+    assert _matches(as_built, built) and not _matches(as_built, restored)
+    assert _matches(as_restored, restored) and not _matches(as_restored, built)
+    # Parse locations, the column's position and its length modifier are free; nothing else is.
+    for form, pattern in ((built, as_built), (restored, as_restored)):
+        assert _matches(pattern, form.replace(":location 495", ":location 7").replace(":varattno 3 ", ":varattno 5 ")
+                        .replace(":varattnosyn 3 ", ":varattnosyn 5 ").replace(":vartypmod 36 ", ":vartypmod 68 "))
+    # A cast resolved through a function prints like the constraint as built and is neither form.
+    through = stored_through_a_function(before)
+    assert not _matches(as_built, through) and not _matches(as_restored, through)
+    for form, pattern in ((built, as_built), (restored, as_restored)):
+        for old, new in ((":opno 98 ", ":opno 99 "), (":opfuncid 67 ", ":opfuncid 68 "),
+                         (":useOr true", ":useOr false"),
+                         (":inputcollid 100 :args", ":inputcollid 950 :args"), (":vartype 1043 ", ":vartype 25 "),
+                         (":varcollid 100 ", ":varcollid 950 "), (":constisnull false", ":constisnull true"),
+                         (" 114 101 115 101 116 ]", " 114 101 115 97 116 ]"),          # password_resat
+                         (":constvalue 18 [ 72 0 0 0 ", ":constvalue 19 [ 76 0 0 0 32 "),
+                         (":multidims false", ":multidims true"), (":resulttype 25 ", ":resulttype 1042 ")):
+            assert old in form and not _matches(pattern, form.replace(old, new)), old
+        assert not _matches(pattern, form + " " + form) and not _matches(pattern, "{BOOLEXPR :args (" + form + ")}")
+        assert not _matches(pattern, form[:-1]) and not _matches(pattern, " " + form)
+    # Other values, another order, one more and one fewer are other constraints.
+    for values in (before[::-1], before + ("x",), before[:2], ("session_revoke_others", "session_revoke_all", "x")):
+        assert not _matches(as_built, stored_as_built(values))
+        assert not _matches(as_restored, stored_as_restored(values))
+    assert _matches(module._stored(module.EVENT_TYPES), stored_as_built(module.EVENT_TYPES))
+
+
+def test_the_result_is_still_proved_only_as_this_migration_builds_it():
+    module = _module()
+    post = module.upgrade_statements(NAMES)[-1]
+    assert ("pg_catalog.pg_get_constraintdef(c.oid, false) = '"
+            + module._rendered(module.EVENT_TYPES).replace("'", "''")) in post
+    assert "AND NOT c.condeferrable" in post and "conbin" not in post
+    assert module._rendered_restored(module.EVENT_TYPES).replace("'", "''") not in post
+    # 0022 reads 0020's rendering and postcondition; both are what they were.
+    assert module._rendered(("a", "b")) == ("CHECK (((event_type)::text = ANY ((ARRAY['a'::character varying,"
+                                            " 'b'::character varying])::text[])))")
+    assert hashlib.sha256(module.POSTCONDITION.encode()).hexdigest() == (
+        "b892042d6deca5e77118d0831a23aa00e1a008e010f31cc13b11d94c94becdfb")

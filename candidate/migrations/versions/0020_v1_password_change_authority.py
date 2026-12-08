@@ -67,6 +67,62 @@ def _rendered(values):
             + ", ".join(f"'{value}'::character varying" for value in values) + "])::text[])))")
 
 
+def _rendered_restored(values):
+    """The same constraint after pg_dump and pg_restore. pg_dump writes _rendered's text; parsing it again,
+    PostgreSQL 16 applies the explicit ::text[] of an ARRAY[...] to each element instead, so the identical
+    restriction renders this way (the V1 classifier's _among_restored)."""
+    return ("CHECK (((event_type)::text = ANY (ARRAY["
+            + ", ".join(f"('{value}'::character varying)::text" for value in values) + "])))")
+
+
+# What PostgreSQL 16 stores for those two renderings (pg_constraint.conbin), as anchored regular expressions over
+# the whole expression. A printed definition alone does not prove what a constraint does: an array cast resolved
+# through a function prints exactly like _rendered. Parse locations, the column's position and its length
+# modifier carry no meaning and are the only free fields; every operator, type, collation and coercion is fixed
+# (built-in text equality, character varying constants, binary relabelling only), and every constant is the
+# value's own bytes after its four-byte length word. No backslash: brackets escape the punctuation, and each field's
+# colon too (written bare, alembic would read it as a bound parameter).
+_N = "-?[0-9]+"
+
+
+def _stored_constant(value):
+    data = value.encode("ascii")
+    return ("[{]CONST :consttype 1043 :consttypmod -1 :constcollid 100 :constlen -1 :constbyval false"
+            f" :constisnull false :location {_N} :constvalue {len(data) + 4} [[] {_N} {_N} {_N} {_N} "
+            + " ".join(str(byte) for byte in data) + " []][}]")
+
+
+def _stored_column(relabelformat):
+    return (f"[{{]RELABELTYPE :arg [{{]VAR :varno 1 :varattno {_N} :vartype 1043 :vartypmod {_N} :varcollid 100"
+            f" :varnullingrels [(]b[)] :varlevelsup 0 :varnosyn 1 :varattnosyn {_N} :location {_N}[}}]"
+            f" :resulttype 25 :resulttypmod -1 :resultcollid 100 :relabelformat {relabelformat} :location {_N}[}}]")
+
+
+def _stored_comparison(column, array):
+    return ("^[{]SCALARARRAYOPEXPR :opno 98 :opfuncid 67 :hashfuncid 0 :negfuncid 0 :useOr true :inputcollid 100"
+            f" :args [(]{column} {array}[)] :location {_N}[}}]$").replace(" :", " [:]")
+
+
+def _stored(values):
+    """As built: the character varying array, coerced to text[] by relabelling each element (no function)."""
+    return _stored_comparison(_stored_column(2), (
+        "[{]ARRAYCOERCEEXPR :arg [{]ARRAYEXPR :array_typeid 1015 :array_collid 100 :element_typeid 1043"
+        " :elements [(]" + " ".join(_stored_constant(value) for value in values) + "[)]"
+        f" :multidims false :location {_N}[}}]"
+        " :elemexpr [{]RELABELTYPE :arg [{]CASETESTEXPR :typeId 1043 :typeMod -1 :collation 0[}]"
+        f" :resulttype 25 :resulttypmod -1 :resultcollid 100 :relabelformat 2 :location {_N}[}}]"
+        f" :resulttype 1009 :resulttypmod -1 :resultcollid 100 :coerceformat 2 :location {_N}[}}]"))
+
+
+def _stored_restored(values):
+    """As restored: a text array of the same character varying constants, each relabelled to text."""
+    return _stored_comparison(_stored_column(1), (
+        "[{]ARRAYEXPR :array_typeid 1009 :array_collid 100 :element_typeid 25 :elements [(]"
+        + " ".join(f"[{{]RELABELTYPE :arg {_stored_constant(value)} :resulttype 25 :resulttypmod -1"
+                   f" :resultcollid 100 :relabelformat 1 :location {_N}[}}]" for value in values)
+        + f"[)] :multidims false :location {_N}[}}]"))
+
+
 def _constraint(values):
     return [
         "ALTER TABLE kalillac.account_security_events DROP CONSTRAINT ck_account_security_events_type",
@@ -242,6 +298,10 @@ _post = _once(_post, " OR EXISTS (SELECT 1 FROM pg_catalog.pg_proc p WHERE p.oid
               " AND p.proowner")
 POSTCONDITION = _once(_post, "'V1_PASSWORD_RESET_POSTCONDITION_INVALID'", "'V1_PASSWORD_CHANGE_POSTCONDITION_INVALID'")
 
+# The event-type constraint 0012 left, in either reviewed form: as built, or as PostgreSQL 16 restores it from a
+# dump. Each form is accepted only as a pair, the printed definition together with the expression stored for it,
+# so a constraint that merely prints like one of them (an array cast resolved through a function, another
+# operator named =) is refused, as is every other definition.
 ABSENT = """DO $v1_password_change_absent$
 BEGIN
  IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
@@ -249,7 +309,10 @@ BEGIN
     OR (SELECT pg_catalog.count(*) FROM pg_catalog.pg_constraint c
         WHERE c.conrelid = 'kalillac.account_security_events'::pg_catalog.regclass
         AND c.conname = 'ck_account_security_events_type' AND c.contype = 'c' AND c.convalidated
-        AND pg_catalog.pg_get_constraintdef(c.oid, false) = %(before)s) <> 1 THEN
+        AND ((pg_catalog.pg_get_constraintdef(c.oid, false) = %(before)s
+              AND c.conbin::pg_catalog.text OPERATOR(pg_catalog.~) %(stored)s)
+          OR (pg_catalog.pg_get_constraintdef(c.oid, false) = %(restored)s
+              AND c.conbin::pg_catalog.text OPERATOR(pg_catalog.~) %(stored_restored)s))) <> 1 THEN
   RAISE EXCEPTION USING MESSAGE = %(message)s;
  END IF;
 END $v1_password_change_absent$"""
@@ -266,11 +329,18 @@ def _names():
     return _reset._names()
 
 
+def _literal(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
 def _preflight(names, message):
     """The exact 0019 catalog, as 0019 itself proves it, 0012's event types, and no change function."""
     return [_reset._postcondition(names).replace("'V1_PASSWORD_RESET_POSTCONDITION_INVALID'", "'" + message + "'"),
             ABSENT % {"message": "'" + message + "'",
-                      "before": "'" + _rendered(EVENT_TYPES_BEFORE).replace("'", "''") + "'"}]
+                      "before": _literal(_rendered(EVENT_TYPES_BEFORE)),
+                      "stored": _literal(_stored(EVENT_TYPES_BEFORE)),
+                      "restored": _literal(_rendered_restored(EVENT_TYPES_BEFORE)),
+                      "stored_restored": _literal(_stored_restored(EVENT_TYPES_BEFORE))}]
 
 
 def _postcondition(names):
