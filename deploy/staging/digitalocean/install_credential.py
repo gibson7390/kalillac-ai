@@ -63,7 +63,10 @@ KINDS = {
     "tunnel-token": [_field("Cloudflare tunnel token", r"eyJ[0-9A-Za-z+/_=-]{97,4000}")],
     "edge-access": [
         _field("Access service token Client ID", r"[0-9a-f]{32}\.access", "CF-Access-Client-Id: "),
-        _field("Access service token Client Secret", r"[0-9a-f]{64}", "CF-Access-Client-Secret: ")],
+        # Client Secrets created on or after 2026-08-26 are cfast_ + 40 alphanumerics + an 8-hex checksum; older
+        # ones are 64 hex characters and stay valid (Cloudflare Access changelog, 2026-08-26 and 2026-11-11).
+        _field("Access service token Client Secret", r"[0-9a-f]{64}|cfast_[A-Za-z0-9]{40}[a-f0-9]{8}",
+               "CF-Access-Client-Secret: ")],
     "provider-keys": [
         _field("OpenAI staging key", r"sk-[0-9A-Za-z_-]{20,300}", "OPENAI_API_KEY="),
         _field("Brave staging key", r"[0-9A-Za-z_-]{16,200}", "BRAVE_API_KEY="),

@@ -49,11 +49,17 @@ def answers(*values):
     return lambda prompt: queue.pop(0)
 
 
+# Synthetic values in Cloudflare's two Client Secret formats: the legacy 64 hex characters, and (since 2026-08-26)
+# cfast_ + 40 alphanumerics + an 8-hex checksum.
+ACCESS_SECRET_CFAST = "cfast_" + "A1b2C3d4E5" * 4 + "0a1b2c3d"
+
+
 # =========================================================================================== SG-1 credential installer
-def test_access_credential_accepts_cloudflare_format_and_satisfies_both_consumers():
-    text, _ = ic.content_for("edge-access", answers(ACCESS_ID, ACCESS_SECRET))
+@pytest.mark.parametrize("secret", [ACCESS_SECRET, ACCESS_SECRET_CFAST])
+def test_access_credential_accepts_cloudflare_format_and_satisfies_both_consumers(secret):
+    text, _ = ic.content_for("edge-access", answers(ACCESS_ID, secret))
     lines = text.splitlines()
-    assert lines == [f"CF-Access-Client-Id: {ACCESS_ID}", f"CF-Access-Client-Secret: {ACCESS_SECRET}"]
+    assert lines == [f"CF-Access-Client-Id: {ACCESS_ID}", f"CF-Access-Client-Secret: {secret}"]
     rs = _load(RELEASE / "recovery_staging.py", "recovery_staging")
     assert rs.ACCESS_ID.fullmatch(lines[0]) and rs.ACCESS_SECRET.fullmatch(lines[1])
     lib = (RELEASE / "lib.sh").read_text()
@@ -70,6 +76,20 @@ def test_access_credential_accepts_cloudflare_format_and_satisfies_both_consumer
 def test_access_client_id_outside_the_format_is_refused(client_id):
     with pytest.raises(ic.Refused, match="Client ID"):
         ic.content_for("edge-access", answers(client_id, ACCESS_SECRET))
+
+
+@pytest.mark.parametrize("secret", [
+    "ab" * 31 + "a", "ab" * 32 + "a", "AB" * 32, "ab" * 32 + " ",                         # legacy: length, case, space
+    ACCESS_SECRET_CFAST[:-1], ACCESS_SECRET_CFAST + "a",                                 # checksum 7 or 9
+    ACCESS_SECRET_CFAST[:-8] + "0A1B2C3D", ACCESS_SECRET_CFAST[:-8] + "0a1b2c3g",        # checksum not lower-case hex
+    "cfast_" + "A1b2C3d4E" + "A1b2C3d4E5" * 3 + "0a1b2c3d",                            # 39 alphanumerics
+    "cfast_" + "A1b2C3d4E_" + "A1b2C3d4E5" * 3 + "0a1b2c3d",                           # body not alphanumeric
+    "CFAST_" + ACCESS_SECRET_CFAST[6:], "cfast-" + ACCESS_SECRET_CFAST[6:],              # prefix
+    "x" + ACCESS_SECRET_CFAST, ACCESS_SECRET_CFAST + " ", ACCESS_SECRET + "|" + ACCESS_SECRET_CFAST,
+    "CF-Access-Client-Secret: " + ACCESS_SECRET_CFAST, ""])
+def test_access_client_secret_outside_both_formats_is_refused(secret):
+    with pytest.raises(ic.Refused, match="Client Secret"):
+        ic.content_for("edge-access", answers(ACCESS_ID, secret))
 
 
 @pytest.mark.parametrize("kind,value", [("stripe-key", "sk_" + "live_abcdefgh12345678"), ("stripe-key", "rk_" + "live_abcdefgh1"),
