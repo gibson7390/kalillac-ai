@@ -640,7 +640,10 @@ jobs:
           # removed (two refusal cases only renamed by their expected message).
           # 973 -> 977: the password change refuses a new password identical to the current one
           # (password_unchanged): test_v1_account_routes.py 3, test_v1_account_routes_postgres.py 1.
-          assert totals == {"tests": 977, "skipped": 0, "failures": 0, "errors": 0}
+          # 977 -> 993: migration 0020 accepts 0012's event-type constraint as a restore stores it (a37ac2e):
+          # test_v1_password_change.py 4 (6 -> 10), test_v1_password_change_postgres.py 12 (29 -> 41: the two accepted
+          # forms 1, ten refused constraints, the function-backed one 1); none removed or renamed.
+          assert totals == {"tests": 993, "skipped": 0, "failures": 0, "errors": 0}
           PY
 
       # Local staging's reset and stop as root, as the owner runs them: among them Codex's F1 scenario, an
