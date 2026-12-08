@@ -181,6 +181,8 @@ jobs:
           # 825 (website integration, 2026-12-07): test_frontend_error_contract.py 226 -> 286 with the integrated
           # website work (Spaces navigation, conversation lifecycle, Settings and the password form); the other four
           # files are unchanged (55 + 135 + 67 + 286 + 282). Hosted run 47785456453 at a593e29e collected exactly 825.
-          if totals != {"tests": 825, "skipped": 0, "failures": 0, "errors": 0}:
+          # 826 (Spaces count read while a creation was pending, SP-2 run 48150818658): test_frontend_error_contract.py
+          # 286 -> 287 (the deletion is never taken from such a count); the other four files are unchanged.
+          if totals != {"tests": 826, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the focused anonymous allowance verification did not run completely")
           PY

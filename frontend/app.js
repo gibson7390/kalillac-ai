@@ -5792,10 +5792,12 @@
       if (made.sent > counted.answered) n += 1;
       else if (made.confirmed > counted.asked) unsure = true;
     });
-    // This account's creation not yet confirmed either way, sent after the read: a deletion since may be of the
-    // conversation it creates (found in a list before its answer), so that deletion's count waits for its answer.
+    // This account's creation not yet confirmed either way: a deletion since may be of the conversation it creates
+    // (found in a list before its answer), so that deletion's count waits for its answer. Whenever the creation was
+    // sent: a read asked or answered after it may or may not have counted that conversation, so the deletion cannot
+    // be taken away from its count either.
     var awaited = earlierCreation();
-    awaited = !!awaited && awaited.space.id === space.id && awaited.sent > counted.answered;
+    awaited = !!awaited && awaited.space.id === space.id;
     DELETED.forEach(function (gone) {
       if (gone.spaceId !== space.id || !gone.ended || gone.deleted !== true) return;
       if (gone.ended < counted.asked) return;

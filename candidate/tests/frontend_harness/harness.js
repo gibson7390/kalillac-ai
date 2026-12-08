@@ -5489,6 +5489,48 @@
     a.snap("end");
   };
 
+  // The same, with My Spaces' own Spaces read (asked when the Conversations dialog closed on Plan) answered only
+  // after the creation was sent, with the server's count before it (51). That count may or may not include the
+  // conversation being created, and the deletion may be of it: the deletion is not taken away from it (never 50);
+  // the count is not shown until the creation's answer, then read again, and is 51.
+  SCENARIOS.spaces_create_late_after_deleted_read_overlap_1280x800 = async function (a) {
+    NAV_ANSWERS.spaces = researchCounting(51);
+    NAV_ANSWERS.conversations[SPACE_A] = pageWithMore(firstFifty());
+    await a.wait(60);
+    await until(function () { return sideCount() === "51"; }, "counted");
+    NAV_ANSWERS.spaces = { defer: "overlap" };
+    await toPlanPaged(a);
+    await until(function () { return deferred.overlap; }, "overlap asked");
+    await until(function () { return navConv("side", 49); }, "first page shown");
+    await a.wait(40);
+    a.type("Draft kept for Plan");
+    a.respondWith({ defer: "create" });
+    $("space-new").click();
+    await a.wait(40);
+    reconState(a, "creating");
+    NAV_ANSWERS.spaces = researchCounting(51);
+    await a.settle("overlap", researchCounting(51));
+    await a.wait(40);
+    reconState(a, "overlap-answered");
+    a.respondWith(researchCounting(52), pageWithMore([newRow(CONV_NEW)].concat(firstFifty().slice(0, 49))));
+    await a.clickSpaces();
+    await a.clickSpacesItem(0);
+    await until(function () { return conversationRows().length === 50; }, "found");
+    await a.wait(40);
+    reconState(a, "found");
+    a.respondWith({ status: 204, body: "" });
+    await conversationMenu(0, "Delete");
+    await until(function () { return $("space-ask").open; }, "confirm delete");
+    $("space-ask-confirm").click();
+    await untilDeleted();
+    reconState(a, "deleted");
+    await a.settle("create", createdConversation(CONV_NEW, null));
+    await until(function () { return sideCount() === "51"; }, "read again");
+    await a.wait(120);
+    reconState(a, "late-created");
+    a.snap("end");
+  };
+
   // An answer that opens a conversation, asked before the conversation was deleted (204) and arriving after: it never
   // opens it. Plan stays on screen with its draft, and Send goes to Plan.
   SCENARIOS.spaces_open_late_after_deleted_1280x800 = async function (a) {

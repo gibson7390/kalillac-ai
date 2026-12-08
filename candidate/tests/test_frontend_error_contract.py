@@ -36,7 +36,7 @@ HARNESS_JS = Path(__file__).resolve().parent / "frontend_harness" / "harness.js"
 BACKEND = REPO / "candidate" / "app_fastapi_candidate.py"
 
 EDGE_WINDOWS = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
-CACHE_KEY = "20261206-sci7"
+CACHE_KEY = "20261208-sci8"
 CSS_CACHE_KEY = "20261205-sci2"
 # The baseline the error-contract slice started from; only app.js, app.css
 # (the homepage handoff's embedded presentation) and index.html may differ
@@ -253,6 +253,8 @@ CREATION_SCENARIOS = ("spaces_create_send_while_pending", "spaces_create_from_em
                       "spaces_create_delete_count_overlap_1280x800", "spaces_delete_count_unknown_outcome_1280x800",
                       # Conversation state reconciliation (2026-12-06).
                       "spaces_delete_uncertain_full_list_1280x800", "spaces_create_late_after_deleted_1280x800",
+                      # A count read while a creation was pending (2026-12-08).
+                      "spaces_create_late_after_deleted_read_overlap_1280x800",
                       "spaces_open_late_after_deleted_1280x800", "spaces_delete_uncertain_reconfirm_once_1280x800",
                       # Active conversation deletion safety (2026-12-06).
                       "spaces_delete_active_during_check_1280x800", "spaces_delete_active_after_check_1280x800",
@@ -3966,6 +3968,35 @@ def test_a_late_creation_answer_never_reactivates_a_conversation_deleted_since(b
     again = s["created-again"]
     assert creations(again) == [CREATE, CREATE] and again["side"][0] == [NEW2_KEY, "Untitled conversation", "true"]
     assert NEW_KEY not in side_keys(again) and again["sideCounts"] == [["Research", "52"]]
+
+
+def test_a_deletion_is_never_taken_from_a_count_read_while_the_creation_was_pending(browser_results):
+    """SP-2 run 48150818658: My Spaces' own Spaces read is answered after the creation was sent (the server's count
+    before it), the conversation is found by a list and deleted, then the 201 is released. The read may or may not
+    have counted the conversation the deletion removed: 51 less one is never shown."""
+    s = recon_steps("spaces_create_late_after_deleted_read_overlap_1280x800", browser_results)
+    creating = s["creating"]
+    assert creating["sideCounts"] == [["Research", "51"]] and creating["newDisabled"]
+    overlap = s["overlap-answered"]
+    # The held read was asked before the creation was sent and is answered now: its count, as the server gave it.
+    assert len(spaces_reads(overlap)) == len(spaces_reads(creating)) and creations(overlap) == [CREATE]
+    assert overlap["sideCounts"] == [["Research", "51"]] and overlap["newDisabled"]
+    found = s["found"]
+    assert found["rows"][0] == "Untitled conversation" and len(found["rows"]) == 50
+    assert found["sideCounts"] == [["Research", "51"]]
+    deleted = s["deleted"]
+    # The deletion may be of the conversation the creation makes: its count waits for the creation's answer.
+    assert deleted["sideCounts"] == [["Research", None]], deleted["sideCounts"]
+    assert deleted["deleteRequests"] == [f"DELETE {CONVS}/{CONV_NEW}"] and "Untitled conversation" not in deleted["rows"]
+    # Waiting, not asking: nothing is read again until the creation's answer.
+    assert len(spaces_reads(deleted)) == len(spaces_reads(overlap))
+    late = s["late-created"]
+    # The creation's answer: the count is read again (the read overlapped it), and is the server's 51.
+    assert len(spaces_reads(late)) == len(spaces_reads(deleted)) + 1
+    assert late["sideCounts"] == [["Research", "51"]], late["sideCounts"]
+    assert plan_kept(late) and late["barTitle"] == "Plan" and not late["newDisabled"]
+    assert NEW_KEY not in side_keys(late) and "Untitled conversation" not in late["rows"]
+    assert creations(late) == [CREATE] and late["deleteRequests"] == [f"DELETE {CONVS}/{CONV_NEW}"]
 
 
 def test_a_late_open_answer_never_opens_a_conversation_deleted_since(browser_results):
