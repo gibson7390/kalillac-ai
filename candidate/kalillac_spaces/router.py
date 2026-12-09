@@ -2,7 +2,8 @@
 
 Access, in order, for every route:
   1. no valid account session            -> 401 not_authenticated
-  2. account not on the beta allowlist   -> 404 not_found (undiscoverable)
+  2. account not admitted                -> 404 not_found (undiscoverable): KALILLAC_SPACES_ACCESS
+     "allowlist" admits KALILLAC_SPACES_BETA_ACCOUNT_IDS only, "verified" admits every account
   3. email not verified                  -> 403 email_verification_required
 Unsafe methods then require a same-origin request (403 origin_rejected) and,
 where a body is expected, a JSON object no larger than 16 KiB (415, 413)
