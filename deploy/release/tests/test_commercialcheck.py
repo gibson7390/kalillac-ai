@@ -39,6 +39,45 @@ def test_present_runtime_modules_pass_and_a_missing_one_names_itself(tmp_path):
     assert code == 1 and line == "COMMERCIAL_CHECK_FAILED imports missing: kalillac_no_such_module"
 
 
+# D1 (M1, 2026-12-09): the imports child ran isolated (-I) without the release directory on sys.path, so every
+# kalillac_* name of every profile failed (COMMERCIAL_CHECK_FAILED imports missing: kalillac_accounts.v1_authority
+# kalillac_finance.config kalillac_db.commercial_catalog) and reconfigure.sh refused C1, C2, C3 and F1.
+def _profile_imports(name):
+    text = (HERE / "profiles" / name).read_text(encoding="utf-8")
+    return next(line.split("=", 1)[1].split() for line in text.splitlines() if line.startswith("PROFILE_IMPORTS="))
+
+
+RELEASE_DIR = HERE.parents[1] / "candidate"
+
+
+def test_a_release_local_module_imports_from_the_verified_release_directory():
+    assert run("imports", sys.executable, str(RELEASE_DIR), "kalillac_finance.config") \
+        == (0, "COMMERCIAL_CHECK_OK imports kalillac_finance.config")
+
+
+@pytest.mark.parametrize("profile", ["C1-commercial.env.template", "C2-recovery.env.template",
+                                     "F1-files.env.template"])
+def test_every_module_a_profile_names_imports_from_the_release(profile):
+    # C3 also names stripe (requirements-billing.txt), which this suite does not install; its release-local names
+    # are those of C1 and C2 plus kalillac_billing, covered by the same child.
+    names = _profile_imports(profile)
+    assert run("imports", sys.executable, str(RELEASE_DIR), *names) == (0, "COMMERCIAL_CHECK_OK imports " + " ".join(names))
+
+
+def test_the_release_directory_is_the_only_addition_and_isolation_stays(tmp_path):
+    # Outside a release the same release-local name does not import: it came from the directory the child runs in.
+    code, line = run("imports", sys.executable, str(tmp_path), "kalillac_finance.config")
+    assert code == 1 and line == "COMMERCIAL_CHECK_FAILED imports missing: kalillac_finance.config"
+    # PYTHONPATH (or any PYTHON* variable) of the caller never reaches the isolated child.
+    env = dict(os.environ, PYTHONPATH=str(RELEASE_DIR))
+    code, line = run("imports", sys.executable, str(tmp_path), "kalillac_finance.config", env=env)
+    assert code == 1 and line == "COMMERCIAL_CHECK_FAILED imports missing: kalillac_finance.config"
+    # The child still runs with -I and an environment of PATH alone.
+    source = TOOL.read_text(encoding="utf-8")
+    assert '[python, "-I", "-c", child, *args]' in source
+    assert 'run(argv[1], argv[2], IMPORTS, argv[3:], {"PATH": os.defpath})' in source
+
+
 def test_the_catalog_check_fails_closed_without_the_release(tmp_path):
     code, line = run("catalog", sys.executable, str(tmp_path))
     assert code == 1 and line == "COMMERCIAL_CHECK_FAILED catalog import: ModuleNotFoundError"
