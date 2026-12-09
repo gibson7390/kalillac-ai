@@ -242,10 +242,16 @@ refused rather than allowed to spend.
 must print `PROVIDER_KEYS_DETACHED` (the next start composed by the release tooling's `envcheck.py`, manager
 environment, `Environment=` and every `EnvironmentFile`, holds no provider key; `PassEnvironment=`,
 `UnsetEnvironment=`, `PAMName=` and an unreviewed `ExecStartPre=` are refused; of systemd credentials only the
-unit's three reviewed `LoadCredential=` entries are admitted, each its own ID at its own root-only regular file
-under `/etc/kalillac-rehearsal/private/`, so a directory, link, hard link, mount point (a bind-mounted alias), the
+unit's four reviewed `LoadCredential=` entries are admitted (`kalillac_db_password` from `private/app`,
+`kalillac_registration_db_password` from `private/registration`, `stripe_secret_key` and `stripe_webhook_secret`
+from the files of the same names), each its own ID at its own root-only regular file under
+`/etc/kalillac-rehearsal/private/`, so a directory, link, hard link, mount point (a bind-mounted alias), the
 provider key file under another name, a file holding a provider key, a credstore name or any other credential
-source is refused); restart the application; then `provider_gate.py verify-detached` must print
+source is refused. The one mount admitted is `/etc/kalillac-rehearsal/private` itself when it is the declared
+LUKS-backed volume: a single mount there of a whole `ext4` or `xfs` file system (root `/`, not a bind of a
+subtree), on the device that holds the credential files, mounted nowhere else, whose device-mapper UUID is
+`CRYPT-LUKS1-…` or `CRYPT-LUKS2-…`. Any other mount at or above a credential, or a mount at a credential file
+inside that volume, is still refused); restart the application; then `provider_gate.py verify-detached` must print
 `PROVIDER_KEYS_ABSENT` (the unit's credentials are checked again; a new main process has none of the three names;
 its own credential directory, read through `/proc/<pid>/root` with `credential_probe.py`'s check, holds exactly
 the reviewed credentials, each equal to its source; a missing directory, a stale or unexpected copy, or a process

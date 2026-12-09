@@ -21,9 +21,10 @@ billable provider key in such a process could spend without the approved $0.50 c
                                   release tooling's typed composition (envcheck.py: manager environment,
                                   Environment=, every EnvironmentFile), refusing PassEnvironment=,
                                   UnsetEnvironment=, PAMName=, an unreviewed ExecStartPre= and every systemd
-                                  credential source except the unit's three reviewed LoadCredential= entries
+                                  credential source except the unit's four reviewed LoadCredential= entries
                                   (ALLOWED_CREDENTIALS: own ID, own root-only regular file, no link, directory or
-                                  mount point, not the provider key file's identity, no provider key inside)
+                                  mount point except the declared LUKS-backed credential directory mount
+                                  itself, not the provider key file's identity, no provider key inside)
     provider_gate.py verify-detached  after the next start: the credentials checked again, a new main process
                                   with none of the three names whose own credential directory (credential_probe's
                                   process-specific check) holds exactly copies equal to the reviewed sources; the
@@ -238,8 +239,14 @@ def verify(unit=UNIT, keys=KEYS_FILE, run=subprocess.run, proc="/proc", state=ST
 # staging.env.draft RUNTIME_CREDENTIALS): purpose (credential ID) -> the exact file. Any other source is refused.
 PRIVATE = "/etc/kalillac-rehearsal/private/"
 ALLOWED_CREDENTIALS = {"kalillac_db_password": PRIVATE + "app",                   # the application's database login
+                       # the registration login (POST_MIGRATION_LOGIN_ROLES, RUNTIME_CREDENTIALS; M1 2026-12-09)
+                       "kalillac_registration_db_password": PRIVATE + "registration",
                        "stripe_secret_key": PRIVATE + "stripe_secret_key",        # Stripe test mode, C3
                        "stripe_webhook_secret": PRIVATE + "stripe_webhook_secret"}
+# The one declared mount a reviewed credential may lie under: the credential directory itself, on its own LUKS
+# volume. Admitted only as exactly that (_declared_luks_mount); any other mount at or above a credential is refused.
+CREDENTIAL_MOUNT = PRIVATE.rstrip("/")
+LUKS_FILESYSTEMS = ("ext4", "xfs")
 UNNEEDED_CREDENTIAL_PROPS = ("LoadCredentialEncrypted", "SetCredential", "SetCredentialEncrypted", "ImportCredential")
 SYSTEMD = "org.freedesktop.systemd1"
 
@@ -279,30 +286,78 @@ def _identity(path):
     return st.st_dev, st.st_ino
 
 
-def _mount_points(proc):
-    """Every mount point of systemd's own mount namespace (PID 1, the one that resolves LoadCredential= paths)."""
+def _unescape(field):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _mounts(proc):
+    """Every mount of systemd's own mount namespace (PID 1, the one that resolves LoadCredential= paths), as
+    (mount point, device major:minor, root within its file system, file system type, source)."""
+    unreadable = "systemd's mounts cannot be read: a bind-mounted credential cannot be excluded"
     try:
         with open(f"{proc}/1/mountinfo", encoding="utf-8") as handle:
             lines = handle.read().splitlines()
     except (OSError, UnicodeError):
-        raise Refused("systemd's mounts cannot be read: a bind-mounted credential cannot be excluded") from None
-    points = set()
+        raise Refused(unreadable) from None
+    mounts = []
     for line in lines:
         fields = line.split()
         if len(fields) < 5:
-            raise Refused("systemd's mounts cannot be read: a bind-mounted credential cannot be excluded")
-        points.add(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), fields[4]))
-    points.discard("/")
-    return points
+            raise Refused(unreadable)
+        sep = next((i for i in range(6, len(fields)) if fields[i] == "-"), None)   # after the optional fields
+        tail = fields[sep + 1:] if sep is not None else []
+        mounts.append((_unescape(fields[4]), fields[2], _unescape(fields[3]),
+                       tail[0] if tail else "", _unescape(tail[1]) if len(tail) > 1 else ""))
+    return mounts
 
 
-def _under_mount_point(path, points):
+def _mount_points(proc):
+    """Every mount point of systemd's own mount namespace except the root."""
+    return {point for point, *_ in _mounts(proc)} - {"/"}
+
+
+def _devno(st_dev):
+    return f"{os.major(st_dev)}:{os.minor(st_dev)}"
+
+
+def _declared_luks_mount(mounts, point, st_dev, sysfs):
+    """The declared credential directory mount, and nothing wider: exactly one mount at `point` (nothing stacked),
+    a whole file system (root /, never a bind of a subtree), of a disk file system type, that the credential file
+    lives on (its device), mounted at no other place (no second path to the same files), whose device is a dm-crypt
+    LUKS mapping (sysfs dm/uuid CRYPT-LUKS1-/CRYPT-LUKS2-)."""
+    here = [m for m in mounts if m[0] == point]
+    if len(here) != 1:
+        return False
+    _point, devno, root, fstype, _source = here[0]
+    if root != "/" or fstype not in LUKS_FILESYSTEMS or devno != _devno(st_dev):
+        return False
+    if sum(1 for m in mounts if m[1] == devno) != 1:
+        return False
+    uuid = _dm_uuid(sysfs, devno)
+    return uuid is not None and LUKS_DM_UUID.fullmatch(uuid) is not None
+
+
+LUKS_DM_UUID = re.compile(r"CRYPT-LUKS[12]-[0-9a-f]{32}-[A-Za-z0-9_.-]+")   # what cryptsetup gives a LUKS mapping
+
+
+def _dm_uuid(sysfs, devno):
+    """The device-mapper UUID of block device major:minor, None when it is not a device-mapper device."""
+    try:
+        with open(f"{sysfs}/dev/block/{devno}/dm/uuid", encoding="ascii") as handle:
+            return handle.read().strip()
+    except (OSError, UnicodeError):
+        return None
+
+
+def _covering(path, points):
+    """The mount points at or above `path`."""
+    found = []
     while True:
         if path in points:
-            return True
+            found.append(path)
         parent = os.path.dirname(path)
         if parent == path:
-            return False
+            return found
         path = parent
 
 
@@ -343,13 +398,15 @@ def _credential_file(path, owner):
     return st.st_dev, st.st_ino
 
 
-def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys=KEYS_FILE, proc="/proc"):
+def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys=KEYS_FILE, proc="/proc",
+                         mount=CREDENTIAL_MOUNT, sysfs="/sys"):
     """Every LoadCredential= of the next start is one reviewed purpose, from exactly its reviewed file, once; no
-    source is (or lies under) a mount point, none is the provider key file under another name (a bind mount
-    resolves to the identity of its source), and none holds a provider key. Returns the snapshot
+    source is (or lies under) a mount point except the declared LUKS-backed credential directory mount itself
+    (_declared_luks_mount), none is the provider key file under another name (a bind mount resolves to the
+    identity of its source), and none holds a provider key. Returns the snapshot
     {id: (source, identity, content digest)}: the digest catches an in-place change the identity cannot. Never
     printed."""
-    seen, points, installed, probe = {}, None, None, None
+    seen, points, installed, probe, mounts = {}, None, None, None, None
     key_identity = _identity(keys)
     for entry in entries:
         if not (isinstance(entry, list) and len(entry) == 2 and all(isinstance(part, str) for part in entry)):
@@ -361,8 +418,10 @@ def reviewed_credentials(entries, credentials=ALLOWED_CREDENTIALS, owner=0, keys
         if name in seen or identity in [known for _, known, _ in seen.values()]:
             raise Refused("a reviewed credential is loaded twice (a duplicate or an alias)")
         if points is None:
-            points, installed, probe = _mount_points(proc), _installed_key_values(keys), _credential_probe()
-        if _under_mount_point(source, points):
+            mounts = _mounts(proc)
+            points, installed, probe = {m[0] for m in mounts} - {"/"}, _installed_key_values(keys), _credential_probe()
+        covering = _covering(source, points)
+        if covering and not (covering == [mount] and _declared_luks_mount(mounts, mount, identity[0], sysfs)):
             raise Refused("a reviewed credential file is (or lies under) a mount point: a possible bind-mounted alias")
         if key_identity is not None and identity == key_identity:
             raise Refused("a reviewed credential file is the provider key file (an alias)")
