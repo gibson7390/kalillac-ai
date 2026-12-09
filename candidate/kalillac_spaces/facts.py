@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import re
 
+from kalillac_accounts.availability_facts import statement as _stage_statement, stage as _stage
+
 # --- the trusted system block -------------------------------------------------------
 
 # The commit boundary, in plain words. Lower-level idempotency details live
@@ -198,8 +200,9 @@ def space_session_disclosure(free_chat_requested: bool = False) -> str:
         + "\n- Claims about this response's search use require authoritative execution context; configuration alone "
           "is insufficient."
         + "\n- PUBLIC AVAILABILITY: Spaces is a private beta; Spaces are available to eligible signed-in accounts "
-          "with verified email addresses when Spaces is enabled. Accounts and paid "
-          "plans have not publicly launched; do not imply public signup, and do not invent a signup URL or action."
+          "with verified email addresses when Spaces is enabled. "
+        + (_stage_statement() or "Accounts and paid plans have not publicly launched; do not imply public signup, and "
+                                 "do not invent a signup URL or action.")
     )
     return text + ("\n\n" + free_chat_section() if free_chat_requested else "")
 
@@ -291,9 +294,17 @@ def render_space_facts(a: dict, provider_and_limits: list[str], configuration: s
     return "\n".join(lines)
 
 
+def space_roadmap_rules() -> tuple[str, ...]:
+    """SPACE_ROADMAP_RULES, without the not-launched clause about paid plans once Premium can be bought (C3)."""
+    if not _stage()[1]:
+        return SPACE_ROADMAP_RULES
+    return tuple(rule.replace("Paid plans and billing have not launched; Spaces access", "Spaces access")
+                 for rule in SPACE_ROADMAP_RULES)
+
+
 def render_space_roadmap(configuration: str) -> str:
     lines = ["KALILLAC PRODUCT ROADMAP (SPACES) - AUTHORITATIVE:", *(f"- {item}" for item in SPACE_ROADMAP),
-             "", configuration, "ROADMAP RULES:", *(f"- {rule}" for rule in SPACE_ROADMAP_RULES)]
+             "", configuration, "ROADMAP RULES:", *(f"- {rule}" for rule in space_roadmap_rules())]
     return "\n".join(lines)
 
 
@@ -301,7 +312,7 @@ def render_space_configuration(model: str, provider: str, reasoning_effort: str)
     return (
         "Spaces: enabled for this request (private beta; eligible signed-in accounts with a verified email). "
         f"Model: `{model}` through {provider}, reasoning effort `{reasoning_effort}`, with no automatic fallback. "
-        "Accounts and paid plans have not publicly launched."
+        + (_stage_statement() or "Accounts and paid plans have not publicly launched.")
     )
 
 

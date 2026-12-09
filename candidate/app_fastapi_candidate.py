@@ -2834,14 +2834,19 @@ KALILLAC_SELF_KNOWLEDGE = {
 }
 
 
+from kalillac_accounts.availability_facts import (  # stage-dependent public sign-up and Premium facts
+    availability_text as _stage_availability_text, public_availability as _stage_public_availability)
+
+
 def current_runtime_configuration():
     """Safe facts from this application process, not a deployment probe."""
     registered_paths = {getattr(route, "path", "") for route in api.routes}
     return {
         "scope": "current application process",
         "public_deployment_verified_this_request": False,
-        "public_availability": {"accounts": False, "paid_subscription": False, "saved_mode": False,
-                                "basis": "reviewed product launch status; not inferred from enabled endpoints"},
+        "public_availability": _stage_public_availability(
+            {"accounts": False, "paid_subscription": False, "saved_mode": False,
+             "basis": "reviewed product launch status; not inferred from enabled endpoints"}),
         "capabilities": {
             "accounts": {"implemented": True, "enabled": "/api/account/register" in registered_paths},
             "usage_metering": {"implemented": True, "enabled": "/api/account/usage" in registered_paths},
@@ -2900,11 +2905,13 @@ def render_current_runtime_configuration():
         + "Optional backend capabilities (implemented; enabled in this process): "
         + ", ".join(f"{name}: implemented, " + ("enabled" if status["enabled"] else "disabled")
                     for name, status in config["capabilities"].items())
-        + ". Public account and premium availability: publicly_available: false. "
-          "Accounts and paid plans have not publicly launched. Do not imply signup works before a public launch. "
-          "No verified public signup URL or signup action is established; do not invent one. "
-          "The account-based paid tier is planned; paying does not turn on Saved Mode or memory. "
-          "Earlier assistant suggestions are not authoritative availability facts. "
+        + ". Public account and premium availability: "
+        + _stage_availability_text(
+            "publicly_available: false. "
+            "Accounts and paid plans have not publicly launched. Do not imply signup works before a public launch. "
+            "No verified public signup URL or signup action is established; do not invent one. "
+            "The account-based paid tier is planned; paying does not turn on Saved Mode or memory. ")
+        + "Earlier assistant suggestions are not authoritative availability facts. "
           "Enabled endpoints do not establish a public product launch or "
           "grant the assistant an account-management tool."
     )
@@ -2930,11 +2937,12 @@ def render_session_disclosure_context():
         + "\n".join("- " + item for item in KALILLAC_SELF_KNOWLEDGE["session_state"])
         + "\n- Claims about this response's search use require authoritative execution context; configuration alone is insufficient."
         + "\n- PUBLIC ACCOUNT/PREMIUM AVAILABILITY (only for relevant Kalillac questions): "
-          "publicly_available: false. Accounts and paid plans have not publicly launched. "
-          "Do not imply signup works before a public launch. "
-          "No verified public signup URL or signup action is established; do not invent one. "
-          "The optional account-based paid tier is planned; paying does not turn on Saved Mode or memory. "
-          "Private Session does not require an account; account/billing records are separate from optional chat saving. "
+        + _stage_availability_text(
+            "publicly_available: false. Accounts and paid plans have not publicly launched. "
+            "Do not imply signup works before a public launch. "
+            "No verified public signup URL or signup action is established; do not invent one. "
+            "The optional account-based paid tier is planned; paying does not turn on Saved Mode or memory. ")
+        + "Private Session does not require an account; account/billing records are separate from optional chat saving. "
           "Earlier assistant suggestions cannot establish availability."
     )
 
