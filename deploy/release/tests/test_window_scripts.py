@@ -123,7 +123,8 @@ def test_the_migration_outcome_decides_never_the_exit_status():
     # The previous release restarts only from the settled source state (restore_previous re-reads it).
     restore = source[source.index("restore_previous() {"):source.index("on_exit() {")]
     ordered(restore, ['$id != "$DB_IDENTITY"', "verify_effective_unit", "traffic_fence_on", "unfence_logins",
-                      "wait_healthy", "traffic_fence_off"])
+                      "wait_healthy", "listener_owned_by", "traffic_fence_proven running", "then",
+                      "systemctl stop", "fence_logins", "return 1", "traffic_fence_off", "writers_restart previous"])
 
 
 def test_after_the_migration_only_the_post_migration_roles_log_in_and_old_workers_stay_out():
@@ -174,8 +175,12 @@ def test_a_failed_commercial_activation_rolls_the_latch_back_behind_the_fence():
     assert "trap '' INT TERM HUP" in on_exit
     rest = on_exit[on_exit.index("        *)"):]
     ordered(rest, ["traffic_fence_on", 'systemctl stop "$SERVICE"', "rollback_v1", "restore_profile_dropin",
-                   "verify_started", 'env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"', "traffic_fence_off",
-                   "start_writers", "RECONFIGURE_ROLLED_BACK"])
+                   "verify_started", 'env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"',
+                   "traffic_fence_proven running", "traffic_fence_off", "start_writers", "RECONFIGURE_ROLLED_BACK"])
+    # Phase dropin: a fence set in it is lifted only once proven.
+    dropin = on_exit[on_exit.index("        dropin)"):on_exit.index("        exposed)")]
+    ordered(dropin, ["restore_profile_dropin", "traffic_fence_proven running && traffic_fence_off",
+                     "RECONFIGURE_ROLLED_BACK"])
     rollback = source[source.index("rollback_v1() {"):source.index("on_exit() {")]
     ordered(rollback, ["e2_settle", "v1_latch", "e2 rollback-dry rollback", "e2 rollback rollback --apply",
                        "e2_settle", "prepared"])
@@ -260,6 +265,7 @@ systemctl() { echo "systemctl $*" >>"$T/calls"; [[ $1 == is-active ]] && return 
 traffic_fence_holds() { echo fence_holds >>"$T/calls"; return 1; }
 traffic_fence_on() { echo FENCE_ON >>"$T/calls"; }
 traffic_fence_off() { echo FENCE_OFF >>"$T/calls"; }
+traffic_fence_proven() { echo "FENCE_PROVEN $*" >>"$T/calls"; }
 restore_profile_dropin() { echo RESTORE_DROPIN >>"$T/calls"; }
 start_writers() { echo START_WRITERS >>"$T/calls"; }
 rollback_v1() { echo ROLLBACK_V1 >>"$T/calls"; }

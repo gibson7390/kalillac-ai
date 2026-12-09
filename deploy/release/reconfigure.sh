@@ -42,8 +42,9 @@
 #   stopped/latched/restarted -> the E2 transition settled and, if it committed, rolled back (a V1-off process
 #                        refuses an active latch), the drop-in restored, the service started under the previous
 #                        policy BEHIND the traffic fence and verified (release, flags, ceilings, health,
-#                        process identity); only then the fence lifted and the writers restarted:
-#                        RECONFIGURE_ROLLED_BACK.
+#                        process identity), the fence proven on the public path (traffic_fence_proven
+#                        running); only then the fence lifted and the writers restarted:
+#                        RECONFIGURE_ROLLED_BACK. An unproven fence is never lifted (also in phase dropin).
 #   exposed           -> (a profile with billing on, once the edge may reach the verified process) payment
 #                        obligations can exist: billing is NEVER turned off and reconciliation keeps running. The
 #                        billing authority and the profile were recorded before the edge was opened; the service
@@ -305,8 +306,10 @@ on_exit() {
         dropin)
             # The process was never stopped or restarted: the drop-in back, and the fence (if set) lifted.
             policy_load BEFORE_; ENV_EXPECT=""; ENV_ALLOW_CHANGES=""
+            # A fence set in this phase is lifted only once proven on the public path; unproven, it stays.
             if restore_profile_dropin && (verify_effective_unit "$NEW_RELEASE") && [[ "$(main_pid)" == "$OLD_PID" ]] && health_ok \
-                && (verify_flags "$OLD_PID") && (verify_ceilings "$OLD_PID") && { ((TRAFFIC_FENCED == 0)) || traffic_fence_off; }; then
+                && (verify_flags "$OLD_PID") && (verify_ceilings "$OLD_PID") \
+                && { ((TRAFFIC_FENCED == 0)) || { traffic_fence_proven running && traffic_fence_off; }; }; then
                 echo "RECONFIGURE_ROLLED_BACK: the drop-in is restored; pid $OLD_PID was never restarted."
             else
                 echo "RECONFIGURE_ROLLBACK_INCOMPLETE: MANUAL ACTION REQUIRED (saved drop-in and state in $ROLLBACK_DIR)"
@@ -339,7 +342,10 @@ on_exit() {
                 if ((TRANSITION)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi \
                     && verify_started "${pid:-0}" new || ok=0
             fi
-            if ((ok)) && env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"; then
+            # The restored process is shown behind the fence on the public path (an edge 5xx, the reject rule's
+            # counter rising, the service answering locally) before the fence is lifted. A failed proof keeps the
+            # fence, starts no writer and runs no public check (RECONFIGURE_ROLLBACK_INCOMPLETE below).
+            if ((ok)) && env_check "$(main_pid)" "$ROLLBACK_DIR/env.before" && traffic_fence_proven running; then
                 traffic_fence_off || ok=0
             else
                 ok=0

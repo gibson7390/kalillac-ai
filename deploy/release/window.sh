@@ -46,7 +46,8 @@
 #
 # Failures, by what is known about the database:
 #   * before the migration started, or settled with the source state: the previous release is restarted under
-#     the traffic fence and verified, the fence lifted (WINDOW_ABORTED_RECOVERED);
+#     the traffic fence and verified, the fence proven on the public path and only then lifted
+#     (WINDOW_ABORTED_RECOVERED); an unproven fence stays, with the service stopped (WINDOW_ABORT_INCOMPLETE);
 #   * settled with the release state: nothing restarts the previous release; the service is stopped, every
 #     fenced role NOLOGIN again, the writers stopped (WINDOW_HALTED_AFTER_MIGRATION). Returning to the previous
 #     release means restoring the recovery point (owner decision D-27); this script never restores, and
@@ -146,7 +147,9 @@ writers_restart() {   # restart the writer units this run stopped; on the new re
 }
 
 # Before any migration committed (never started, or settled in the source state): the previous release again,
-# started and verified under the traffic fence, and only then the fence lifted.
+# started and verified under the traffic fence, the fence proven on the public path (an edge 5xx, the reject
+# rule's counter rising, the service answering locally), and only then the fence lifted. A failed proof is a
+# failed verification: the service is stopped, the logins fenced again, and the traffic fence stays.
 restore_previous() {
     local ok=1 pid rev digest id approved=$ROLLBACK_DIR/state/env.approved
     if [[ $DB_CHECK != none ]]; then
@@ -168,7 +171,8 @@ restore_previous() {
     fi
     if ((ok)) && (verify_running "$pid" "$OLD_RELEASE" "$PREVIOUS_COMMIT" "$PREVIOUS_APP_BLOB") && (env_check "$pid" "$approved") \
         && [[ "$(config_hash "$pid")" == "$OLD_CONFIG_HASH" && "$(ceiling_hash "$pid")" == "$OLD_CEILING_HASH" ]] \
-        && (verify_flags "$pid") && (verify_ceilings "$pid") && listener_owned_by "$pid"; then
+        && (verify_flags "$pid") && (verify_ceilings "$pid") && listener_owned_by "$pid" \
+        && traffic_fence_proven running; then
         log "RESTORE: $PREVIOUS_SHORT running again as pid $pid, verified by content, configuration unchanged"
     else
         ok=0
