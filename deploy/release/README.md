@@ -286,7 +286,7 @@ INT, TERM and HUP are ignored while the failure handling runs, so it always comp
 | Failure | What happens |
 |---|---|
 | Preflight or state | `FAILED_BEFORE_PRODUCTION_CHANGE`. |
-| Fence, recovery point or `ABORT`, or a migration whose settled outcome is `not_migrated` | The database is re-read (identity, source revision, source schema). The previous release is started behind the traffic fence and verified, and only then the fence is lifted and the writers restarted: `WINDOW_ABORTED_RECOVERED`. Otherwise `WINDOW_ABORT_INCOMPLETE`, with the service stopped and fenced. |
+| Fence, recovery point or `ABORT`, or a migration whose settled outcome is `not_migrated` | The database is re-read (identity, source revision, source schema). The previous release is started behind the traffic fence and verified, the fence is proven on the public path (`traffic_fence_proven running`: an edge 5xx, the reject rule's counter rising, the service answering locally), and only then is the fence lifted and the writers restarted: `WINDOW_ABORTED_RECOVERED`. Otherwise, including a fence that is not proven, `WINDOW_ABORT_INCOMPLETE`: the service stopped, its logins fenced again, the traffic fence kept, no writer restarted. |
 | Outcome `unknown` (including an interruption the settlement could not resolve) | Nothing is started and nothing is unfenced: `WINDOW_HALTED_OUTCOME_UNKNOWN`. |
 | After the migration committed (`migrated`) | The service is stopped, the fence put back, and the writers left stopped: `WINDOW_HALTED_AFTER_MIGRATION`, naming the recovery point. The previous release is never started on the new schema. |
 
@@ -642,6 +642,34 @@ Other owner decisions:
 * the age identity readable by `RECOVERY_OS_USER`;
 * the collection on an encrypted volume.
 
+#### Git `safe.directory` for each release directory (before its first recovery point)
+
+`deploy/recovery/recovery.py` verifies the application checkout named by the source profile whenever it creates a
+recovery point (and the `--application` checkout of a restore) by running git as `RECOVERY_OS_USER`, with no
+`safe.directory` of its own. The release directories are root-owned, so
+git refuses them ("dubious ownership") unless the host lists each one. Without the entry the DR dry run refuses
+`application_checkout_unverified`: `backup-window.sh` ends `BACKUP_FAILED_SERVICE_RESTORED` (safe, but no backup),
+and `window.sh` fails before the migration and restores the previous release (no cutover).
+
+Which directory each run verifies:
+* `window.sh`: the running (previous) release, `OLD_RELEASE`, for the window's own recovery point;
+* `backup-window.sh --live release`: the live release; `--live previous`: the previous release.
+
+After `stage.sh` printed `STAGED_OK` for release R, as root, for R's directory (and, before `window.sh`, for the
+running release's directory if it is not listed yet):
+
+```bash
+git config --system --get-all safe.directory                          # the lines already present
+git config --system --add safe.directory <RELEASE_PARENT>/kalillac-release-<first 8 hex of R>
+runuser -u <RECOVERY_OS_USER> -- env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+    git --no-optional-locks -C <RELEASE_PARENT>/kalillac-release-<first 8 hex of R> rev-parse HEAD   # prints R
+```
+
+The entry is per release directory: every successor release needs its own line, and a release's line stays while
+`--live previous` points of it are still taken. Never add `safe.directory=*`. Keep the previous `/etc/gitconfig` before
+the change. Found by the M1 staging rehearsal (2026-12-09: the first backup of the newly activated release refused
+`application_checkout_unverified` until its line was added).
+
 ### At-rest protection and process isolation (`volumecheck.py`, `lib.sh`)
 
 In production, `window.sh`, `backup-window.sh`, `reconfigure.sh` and `check.sh` verify the storage the system
@@ -764,9 +792,19 @@ On any other failure after the drop-in, the rollback runs behind the fence:
    active latch);
 3. the drop-in is restored;
 4. the previous policy is started and verified, including the approved previous environment;
-5. only then is the fence lifted: `RECONFIGURE_ROLLED_BACK`.
+5. the fence is proven on the public path (`traffic_fence_proven running`: an edge 5xx, the reject rule's counter
+   rising, the service answering locally);
+6. only then is the fence lifted, the writers restarted and the public check run: `RECONFIGURE_ROLLED_BACK`.
 
-Otherwise the outcome is `RECONFIGURE_ROLLBACK_INCOMPLETE`, with the service stopped or fenced.
+A failure in phase `dropin` (the process never restarted) restores the drop-in; a fence set in that phase is also
+lifted only once proven. Otherwise, including a fence that is not proven, the outcome is
+`RECONFIGURE_ROLLBACK_INCOMPLETE`: the fence stays (the service keeps running behind it, or is stopped when no reject
+rule holds), no writer is restarted and no public check runs.
+
+**Every lift of the traffic fence follows its proof**, on the forward path and on every recovery path: `window.sh`
+(activation, and `restore_previous` after `ABORT` or any failure before the migration committed), `reconfigure.sh`
+(activation, and both rollbacks), `backup-window.sh` (`restore_service`) and `restore-handoff.sh`. A run log shows
+`traffic fence proven: ...` before each `traffic fence lifted`.
 
 ### Launch release N1
 

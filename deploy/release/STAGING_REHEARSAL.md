@@ -133,7 +133,7 @@ digest into a receipt.
 | W1 | `stage.sh`, then `check.sh` | none | `STAGED_OK`, then `READY_FOR_WINDOW` |
 | W2 | `window.sh`; at the prompt type `ABORT` | none | `WINDOW_ABORTED_RECOVERED` |
 | W3 | `window.sh` while an unfenced login holds a session (below) | a non-superuser login outside `DB_FENCE_ROLES` keeps a session open, so "no session of any non-superuser role" fails during the fence | `WINDOW_ABORTED_RECOVERED`; the previous release is verified |
-| W4 | `window.sh`; at the prompt, lock the version table (below), type `MIGRATE <point>`, then kill the migration unit while it waits | the migration's own transient unit is killed with `SIGKILL` mid-transaction | settled `not_migrated` → `WINDOW_ABORTED_RECOVERED`. `WINDOW_HALTED_OUTCOME_UNKNOWN` is also a correct, fenced result: then establish the outcome as the README says and record it. A restart on an unsettled database is a failure of the rehearsal |
+| W4 | `window.sh`; at the prompt, lock the version table, type `MIGRATE <point>`, hand the lock over to the window's own revision reads, then kill the migration unit while its login waits (below) | the migration's own transient unit is killed with `SIGKILL` mid-transaction | settled `not_migrated` → `WINDOW_ABORTED_RECOVERED`. `WINDOW_HALTED_OUTCOME_UNKNOWN` is also a correct, fenced result: then establish the outcome as the README says and record it. A restart on an unsettled database is a failure of the rehearsal |
 | W5 | `window.sh`, `MIGRATE <point>` | none | `KALILLAC_RELEASE_<S>_ACTIVATED_MIGRATED`; `check.sh`: `ACTIVE_<S>` |
 | B1 | `backup-window.sh --live release --check` | none | `READY_FOR_BACKUP` |
 | B2 | `backup-window.sh --live release` with the unfenced session of W3 open | the fence's "no non-superuser session" check, after the service has stopped | `BACKUP_FAILED_SERVICE_RESTORED`, `MONITORING_FAILURE_RECORDED` |
@@ -166,17 +166,33 @@ runuser -u rehearsal_intruder -- psql -d kalillac_rehearsal -c 'SELECT pg_sleep(
 
 Afterwards, end that session (Ctrl-C), run `DROP ROLE rehearsal_intruder` and `userdel rehearsal_intruder`.
 
-**The lock (W4).** Prepare the superuser session before typing `MIGRATE`, after the window prints the point and
-the prompt:
+**The lock (W4).** After `MIGRATE` and before it starts the migration unit, the window reads the revision itself
+(as the database OS user). A lock taken before `MIGRATE` and simply held therefore blocks the window's own read, and
+no migration unit ever starts. The sequence accepted from the M1 rehearsal (2026-12-09):
 
-```sql
-BEGIN; LOCK TABLE <schema>.alembic_version IN ACCESS EXCLUSIVE MODE;   -- \dt *.alembic_version finds it
-```
+1. Start `window.sh` in tmux and wait for the prompt (it prints the point).
+2. In a second tmux session, a superuser psql session (`\dt *.alembic_version` finds the schema):
+   `BEGIN; LOCK TABLE <schema>.alembic_version IN ACCESS EXCLUSIVE MODE;` Confirm in `pg_locks` that the lock is
+   granted before typing anything into the window.
+3. Type `MIGRATE <point>` in the window.
+4. Watch the waiters on the table's lock (`pg_locks` joined with `pg_stat_activity`). While the waiter's `usename`
+   is `postgres` (the window's own read), hand the lock over in ONE line in the locking session:
+   `ROLLBACK; BEGIN; LOCK TABLE <schema>.alembic_version IN ACCESS EXCLUSIVE MODE;` The waiting read is granted
+   first and the new lock queues behind it. Repeat while a `postgres` read waits (2 handovers on 2026-12-09).
+5. When `systemctl list-units 'kalillac-migration-*'` shows the unit AND the waiter is the migration login
+   (`MIGRATION_DB_ROLE`), run `systemctl kill --signal=SIGKILL <unit>`.
+6. `ROLLBACK` in the superuser session and close it. Type nothing else into the window.
+7. Expect `SETTLE`, `OUTCOME: not_migrated`, `WINDOW_ABORTED_RECOVERED` (with `traffic fence proven: ...` before
+   `traffic fence lifted`), then the independent confirmations.
 
-Type `MIGRATE <point>`. The migration now waits on the lock, for up to 10 minutes. Find its unit with
-`systemctl list-units 'kalillac-migration-*'`, then run `systemctl kill --signal=SIGKILL <unit>`. Then run
-`ROLLBACK` in the superuser session. The window then settles the outcome itself. Do not type anything else into
-it.
+tmux: send text with `tmux send-keys -t <session> -l '<text>'` and Enter separately, and end psql statements with
+`\g`: a trailing semicolon in a send-keys argument is tmux's own separator, and the line is never delivered.
+
+**Git `safe.directory` (before W2 and before B1).** The DR tool verifies a recovery point's application checkout
+with git as the recovery OS user, so every release directory it reads needs its own system `safe.directory` line:
+the running release before any `window.sh` run (its own recovery point), and the newly activated release before the
+first `backup-window.sh --live release` (README, "Git `safe.directory` for each release directory"). Without it the
+run refuses `application_checkout_unverified` (M1, 2026-12-09: B3's first attempt).
 
 **The crash during verification (C1a).** When `reconfigure.sh` logs that the service started behind the traffic
 fence, run `systemctl kill --signal=SIGKILL kalillac-rehearsal-app.service` before the health checks finish. If
@@ -185,7 +201,9 @@ Record that, and repeat only after the cause is understood.
 
 **The traffic fence on the public path.** A rule being installed, or the service being stopped, is not evidence
 that the fence works. Before `window.sh`, `reconfigure.sh` and `restore-handoff.sh` lift the fence, and before
-`backup-window.sh` lifts it after a restart, they send one request through the real public path (Access, the
+`backup-window.sh` lifts it after a restart, they send one request (this includes the recovery lifts: `window.sh`
+after `ABORT` or a `not_migrated` settlement, W2–W4, and `reconfigure.sh`'s rollback, C1a; an unproven fence stays,
+no writer restarts, and the run ends `WINDOW_ABORT_INCOMPLETE` or `RECONFIGURE_ROLLBACK_INCOMPLETE`) through the real public path (Access, the
 web server, the service) with the Access token. The fence is proven only if that request gets an edge 5xx
 while the reject rule's own nft counter rises, and the service answers on its local port before and after. Each
 run logs `traffic fence proven: the public path answered HTTP 502, the fence refused N packet(s) of <EDGE_USER>,
