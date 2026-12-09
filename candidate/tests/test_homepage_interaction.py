@@ -629,11 +629,13 @@ def test_no_capability_the_deployment_lacks_is_advertised(structure):
 def test_the_footer_names_the_company(structure):
     assert structure["footer"] == "© 2026 Aroge Tech LLC. All rights reserved. · Adults 18+"
     assert structure["company"].startswith("Aroge Tech LLC")
-    # Owner direction 2026-12-03: Open chat, Features, Premium (accounts only), Privacy and Terms. No Help Center link
-    # while /faq is not part of the release (it would be a broken destination).
+    # Owner direction 2026-12-03: Open chat, Features, Premium (accounts only), Privacy and Terms; then Premium terms
+    # (accounts only, 2026-12-09). No Help Center link while /faq is not part of the release (it would be a broken
+    # destination).
     assert structure["footerLinks"] == ([["Open chat", "/app/"], ["Features", "/#product"], ["How it works", "/#how-it-works"]]
                                         + ([["Premium", "/account/premium"]] if structure["accounts"] else [])
-                                        + [["Privacy", "/privacy"], ["Terms", "/terms"]]), structure["footerLinks"]
+                                        + [["Privacy", "/privacy"], ["Terms", "/terms"]]
+                                        + ([["Premium terms", "/premium-terms"]] if structure["accounts"] else [])),         structure["footerLinks"]
 
 
 def test_every_image_reserves_its_space(structure):

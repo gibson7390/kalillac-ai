@@ -21,7 +21,7 @@ The FAQ is loaded lazily, only on `/faq`. `App.tsx` gives it the page shell and 
   * `accounts` / `files`: the answer that replaces `answer` on such a deployment (`files` wins over `accounts`).
 * **Answer:** a list of blocks. A string is a paragraph; a string array is a bulleted list.
   * The only markup is `[label](href)`.
-  * Allowed targets: site paths (`/`, `/privacy`, `/terms`, `/app/`, and `/account…` only in account-offered text), `#id` of this page, the support `mailto:`, and the OpenAI policies page.
+  * Allowed targets: site paths (`/`, `/privacy`, `/terms`, `/premium-terms`, `/app/`, and `/account…` only in account-offered text), `#id` of this page, the support `mailto:`, and the OpenAI policies page.
 
 ## Rules
 
@@ -75,13 +75,13 @@ These are customer questions the FAQ will need, but whose answers depend on unfi
 | Topic | Why not published | Reconcile when |
 |---|---|---|
 | **Encryption of stored data** (at rest, per account) | Phase 4C.3B is architecture work only; nothing is implemented. The FAQ says only HTTPS in transit and "no end-to-end encryption" | Encryption is implemented, independently accepted, deployed, and qualified human review is done |
-| **What happens to data after an account deletion request** | Today a request closes sign-in and signs out everywhere. Data removal is not built and waits on the owner's retention decisions (`docs/DATA-LIFECYCLE.md`). The FAQ states only what the request does | Account erasure is built and the retention decisions D-n are made |
-| **Refunds, proration and invoices** | No refund policy is published; the billing-case tools are internal | The owner publishes billing terms |
+| **What happens to data after an account deletion request** | Answered (2026-12-09) as far as the owner decided: a request closes the account at once and can't be undone; data isn't erased automatically yet, and erasure is asked for by email and handled manually (`delete-account`, the Privacy page's Closing your account). What erasure removes, and when, is not published: it waits on the retention decisions (`docs/DATA-LIFECYCLE.md`) | Account erasure is built and the retention decisions D-n are made |
+| **Refunds, proration and invoices** | The owner published billing terms on 2026-12-09 (`/premium-terms`). The FAQ links to that page rather than restating price or refund rules (rule 3 and rule 8 still apply to the FAQ's own text) | The FAQ is asked to answer them itself |
 | **Premium price, plan limits and taxes** | Configured in Stripe and the server, never in the application | Stays server-driven: the FAQ keeps pointing to Premium and checkout |
 | **Support response times and channels** | Only the contact address exists; no service level is defined | The owner defines support hours and targets (and a support system exists, see the report) |
 | **Data export or download of all account data** | Not implemented | An export feature exists |
 | **Backups and how long remnants persist** | Encrypted-backup design is unimplemented; no backup policy is published | Backup and retention policy is published |
-| **Account emails' sender and provider** | The public Privacy page describes the production service without accounts; its accounts-deployment update is pending | The Privacy page is updated for accounts |
+| **Account emails' sender and provider** | The Privacy page names Resend for account emails since 2026-12-09; `who-processes-messages` names it in its accounts variant. The sender address is not published | The sender address is fixed for the launch configuration |
 | **Image uploads** | Deployment-dependent (the Premium page lists them when offered) | Images are offered on the target deployment |
 | **Files in Spaces** | Deployment-dependent (`in_spaces` plan fact) and not described in the UI copy reviewed | Its customer-facing behavior is accepted |
 | **Definitive account-capability answers** | The marks don't establish them (rule 5). The answers stay conditional rather than reading the server's contracts at page load | The owner fixes the launch configuration (registration flow, files tier, Spaces admission, billing, account security), or the FAQ is given those facts |

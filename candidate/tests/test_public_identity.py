@@ -20,7 +20,7 @@ from test_route_navigation import Page
 
 ORIGIN = "https://kalillac.ai"
 # /faq is withheld from the commercial release until the FAQ is accepted (test_faq.py checks that it stays withheld).
-ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use"}
+ROUTES = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use", "/premium-terms": "Premium billing terms"}
 LEGACY = "kalillac" + ".com"
 # A reference to the former hostname: its name not continued by further name characters. A hostname label
 # continues with a letter, digit or hyphen, and an identifier with an underscore, so the PostgreSQL routines of
@@ -184,9 +184,10 @@ def test_built_legal_pages_describe_current_service(path, tmp_path_factory):
         "__Host-kalillac_visitor", "SHA-256", "PostgreSQL", "GPT-6 Luna",
         "OpenAI", "Brave", "Tavily", "Cloudflare", "DigitalOcean",
         "cannot allow OpenAI, Brave, Tavily, Cloudflare, or DigitalOcean to process.",
-        "No account or paid subscription is currently offered.",
-        # Privacy was materially updated again for the homepage composer's handoff; Terms was not.
-        "Last updated: November 6, 2026" if path == "/privacy" else "Last updated: October 27, 2026",
+        "Kalillac AI is operated by Aroge Tech LLC, an Indiana limited liability company.",
+        "Stripe", "Resend",
+        # Both were updated for accounts and Kalillac Premium (2026-12-09).
+        "Last updated: December 9, 2026",
     ):
         assert phrase in text, (path, phrase)
     assert re.search(r"18|eighteen", text)
@@ -195,13 +196,16 @@ def test_built_legal_pages_describe_current_service(path, tmp_path_factory):
             "The anonymous daily allowance is active in the current service.",
             "HttpOnly, Secure, SameSite=Lax, Path=/ and no Domain attribute",
             "does not store the raw visitor value in its PostgreSQL database",
-            "does not save chat transcripts as persistent conversations",
+            "does not save temporary chats as persistent conversations",
+            "__Host-kalillac_account",
+            "Kalillac does not yet erase an account’s data automatically after a deletion request.",
             "They do not mean that no copy, log, or metadata can exist anywhere else.",
         ):
             assert phrase in text, phrase
     else:
         assert "no automatic model-provider fallback" in text
         assert "host-only" in text
+        assert "the laws of the State of Indiana" in text and "mandatory consumer protection laws" in text
     text = text.replace(
         "Cloudflare Workers AI and Groq are not part of the current active model-provider path.", ""
     )
@@ -216,9 +220,11 @@ ACCURACY_NOTICE = "Kalillac can make mistakes. Verify important information."
 # No FAQ link while the FAQ is withheld (owner, 2026-12-06).
 FOOTER_LINKS = [["Open chat", "/app/"], ["Features", "/#product"], ["How it works", "/#how-it-works"],
                 ["Privacy", "/privacy"], ["Terms", "/terms"]]
+# (Premium terms, /premium-terms, follows Terms only where accounts are offered: test_homepage_interaction.)
 CONTACT_SENTENCE = {
     "/privacy": f"Questions and corrections can be sent to Kalillac AI at {CONTACT}.",
     "/terms": f"Questions about these Terms can be sent to Kalillac AI at {CONTACT}.",
+    "/premium-terms": f"Questions about billing can be sent to Kalillac AI at {CONTACT}.",
 }
 # Positioning the public copy must not carry: Kalillac is presented as a product.
 OUTDATED_POSITIONING = re.compile(
@@ -250,14 +256,24 @@ def test_public_source_has_no_outdated_positioning():
 def test_contact_address_is_exactly_the_two_legal_contact_links():
     source = (SITE / "src/App.tsx").read_text(encoding="utf-8")
     link = f'<a href="mailto:{CONTACT}" data-testid="link-%s-contact">{CONTACT}</a>'
-    for page in ("privacy", "terms"):
+    for page in ("privacy", "terms", "premium-terms"):
         assert source.count(link % page) == 1, page
-    assert source.count("arogetech") == 4 and source.count("mailto:") == 2
+    # One mailto link per legal page (its Contact section). The address is also written out, unlinked, where the
+    # Privacy page explains how to ask for erasure and where the Premium billing terms say how to ask for a refund and
+    # what to do before a dispute; no other address appears.
+    assert source.count("mailto:") == 3
+    assert set(re.findall(r"[\w.+-]+@[\w-]+(?:[.][\w-]+)+", source)) == {CONTACT}
+    assert source.count("arogetech") == 9
     # The company that owns Kalillac AI, as the owner approved it for the footer (Phase 4B): named once, in one
-    # constant that only the footer reads, and nowhere else in the public pages' sources.
+    # constant, and nowhere else in the public pages' sources. The footer reads it, and so do Privacy and Terms, which
+    # name the operator (owner, 2026-12-09).
     assert source.count("const COMPANY = 'Aroge Tech LLC';") == 1
     footer = source[source.index("function SiteFooter("):source.index("function prefersReducedMotion()")]
-    assert source.count("{COMPANY}") == footer.count("{COMPANY}") == 2
+    assert footer.count("{COMPANY}") == 2
+    operator = "Kalillac AI is operated by {COMPANY}, an Indiana limited liability company."
+    for start, end in (("function PrivacyPage()", "const termsToc"), ("function TermsPage()", "const premiumTermsToc")):
+        assert source[source.index(start):source.index(end)].count(operator) == 1, start
+    assert source.count("{COMPANY}") == 4
     for path in public_source_files():
         found = len(re.findall(r"\bLLC\b|Aroge Tech", path.read_text(encoding="utf-8")))
         assert found == (2 if path == SITE / "src/App.tsx" else 0), (path, found)   # "Aroge Tech" and "LLC", once
@@ -326,7 +342,7 @@ def test_public_pages_render_footer_contact_and_current_branding(path, viewport,
         assert seen["contactLinks"] is None
         assert [href for href in seen["hrefs"] if href.startswith("mailto:")] == ["mailto:" + CONTACT] * 2
         return
-    # Privacy and Terms: one ordinary mailto link in the Contact section.
+    # Privacy, Terms and the Premium billing terms: one ordinary mailto link in the Contact section.
     assert seen["contactText"].split("\n", 1)[0].strip() == "Contact"
     assert CONTACT_SENTENCE[path] in seen["contactText"]
     assert seen["contactLinks"] == [{"text": CONTACT, "href": "mailto:" + CONTACT, "target": None,

@@ -1718,18 +1718,21 @@ function Problem({ children, onRetry, testid, retryTestid, retryRef }: {
   );
 }
 
-/* A paid membership continues after a deletion request (Phase 4C.3 refinement: said beside the action itself, with the
-   way to Plan & billing). Billing and deletion behaviour are unchanged; coordinating them is a later milestone. */
+/* A paid membership and the deletion request, said beside the action itself with the way to Plan & billing (Phase 4C.3
+   refinement). The server refuses a deletion request while the subscription can still charge (409
+   billing_resolution_required: kalillac_billing/closure.py), so a membership that renews is cancelled first; one set to
+   end no longer stands in the way. The request itself changes nothing at Stripe. */
 function MembershipContinues({ membership, testid }: { membership: Membership; testid: string }) {
   return (
     <div className="dash-continues" data-testid="deletion-subscription">
       <CircleAlert size={18} strokeWidth={2} className="dash-continues-icon" aria-hidden="true" />
       <div>
-        <p className="dash-continues-title">Your Kalillac Premium membership continues</p>
+        <p className="dash-continues-title">{membership.ending && membership.periodEnd
+          ? 'Your Kalillac Premium membership is set to end' : 'Cancel Kalillac Premium first'}</p>
         <p className="dash-continues-text" data-testid={testid}>
           {membership.ending && membership.periodEnd
-            ? `It’s already set to end on ${membership.periodEnd}. Requesting deletion doesn’t change billing.`
-            : 'Requesting deletion doesn’t cancel it, and billing continues until you do. Cancel it first in Plan & billing.'}
+            ? `It’s already set to end on ${membership.periodEnd}, so you can request deletion. Requesting deletion doesn’t change billing.`
+            : 'This account can’t be deleted while Kalillac Premium can still charge. Cancel it first in Plan & billing; once it’s set to end, you can request deletion.'}
         </p>
         <Link href={SECTION_PATHS.subscription} className="acct-link" data-testid="link-deletion-billing">Go to Plan &amp; billing</Link>
       </div>
@@ -3057,6 +3060,13 @@ const SECURITY_UNAVAILABLE: NoticeData = {
   tone: 'error', title: 'That couldn’t be completed right now', body: 'Try again in a few minutes.',
 };
 
+/* The deletion request's refusal while billing can still charge (409 billing_resolution_required): nothing changed and
+   this browser stays signed in. */
+const BILLING_BLOCKS_DELETION: NoticeData = {
+  tone: 'error', title: 'This account can’t be deleted yet',
+  body: 'Its billing can still charge, for example while Kalillac Premium is set to renew. Cancel Premium in Plan & billing; once it’s set to end, request deletion again. You’re still signed in.',
+};
+
 /* What stands where security actions would be while they are not shown (2026-12-05). The actions themselves appear only
    once the server has offered them (GET /api/account/security); this never shows one. Loading: a status line. A failed
    read: what failed, and Try again (the same read). Not offered here (404/403, or the server offers none of them): a
@@ -3446,7 +3456,7 @@ function DeletionSection({ paid, membership, onSessionEnded }: { paid: boolean; 
         password.current?.focus();
         return;
       }
-      setNotice(securityProblem(result));
+      setNotice(result.status === 409 && result.code === 'billing_resolution_required' ? BILLING_BLOCKS_DELETION : securityProblem(result));
       focusNotice();
     });
   };
@@ -3456,7 +3466,7 @@ function DeletionSection({ paid, membership, onSessionEnded }: { paid: boolean; 
       <div className="acct-setting-head">
         <h3 id="acct-deletion-heading" className="acct-section-title">Delete this account</h3>
         <p className="acct-section-text">
-          Requesting deletion signs this account out everywhere and closes sign-in to it. It can’t be undone from this page.
+          Requesting deletion closes this account at once: it’s signed out everywhere, sign-in to it closes, and it can’t be undone. Its data isn’t erased automatically yet; the Privacy page explains how to ask for erasure.
         </p>
       </div>
       <div className="acct-setting-body">
@@ -3473,7 +3483,9 @@ function DeletionSection({ paid, membership, onSessionEnded }: { paid: boolean; 
         <form className="acct-form acct-form-inline" onSubmit={submit} noValidate aria-labelledby="acct-deletion-heading">
           <Field id="deletion-current-password" label="Current password, to confirm" kind="password"
                  autoComplete="current-password" inputRef={password} error={passwordError} />
-          {paid && <p className="dash-deletion-confirm" data-testid="deletion-subscription-confirm">Your Kalillac Premium membership isn’t cancelled by this request.</p>}
+          {paid && <p className="dash-deletion-confirm" data-testid="deletion-subscription-confirm">{membership.ending && membership.periodEnd
+            ? 'This request doesn’t change billing, and Kalillac Premium can’t be used once this account is closed.'
+            : 'This request is refused while Kalillac Premium can still charge. Cancel it first in Plan & billing.'}</p>}
           <div className="acct-actions acct-actions-form">
             <button type="submit" className="acct-button acct-button-danger" aria-disabled={guard.pending || undefined}
                     data-pending={guard.pending || undefined} data-testid="button-request-deletion">

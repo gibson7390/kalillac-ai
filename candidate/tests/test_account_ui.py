@@ -662,7 +662,10 @@ def test_the_sites_account_entry_points_exist_only_where_the_deployment_offers_a
     # The footer's one account link, Premium, renders only inside the switch and goes to the Premium page.
     footer_premium = "{ACCOUNTS_OFFERED && <Link href={ACCOUNT_PATHS.premium} data-testid=\"link-footer-premium\">Premium</Link>}"
     assert footer.count(footer_premium) == 1
-    assert footer.count("ACCOUNT_PATHS") == 1 and footer.count("ACCOUNTS_OFFERED") == 1
+    # The link to Premium's billing terms (a public page, /premium-terms) is shown only inside the same switch.
+    footer_terms = "{ACCOUNTS_OFFERED && <Link href=\"/premium-terms\" data-testid=\"link-footer-premium-terms\">Premium terms</Link>}"
+    assert footer.count(footer_terms) == 1
+    assert footer.count("ACCOUNT_PATHS") == 1 and footer.count("ACCOUNTS_OFFERED") == 2
     assert "  premium: '/account/premium'," in (ACCOUNT_SRC / "account-routes.ts").read_text(encoding="utf-8")
     # Every account link in the header and on the homepage sits inside an ACCOUNTS_OFFERED block.
     for part, expected in ((header, 4), (home, 1)):
@@ -3162,8 +3165,10 @@ def test_deletion_request_needs_the_password_and_signs_the_account_out(page):
     billing = {"subscription_status": "active", "cancel_at_period_end": False,
                "current_period_end": "2026-12-01T00:00:00+00:00", "portal_available": True}
     open_privacy(page, tier="paid", billing=billing)
+    # The server refuses a deletion request while the subscription can still charge (409 billing_resolution_required).
     assert page.text("[data-testid='deletion-subscription-note']") == (
-        "Requesting deletion doesn’t cancel it, and billing continues until you do. Cancel it first in Plan & billing.")
+        "This account can’t be deleted while Kalillac Premium can still charge. Cancel it first in Plan & billing; "
+        "once it’s set to end, you can request deletion.")
     # Beside the action, with the way to Plan & billing.
     assert page.eval("return document.querySelector('[data-testid=\"deletion-subscription\"] "
                      "[data-testid=\"link-deletion-billing\"]').getAttribute('href');") == "/account/billing"
@@ -3171,7 +3176,7 @@ def test_deletion_request_needs_the_password_and_signs_the_account_out(page):
     page.click_selector("[data-testid='button-open-deletion']")
     page.wait_for("document.querySelector('[data-testid=\"deletion-subscription-confirm\"]')")
     assert page.text("[data-testid='deletion-subscription-confirm']") == \
-        "Your Kalillac Premium membership isn’t cancelled by this request."
+        "This request is refused while Kalillac Premium can still charge. Cancel it first in Plan & billing."
     page.click_selector("[data-testid='deletion-section'] .acct-text-button")
     # The form opens only on request, and nothing is sent without the password.
     assert page.eval("return document.querySelector('#deletion-current-password');") is None
@@ -3193,6 +3198,24 @@ def test_deletion_request_needs_the_password_and_signs_the_account_out(page):
         "This account is signed out everywhere and can no longer be used to sign in.")
     assert api_calls(page, "/api/account/deletion-request")[-1]["body"] == {"current_password": PASSWORD}
     assert page.site.api.deletion_requested and page.site.api.sessions == set()
+
+
+def test_a_deletion_request_refused_for_billing_says_why_and_keeps_the_session(page):
+    billing = {"subscription_status": "active", "cancel_at_period_end": False,
+               "current_period_end": "2026-12-01T00:00:00+00:00", "portal_available": True}
+    open_privacy(page, tier="paid", billing=billing)
+    page.site.api.override("POST", "/api/account/deletion-request", 409, {"error": "billing_resolution_required"}, {})
+    page.click_selector("[data-testid='button-open-deletion']")
+    page.wait_for("document.activeElement?.id === 'deletion-current-password'")
+    page.type_into("#deletion-current-password", PASSWORD)
+    page.click_selector("[data-testid='button-request-deletion']")
+    page.wait_for("document.querySelector('[data-testid=\"deletion-section\"] [data-testid=\"account-notice\"]')")
+    assert page.text("[data-testid='deletion-section'] [data-testid='account-notice']") == (
+        "This account can’t be deleted yet\n"
+        "Its billing can still charge, for example while Kalillac Premium is set to renew. Cancel Premium in Plan & "
+        "billing; once it’s set to end, request deletion again. You’re still signed in.")
+    assert page.eval("return location.pathname;") == "/account/privacy"
+    assert not page.site.api.deletion_requested
 
 
 def test_an_expired_session_during_a_security_action_returns_to_sign_in(page):

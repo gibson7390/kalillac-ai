@@ -217,7 +217,7 @@ class Site:
     def route(self, raw_path: str):
         path = raw_path.split("?", 1)[0]
 
-        if path in ("/", "/privacy", "/terms"):    # /faq is withheld from the commercial release (no faq.html)
+        if path in ("/", "/privacy", "/terms", "/premium-terms"):    # /faq is withheld from the commercial release (no faq.html)
             page = self.site_page() if path == "/" else self.marked((SITE_DIST / (path.lstrip("/") + ".html")).read_bytes())
             return 200, "text/html; charset=utf-8", page
         if path == "/app/":
@@ -1105,7 +1105,7 @@ def test_privacy_wording_boundaries():
     assert text.count("Groq") == text.count("Workers AI") == 2
 
     for required in (
-        "Kalillac does not save chat transcripts as persistent conversations in its own application database.",
+        "Kalillac does not save temporary chats as persistent conversations in its own application database.",
         "Active-session context may remain in server memory until eviction or service restart.",
         "Refreshing or closing the page removes the browser’s access to that session.",
         "That does not promise immediate deletion of the server-memory entry.",
@@ -1115,7 +1115,9 @@ def test_privacy_wording_boundaries():
         "Cloudflare can process request content while proxying it, including chat requests",
         "Cloudflare Workers AI and Groq are not part of the current active model-provider path.",
         "Do not submit information you cannot allow OpenAI, Brave, Tavily, Cloudflare, or DigitalOcean to process.",
-        "No account or paid subscription is currently offered.",
+        "Temporary chat works without an account. If you have a Kalillac account, this page also describes what the "
+        "account keeps.",
+        "Kalillac AI is operated by {COMPANY}, an Indiana limited liability company.",
     ):
         assert required in text, required
 
@@ -1256,8 +1258,9 @@ def test_privacy_discloses_the_daily_allowance_cookie_accurately():
     assert app.count('<DocSection id="visitor-cookie" title="Daily allowance cookie">') == 1
     assert app.count('href="#visitor-cookie"') == 2
     # Privacy was materially updated again for the homepage composer's handoff.
-    assert 'title="Privacy" toc={privacyToc} updated="Last updated: November 6, 2026"' in app
-    assert 'title="Terms of Use" toc={termsToc} updated="Last updated: October 27, 2026"' in app
+    # Both were updated again for accounts and Kalillac Premium (2026-12-09).
+    assert 'title="Privacy" toc={privacyToc} updated="Last updated: December 9, 2026"' in app
+    assert 'title="Terms of Use" toc={termsToc} updated="Last updated: December 9, 2026"' in app
 
     # Every mention of the cookie is conditional on the allowance being active.
     assert text.count("__Host-kalillac_visitor") == 1

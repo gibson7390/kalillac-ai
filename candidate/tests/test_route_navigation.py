@@ -79,6 +79,7 @@ READY = {
     "/": "document.querySelector('[data-testid=\"section-hero\"]')",
     "/privacy": "document.querySelector('h1.doc-title') && document.querySelector('h1.doc-title').textContent === 'Privacy'",
     "/terms": "document.querySelector('h1.doc-title') && document.querySelector('h1.doc-title').textContent.startsWith('Terms')",
+    "/premium-terms": "document.querySelector('h1.doc-title') && document.querySelector('h1.doc-title').textContent === 'Premium billing terms'",
 }
 
 # name, start path, how far to scroll first, link to click (desktop, mobile), expected path + hash, expectation
@@ -89,6 +90,8 @@ SCENARIOS = [
     ("terms-inline-privacy-link", "/terms", "link", ('#privacy a[href="/privacy"]',) * 2, "/privacy", "top"),
     ("footer-terms-from-home", "/", "bottom", ('[data-testid="link-footer-terms"]',) * 2, "/terms", "top"),
     ("footer-terms-from-privacy", "/privacy", "bottom", ('[data-testid="link-footer-terms"]',) * 2, "/terms", "top"),
+    ("terms-inline-premium-terms-link", "/terms", "link", ('#support a[href="/premium-terms"]',) * 2,
+     "/premium-terms", "top"),
     ("header-logo-from-privacy", "/privacy", 2400, ('[data-testid="link-home-brand"]',) * 2, "/", "top"),
     ("footer-logo-from-terms", "/terms", "bottom", ('[data-testid="link-footer-home"]',) * 2, "/", "top"),
     ("doc-home-link-from-privacy", "/privacy", "link", ('[data-testid="link-doc-home"]',) * 2, "/", "top"),
@@ -345,5 +348,6 @@ def test_public_metadata_follows_every_navigation(navigation):
         path = result["expected"].split("#", 1)[0]
         assert result["canonical"] == "https://kalillac.ai" + path
         assert result["ogUrl"] == result["canonical"]
-        expected = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use"}[path]
+        expected = {"/": "Kalillac AI", "/privacy": "Privacy", "/terms": "Terms of Use",
+                    "/premium-terms": "Premium billing terms"}[path]
         assert expected in result["documentTitle"]

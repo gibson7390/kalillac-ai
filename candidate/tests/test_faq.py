@@ -38,7 +38,7 @@ CATEGORIES = [
 ]
 DEPLOYMENTS = {"none": (), "accounts": ("accounts",), "files": ("accounts", "files")}
 LINK = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
-ALLOWED_PATHS = {"/", "/app/", "/privacy", "/terms", "/account", "/account/create", "/account/recovery",
+ALLOWED_PATHS = {"/", "/app/", "/privacy", "/terms", "/premium-terms", "/account", "/account/create", "/account/recovery",
                  "/account/premium", "/account/personalization", "/account/files", "/account/billing",
                  "/account/privacy", "/account/security"}
 EXTERNAL = {"https://openai.com/policies/"}

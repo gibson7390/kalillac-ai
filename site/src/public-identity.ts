@@ -8,11 +8,15 @@ export const PUBLIC_PAGES: Record<string, { title: string; description: string }
   },
   '/privacy': {
     title: 'Privacy — Kalillac AI',
-    description: 'How Kalillac AI handles temporary conversations, daily allowance records, cookies, providers, and infrastructure.',
+    description: 'How Kalillac AI handles temporary conversations, accounts, Spaces, billing, daily allowance records, cookies, providers, and infrastructure.',
   },
   '/terms': {
     title: 'Terms of Use — Kalillac AI',
-    description: 'Terms for using Kalillac AI, a free AI assistant for adults 18 and older, with a daily response allowance.',
+    description: 'Terms for using Kalillac AI, an AI assistant for adults 18 and older, with a free daily response allowance and Kalillac Premium.',
+  },
+  '/premium-terms': {
+    title: 'Premium billing terms — Kalillac AI',
+    description: 'Price, automatic renewal, cancellation, failed payments, refunds and disputes for Kalillac AI Premium.',
   },
   // '/faq' is withheld from the commercial release until the FAQ is accepted (site/src/App.tsx): no faq.html and
   // no sitemap entry.
