@@ -42,14 +42,31 @@
 #   stopped/latched/restarted -> the E2 transition settled and, if it committed, rolled back (a V1-off process
 #                        refuses an active latch), the drop-in restored, the service started under the previous
 #                        policy BEHIND the traffic fence and verified (release, flags, ceilings, health,
-#                        process identity); only then the fence lifted and the writers restarted:
-#                        RECONFIGURE_ROLLED_BACK.
+#                        process identity), the fence proven on the public path (traffic_fence_proven
+#                        running); only then the fence lifted and the writers restarted:
+#                        RECONFIGURE_ROLLED_BACK. An unproven fence is never lifted (also in phase dropin).
 #   exposed           -> (a profile with billing on, once the edge may reach the verified process) payment
 #                        obligations can exist: billing is NEVER turned off and reconciliation keeps running. The
 #                        billing authority and the profile were recorded before the edge was opened; the service
 #                        keeps running under the profile (started again if it stopped), the writers are started,
 #                        and the run ends RECONFIGURE_HALTED_BILLING_LIVE for the operator. The emergency stop is
 #                        the spending hold, not a rollback.
+#   registering       -> (a profile that activates registration V2, below) before the activation is recorded:
+#                        registration_activation.py undo puts the registration login back and removes its files,
+#                        then the rollback above. Once it is recorded (the run directory's `committed`): THE
+#                        ACTIVATION IS ONE-WAY; a process with registration V2 off refuses the activated database,
+#                        so the previous profile stays retired. The edge is fenced or the service is stopped.
+#                        The run ends RECONFIGURE_HALTED_REGISTRATION_ACTIVE, or
+#                        RECONFIGURE_HALTED_REGISTRATION_UNCONTAINED if containment could not be verified.
+# Registration V2 (owner decisions R1-R3, 2026-12-09; profiles C2R, C3R, F1R): turned on only from a profile with V1
+# account security and account recovery in force (C2), never turned off again by a profile. When the database's
+# registration activation is still `unactivated`, this run activates it: only with the owner's approval file
+# ($ROLLBACK_PARENT/registration-activation.approved, root 600: `kalillac-registration-activation v1 <RELEASE_COMMIT>
+# <DEPLOYMENT_ID> <recovery point>`), the named recovery point verified (decrypted, this cluster, database, release and
+# revision, created within 24 hours) in the preflight and again behind the fence, and the service and writers stopped;
+# registration_activation.py writes REGISTRATION_PROTECTED_DIR's four files, gives the registration login a new
+# password (its LoadCredential file too) and records the activation as the schema owner. The restarted process must
+# answer GET /api/account/registration-contract with email-first-v1 before the edge is opened.
 # Otherwise RECONFIGURE_ROLLBACK_INCOMPLETE, with the service stopped or fenced from the edge. Names in
 # PROFILE_CHANGES stay in the EnvironmentFile after a rollback (their features are off again); the operator
 # removes them if wanted.
@@ -73,6 +90,13 @@ FAILED_LINE=""
 OLD_PID=""
 RESTARTED=0
 TRANSITION=0
+readonly REG_FLAG=KALILLAC_ACCOUNT_REGISTRATION_V2_ENABLED
+REG_ACTIVATION=0      # this run records the registration activation
+REG_STOPPED=0         # the service and writers were stopped for it (no V1 transition in the same run)
+REG_COMMITTED=0       # the activation is recorded: one-way
+REG_RUN_DIR=""
+REG_POINT=""
+SVC_GROUP=""
 E2_UNIT=""
 STOPPED_WRITERS=""
 SVC_USER=""
@@ -291,13 +315,34 @@ rollback_v1() {   # the latch back to `prepared` when this run moved it; ingress
 }
 
 on_exit() {
-    local status=$1 pid
+    local status=$1 pid containment
     trap '' INT TERM HUP
     trap - EXIT ERR
     ((status == 0 && DONE)) && return 0
     ((status == 0)) && status=1
     set +e
     log "FAILED in phase $PHASE (status $status${FAILED_LINE:+, line $FAILED_LINE})"
+    [[ -n $REG_RUN_DIR && -e $REG_RUN_DIR/committed ]] && REG_COMMITTED=1
+    # A reply lost after the UPDATE was sent: the database, not the run directory, says whether it was recorded
+    # (anything but a readable `unactivated` counts as recorded: nothing is rolled back on a guess).
+    if [[ -n $REG_RUN_DIR && -e $REG_RUN_DIR/committing ]] && ((REG_COMMITTED == 0)) \
+        && [[ $(psql_ro "SELECT state FROM $DB_SCHEMA.account_registration_activation" 2>/dev/null) != unactivated ]]; then
+        REG_COMMITTED=1
+    fi
+    if ((REG_COMMITTED)) && [[ $PHASE != exposed ]]; then
+        if traffic_fence_holds || traffic_fence_on; then
+            containment="edge fenced"
+        elif systemctl stop "$SERVICE" && [[ $(systemctl show -p ActiveState --value "$SERVICE") == inactive ]]; then
+            containment="service stopped after the edge fence failed"
+        else
+            echo "RECONFIGURE_HALTED_REGISTRATION_UNCONTAINED: MANUAL ACTION REQUIRED. Could not verify the edge fence or service stop. State: $ROLLBACK_DIR"
+            exit "$status"
+        fi
+        echo "RECONFIGURE_HALTED_REGISTRATION_ACTIVE: MANUAL ACTION REQUIRED. The registration activation may be committed ($containment)."
+        echo "  Preserve the profile drop-in and verify the database and running profile before recovery."
+        echo "  Recovery point: ${REG_POINT:-<see the approval>}. State: $ROLLBACK_DIR"
+        exit "$status"
+    fi
     case $PHASE in
         preflight|backup)
             echo "RECONFIGURE_NOT_STARTED: nothing in production changed${OLD_PID:+ (pid $OLD_PID still running)}."
@@ -305,8 +350,10 @@ on_exit() {
         dropin)
             # The process was never stopped or restarted: the drop-in back, and the fence (if set) lifted.
             policy_load BEFORE_; ENV_EXPECT=""; ENV_ALLOW_CHANGES=""
+            # A fence set in this phase is lifted only once proven on the public path; unproven, it stays.
             if restore_profile_dropin && (verify_effective_unit "$NEW_RELEASE") && [[ "$(main_pid)" == "$OLD_PID" ]] && health_ok \
-                && (verify_flags "$OLD_PID") && (verify_ceilings "$OLD_PID") && { ((TRAFFIC_FENCED == 0)) || traffic_fence_off; }; then
+                && (verify_flags "$OLD_PID") && (verify_ceilings "$OLD_PID") \
+                && { ((TRAFFIC_FENCED == 0)) || { traffic_fence_proven running && traffic_fence_off; }; }; then
                 echo "RECONFIGURE_ROLLED_BACK: the drop-in is restored; pid $OLD_PID was never restarted."
             else
                 echo "RECONFIGURE_ROLLBACK_INCOMPLETE: MANUAL ACTION REQUIRED (saved drop-in and state in $ROLLBACK_DIR)"
@@ -327,25 +374,33 @@ on_exit() {
             policy_load BEFORE_; ENV_EXPECT=""; ENV_ALLOW_CHANGES=""
             local ok=1 unit
             traffic_fence_holds || traffic_fence_on || ok=0
-            if ((TRANSITION)); then
+            if ((TRANSITION || REG_STOPPED)); then
                 # Ingress closed again before the latch moves back: a V1-off process refuses an active latch.
                 systemctl stop "$SERVICE"
                 for unit in $WRITER_UNITS; do systemctl stop "$unit"; done
-                ((ok)) && { rollback_v1 || ok=0; }
+                ((ok && TRANSITION)) && { rollback_v1 || ok=0; }
+            fi
+            # A registration activation that was not recorded: the previous login back, this run's files removed.
+            if ((ok)) && [[ -n $REG_RUN_DIR ]]; then
+                out=$(reg_tool undo 2>&1) && [[ $(tail -n 1 <<<"$out") == UNDONE ]] \
+                    || { log "ROLLBACK: registration undo: $(tail -n 1 <<<"$out")"; ok=0; }
             fi
             ((ok)) && { restore_profile_dropin || ok=0; }
-            if ((ok)) && { ((TRANSITION)) || ((RESTARTED)); }; then
+            if ((ok)) && { ((TRANSITION)) || ((REG_STOPPED)) || ((RESTARTED)); }; then
                 pid=$(main_pid)
-                if ((TRANSITION)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi \
+                if ((TRANSITION || REG_STOPPED)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi \
                     && verify_started "${pid:-0}" new || ok=0
             fi
-            if ((ok)) && env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"; then
+            # The restored process is shown behind the fence on the public path (an edge 5xx, the reject rule's
+            # counter rising, the service answering locally) before the fence is lifted. A failed proof keeps the
+            # fence, starts no writer and runs no public check (RECONFIGURE_ROLLBACK_INCOMPLETE below).
+            if ((ok)) && env_check "$(main_pid)" "$ROLLBACK_DIR/env.before" && traffic_fence_proven running; then
                 traffic_fence_off || ok=0
             else
                 ok=0
             fi
             if ((ok)); then
-                ((TRANSITION)) && { start_writers || log "WARNING: not every writer unit was restarted"; }
+                ((TRANSITION || REG_STOPPED)) && { start_writers || log "WARNING: not every writer unit was restarted"; }
                 verify_public || log "WARNING: the public check failed after the rollback"
                 echo "RECONFIGURE_ROLLED_BACK: previous configuration restored and verified (pid $(main_pid))."
             else
@@ -433,6 +488,84 @@ recovery_gate() {
 }
 recovery_gate
 
+# Registration V2 (R-c). The activation is one-way: a profile never turns V2 off again.
+REG_APPROVAL=$ROLLBACK_PARENT/registration-activation.approved
+readonly REG_POINT_MAX_AGE_HOURS=24
+registration_gate() {
+    local state approval
+    if is_on BEFORE_ "$REG_FLAG" && ! is_on PROFILE_POLICY_ "$REG_FLAG"; then
+        die "the profile turns registration V2 off: its activation is one-way and a V2-off process refuses the activated database"
+    fi
+    is_on PROFILE_POLICY_ "$REG_FLAG" || return 0
+    is_on PROFILE_POLICY_ "$V1_FLAG" || die "registration V2 needs V1 account security on"
+    is_on PROFILE_POLICY_ "$RECOVERY_FLAG" || die "registration V2 needs account recovery on (C2: its email provider; owner decision R3)"
+    [[ -n $DEPLOYMENT_ID ]] || die "production.env: DEPLOYMENT_ID is required for registration V2"
+    [[ $REGISTRATION_PROTECTED_DIR =~ ^(/[A-Za-z0-9._-]+)+$ && $REGISTRATION_PROTECTED_DIR != */.* ]] \
+        || die "production.env: REGISTRATION_PROTECTED_DIR (a canonical absolute path) is required for registration V2"
+    state=$(psql_ro "SELECT state FROM $DB_SCHEMA.account_registration_activation") || die "the registration activation could not be read"
+    case $state in
+        active_zero_legacy)
+            log "registration activation: active_zero_legacy (recorded earlier); this run does not activate" ;;
+        unactivated)
+            is_on BEFORE_ "$REG_FLAG" && die "registration V2 is on but the database's registration activation is unactivated"
+            is_on BEFORE_ "$RECOVERY_FLAG" && recovery_ready \
+                || die "registration is activated only after account recovery is in force and verified: apply profile C2 first (owner decision R3)"
+            if is_on BEFORE_ KALILLAC_BILLING_ENABLED || is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
+                die "registration must be activated from C2 before billing: apply C2R in its own window (owner decision R3)"
+            fi
+            [[ -f $REG_APPROVAL && ! -L $REG_APPROVAL && "$(stat -c '%U %a' -- "$REG_APPROVAL")" == "root 600" ]] \
+                || die "$REG_APPROVAL (root 600) must hold the owner's approval: kalillac-registration-activation v1 $RELEASE_COMMIT $DEPLOYMENT_ID <recovery point>"
+            approval=$(cat -- "$REG_APPROVAL")
+            [[ $approval =~ ^kalillac-registration-activation\ v1\ ([0-9a-f]{40})\ ([A-Za-z0-9._-]{1,64})\ ([0-9a-f]{32})$ \
+               && ${BASH_REMATCH[1]} == "$RELEASE_COMMIT" && ${BASH_REMATCH[2]} == "$DEPLOYMENT_ID" ]] \
+                || die "$REG_APPROVAL must hold exactly: kalillac-registration-activation v1 $RELEASE_COMMIT $DEPLOYMENT_ID <recovery point>"
+            REG_POINT=${BASH_REMATCH[3]}
+            REG_ACTIVATION=1
+            log "registration activation: unactivated; the owner approved activating it in this run (recovery point $REG_POINT)" ;;
+        *) die "the registration activation is '$state'" ;;
+    esac
+}
+registration_gate
+# The recovery point the owner's approval names: decrypted with the operator identity (contents_verified), taken from
+# this cluster and database at this release and revision, created within REG_POINT_MAX_AGE_HOURS.
+registration_point_ok() {
+    local out
+    DB_IDENTITY=${DB_IDENTITY:-$(db_identity)} || return 1
+    dr_inspect_point "$REG_POINT" || return 1
+    out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/recoverycheck.py" --point "$REG_POINT" --source-sha "$RELEASE_COMMIT" \
+          --revision "$DB_REVISION" --system-id "$(identity_field "$DB_IDENTITY" 0)" --database "$(identity_field "$DB_IDENTITY" 2)" \
+          --not-before "$(date -u -d "-$REG_POINT_MAX_AGE_HOURS hours" +%Y-%m-%dT%H:%M:%SZ)" <<<"$INSPECT_OUT") \
+        || { log "registration recovery point: $out"; return 1; }
+    log "registration recovery point: $out"
+}
+registration_volume_ok() {
+    local out
+    out=$(/usr/bin/python3 -I -B "$KD_DIR/volumecheck.py" "$REGISTRATION_PROTECTED_DIR") \
+        || die "REGISTRATION_PROTECTED_DIR is not on encrypted storage: $(head -n 1 <<<"$out")"
+    log "registration protected directory: $(head -n 1 <<<"$out")"
+}
+# registration_activation.py <plan|apply|undo>, as root with the system interpreter; it reaches the database as the
+# database OS user and reads the files back as the service user through the release's own loader.
+reg_tool() {
+    "$SYSTEM_PYTHON" -I -B "$KD_DIR/registration_activation.py" "$1" --deployment-id "$DEPLOYMENT_ID" \
+        --release-sha "$RELEASE_COMMIT" --stopped-release "$RELEASE_COMMIT" --lease-id "$REG_LEASE" \
+        --database "$DB_NAME" --schema "$DB_SCHEMA" --owner-role "${MIGRATION_OWNER_ROLE:-kalillac_owner}" \
+        --app-role "$REG_APP_ROLE" --registration-role "$REG_ROLE" --db-os-user "$DB_OS_USER" \
+        --db-host "$REG_DB_HOST" --db-port "$REG_DB_PORT" --service-user "$SVC_USER" --service-group "$SVC_GROUP" \
+        --protected-dir "$REGISTRATION_PROTECTED_DIR" --login-credential "$REG_LOGIN_FILE" --run-dir "$REG_RUN_DIR" \
+        --release-cwd "$NEW_CWD" --venv-python "$VENV_PYTHON" --expect-latch active
+}
+# GET /api/account/registration-contract through process <pid>'s listener: email-first-v1, echoing a fresh nonce.
+verify_registration_contract() {
+    local nonce out
+    nonce=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    out=$(curl -sS --max-time 10 -H "X-Kalillac-Registration-Nonce: $nonce" -w ' %{http_code}' \
+          "$LOCAL_BASE/api/account/registration-contract") || return 1
+    [[ $out == "{\"contract\":\"email-first-v1\",\"nonce\":\"$nonce\"} 200" ]] \
+        || { log "registration contract: ${out:0:120}"; return 1; }
+    log "registration contract: email-first-v1 (registration V2 started with the activated database)"
+}
+
 # Stripe's secrets reach the service only as systemd credentials. With billing on, the service loads
 # stripe_secret_key and stripe_webhook_secret (LoadCredential=, kalillac_billing/config.py reads them from
 # CREDENTIALS_DIRECTORY), each exactly once from a root-only, non-empty regular file, and no EnvironmentFile of the
@@ -504,6 +637,32 @@ stripe_process_ready() {
     log "$out"
 }
 
+# Values a profile sets beyond the release's own policy (FLAG_VALUES the release does not pin; the dependent
+# setting KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true, which the application's finance loader refuses unless the
+# Financial Safeguards are on) live in the profile's drop-in only, so a rollback, which restores exactly the previous
+# drop-in, takes them back together with the flags they depend on. An EnvironmentFile assignment of such a name would
+# override the drop-in (systemd applies EnvironmentFile= after Environment=) and outlive the rollback: the previous
+# policy could then not start (M1 finding D2). Both the profile's and the policy in force's values are checked.
+profile_values_dropin_only() {
+    local pair name entry envfile names="" problems=0
+    for pair in $PROFILE_POLICY_FLAG_VALUES $FLAG_VALUES; do
+        name=${pair%%=*}
+        [[ " ${RELEASE_POLICY_FLAG_VALUES-} " == *" $name="* || " $names " == *" $name "* ]] || names+=" $name"
+    done
+    for name in $names; do
+        for entry in "${SERVICE_CONTEXT[@]}"; do
+            [[ $entry == EnvironmentFile=* ]] || continue
+            envfile=${entry#EnvironmentFile=}; envfile=${envfile#-}
+            [[ -e $envfile ]] || continue
+            if grep -qE "^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*=" -- "$envfile"; then
+                log "$name is set in $envfile: it is a value of the profile's drop-in only (restored with it on a rollback)"
+                problems=1
+            fi
+        done
+    done
+    ((problems == 0))
+}
+
 # The Resend key (account recovery's email provider) is read by the application from its environment only
 # (kalillac_accounts/email_provider.py), so it reaches the service through EnvironmentFile lines: each file that
 # names it root-only, and never Environment= (`systemctl show` prints that to any local user) or PassEnvironment=
@@ -531,6 +690,7 @@ verify_process_isolation "$OLD_PID" required
 traffic_fence_ready
 db_check
 service_context || die "the service's execution context could not be read"
+profile_values_dropin_only || die "a profile value is also set in an EnvironmentFile of $SERVICE (above): remove it there first"
 if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     stripe_credentials_ready || die "billing requires Stripe's secrets as systemd credentials of $SERVICE (above)"
 fi
@@ -559,6 +719,60 @@ else
     [[ $(v1_latch || echo unreadable) == prepared\ * || $DB_CHECK == none ]] \
         || die "the V1 latch is not prepared: a process without V1 account security refuses it"
     ENV_EXPECT_NEXT=""
+fi
+# Registration V2: the service's own endpoint and roles, the four protected files and the URL the next start must name.
+if is_on PROFILE_POLICY_ "$REG_FLAG"; then
+    REG_APP_ROLE=$(proc_env "$OLD_PID" KALILLAC_DB_USER); REG_DB_HOST=$(proc_env "$OLD_PID" KALILLAC_DB_HOST)
+    REG_DB_PORT=$(proc_env "$OLD_PID" KALILLAC_DB_PORT); REG_DB_PORT=${REG_DB_PORT:-5432}
+    # The registration role is production.env's REGISTRATION_ROLE (empty: the release's default). The next start names
+    # it explicitly (KALILLAC_MIGRATION_REGISTRATION_ROLE, one of C2R's PROFILE_CHANGES), so the bootstrap reads the
+    # role this run gives the credential; a running process that already names one must name the same.
+    REG_ROLE=${REGISTRATION_ROLE:-kalillac_registration}
+    reg_running=$(proc_env "$OLD_PID" KALILLAC_MIGRATION_REGISTRATION_ROLE)
+    [[ -z $reg_running || $reg_running == "$REG_ROLE" ]] \
+        || die "registration V2: the running service's KALILLAC_MIGRATION_REGISTRATION_ROLE is not production.env's REGISTRATION_ROLE ($REG_ROLE)"
+    reg_running=$(proc_env "$OLD_PID" KALILLAC_MIGRATION_OWNER_ROLE)
+    [[ ${reg_running:-kalillac_owner} == "${MIGRATION_OWNER_ROLE:-kalillac_owner}" ]] \
+        || die "registration V2: the running service's KALILLAC_MIGRATION_OWNER_ROLE is not production.env's MIGRATION_OWNER_ROLE"
+    REG_ORIGIN=$(proc_env "$OLD_PID" KALILLAC_SITE_ORIGIN)
+    # The receipt's evidence names the endpoint and database the release connects to (registration_startup checks
+    # them against its ordinary URL): the component settings, never a KALILLAC_DATABASE_URL that would override them.
+    [[ -z $(proc_env "$OLD_PID" KALILLAC_DATABASE_URL) ]] \
+        || die "registration V2: the running service uses KALILLAC_DATABASE_URL; the activation needs KALILLAC_DB_HOST/PORT/NAME"
+    REG_DB_NAME=$(proc_env "$OLD_PID" KALILLAC_DB_NAME)
+    [[ ${REG_DB_NAME:-kalillac} == "$DB_NAME" ]] \
+        || die "registration V2: the running service's KALILLAC_DB_NAME is not production.env's DB_NAME ($DB_NAME)"
+    [[ $REG_APP_ROLE =~ ^[a-z_][a-z0-9_]{0,62}$ && $REG_ROLE =~ ^[a-z_][a-z0-9_]{0,62}$ && $REG_DB_HOST =~ ^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$ \
+       && $REG_DB_PORT =~ ^[0-9]{1,5}$ && $REG_ORIGIN =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] \
+        || die "registration V2: the running service has no plain KALILLAC_DB_USER, KALILLAC_DB_HOST, KALILLAC_DB_PORT and https KALILLAC_SITE_ORIGIN"
+    [[ " $POST_MIGRATION_LOGIN_ROLES " == *" $REG_ROLE "* ]] && REG_LOGIN_FILE=$(runtime_credential_path "$REG_ROLE") \
+        || die "registration V2: $REG_ROLE must be in POST_MIGRATION_LOGIN_ROLES with its RUNTIME_CREDENTIALS file"
+    # The group the service runs as (its unit's Group=, else its user's primary group): the protected files' group.
+    SVC_GROUP=$(systemctl show -p Group --value "$SERVICE") || die "the service's Group= could not be read"
+    [[ -n $SVC_GROUP ]] || SVC_GROUP=$(id -gn "$SVC_USER") || die "the service user's group could not be read"
+    ENV_EXPECT_NEXT+=" KALILLAC_MIGRATION_REGISTRATION_ROLE=$REG_ROLE"
+    ENV_EXPECT_NEXT+=" KALILLAC_ACCOUNT_REGISTRATION_URL=$REG_ORIGIN/account/create/confirm"
+    ENV_EXPECT_NEXT+=" KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE=$REGISTRATION_PROTECTED_DIR/registration-keyring.json"
+    ENV_EXPECT_NEXT+=" KALILLAC_ACCOUNT_REGISTRATION_ACTIVATION_FILE=$REGISTRATION_PROTECTED_DIR/registration-activation.json"
+    ENV_EXPECT_NEXT+=" KALILLAC_ACCOUNT_REGISTRATION_DATABASE_CREDENTIAL_FILE=$REGISTRATION_PROTECTED_DIR/registration-credential.json"
+    if ((REG_ACTIVATION)); then
+        ((TRANSITION == 0)) || die "registration is activated only on a deployment whose V1 latch is already active (C2)"
+        registration_volume_ok
+        dr_inputs_ok
+        registration_point_ok || die "the recovery point named in $REG_APPROVAL is not a verified recovery point of this deployment"
+        REG_LEASE=$(cat /proc/sys/kernel/random/uuid)
+        REG_RUN_DIR=$(mktemp -d /run/kalillac-registration-plan.XXXXXX) && chmod 700 -- "$REG_RUN_DIR"
+        out=$(reg_tool plan 2>&1) && rc=0 || rc=$?
+        rm -rf -- "$REG_RUN_DIR"; REG_RUN_DIR=""
+        log "registration activation (plan): $(tail -n 1 <<<"$out")"
+        ((rc == 0)) && [[ $(tail -n 1 <<<"$out") == REGISTRATION_ACTIVATION_READY ]] \
+            || die "the registration activation's preconditions do not hold (above)"
+    else
+        for f in registration-keyring.json registration-activation.json registration-activation.json.evidence.json registration-credential.json; do
+            [[ -f $REGISTRATION_PROTECTED_DIR/$f && ! -L $REGISTRATION_PROTECTED_DIR/$f ]] \
+                || die "registration V2: $REGISTRATION_PROTECTED_DIR/$f is missing (the activation is recorded)"
+        done
+    fi
 fi
 # The commercial preflight that can vouch for production (deploy/commercial/preflight.py cannot).
 if [[ -n $PROFILE_IMPORTS ]]; then
@@ -642,12 +856,33 @@ if ((TRANSITION)); then
     latch_is_bound || die "the V1 latch is not active and bound to $DEPLOYMENT_ID and this release after E2"
     log "V1 latch: active, bound to $DEPLOYMENT_ID and $RELEASE_COMMIT"
 fi
+if ((REG_ACTIVATION)); then
+    PHASE=stopped
+    REG_STOPPED=1
+    log "Stopping the writers and $SERVICE: the registration activation needs every application login disconnected"
+    stop_writers
+    systemctl stop "$SERVICE"
+    registration_point_ok || die "the recovery point $REG_POINT no longer verifies"
+    # The keyring and the database credential go only to encrypted storage (also in the preflight's storage coverage):
+    # checked again here, on the mount that holds REGISTRATION_PROTECTED_DIR (or would hold it) right now.
+    registration_volume_ok
+    REG_RUN_DIR=$ROLLBACK_DIR/registration
+    install -d -m 700 -- "$REG_RUN_DIR"
+    echo "registration_run=$REG_RUN_DIR" >>"$ROLLBACK_DIR/state.txt"
+    PHASE=registering
+    out=$(reg_tool apply 2>&1) && rc=0 || rc=$?
+    [[ -e $REG_RUN_DIR/committed ]] && REG_COMMITTED=1
+    log "registration activation: $(tail -n 1 <<<"$out")"
+    ((rc == 0)) && [[ $(tail -n 1 <<<"$out") == REGISTRATION_ACTIVATED\ * ]] || die "the registration activation did not complete"
+    REG_COMMITTED=1
+    echo "registration_activation=$(tail -n 1 <<<"$out" | cut -d' ' -f2) point=$REG_POINT" >>"$ROLLBACK_DIR/state.txt"
+fi
 
 # ================================================================ restart, behind the traffic fence
 PHASE=restarted
 RESTARTED=1
 log "Starting $SERVICE under profile $PROFILE_NAME (the edge is fenced until it is verified)"
-if ((TRANSITION)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi
+if ((TRANSITION || REG_STOPPED)); then systemctl start "$SERVICE"; else systemctl restart "$SERVICE"; fi
 wait_healthy "$NEW_CWD" new "$OLD_PID" || die "the service did not become healthy under the profile"
 NEW_PID=$HEALTHY_PID
 ENV_ALLOW_CHANGES=""
@@ -670,6 +905,9 @@ verify_inactive_routes
 if is_on PROFILE_POLICY_ "$RECOVERY_FLAG"; then
     verify_recovery_route "$NEW_PID" || die "the account recovery route is not served by the restarted process"
 fi
+if is_on PROFILE_POLICY_ "$REG_FLAG"; then
+    verify_registration_contract || die "the restarted process does not serve email-first registration"
+fi
 db_check
 wait_healthy "$NEW_CWD" same "$NEW_PID" || die "the service did not stay healthy under the profile"
 traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
@@ -681,20 +919,24 @@ if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     record_active_profile || die "the profile could not be recorded before exposure"
     PHASE=exposed
     log "billing authority recorded for $RELEASE_COMMIT ($DEPLOYMENT_ID); the edge is opened next"
+elif ((REG_COMMITTED)); then
+    record_active_profile || die "the registration profile could not be recorded before exposure"
 fi
 traffic_fence_off || die "the traffic fence could not be lifted"
 verify_public
-if ((TRANSITION)); then start_writers || log "WARNING: not every writer unit was restarted (see above); the profile itself is verified"; fi
+if ((TRANSITION || REG_STOPPED)); then start_writers || log "WARNING: not every writer unit was restarted (see above); the profile itself is verified"; fi
 
 # ================================================================ record the profile as active (last)
 if is_on PROFILE_POLICY_ "$RECOVERY_FLAG"; then
     record_recovery_readiness || die "the recovery readiness could not be recorded"
 fi
-record_active_profile || die "the profile could not be recorded as active"
+if ((!REG_COMMITTED)); then
+    record_active_profile || die "the profile could not be recorded as active"
+fi
 echo "new_pid=$NEW_PID" >>"$ROLLBACK_DIR/state.txt"
 log "verified: pid $NEW_PID runs $RELEASE_COMMIT under profile $PROFILE_NAME; flags:"
 flag_report "$NEW_PID"
 PHASE=verified
 DONE=1
-echo "Previous configuration: $ROLLBACK_DIR (reapply the previous profile with this script to return to it)"
+echo "Previous configuration evidence: $ROLLBACK_DIR"
 echo "KALILLAC_PROFILE_${PROFILE_NAME}_ACTIVE"

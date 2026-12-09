@@ -306,7 +306,8 @@ jobs:
           # test_account_dashboard.py +2 (from `pytest --collect-only`): 2634 -> 2910, skips unchanged.
           # Spaces count read while a creation was pending (SP-2 run 48150818658): test_frontend_error_contract.py +1
           # (the deletion is never taken from such a count): 2910 -> 2911, skips unchanged.
-          expected = {"tests": 2911, "passed": 2869, "skipped": 42, "failures": 0, "errors": 0}
+          # Premium Terms adds three public-identity cases and two navigation cases. Billing refusal adds one account UI case.
+          expected = {"tests": 2917, "passed": 2875, "skipped": 42, "failures": 0, "errors": 0}
           if totals != expected or counted != expected or unexpected:
               sys.exit("the focused verification did not run completely")
           PY

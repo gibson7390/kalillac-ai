@@ -24,6 +24,7 @@ web root, and never deletes a release or rollback directory.
 | `migrationcheck.py` | Run through the migration login in `window.sh`: proves which database and role the migration program reaches. |
 | `commercialcheck.py` | The production commercial preflight for `reconfigure.sh` (runtime imports, commercial catalog, live process binding). |
 | `provision_roles.py` | Plans or creates the operator (and optional administration) role an existing database needs before 0022. |
+| `registration_activation.py` | Registration V2 activation of an existing deployment (plan, apply, undo), run only by `reconfigure.sh` for C2R. |
 | `restorecheck.py` | Qualifies a restored database before any service may use it (read-only). |
 | `restore-handoff.sh` | Puts a qualified restore back into service, fenced: rotation, rebind, payments reconciled, qualified startup, then exposure. |
 | `restore_binding.py` | What the restore handoff accepts as recovery authority: a live qualification, the live fence and per-account reconciliation, each judged whole. |
@@ -286,7 +287,7 @@ INT, TERM and HUP are ignored while the failure handling runs, so it always comp
 | Failure | What happens |
 |---|---|
 | Preflight or state | `FAILED_BEFORE_PRODUCTION_CHANGE`. |
-| Fence, recovery point or `ABORT`, or a migration whose settled outcome is `not_migrated` | The database is re-read (identity, source revision, source schema). The previous release is started behind the traffic fence and verified, and only then the fence is lifted and the writers restarted: `WINDOW_ABORTED_RECOVERED`. Otherwise `WINDOW_ABORT_INCOMPLETE`, with the service stopped and fenced. |
+| Fence, recovery point or `ABORT`, or a migration whose settled outcome is `not_migrated` | The database is re-read (identity, source revision, source schema). The previous release is started behind the traffic fence and verified, the fence is proven on the public path (`traffic_fence_proven running`: an edge 5xx, the reject rule's counter rising, the service answering locally), and only then is the fence lifted and the writers restarted: `WINDOW_ABORTED_RECOVERED`. Otherwise, including a fence that is not proven, `WINDOW_ABORT_INCOMPLETE`: the service stopped, its logins fenced again, the traffic fence kept, no writer restarted. |
 | Outcome `unknown` (including an interruption the settlement could not resolve) | Nothing is started and nothing is unfenced: `WINDOW_HALTED_OUTCOME_UNKNOWN`. |
 | After the migration committed (`migrated`) | The service is stopped, the fence put back, and the writers left stopped: `WINDOW_HALTED_AFTER_MIGRATION`, naming the recovery point. The previous release is never started on the new schema. |
 
@@ -642,6 +643,34 @@ Other owner decisions:
 * the age identity readable by `RECOVERY_OS_USER`;
 * the collection on an encrypted volume.
 
+#### Git `safe.directory` for each release directory (before its first recovery point)
+
+`deploy/recovery/recovery.py` verifies the application checkout named by the source profile whenever it creates a
+recovery point (and the `--application` checkout of a restore) by running git as `RECOVERY_OS_USER`, with no
+`safe.directory` of its own. The release directories are root-owned, so
+git refuses them ("dubious ownership") unless the host lists each one. Without the entry the DR dry run refuses
+`application_checkout_unverified`: `backup-window.sh` ends `BACKUP_FAILED_SERVICE_RESTORED` (safe, but no backup),
+and `window.sh` fails before the migration and restores the previous release (no cutover).
+
+Which directory each run verifies:
+* `window.sh`: the running (previous) release, `OLD_RELEASE`, for the window's own recovery point;
+* `backup-window.sh --live release`: the live release; `--live previous`: the previous release.
+
+After `stage.sh` printed `STAGED_OK` for release R, as root, for R's directory (and, before `window.sh`, for the
+running release's directory if it is not listed yet):
+
+```bash
+git config --system --get-all safe.directory                          # the lines already present
+git config --system --add safe.directory <RELEASE_PARENT>/kalillac-release-<first 8 hex of R>
+runuser -u <RECOVERY_OS_USER> -- env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+    git --no-optional-locks -C <RELEASE_PARENT>/kalillac-release-<first 8 hex of R> rev-parse HEAD   # prints R
+```
+
+The entry is per release directory: every successor release needs its own line, and a release's line stays while
+`--live previous` points of it are still taken. Never add `safe.directory=*`. Keep the previous `/etc/gitconfig` before
+the change. Found by the M1 staging rehearsal (2026-12-09: the first backup of the newly activated release refused
+`application_checkout_unverified` until its line was added).
+
 ### At-rest protection and process isolation (`volumecheck.py`, `lib.sh`)
 
 In production, `window.sh`, `backup-window.sh`, `reconfigure.sh` and `check.sh` verify the storage the system
@@ -754,6 +783,56 @@ existing V1 recovery's (`v1_issue_reset_token`, `v1_reset_password`); the profil
    billing authority and the active profile are recorded (synced) BEFORE the fence is lifted: from that moment
    payment obligations can exist.
 
+**Public registration (C2R, then C3R and F1R; owner decisions R1–R3, 2026-12-09).** Registration V2 (email-first)
+is activated after C2 and before C3. `profiles/C2R-registration.env.template` is C2 with
+`KALILLAC_ACCOUNT_REGISTRATION_V2_ENABLED` on. C3R and F1R are C3 and F1 with it kept on. **The activation is
+one-way.** The database's registration activation moves from `unactivated` to `active_zero_legacy`, and from then
+on a process with V2 off refuses the database. So no profile turns V2 off again: once C2R has run, C3 and F1 are
+refused and C3R and F1R are used instead.
+
+`reconfigure.sh` activates registration only when all of the following hold:
+* recovery is in force and verified (C2, `recovery_ready`);
+* `REGISTRATION_PROTECTED_DIR` is set in production.env;
+* the registration role is production.env's `REGISTRATION_ROLE` (empty: `kalillac_registration`). C2R's next
+  start must name it as `KALILLAC_MIGRATION_REGISTRATION_ROLE`, and a running process that names a role must name
+  the same one. The running `KALILLAC_MIGRATION_OWNER_ROLE` must equal `MIGRATION_OWNER_ROLE`;
+* the registration role is in `POST_MIGRATION_LOGIN_ROLES` with its `RUNTIME_CREDENTIALS` file;
+* the owner's `$ROLLBACK_PARENT/registration-activation.approved` (root 600) holds exactly
+  `kalillac-registration-activation v1 <RELEASE_COMMIT> <DEPLOYMENT_ID> <point>`. The `<point>` is a
+  `BACKUP_VERIFIED` recovery point that `dr_inspect_point` and `recoverycheck.py` bind to this cluster, database,
+  release and revision, taken within 24 hours. It is checked in the preflight and again behind the fence.
+
+The run:
+1. `registration_activation.py plan` checks every precondition while the service still runs. These include no
+   account without a verified email, and the registration role being a plain LOGIN role.
+2. Behind the fence, with the service and writers stopped and no application session open,
+   `registration_activation.py apply` runs these steps in order:
+   * writes the keyring, the activation receipt, its evidence and the JSON database credential
+     (root:<service group> 0440);
+   * replaces the registration login's password (32 random bytes, base64url) by its SCRAM verifier, then the
+     LoadCredential file;
+   * proves that the login authenticates over TCP as itself with SCRAM, and that the service user reads the four
+     files with the release's own strict loader;
+   * moves the activation row as the schema owner in one transaction. Migration 0021's guard counts the unverified
+     accounts again.
+3. The restarted process must answer `GET /api/account/registration-contract` with `email-first-v1`. The tooling
+   records C2R as active before opening the edge.
+
+A failure before the row moves is undone (`registration_activation.py undo`: the previous login back, the files
+removed) and the previous profile is restored. After the row moves, the tooling keeps the C2R drop-in and
+ends `RECONFIGURE_HALTED_REGISTRATION_ACTIVE` after confirming the edge fence or stopping the service. If neither
+can be verified, it returns `RECONFIGURE_HALTED_REGISTRATION_UNCONTAINED` for immediate operator containment.
+A lost reply to the commit counts as committed unless the database still reads `unactivated`. Returning to
+registration off requires restoring the approved preactivation point.
+
+Every later release window (`window.sh`) rotates the registration login like any other. It also writes the new
+password into the JSON credential, in the 43-character form the bootstrap requires.
+
+The standard restore handoff refuses active registration in read-only preflight. The registration evidence binds
+the original database name, endpoint and deployment, while the handoff restores under a different database name
+and rebinds the V1 deployment. Keep public C2R off until a supported post-C2R recovery has been demonstrated.
+The N1 migration, private owner dashboard, C1 and C2 can be qualified and operated with registration still off.
+
 On failure after a billing profile's exposure (phase `exposed`), nothing is rolled back: billing stays on under
 the profile, the service keeps running (started again if it stopped), the writers run, and the run ends
 `RECONFIGURE_HALTED_BILLING_LIVE` for the operator. The emergency stop is the spending hold.
@@ -764,9 +843,19 @@ On any other failure after the drop-in, the rollback runs behind the fence:
    active latch);
 3. the drop-in is restored;
 4. the previous policy is started and verified, including the approved previous environment;
-5. only then is the fence lifted: `RECONFIGURE_ROLLED_BACK`.
+5. the fence is proven on the public path (`traffic_fence_proven running`: an edge 5xx, the reject rule's counter
+   rising, the service answering locally);
+6. only then is the fence lifted, the writers restarted and the public check run: `RECONFIGURE_ROLLED_BACK`.
 
-Otherwise the outcome is `RECONFIGURE_ROLLBACK_INCOMPLETE`, with the service stopped or fenced.
+A failure in phase `dropin` (the process never restarted) restores the drop-in; a fence set in that phase is also
+lifted only once proven. Otherwise, including a fence that is not proven, the outcome is
+`RECONFIGURE_ROLLBACK_INCOMPLETE`: the fence stays (the service keeps running behind it, or is stopped when no reject
+rule holds), no writer is restarted and no public check runs.
+
+**Every lift of the traffic fence follows its proof**, on the forward path and on every recovery path: `window.sh`
+(activation, and `restore_previous` after `ABORT` or any failure before the migration committed), `reconfigure.sh`
+(activation, and both rollbacks), `backup-window.sh` (`restore_service`) and `restore-handoff.sh`. A run log shows
+`traffic fence proven: ...` before each `traffic fence lifted`.
 
 ### Launch release N1
 

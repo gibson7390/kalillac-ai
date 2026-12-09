@@ -93,7 +93,7 @@ readonly ENV_KEYS=(ENVIRONMENT_KIND SERVICE RELEASE_PARENT RELEASE_PREFIX VENV D
     ?RECOVERY_OS_USER ?BACKUP_SOURCE_PROFILE ?BACKUP_RECIPIENTS ?BACKUP_SIGNING_KEY ?BACKUP_FILES_ROOT ?BACKUP_RO_MOUNT
     ?BACKUP_QUIET_UNITS ?BACKUP_ATTESTATION_KEY ?BACKUP_MAX_FENCE_SECONDS ?OPS_USER ?OPS_STATE_DIR
     ?POST_MIGRATION_LOGIN_ROLES ?RUNTIME_CREDENTIALS ?EDGE_USER ?V1_TRANSITION_ENV_FILE ?DEPLOYMENT_ID
-    ?EDGE_ACCESS_CREDENTIAL ?RECOVERY_TARGET ?RECOVERY_FILES_ROOT)
+    ?EDGE_ACCESS_CREDENTIAL ?RECOVERY_TARGET ?RECOVERY_FILES_ROOT ?REGISTRATION_PROTECTED_DIR ?REGISTRATION_ROLE)
 readonly RELEASE_KEYS=(RELEASE_COMMIT RELEASE_SHORT RELEASE_TITLE PREVIOUS_COMMIT PREVIOUS_SHORT
     APP_BLOB PREVIOUS_APP_BLOB IDENTICAL_PATHS MIGRATION_HEAD DB_REVISION EMPTY_TABLES
     FLAGS_OFF FLAGS_ON FLAG_VALUES OPENAI_MODEL_ALLOWED INACTIVE_GET INACTIVE_POST INACTIVE_PREFIXES
@@ -125,7 +125,7 @@ staging_environment_ok() {
     fi
     [[ $DEPLOYMENT_ID =~ ^rehearsal-[A-Za-z0-9._-]{1,54}$ ]] || die "staging DEPLOYMENT_ID must be its own rehearsal-* identifier"
     for key in RELEASE_PARENT ROLLBACK_PARENT VENV WEBROOT OPS_STATE_DIR BACKUP_FILES_ROOT BACKUP_RO_MOUNT RECOVERY_COLLECTION \
-               REHEARSAL_RECEIPT RECOVERY_TARGET RECOVERY_FILES_ROOT; do
+               REHEARSAL_RECEIPT RECOVERY_TARGET RECOVERY_FILES_ROOT REGISTRATION_PROTECTED_DIR; do
         value=${!key}
         [[ -z $value && $key != RELEASE_PARENT && $key != ROLLBACK_PARENT && $key != VENV && $key != WEBROOT ]] && continue
         [[ $value == "$STAGING_FILES"/* && $value != *..* ]] || die "staging $key must lie under $STAGING_FILES (got ${value:-nothing})"
@@ -1174,17 +1174,67 @@ b64 = lambda raw: base64.b64encode(raw).decode()
 sys.stdout.write("SCRAM-SHA-256$%d:%s$%s:%s" % (rounds, b64(salt), b64(hashlib.sha256(client).digest()), b64(server)))'
 }
 readonly SCRAM_RE='^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$'
+# Registration V2 (R-d): once the database's registration activation is recorded, the registration login's password is
+# also in REGISTRATION_PROTECTED_DIR/registration-credential.json, the JSON credential registration V2 logs in with
+# (format_version, role, database_instance_id, deployment_id, password: 32 random bytes in canonical unpadded
+# base64url). That role's new password then takes that form, and the JSON credential is rewritten with it (its other
+# fields, owner and mode kept) and moved into place with the LoadCredential file, so the two never disagree and
+# registration V2 does not refuse the next start. registration_json_role prints the JSON credential's role, or nothing
+# when no activation is recorded; it fails when one is recorded and the credential is missing or unreadable.
+REGISTRATION_JSON_NAME=registration-credential.json
+registration_json_role() {
+    local state json
+    state=$(psql_ro "SELECT CASE WHEN pg_catalog.to_regclass('$DB_SCHEMA.account_registration_activation') IS NULL THEN 'absent'
+                     ELSE (SELECT state FROM $DB_SCHEMA.account_registration_activation) END") || return 1
+    [[ $state == active_zero_legacy ]] || return 0
+    json=${REGISTRATION_PROTECTED_DIR:-}/$REGISTRATION_JSON_NAME
+    [[ -n ${REGISTRATION_PROTECTED_DIR:-} && -f $json && ! -L $json ]] \
+        || { log "CREDENTIAL: registration V2 is activated but REGISTRATION_PROTECTED_DIR/$REGISTRATION_JSON_NAME is missing" >&2; return 1; }
+    "$SYSTEM_PYTHON" -I -B -c 'import json, sys
+c = json.loads(open(sys.argv[1], "rb").read())
+assert set(c) == {"format_version", "role", "database_instance_id", "deployment_id", "password"} and c["format_version"] == 1
+sys.stdout.write(c["role"])' "$json" || { log "CREDENTIAL: $json is not a registration credential" >&2; return 1; }
+}
+# registration_json_stage <json> <password file>: <json>.kalillac-new holding the new password, owner and mode kept.
+registration_json_stage() {
+    "$SYSTEM_PYTHON" -I -B -c 'import json, os, sys
+path, password = sys.argv[1], open(sys.argv[2], "rb").read().decode()
+c = json.loads(open(path, "rb").read())
+c["password"] = password
+st = os.stat(path)
+tmp = path + ".kalillac-new"
+if os.path.lexists(tmp):
+    os.unlink(tmp)
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+os.write(fd, json.dumps(c, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
+os.fsync(fd)
+os.fchown(fd, st.st_uid, st.st_gid)
+os.fchmod(fd, st.st_mode & 0o777)
+os.close(fd)' "$1" "$2"
+}
 rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a new password per role, for this release
-    local role path new verifier stored obsolete
+    local role path new verifier stored obsolete reg_role json=""
     date +%s.%N >"$ROLLBACK_DIR/state/rotated-epoch" || { log "CREDENTIAL: cannot record the rotation time"; return 1; }
+    reg_role=$(registration_json_role) || return 1
+    if [[ -n $reg_role && " $POST_MIGRATION_LOGIN_ROLES " != *" $reg_role "* ]]; then
+        log "CREDENTIAL: registration V2 is activated but its login $reg_role is not in POST_MIGRATION_LOGIN_ROLES: it would stay NOLOGIN"
+        return 1
+    fi
     for role in $POST_MIGRATION_LOGIN_ROLES; do
         path=$(runtime_credential_path "$role") || { log "CREDENTIAL: no credential file for $role"; return 1; }
         new=$path.kalillac-new
         obsolete=$ROLLBACK_DIR/state/obsolete-$role   # the previous password, to show the server refuses it
         rm -f -- "$new" "$obsolete"
         if [[ -s $path ]]; then (umask 077 && cp -- "$path" "$obsolete") || return 1; fi
-        (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$new") || return 1
-        [[ $(wc -c <"$new") == 64 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
+        if [[ $role == "$reg_role" ]]; then
+            json=$REGISTRATION_PROTECTED_DIR/$REGISTRATION_JSON_NAME
+            (umask 077 && "$SYSTEM_PYTHON" -I -B -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(32))' >"$new") || return 1
+            [[ $(wc -c <"$new") == 43 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
+            registration_json_stage "$json" "$new" || { log "CREDENTIAL: the registration JSON credential could not be staged"; return 1; }
+        else
+            (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$new") || return 1
+            [[ $(wc -c <"$new") == 64 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
+        fi
         verifier=$(scram_verifier <"$new") && [[ $verifier =~ $SCRAM_RE ]] \
             || { log "CREDENTIAL: could not derive the verifier for $role"; return 1; }
         runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" >/dev/null \
@@ -1196,6 +1246,11 @@ rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a 
         if [[ -s $obsolete ]]; then
             [[ $(credential_probe scram "$obsolete" <<<"$stored") == nomatch ]] \
                 || { log "CREDENTIAL: the server still accepts the previous password of $role"; return 1; }
+        fi
+        if [[ $role == "$reg_role" ]]; then
+            mv -T -- "$json.kalillac-new" "$json" \
+                || { log "CREDENTIAL: $role has the new password but $json was not replaced: $json.kalillac-new holds it"; return 1; }
+            log "registration V2's JSON credential holds the new password of $role"
         fi
         mv -T -- "$new" "$path" \
             || { log "CREDENTIAL: $role has the new password but $path was not replaced: $new holds it"; return 1; }
@@ -1632,6 +1687,9 @@ storage_paths() {   # storage_paths <application pid>: "<what> <path>" lines; fa
     echo "tooling-state $ROLLBACK_PARENT"
     [[ -z $BACKUP_FILES_ROOT ]] || echo "filestore $BACKUP_FILES_ROOT"
     [[ -z $RECOVERY_COLLECTION ]] || echo "backups $RECOVERY_COLLECTION"
+    # Registration V2's keyring and database credential (created by registration_activation.py if absent: a path
+    # that does not exist yet is checked on the mount that would hold it).
+    [[ -z ${REGISTRATION_PROTECTED_DIR:-} ]] || echo "registration-protected $REGISTRATION_PROTECTED_DIR"
     for value in $ENCRYPTED_PATHS; do echo "configured $value"; done
 }
 # verify_volume_encryption [required] [application pid]

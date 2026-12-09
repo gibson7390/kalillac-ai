@@ -59,6 +59,7 @@ VALID = {
     "EDGE_ACCESS_CREDENTIAL": "/etc/kalillac-rehearsal/private/access-service-token",
     "RECOVERY_TARGET": "",                 # optional keys are set, empty, by load_conf
     "RECOVERY_FILES_ROOT": "",
+    "REGISTRATION_PROTECTED_DIR": "/srv/kalillac-rehearsal/protected",
     "MIGRATION_ENV_FILE": "/etc/kalillac-rehearsal/migration.env",
     "V1_TRANSITION_ENV_FILE": "/etc/kalillac-rehearsal/v1-transition.env",
     "RUNTIME_CREDENTIALS": "kalillac_app:/etc/kalillac-rehearsal/private/app kalillac_worker:/etc/kalillac-rehearsal/private/worker",
@@ -104,6 +105,8 @@ REFUSED = {
     "production-deployment": ({"DEPLOYMENT_ID": "prod-1"}, "rehearsal-* identifier"),
     "production-releases": ({"RELEASE_PARENT": "/opt"}, "RELEASE_PARENT must lie under"),
     "production-webroot": ({"WEBROOT": "/var/www/kalillac"}, "WEBROOT must lie under"),
+    "production-registration-directory": ({"REGISTRATION_PROTECTED_DIR": "/srv/kalillac/protected"},
+                                          "REGISTRATION_PROTECTED_DIR must lie under"),
     "escaping-path": ({"VENV": "/srv/kalillac-rehearsal/../../opt/venv"}, "VENV must lie under"),
     "shared-ops-state": ({"OPS_STATE_DIR": "/var/lib/kalillac-ops"}, "OPS_STATE_DIR must lie under"),
     "shared-backup-files": ({"BACKUP_FILES_ROOT": "/var/lib/kalillac/files"}, "BACKUP_FILES_ROOT must lie under"),

@@ -123,7 +123,8 @@ def test_the_migration_outcome_decides_never_the_exit_status():
     # The previous release restarts only from the settled source state (restore_previous re-reads it).
     restore = source[source.index("restore_previous() {"):source.index("on_exit() {")]
     ordered(restore, ['$id != "$DB_IDENTITY"', "verify_effective_unit", "traffic_fence_on", "unfence_logins",
-                      "wait_healthy", "traffic_fence_off"])
+                      "wait_healthy", "listener_owned_by", "traffic_fence_proven running", "then",
+                      "systemctl stop", "fence_logins", "return 1", "traffic_fence_off", "writers_restart previous"])
 
 
 def test_after_the_migration_only_the_post_migration_roles_log_in_and_old_workers_stay_out():
@@ -174,8 +175,12 @@ def test_a_failed_commercial_activation_rolls_the_latch_back_behind_the_fence():
     assert "trap '' INT TERM HUP" in on_exit
     rest = on_exit[on_exit.index("        *)"):]
     ordered(rest, ["traffic_fence_on", 'systemctl stop "$SERVICE"', "rollback_v1", "restore_profile_dropin",
-                   "verify_started", 'env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"', "traffic_fence_off",
-                   "start_writers", "RECONFIGURE_ROLLED_BACK"])
+                   "verify_started", 'env_check "$(main_pid)" "$ROLLBACK_DIR/env.before"',
+                   "traffic_fence_proven running", "traffic_fence_off", "start_writers", "RECONFIGURE_ROLLED_BACK"])
+    # Phase dropin: a fence set in it is lifted only once proven.
+    dropin = on_exit[on_exit.index("        dropin)"):on_exit.index("        exposed)")]
+    ordered(dropin, ["restore_profile_dropin", "traffic_fence_proven running && traffic_fence_off",
+                     "RECONFIGURE_ROLLED_BACK"])
     rollback = source[source.index("rollback_v1() {"):source.index("on_exit() {")]
     ordered(rollback, ["e2_settle", "v1_latch", "e2 rollback-dry rollback", "e2 rollback rollback --apply",
                        "e2_settle", "prepared"])
@@ -256,10 +261,17 @@ set +e
 T=$KD_T
 command -v cygpath >/dev/null && T=$(cygpath -u "$T")
 log() { echo "LOG $*" >>"$T/calls"; }
-systemctl() { echo "systemctl $*" >>"$T/calls"; [[ $1 == is-active ]] && return "${KD_ACTIVE:-0}"; return 0; }
+systemctl() {
+    echo "systemctl $*" >>"$T/calls"
+    case $1 in
+        is-active) return "${KD_ACTIVE:-0}" ;;
+        show) echo "${KD_SERVICE_STATE:-active}" ;;
+    esac
+}
 traffic_fence_holds() { echo fence_holds >>"$T/calls"; return 1; }
-traffic_fence_on() { echo FENCE_ON >>"$T/calls"; }
+traffic_fence_on() { echo FENCE_ON >>"$T/calls"; return "${KD_FENCE_RC:-0}"; }
 traffic_fence_off() { echo FENCE_OFF >>"$T/calls"; }
+traffic_fence_proven() { echo "FENCE_PROVEN $*" >>"$T/calls"; }
 restore_profile_dropin() { echo RESTORE_DROPIN >>"$T/calls"; }
 start_writers() { echo START_WRITERS >>"$T/calls"; }
 rollback_v1() { echo ROLLBACK_V1 >>"$T/calls"; }
@@ -273,6 +285,7 @@ health_ok() { :; }; verify_effective_unit() { :; }; verify_flags() { :; }; verif
 SERVICE=kalillac.service; WRITER_UNITS=kalillac-jobs.service; PROFILE_NAME=C2; PROFILE_FILE=/etc/kalillac/C2.env
 ROLLBACK_DIR=$T/rollback; ROLLBACK_PARENT=$T/parent; TRAFFIC_FENCED=1; DONE=0; FAILED_LINE=""; OLD_PID=1
 RESTARTED=1; TRANSITION=${KD_TRANSITION:-0}; PHASE=$KD_PHASE
+REG_COMMITTED=${KD_REG_COMMITTED:-0}; REG_RUN_DIR=""; REG_POINT=""
 RELEASE_COMMIT=$(printf 'c%.0s' {1..40}); DEPLOYMENT_ID=prod-1
 '''
 
@@ -310,6 +323,22 @@ def test_before_exposure_the_failed_profile_is_still_rolled_back(tmp_path):
     done, calls = _on_exit(tmp_path, "restarted")
     assert "RESTORE_DROPIN" in calls and "POLICY_LOAD BEFORE_" in calls
     assert "RECONFIGURE_HALTED_BILLING_LIVE" not in done.stdout
+
+
+@pytest.mark.skipif(_BASH is None, reason="bash")
+@pytest.mark.parametrize("fence_rc, service_state, disposition", [
+    ("0", "active", "ACTIVE"),
+    ("1", "inactive", "ACTIVE"),
+    ("1", "active", "UNCONTAINED"),
+])
+def test_registration_commit_failure_keeps_the_new_profile_and_contains_the_service(
+        tmp_path, fence_rc, service_state, disposition):
+    done, calls = _on_exit(tmp_path, "restarted", KD_REG_COMMITTED="1", KD_FENCE_RC=fence_rc,
+                           KD_SERVICE_STATE=service_state)
+    assert done.returncode == 1
+    assert f"RECONFIGURE_HALTED_REGISTRATION_{disposition}:" in done.stdout
+    assert ("systemctl stop kalillac.service" in calls) == (fence_rc == "1")
+    assert "RESTORE_DROPIN" not in calls and "FENCE_OFF" not in calls
 
 
 @pytest.mark.skipif(_BASH is None or os.name != "posix", reason="bash, POSIX modes (install -m 700)")
@@ -362,6 +391,8 @@ def test_the_restore_handoff_order_fenced_until_verified():
         'db_revision', 'verify_effective_unit "$NEW_RELEASE"',
         "runtime_credential_loaders_stopped", "runtime_credentials_ok", "e2_inputs_ok", "service_context",
         "v1_latch", "acquire_deploy_lock",
+        'SELECT state FROM $DB_SCHEMA.account_registration_activation',
+        'unactivated) ;;', 'active_zero_legacy) die "this handoff cannot rebind active registration',
         'restorecheck "${fenced[@]}"', "restore_binding qualified",      # the live qualification, judged whole
         'restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME"',
         '--identity "$IDENTITY" --files-root "$RECOVERY_FILES_ROOT"',     # the qualified database's own cluster

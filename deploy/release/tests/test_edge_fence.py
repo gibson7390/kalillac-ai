@@ -174,6 +174,128 @@ def test_the_scripts_prove_the_fence_before_lifting_it():
     assert verify.index("edge_fence_verified") < verify.index("traffic_fence_proven") < verify.index("service_stopped")
 
 
+# ---------------------------------------------------------------- the recovery lifts (M1 finding, 2026-12-09)
+# The aborted window (window.sh restore_previous: W2, W3, W4) and the failed commercial activation (reconfigure.sh
+# on_exit: C1a) lift the fence too. The REAL recovery code and the REAL traffic_fence_proven run together; only the
+# systemd, database and verification edges are recorders. The fence may be lifted only when the public path shows
+# it (mode `fenced`); every way a fence can look effective without being so must keep the containment.
+RECOVERY_STUBS = r"""
+set +e +u
+calls() { echo "$*" >>"$T/calls"; }
+systemctl() { calls "systemctl $*"; [[ $1 == is-active ]] && return "${KD_ACTIVE:-0}"; return 0; }
+traffic_fence_on() { calls FENCE_ON; TRAFFIC_FENCED=1; }
+traffic_fence_off() { calls FENCE_OFF; TRAFFIC_FENCED=0; }
+unfence_logins() { calls UNFENCE_LOGINS; }
+fence_logins() { calls FENCE_LOGINS; }
+writers_restart() { calls "WRITERS_RESTART $*"; }
+start_writers() { calls START_WRITERS; }
+verify_public() { calls VERIFY_PUBLIC; }
+wait_healthy() { HEALTHY_PID=4242; }
+config_hash() { echo cfg; }
+ceiling_hash() { echo ceil; }
+main_pid() { echo 4242; }
+v1_latch() { echo "prepared rehearsal-x"; }
+verify_effective_unit() { :; }; verify_running() { :; }; verify_flags() { :; }; verify_ceilings() { :; }
+listener_owned_by() { :; }; env_check() { :; }; restore_profile_dropin() { calls RESTORE_DROPIN; }
+verify_started() { calls VERIFY_STARTED; }; rollback_v1() { calls ROLLBACK_V1; }; policy_load() { :; }
+DB_CHECK=none OLD_RELEASE=/opt/kalillac-release-old PREVIOUS_SHORT=old OLD_PID=4000 OLD_CONFIG_HASH=cfg
+OLD_CEILING_HASH=ceil ROLLBACK_DIR=$T/rollback TRAFFIC_FENCED=0 DONE=0 FAILED_LINE="" TRANSITION=0 RESTARTED=1
+WRITER_UNITS=kalillac-jobs.service PROFILE_NAME=C1 PROFILE_FILE=/etc/kalillac/C1.env NEW_RELEASE=/opt/r
+: >"$T/calls"
+"""
+EDGES = [({}, True), ({"KD_EDGE": "open"}, False), ({"KD_EDGE": "redirect"}, False),
+         ({"KD_EDGE": "edge_down"}, False), ({"KD_EDGE": "edge_error"}, False), ({"KD_RULE": "0"}, False),
+         ({"KD_LOCAL": "down"}, False)]
+EDGE_IDS = ["fence-proven", "edge-reaches-the-service", "access-login-redirect", "edge-unreachable",
+            "edge-error-not-the-fence", "no-rule", "service-not-answering-locally"]
+
+
+def _script_function(script, name):
+    text = (HERE / script).read_text(encoding="utf-8")
+    start = text.index(f"\n{name}() {{") + 1
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+def _recovery(tmp_path, body, **env):
+    (tmp_path / "access").write_text(f"CF-Access-Client-Id: {CLIENT}\nCF-Access-Client-Secret: {SECRET}\n",
+                                     encoding="utf-8")
+    script = (STUBS + _one_line("strict_environment") + _one_line("health_ok")
+              + "".join(_function(name) for name in ("edge_get", "traffic_fence_count", "traffic_fence_proven"))
+              + RECOVERY_STUBS + body)
+    path = tmp_path / "recovery.sh"
+    path.write_bytes(script.encode("utf-8"))
+    done = subprocess.run([BASH, str(path)], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "KD_T": str(tmp_path), **{k: str(v) for k, v in env.items()}})
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    out = done.stdout + done.stderr
+    assert SECRET not in out
+    return done, out, calls
+
+
+@pytest.mark.parametrize("env, lifts", EDGES, ids=EDGE_IDS)
+def test_an_aborted_window_lifts_the_fence_only_once_it_is_proven(tmp_path, env, lifts):
+    done, out, calls = _recovery(tmp_path, _script_function("window.sh", "restore_previous")
+                                 + 'restore_previous; echo "RESTORE_RC=$?"\n', **env)
+    if lifts:
+        assert "RESTORE_RC=0" in done.stdout, out
+        assert "traffic fence proven: the public path answered HTTP 502" in out
+        assert calls.index("FENCE_ON") < calls.index("FENCE_OFF") < calls.index("WRITERS_RESTART previous")
+        assert "systemctl stop kalillac-rehearsal-app.service" not in calls
+    else:
+        # Negative control: an unproven fence never exposes the previous release. It stays fenced, the service is
+        # stopped, its logins fenced again, and no writer restarts.
+        assert "RESTORE_RC=1" in done.stdout, out
+        assert "FENCE_OFF" not in calls and not any(c.startswith("WRITERS_RESTART") for c in calls), calls
+        assert calls.index("FENCE_ON") < calls.index("systemctl stop kalillac-rehearsal-app.service") \
+            < calls.index("FENCE_LOGINS"), calls
+        assert "is not verified: stopping it again and keeping the fences" in out
+
+
+@pytest.mark.parametrize("phase", ["restarted", "dropin"])
+@pytest.mark.parametrize("env, lifts", EDGES, ids=EDGE_IDS)
+def test_a_failed_commercial_activation_lifts_the_fence_only_once_it_is_proven(tmp_path, env, lifts, phase):
+    body = (_script_function("reconfigure.sh", "on_exit")
+            + ("TRAFFIC_FENCED=1 OLD_PID=4242 " if phase == "dropin" else "")
+            + f"PHASE={phase}; on_exit 1\n")
+    done, out, calls = _recovery(tmp_path, body, **env)
+    assert done.returncode == 1
+    if lifts:
+        assert "RECONFIGURE_ROLLED_BACK" in done.stdout, out
+        assert "traffic fence proven: the public path answered HTTP 502" in out
+        assert "FENCE_OFF" in calls
+        if phase == "restarted":
+            assert calls.index("RESTORE_DROPIN") < calls.index("VERIFY_STARTED") < calls.index("FENCE_OFF") \
+                < calls.index("VERIFY_PUBLIC")
+    else:
+        # Negative control (C1a): the restored process gets no edge traffic, no public check and no writer.
+        assert "RECONFIGURE_ROLLBACK_INCOMPLETE: MANUAL ACTION REQUIRED" in done.stdout, out
+        assert "RECONFIGURE_ROLLED_BACK" not in done.stdout
+        for forbidden in ("FENCE_OFF", "VERIFY_PUBLIC", "START_WRITERS"):
+            assert forbidden not in calls, (forbidden, calls)
+        if phase == "restarted" and env.get("KD_RULE") == "0":
+            # No rule holds: the service is stopped rather than left reachable.
+            assert "systemctl stop kalillac-rehearsal-app.service" in calls, calls
+
+
+def test_every_lift_of_the_fence_follows_its_proof():
+    # Every call site of traffic_fence_off, in every script that lifts the fence, is preceded by a proof made after
+    # the fence was last set (comments ignored). Before the M1 finding, window.sh's restore_previous and
+    # reconfigure.sh's rollbacks lifted it with no proof.
+    for script in ("window.sh", "reconfigure.sh", "backup-window.sh", "restore-handoff.sh"):
+        code = "\n".join(line for line in (HERE / script).read_text(encoding="utf-8").splitlines()
+                         if not line.lstrip().startswith("#"))
+        events = sorted((m.start(), m.group(1)) for m in re.finditer(
+            r"\btraffic_fence_(on|off|proven)\b(?!\(\))", code))
+        lifts = [i for i, (_pos, kind) in enumerate(events) if kind == "off"]
+        assert lifts, script
+        for i in lifts:
+            before = [kind for _pos, kind in events[:i]]
+            last_proof = max((j for j, kind in enumerate(before) if kind == "proven"), default=-1)
+            last_on = max((j for j, kind in enumerate(before) if kind == "on"), default=-1)
+            last_off = max((j for j, kind in enumerate(before) if kind == "off"), default=-1)
+            assert last_proof > max(last_on, last_off), (script, i, events)
+
+
 def _workers(argv):
     script = "die() { printf 'ERROR: %s\\n' \"$*\" >&2; exit 1; }\n" + _function("single_worker_argv_ok") \
         + f"single_worker_argv_ok {argv}\necho ONE_WORKER\n"
