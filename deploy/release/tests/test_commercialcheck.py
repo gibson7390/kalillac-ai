@@ -61,6 +61,11 @@ def test_every_module_a_profile_names_imports_from_the_release(profile):
     # C3 also names stripe (requirements-billing.txt), which this suite does not install; its release-local names
     # are those of C1 and C2 plus kalillac_billing, covered by the same child.
     names = _profile_imports(profile)
+    if os.name != "posix":
+        # The child's environment is PATH only (by design). On Windows, Winsock needs SYSTEMROOT, so psycopg and
+        # sqlalchemy cannot load there (WinError 10106); on Linux, where production and the hosted run are, they
+        # do. Locally on Windows the release-local names, the subject of D1, are checked.
+        names = [name for name in names if name.startswith("kalillac_")]
     assert run("imports", sys.executable, str(RELEASE_DIR), *names) == (0, "COMMERCIAL_CHECK_OK imports " + " ".join(names))
 
 
