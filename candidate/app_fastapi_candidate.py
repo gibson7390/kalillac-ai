@@ -3017,8 +3017,8 @@ KALILLAC_PRODUCT_ROADMAP_RULES = [
 
 def _product_roadmap_rules():
     if _SPACE_REQUEST.get() is not None:
-        from kalillac_spaces.facts import SPACE_ROADMAP_RULES
-        return SPACE_ROADMAP_RULES
+        from kalillac_spaces.facts import space_roadmap_rules
+        return space_roadmap_rules()
     return KALILLAC_PRODUCT_ROADMAP_RULES
 
 

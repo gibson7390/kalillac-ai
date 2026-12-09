@@ -105,6 +105,17 @@ def test_space_access_sentence_is_unchanged_at_every_stage(stage):
     assert sentence in facts.render_space_roadmap("C")
 
 
+def test_app_selects_space_roadmap_rules_for_the_stage(stage):
+    assert app._product_roadmap_rules() is app.KALILLAC_PRODUCT_ROADMAP_RULES
+    token = app._SPACE_REQUEST.set(object())
+    try:
+        rules = app._product_roadmap_rules()
+    finally:
+        app._SPACE_REQUEST.reset(token)
+    assert rules == facts.space_roadmap_rules()
+    assert any("Paid plans and billing have not launched" in rule for rule in rules) is (stage not in {"C3", "C3R"})
+
+
 def test_stage_texts_name_no_price_url_or_plan_beyond_premium():
     for text in (av.REGISTRATION_OPEN, av.PREMIUM_NOT_SOLD, av.PREMIUM_FOR_EXISTING, av.SIGNUP_CLOSED,
                  av.PREMIUM_FOR_SIGNED_IN, av.PAYING_IS_SEPARATE):
