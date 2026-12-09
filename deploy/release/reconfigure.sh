@@ -510,6 +510,32 @@ stripe_process_ready() {
     log "$out"
 }
 
+# Values a profile sets beyond the release's own policy (FLAG_VALUES the release does not pin; the dependent
+# setting KALILLAC_FINANCE_REQUIRE_ACCOUNT_LIMITS=true, which the application's finance loader refuses unless the
+# Financial Safeguards are on) live in the profile's drop-in only, so a rollback, which restores exactly the previous
+# drop-in, takes them back together with the flags they depend on. An EnvironmentFile assignment of such a name would
+# override the drop-in (systemd applies EnvironmentFile= after Environment=) and outlive the rollback: the previous
+# policy could then not start (M1 finding D2). Both the profile's and the policy in force's values are checked.
+profile_values_dropin_only() {
+    local pair name entry envfile names="" problems=0
+    for pair in $PROFILE_POLICY_FLAG_VALUES $FLAG_VALUES; do
+        name=${pair%%=*}
+        [[ " ${RELEASE_POLICY_FLAG_VALUES-} " == *" $name="* || " $names " == *" $name "* ]] || names+=" $name"
+    done
+    for name in $names; do
+        for entry in "${SERVICE_CONTEXT[@]}"; do
+            [[ $entry == EnvironmentFile=* ]] || continue
+            envfile=${entry#EnvironmentFile=}; envfile=${envfile#-}
+            [[ -e $envfile ]] || continue
+            if grep -qE "^[[:space:]]*(export[[:space:]]+)?$name[[:space:]]*=" -- "$envfile"; then
+                log "$name is set in $envfile: it is a value of the profile's drop-in only (restored with it on a rollback)"
+                problems=1
+            fi
+        done
+    done
+    ((problems == 0))
+}
+
 # The Resend key (account recovery's email provider) is read by the application from its environment only
 # (kalillac_accounts/email_provider.py), so it reaches the service through EnvironmentFile lines: each file that
 # names it root-only, and never Environment= (`systemctl show` prints that to any local user) or PassEnvironment=
@@ -537,6 +563,7 @@ verify_process_isolation "$OLD_PID" required
 traffic_fence_ready
 db_check
 service_context || die "the service's execution context could not be read"
+profile_values_dropin_only || die "a profile value is also set in an EnvironmentFile of $SERVICE (above): remove it there first"
 if is_on PROFILE_POLICY_ KALILLAC_BILLING_ENABLED; then
     stripe_credentials_ready || die "billing requires Stripe's secrets as systemd credentials of $SERVICE (above)"
 fi
