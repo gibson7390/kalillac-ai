@@ -312,7 +312,7 @@ def build_spaces_router(
     def access(auth: AuthContext | None) -> Response | None:
         if auth is None:
             return _error(401, "not_authenticated")
-        if not config.has_beta_access(auth.user_id):
+        if not config.admits(auth.user_id):
             return _error(404, "not_found")
         if not auth.email_verified:
             return _error(403, "email_verification_required")

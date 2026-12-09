@@ -1,9 +1,15 @@
-"""Spaces configuration: the global flag, the beta allowlist, the site origin
+"""Spaces configuration: the global flag, who is admitted, the site origin
 and internal safety ceilings.
 
 Fail closed:
 - KALILLAC_SPACES_ENABLED off: nothing Spaces-related is installed.
-- An empty KALILLAC_SPACES_BETA_ACCOUNT_IDS grants access to nobody.
+- KALILLAC_SPACES_ACCESS chooses who is admitted: "allowlist" (the default when
+  unset or blank) admits only the accounts in KALILLAC_SPACES_BETA_ACCOUNT_IDS;
+  "verified" admits every account. Any other value fails startup. Either way
+  the router still requires a signed-in account with a verified email address
+  (V1 authorization when account security is on), and usage limits are a
+  startup prerequisite of Spaces, so admission never bypasses them.
+- In allowlist mode an empty KALILLAC_SPACES_BETA_ACCOUNT_IDS grants access to nobody.
 - Any malformed setting raises SpacesConfigError at startup; it never
   silently broadens access. Error messages name the setting, never a value
   (an allowlist entry might be someone's email typed by mistake).
@@ -24,6 +30,10 @@ import uuid
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
 ENABLED_ENV = "KALILLAC_SPACES_ENABLED"
+ACCESS_ENV = "KALILLAC_SPACES_ACCESS"
+ACCESS_ALLOWLIST = "allowlist"
+ACCESS_VERIFIED = "verified"
+ACCESS_MODES = (ACCESS_ALLOWLIST, ACCESS_VERIFIED)
 BETA_ACCOUNTS_ENV = "KALILLAC_SPACES_BETA_ACCOUNT_IDS"
 SITE_ORIGIN_ENV = "KALILLAC_SITE_ORIGIN"
 
@@ -66,12 +76,24 @@ class SpacesConfigError(RuntimeError):
 class SpacesConfig:
     beta_account_ids: frozenset[uuid.UUID]
     site_origin: str
+    access: str = ACCESS_ALLOWLIST
+
+    def __post_init__(self) -> None:
+        if self.access not in ACCESS_MODES:
+            raise SpacesConfigError(f"{ACCESS_ENV} must be allowlist or verified.")
 
     def __repr__(self) -> str:
-        return f"SpacesConfig(beta_accounts={len(self.beta_account_ids)})"
+        if self.access == ACCESS_ALLOWLIST:
+            return f"SpacesConfig(beta_accounts={len(self.beta_account_ids)})"
+        return f"SpacesConfig(access={self.access}, beta_accounts={len(self.beta_account_ids)})"
 
     def has_beta_access(self, user_id: uuid.UUID) -> bool:
         return user_id in self.beta_account_ids
+
+    def admits(self, user_id: uuid.UUID) -> bool:
+        """Whether this account may use Spaces at all. The caller still
+        requires a signed-in account with a verified email address."""
+        return self.access == ACCESS_VERIFIED or self.has_beta_access(user_id)
 
 
 def spaces_enabled(environ: Mapping[str, str] = os.environ) -> bool:
@@ -90,6 +112,17 @@ def parse_beta_account_ids(value: str | None) -> frozenset[uuid.UUID]:
             raise SpacesConfigError(f"{BETA_ACCOUNTS_ENV} must list account UUIDs only.")
         ids.add(uuid.UUID(entry))
     return frozenset(ids)
+
+
+def parse_access(value: str | None) -> str:
+    """allowlist (also when unset or blank) or verified, exactly, in lower
+    case. Anything else is an error: a typo never broadens access."""
+    access = (value or "").strip()
+    if not access:
+        return ACCESS_ALLOWLIST
+    if access not in ACCESS_MODES:
+        raise SpacesConfigError(f"{ACCESS_ENV} must be allowlist or verified.")
+    return access
 
 
 def parse_site_origin(value: str | None) -> str:
@@ -114,4 +147,5 @@ def load_spaces_config(environ: Mapping[str, str] = os.environ) -> SpacesConfig:
     return SpacesConfig(
         beta_account_ids=parse_beta_account_ids(environ.get(BETA_ACCOUNTS_ENV)),
         site_origin=parse_site_origin(environ.get(SITE_ORIGIN_ENV)),
+        access=parse_access(environ.get(ACCESS_ENV)),
     )
