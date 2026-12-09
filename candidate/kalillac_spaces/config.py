@@ -9,7 +9,8 @@ Fail closed:
   the router still requires a signed-in account with a verified email address
   (V1 authorization when account security is on), and usage limits are a
   startup prerequisite of Spaces, so admission never bypasses them.
-- In allowlist mode an empty KALILLAC_SPACES_BETA_ACCOUNT_IDS grants access to nobody.
+- An empty KALILLAC_SPACES_BETA_ACCOUNT_IDS grants access to nobody. (In allowlist mode; under
+  "verified" the list admits no one extra.)
 - Any malformed setting raises SpacesConfigError at startup; it never
   silently broadens access. Error messages name the setting, never a value
   (an allowlist entry might be someone's email typed by mistake).
