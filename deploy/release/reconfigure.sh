@@ -527,7 +527,7 @@ profile_values_dropin_only() {
             [[ $entry == EnvironmentFile=* ]] || continue
             envfile=${entry#EnvironmentFile=}; envfile=${envfile#-}
             [[ -e $envfile ]] || continue
-            if grep -qE "^[[:space:]]*(export[[:space:]]+)?$name[[:space:]]*=" -- "$envfile"; then
+            if grep -qE "^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*=" -- "$envfile"; then
                 log "$name is set in $envfile: it is a value of the profile's drop-in only (restored with it on a rollback)"
                 problems=1
             fi
