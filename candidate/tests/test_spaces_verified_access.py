@@ -178,3 +178,15 @@ def test_a_mistyped_access_mode_refuses_startup_without_echoing_it():
 def test_the_access_mode_is_ignored_while_spaces_is_off():
     facts = started({**FULL, "KALILLAC_SPACES_ENABLED": "false", "KALILLAC_SPACES_ACCESS": "everyone-please"})
     assert facts["spaces_paths"] == [] and facts["imported"] == []
+
+
+def test_gates_keep_their_order_for_a_newly_admitted_account(open_api, world):  # noqa: F811
+    hostile = {"origin": "https://evil.example", "Content-Type": "text/plain"}
+    for key, status, code in (
+        (None, 401, "not_authenticated"),
+        ("d", 403, "email_verification_required"),      # admitted by mode, email not verified
+        ("c", 403, "origin_rejected"),                  # admitted by mode: the origin check is next
+    ):
+        response = open_api.post("/api/spaces", content=b"not json", headers={**headers(key, origin=None), **hostile})
+        assert (response.status_code, response.json()) == (status, {"error": code}), key
+    assert world.count(Space) == 0
