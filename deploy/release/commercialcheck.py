@@ -43,7 +43,11 @@ import sys
 TIMEOUT = 300
 
 IMPORTS = r'''
-import importlib, sys
+import importlib, os, sys
+# The child runs isolated (-I: no PYTHON* variables, no user site, no script or working directory on sys.path), so
+# the verified release directory it runs in (its working directory, the candidate dir) is put first on sys.path
+# explicitly, exactly as the catalog and app children do: the release-local modules (kalillac_*) import from it.
+sys.path.insert(0, os.getcwd())
 missing = []
 for name in sys.argv[1:]:
     try:

@@ -1566,11 +1566,11 @@ def test_a_record_missing_a_key_is_refused():
 
 
 # ============================================================ SG-3: credential sources, reviewed by purpose and identity
-CRED_IDS = ("kalillac_db_password", "stripe_secret_key", "stripe_webhook_secret")
+CRED_IDS = ("kalillac_db_password", "kalillac_registration_db_password", "stripe_secret_key", "stripe_webhook_secret")
 
 
 def _creds(tmp_path, mode=0o600):
-    """The three reviewed credentials as real files: {id: absolute path}."""
+    """The four reviewed credentials as real files: {id: absolute path}."""
     folder = tmp_path / "private"
     folder.mkdir(parents=True, exist_ok=True)
     paths = {}
@@ -1614,9 +1614,13 @@ def _load_creds(paths, **override):
     return {"LoadCredential": [[name, override.get(name, path)] for name, path in paths.items()]}
 
 
-def test_the_gate_reviews_exactly_the_rehearsal_unit_s_three_credentials():
+def test_the_gate_reviews_exactly_the_rehearsal_unit_s_four_credentials():
     assert sorted(gate.ALLOWED_CREDENTIALS) == sorted(CRED_IDS)
-    assert gate.ALLOWED_CREDENTIALS["kalillac_db_password"] == "/etc/kalillac-rehearsal/private/app"
+    assert gate.ALLOWED_CREDENTIALS == {
+        "kalillac_db_password": "/etc/kalillac-rehearsal/private/app",
+        "kalillac_registration_db_password": "/etc/kalillac-rehearsal/private/registration",   # exact ID and source
+        "stripe_secret_key": "/etc/kalillac-rehearsal/private/stripe_secret_key",
+        "stripe_webhook_secret": "/etc/kalillac-rehearsal/private/stripe_webhook_secret"}
     draft = (KIT / "staging.env.draft").read_text(encoding="utf-8")
     assert "kalillac_app:/etc/kalillac-rehearsal/private/app" in draft
 
@@ -1893,6 +1897,112 @@ def test_detach_accepts_the_reviewed_sources_on_any_platform(tmp_path, portable)
     paths = _creds(tmp_path / "c")
     system = FakeSystem(tmp_path, C1, props=_load_creds(paths), credentials=paths, mounts=["/boot", "/run"])
     assert system.detach().startswith("PROVIDER_KEYS_DETACHED")
+
+
+def test_a_registration_credential_under_another_id_or_source_is_refused(tmp_path, portable):
+    paths = _creds(tmp_path / "c")
+    for props in (_load_creds(paths, kalillac_registration_db_password=paths["kalillac_db_password"]),
+                  {"LoadCredential": [["kalillac_registration_password", paths["kalillac_registration_db_password"]]]}):
+        system = FakeSystem(tmp_path / str(len(props["LoadCredential"])), C1, props=props, credentials=paths)
+        with pytest.raises(gate.Refused, match="credential"):
+            system.detach()
+
+
+# ------------------------------------------- the one declared mount: the credential directory on its own LUKS volume
+LUKS_DEV = "253:0"
+LUKS_UUID = "CRYPT-LUKS2-" + "0123456789abcdef" * 2 + "-kalillac_private"
+
+
+def _luks(tmp_path, monkeypatch, mounts=None, uuid=LUKS_UUID, extra=()):
+    """reviewed_credentials over real credential files whose directory systemd's mountinfo shows as `mounts`
+    (default: the declared volume alone, ext4 on the dm-crypt device LUKS_DEV); the files live on LUKS_DEV and the
+    device's dm UUID is `uuid`. Returns the gate's answer (or raises its refusal)."""
+    paths = _creds(tmp_path / "c")
+    point = os.path.dirname(paths["stripe_secret_key"])
+    proc = tmp_path / "proc"
+    (proc / "1").mkdir(parents=True)
+    escape = lambda p: str(p).replace("\\", "\\134").replace(" ", "\\040")      # noqa: E731  (mountinfo)
+    rows = [("8:1", "/", "/", "ext4")] + (mounts(point, paths) if mounts else [(LUKS_DEV, "/", point, "ext4")])
+    (proc / "1" / "mountinfo").write_bytes("".join(
+        f"{n} 1 {dev} {escape(root)} {escape(at)} rw shared:{n} - {fstype} /dev/mapper/x rw\n"
+        for n, (dev, root, at, fstype) in enumerate([*rows, *extra], 20)).encode())
+    monkeypatch.setattr(gate, "_devno", lambda st_dev: LUKS_DEV)            # the credential files' device
+    monkeypatch.setattr(gate, "_dm_uuid", lambda sysfs, devno: uuid if devno == LUKS_DEV else None)
+    entries = [[name, path] for name, path in paths.items()]
+    return gate.reviewed_credentials(entries, credentials=paths, owner=OWNER, keys=str(tmp_path / "no-keys"),
+                                     proc=str(proc), mount=point, sysfs=str(tmp_path / "sys"))
+
+
+def test_the_declared_luks_credential_mount_is_admitted(tmp_path, monkeypatch, portable):
+    assert sorted(_luks(tmp_path, monkeypatch)) == sorted(CRED_IDS)
+
+
+def test_the_declared_mount_admits_luks1_and_xfs_too(tmp_path, monkeypatch, portable):
+    seen = _luks(tmp_path, monkeypatch, mounts=lambda point, paths: [(LUKS_DEV, "/", point, "xfs")],
+                 uuid="CRYPT-LUKS1-" + "f" * 32 + "-private")
+    assert sorted(seen) == sorted(CRED_IDS)
+
+
+@pytest.mark.parametrize("mounts,uuid,extra", [
+    (None, None, ()),                                                       # not a device-mapper device at all
+    (None, "CRYPT-PLAIN-kalillac_private", ()),                             # dm-crypt, but not LUKS
+    (None, "LVM-" + "a" * 64, ()),                                          # an LVM volume
+    (None, LUKS_UUID + "\nCRYPT-LUKS2", ()),                                # not exactly one LUKS UUID
+    (None, "CRYPT-LUKS2-" + "0" * 31 + "-x", ()),                           # malformed
+    (lambda point, paths: [(LUKS_DEV, "/secrets", point, "ext4")], LUKS_UUID, ()),   # a bind of a subtree
+    (lambda point, paths: [(LUKS_DEV, "/", point, "tmpfs")], LUKS_UUID, ()),         # not a disk file system
+    (lambda point, paths: [(LUKS_DEV, "/", point, "fuse.sshfs")], LUKS_UUID, ()),
+    (lambda point, paths: [("253:1", "/", point, "ext4")], LUKS_UUID, ()),          # not the files' device
+    (lambda point, paths: [(LUKS_DEV, "/", point, "ext4"), (LUKS_DEV, "/", point, "ext4")], LUKS_UUID, ()),
+    (lambda point, paths: [(LUKS_DEV, "/", point, "ext4"), ("0:55", "/", point, "tmpfs")], LUKS_UUID, ()),
+    (None, LUKS_UUID, [(LUKS_DEV, "/", "/mnt/copy", "ext4")]),              # the same files reachable elsewhere
+    (lambda point, paths: [(LUKS_DEV, "/", point, "ext4"),                  # a bind over one file inside it
+                           ("8:1", "/x", paths["stripe_secret_key"], "ext4")], LUKS_UUID, ()),
+    (lambda point, paths: [("8:2", "/", os.path.dirname(point), "ext4"),    # a mount above the declared one
+                           (LUKS_DEV, "/", point, "ext4")], LUKS_UUID, ()),
+], ids=["no-dm-uuid", "plain-dm-crypt", "lvm", "two-lines", "malformed-uuid", "bind-of-subtree", "tmpfs", "fuse",
+        "other-device", "stacked-twice", "stacked-tmpfs", "mounted-twice", "bind-over-a-file", "mount-above"])
+def test_every_other_mount_at_or_above_a_credential_is_still_refused(tmp_path, monkeypatch, portable, mounts, uuid,
+                                                                    extra):
+    with pytest.raises(gate.Refused, match="mount point"):
+        _luks(tmp_path, monkeypatch, mounts=mounts, uuid=uuid, extra=extra)
+
+
+def test_the_declared_mount_is_only_the_credential_directory(tmp_path, monkeypatch, portable):
+    """A genuine LUKS mount anywhere but the declared directory is refused: the exception names one place."""
+    paths = _creds(tmp_path / "c")
+    proc = tmp_path / "proc"
+    (proc / "1").mkdir(parents=True)
+    point = os.path.dirname(paths["stripe_secret_key"])
+    escape = lambda p: str(p).replace("\\", "\\134").replace(" ", "\\040")      # noqa: E731
+    (proc / "1" / "mountinfo").write_bytes(f"20 1 8:1 / / rw - ext4 /dev/vda1 rw\n"
+                                           f"21 20 {LUKS_DEV} / {escape(point)} rw - ext4 /dev/mapper/x rw\n".encode())
+    monkeypatch.setattr(gate, "_devno", lambda st_dev: LUKS_DEV)
+    monkeypatch.setattr(gate, "_dm_uuid", lambda sysfs, devno: LUKS_UUID)
+    entries = [[name, path] for name, path in paths.items()]
+    with pytest.raises(gate.Refused, match="mount point"):
+        gate.reviewed_credentials(entries, credentials=paths, owner=OWNER, keys=str(tmp_path / "no-keys"),
+                                  proc=str(proc), mount=str(tmp_path / "elsewhere"))
+
+
+def test_the_declared_mount_is_the_directory_of_every_reviewed_credential():
+    assert gate.CREDENTIAL_MOUNT == "/etc/kalillac-rehearsal/private"
+    assert {os.path.dirname(source) for source in gate.ALLOWED_CREDENTIALS.values()} == {gate.CREDENTIAL_MOUNT}
+    assert "/etc/kalillac-rehearsal/private/provider-keys.env" == gate.KEYS_FILE    # same volume, never a credential
+    assert gate.reviewed_credentials.__defaults__[-2:] == (gate.CREDENTIAL_MOUNT, "/sys")   # what detach uses
+
+
+def test_the_dm_uuid_is_read_from_sysfs(tmp_path):
+    folder = tmp_path / "dev" / "block" / "devno" / "dm"
+    folder.mkdir(parents=True)
+    (folder / "uuid").write_text(LUKS_UUID + "\n", encoding="ascii")
+    assert gate._dm_uuid(str(tmp_path), "devno") == LUKS_UUID
+    assert gate._dm_uuid(str(tmp_path), "missing") is None
+
+
+@linux_only
+def test_the_device_number_is_major_colon_minor():
+    assert gate._devno(os.makedev(253, 7)) == "253:7"
 
 
 # ======================================================== admin: rename(2) of two names for one inode does nothing

@@ -239,8 +239,11 @@ In a browser, as the owner, with Stripe's test cards only:
 | Recover the password by email | the link works once; every session ends |
 | Request deletion of the account | signed out; sign-in is refused |
 
-Spaces are offered only to the accounts in `KALILLAC_SPACES_BETA_ACCOUNT_IDS`. Before the journey,
-create the owner's account, read its id
+With `KALILLAC_SPACES_ACCESS=verified` (owner decision S1: the profiles C1, C2, C3 and F1 set it, on a release that
+implements it), Spaces are offered to every signed-in account with a verified e-mail address, and no account id
+is added to `settings.env`.
+Otherwise (`allowlist`, the default) Spaces are offered only to the accounts in `KALILLAC_SPACES_BETA_ACCOUNT_IDS`.
+Before the journey, create the owner's account, read its id
 (`sudo -u postgres psql -d kalillac_staging_v1 -Atc "SELECT id FROM kalillac.users WHERE email = '<the owner's email>'"`),
 put it in `settings.env` and restart the unit. Then, in the chat: Spaces → create a Space and a
 conversation, send a message, reload the page and open it again (it is still there), and leave it.

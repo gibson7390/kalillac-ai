@@ -71,13 +71,13 @@ jobs:
           tests/test_spaces_precommit.py tests/test_spaces_prompt_authority.py tests/test_spaces_quota.py
           tests/test_spaces_request_isolation.py tests/test_spaces_search_grammar.py
           tests/test_spaces_search_routing.py tests/test_spaces_send_bounds.py tests/test_spaces_truthfulness.py
+          tests/test_spaces_verified_access.py tests/test_availability_facts_stages.py
           tests/test_spaces_reasoning.py tests/test_reasoning_modes.py
           tests/test_chat_reasoning_modes_endpoint.py
           -q -rfE -p no:cacheprovider
           --junitxml="$RUNNER_TEMP/spaces.xml"
 
-      # A green run must mean every test executed: exactly the expected number collected (1274,
-      # from `pytest --collect-only` over the files above), none skipped, failed or errored.
+      # The 1274 previously qualified cases gain one truthfulness case, 25 verified-access cases and 16 availability cases.
       - name: Require every Spaces test to have run
         run: |
           python - "$RUNNER_TEMP/spaces.xml" <<'PY'
@@ -87,6 +87,6 @@ jobs:
           suites = [root] if root.tag == "testsuite" else list(root)
           totals = {k: sum(int(s.get(k, 0)) for s in suites) for k in ("tests", "skipped", "failures", "errors")}
           print(totals)
-          if totals != {"tests": 1274, "skipped": 0, "failures": 0, "errors": 0}:
+          if totals != {"tests": 1316, "skipped": 0, "failures": 0, "errors": 0}:
               sys.exit("the Spaces verification did not run completely")
           PY

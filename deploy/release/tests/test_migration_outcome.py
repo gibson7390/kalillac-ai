@@ -229,6 +229,8 @@ UNIT_DIRS=$T/units
 # lib.sh's own verification (credential_probe.py scram) then decides; nothing here accepts or refuses.
 runuser() {
     shift 3; echo "ARGV $*" >>"$T/calls"
+    # registration V2's activation state (lib.sh registration_json_role): KD_REG_STATE, else no such table.
+    if [[ $* == *account_registration_activation* ]]; then echo "${KD_REG_STATE:-absent}"; return 0; fi
     if [[ $* =~ FROM\ pg_catalog\.pg_authid\ WHERE\ rolname\ =\ \'([a-z_][a-z0-9_]*)\' ]]; then
         echo "READ pg_authid ${BASH_REMATCH[1]}" >>"$T/calls"
         if [[ -n ${KD_STORED+x} ]]; then [[ $KD_STORED == missing ]] || printf '%s\n' "$KD_STORED"
@@ -574,3 +576,62 @@ def test_the_launcher_is_readable_by_a_non_root_service_and_nobody_else(tmp_path
         os.environ.clear()
         os.environ.update(old)
     assert done.stdout.strip() == expected, done.stdout + done.stderr
+
+
+# ---------------------------------------------------------------- R-d: the registration login in a release window
+# Once registration V2 is activated, its login's password lives in two places: the LoadCredential file the window
+# rotates and the JSON credential the release's registration bootstrap reads. The window gives the registration role a
+# password in the bootstrap's form (32 bytes, unpadded base64url: 43 characters) and replaces the JSON credential's
+# password with it, after the server is shown to hold exactly it and before the LoadCredential file is replaced.
+REG_SETUP = r"""
+POST_MIGRATION_LOGIN_ROLES="kalillac_app kalillac_registration"
+printf 'previous-registration' >"$T/reg.cred"
+RUNTIME_CREDENTIALS="$RUNTIME_CREDENTIALS kalillac_registration:$T/reg.cred"
+mkdir -p "$T/protected"; REGISTRATION_PROTECTED_DIR=$T/protected
+printf '%s' '{"database_instance_id":"6f1c2f3e-8d4b-4a51-9c3e-2b7d1e0f9a11","deployment_id":"prod-1","format_version":1,"password":"previous-registration","role":"kalillac_registration"}' >"$T/protected/registration-credential.json"
+"""
+REG_RUN = 'rotate_runtime_credentials; echo "rc=$?"; cat "$T/reg.cred"; echo; cat "$T/app.cred"; echo'
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")
+def test_an_activated_registration_login_gets_a_bootstrap_password_in_both_files(tmp_path):
+    import base64
+    import json
+    done, calls, log = cred_run(tmp_path, REG_SETUP + REG_RUN, KD_REG_STATE="active_zero_legacy")
+    rc, reg, app = done.stdout.split()[:3]
+    assert rc == "rc=0", done.stdout + done.stderr + log
+    assert len(reg) == 43 and base64.urlsafe_b64encode(base64.urlsafe_b64decode(reg + "=")).decode().rstrip("=") == reg
+    assert len(app) == 64 and all(c in "0123456789abcdef" for c in app)
+    credential = json.loads((tmp_path / "protected" / "registration-credential.json").read_text(encoding="utf-8"))
+    assert credential == {"database_instance_id": "6f1c2f3e-8d4b-4a51-9c3e-2b7d1e0f9a11", "deployment_id": "prod-1",
+                          "format_version": 1, "password": reg, "role": "kalillac_registration"}
+    assert not (tmp_path / "protected" / "registration-credential.json.kalillac-new").exists()
+    sql = (tmp_path / "sql").read_text(encoding="utf-8")
+    verifier = sql.split("ALTER ROLE kalillac_registration PASSWORD '", 1)[1].split("'", 1)[0]
+    assert _verifies(verifier, reg) and not _verifies(verifier, "previous-registration")
+    for secret in (reg, app):
+        assert secret not in sql and secret not in calls and secret not in log
+    assert "registration V2's JSON credential holds the new password of kalillac_registration" in log
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")
+def test_before_the_activation_the_registration_login_rotates_as_any_other(tmp_path):
+    done, _, log = cred_run(tmp_path, REG_SETUP + REG_RUN, KD_REG_STATE="unactivated")
+    rc, reg = done.stdout.split()[:2]
+    assert rc == "rc=0" and len(reg) == 64, done.stdout + done.stderr + log
+    assert '"password":"previous-registration"' in (tmp_path / "protected" / "registration-credential.json").read_text()
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/python3"), reason="lib.sh pins SYSTEM_PYTHON=/usr/bin/python3")
+@pytest.mark.parametrize("change, message", [
+    ('POST_MIGRATION_LOGIN_ROLES=kalillac_app', "would stay NOLOGIN"),
+    ('rm "$T/protected/registration-credential.json"', "is missing"),
+    ('REGISTRATION_PROTECTED_DIR=', "is missing"),
+    ("printf '{}' >\"$T/protected/registration-credential.json\"", "is not a registration credential"),
+], ids=["not-a-login-role", "no-json", "no-protected-dir", "not-a-credential"])
+def test_an_activated_registration_without_its_credential_refuses_before_any_change(tmp_path, change, message):
+    done, calls, log = cred_run(tmp_path, REG_SETUP + change + "\n" + REG_RUN, KD_REG_STATE="active_zero_legacy")
+    assert done.stdout.split()[0] == "rc=1", done.stdout + done.stderr + log
+    assert message in log + done.stderr
+    assert not (tmp_path / "sql").exists() or "ALTER ROLE" not in (tmp_path / "sql").read_text(encoding="utf-8")
+    assert (tmp_path / "app.cred").read_text(encoding="utf-8") == "previous-password"

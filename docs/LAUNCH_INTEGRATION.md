@@ -779,17 +779,29 @@ PR #40.
      `prepared`).
 7. **Production cutover:**
    * `stage.sh`, then `check.sh`, which must give `READY_FOR_WINDOW`;
+   * the release directories' Git `safe.directory` lines (`deploy/release/README.md`, "Git `safe.directory` for
+     each release directory"): the running release's directory must be listed before `window.sh` (the window's own
+     recovery point verifies its checkout); add the new release's directory after `STAGED_OK`. Confirm each with
+     `git rev-parse HEAD` as `RECOVERY_OS_USER`; keep the previous `/etc/gitconfig`; never `safe.directory=*`;
    * the owner authorizes the cutover;
-   * `window.sh`, typing `MIGRATE <point>`.
+   * `window.sh`, typing `MIGRATE <point>`. A failure before the migration commits ends
+     `WINDOW_ABORTED_RECOVERED` only after the traffic fence was proven on the public path; otherwise
+     `WINDOW_ABORT_INCOMPLETE`, fenced, with the writers stopped.
 8. **After activation:**
    * enable `ops-check`, `ops-api` and `ops-forward` (still `none` until OPS-1);
+   * confirm the new release's `safe.directory` line (above) before the first scheduled or manual backup: without
+     it the backup refuses `application_checkout_unverified` (M1, 2026-12-09); keep the previous release's line
+     while `--live previous` points are taken;
    * run `backup-window.sh --live release --check`;
    * the owner writes `backup-schedule.approved` for `$V` only after step 6's backup results, then enable
      `kalillac-backup.timer`;
    * confirm the backup alerts close;
    * start the admin server with the dashboard settings.
 9. **Commercial activation:**
-   * `reconfigure.sh check|apply` with C1 (the E2 latch transition included);
+   * `reconfigure.sh check|apply` with C1 (the E2 latch transition included). C1 allows the approved OpenAI
+     long-context pricing: `KALILLAC_PRICE_OPENAI_LONG_CONTEXT_ABOVE_INPUT_TOKENS=272000` with its four
+     `KALILLAC_PRICE_OPENAI_LONG_CONTEXT_*_USD_PER_MTOK` rates, all four required by the pricing loader with a
+     numeric threshold. A failed C1 rolls back and lifts the traffic fence only once it is proven on the public path;
    * C2 (customer account recovery, billing still off), then the staging recovery attestation (RS-1);
    * after the Stripe verification and the owner's authorization to take payments, C3, with Stripe's secret key and
      webhook secret as `LoadCredential=` entries of the service (root 600 files), never in an environment file;

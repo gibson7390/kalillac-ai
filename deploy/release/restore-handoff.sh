@@ -486,6 +486,15 @@ else
     traffic_fence_ready
 fi
 acquire_deploy_lock
+# Registration's receipt binds the old database name, endpoint and deployment. This handoff rebinds V1
+# authority, but has no corresponding registration rebind. Stop before touching a qualified restore.
+registration_state=$(psql_ro "SELECT state FROM $DB_SCHEMA.account_registration_activation") \
+    || die "the restored registration state cannot be read"
+case $registration_state in
+    unactivated) ;;
+    active_zero_legacy) die "this handoff cannot rebind active registration to a new database and deployment" ;;
+    *) die "the restored registration state is unrecognized" ;;
+esac
 # The recovery authority: a live qualification of exactly this point, evidence and target, or, on a rerun of a
 # halted handoff, exactly the binding it recorded.
 QUALIFICATION=$ROLLBACK_PARENT/restore-qualification-$DB_NAME
