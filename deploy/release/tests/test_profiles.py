@@ -94,6 +94,96 @@ def test_the_commercial_activation_never_turns_on_protected_ai_behaviour(name):
     assert {"argon2", "psycopg", "sqlalchemy"} <= set(profile["PROFILE_IMPORTS"].split())
 
 
+# ---------------------------------------------------------------- C1's financial settings (M1 finding, 2026-12-09)
+# The approved pricing bills a request above 272,000 input tokens at four long-context rates. The release's own
+# pricing loader requires all four with a numeric threshold, so C1 must allow their names; it must still allow no
+# ceiling, no flag and no name the finance configuration does not know.
+def _load(path, name):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _pricing():
+    import sys
+    candidate = str(HERE.parents[1] / "candidate")
+    if candidate not in sys.path:
+        sys.path.insert(0, candidate)
+    from kalillac_finance import pricing
+    return pricing
+
+
+# The approved prices (candidate/tests/finance_test_support.py OFFICIAL_PRICES), used here only to load them through
+# the release's loader; the template carries names only.
+APPROVED_PRICES = {
+    "KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED": "true",
+    "KALILLAC_PRICE_OPENAI_MODEL": "gpt-6-luna",
+    "KALILLAC_PRICE_OPENAI_INPUT_USD_PER_MTOK": "0.10", "KALILLAC_PRICE_OPENAI_CACHED_INPUT_USD_PER_MTOK": "0.01",
+    "KALILLAC_PRICE_OPENAI_CACHE_WRITE_USD_PER_MTOK": "0.125", "KALILLAC_PRICE_OPENAI_OUTPUT_USD_PER_MTOK": "0.50",
+    "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_ABOVE_INPUT_TOKENS": "272000",
+    "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_INPUT_USD_PER_MTOK": "0.20",
+    "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_CACHED_INPUT_USD_PER_MTOK": "0.02",
+    "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_CACHE_WRITE_USD_PER_MTOK": "0.25",
+    "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_OUTPUT_USD_PER_MTOK": "0.75",
+    "KALILLAC_FINANCE_OPENAI_INPUT_OVERHEAD_TOKENS": "8192",
+    "KALILLAC_PRICE_BRAVE_USD_PER_REQUEST": "0.005", "KALILLAC_PRICE_TAVILY_USD_PER_CREDIT": "0.008",
+    "KALILLAC_FINANCE_TAVILY_MAX_CREDITS_SEARCH_BASIC": "1", "KALILLAC_FINANCE_TAVILY_MAX_CREDITS_SEARCH_ADVANCED": "2",
+    "KALILLAC_FINANCE_TAVILY_MAX_CREDITS_EXTRACT_BASIC": "1", "KALILLAC_FINANCE_TAVILY_MAX_CREDITS_EXTRACT_ADVANCED": "2",
+}
+# The provider ceilings lib.sh fingerprints (CEILING_VARS): a profile never changes them.
+CEILINGS = re.compile(r"^KALILLAC_(PROVIDER_CEILINGS_ENABLED|ANONYMOUS_ABUSE_ENABLED|ANONYMOUS_SESSION_[A-Z_]+|"
+                      r"(OPENAI|BRAVE|TAVILY)_(TOTAL_ATTEMPTS|ANONYMOUS_ATTEMPTS|PERIOD_SECONDS))$")
+
+
+def c1_changes():
+    return set(keys(HERE / "profiles" / "C1-commercial.env.template")["PROFILE_CHANGES"].split())
+
+
+def test_c1_allows_the_approved_long_context_pricing_and_nothing_beyond_the_finance_configuration():
+    pricing = _pricing()
+    changes = c1_changes()
+    assert {pricing.LONG_CONTEXT_ABOVE, *pricing.LONG_CONTEXT_RATES.values()} <= changes
+    financial = {n for n in changes if n.startswith(("KALILLAC_PRICE_", "KALILLAC_FINANCE_"))}
+    assert financial <= pricing.KNOWN, financial - pricing.KNOWN
+    assert not any(CEILINGS.match(n) for n in changes)
+    # The approved prices load through the release's own loader: the threshold and its four rates.
+    table = pricing.load_pricing(APPROVED_PRICES)
+    assert table.openai.long_context is not None and table.openai.long_context.above_input_tokens == 272000
+
+
+def test_envcheck_admits_the_approved_pricing_under_c1_and_refuses_what_c1_does_not_allow():
+    envcheck = _load(HERE / "envcheck.py", "envcheck_for_profiles")
+    changes = c1_changes()
+    running = {"KALILLAC_PROVIDER_CEILINGS_ENABLED": "true", "KALILLAC_OPENAI_TOTAL_ATTEMPTS": "100",
+               "KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED": "false"}
+    flags = {"KALILLAC_FINANCIAL_SAFEGUARDS_ENABLED"}          # a flag changes through the profile's flag lists
+    nxt = {**running, **APPROVED_PRICES}
+    assert envcheck.compare(nxt, running, set(), changes | flags) == []
+    # Negative control: the profile as it was (no long-context rates) refuses the approved pricing, naming them.
+    before = changes - set(_pricing().LONG_CONTEXT_RATES.values())
+    with pytest.raises(envcheck.Refuse, match="KALILLAC_PRICE_OPENAI_LONG_CONTEXT_INPUT_USD_PER_MTOK"):
+        envcheck.compare(nxt, running, set(), before | flags)
+    # A ceiling, and a price name the finance configuration does not know, are still refused.
+    with pytest.raises(envcheck.Refuse, match="KALILLAC_OPENAI_TOTAL_ATTEMPTS"):
+        envcheck.compare({**nxt, "KALILLAC_OPENAI_TOTAL_ATTEMPTS": "1000"}, running, set(), changes | flags)
+    with pytest.raises(envcheck.Refuse, match="KALILLAC_PRICE_OPENAI_LONG_CONTEXT_REASONING_USD_PER_MTOK"):
+        envcheck.compare({**nxt, "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_REASONING_USD_PER_MTOK": "0"}, running, set(),
+                         changes | flags)
+
+
+def test_the_long_context_rates_are_still_refused_without_a_threshold_or_in_part():
+    # The settlement protections stay the loader's: rates without a threshold, or a threshold without all four
+    # rates, are refused by the application whatever the profile allows.
+    pricing = _pricing()
+    with pytest.raises(pricing.PricingConfigError, match="requires"):
+        pricing.load_pricing({**APPROVED_PRICES, "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_ABOVE_INPUT_TOKENS": "none"})
+    partial = {k: v for k, v in APPROVED_PRICES.items() if k != "KALILLAC_PRICE_OPENAI_LONG_CONTEXT_OUTPUT_USD_PER_MTOK"}
+    with pytest.raises(pricing.PricingConfigError):
+        pricing.load_pricing(partial)
+
+
 def test_account_recovery_is_its_own_profile_on_top_of_c1_with_billing_still_off():
     # B5: C2 adds only the V1 reset route (verified email required by v1_issue_reset_token, one-time tokens, every
     # session ended by the reset) and its email settings, with billing still off; C3 then adds only billing.
