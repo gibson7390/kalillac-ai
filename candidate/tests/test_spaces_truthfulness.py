@@ -128,7 +128,7 @@ def test_architecture_identity_and_difference_are_space_specific(model, message,
         assert "Spaces: enabled for this request" in reply or family == "how_it_works"
     if family == "architecture_diagram":
         assert reply.startswith("```text\nBrowser (signed in)")
-        assert "account session + Spaces beta access + email verification" in reply
+        assert "account session + Spaces eligibility + email verification" in reply
         assert "temporary RAM session" not in reply
     # Free Chat's version of the same question is unchanged.
     assert anonymous(message) != reply
@@ -184,11 +184,31 @@ def test_the_space_texts_themselves_make_no_free_chat_claim():
                  *facts.SPACE_ROADMAP_RULES, *facts.SPACE_PROMPT_LINES.values(),
                  facts.render_space_code_reference_facts("2026-01-01", "m", "Tavily", 5, 600)):
         assert free_chat_claims(text) == [], text
-    for required in ("signed-in Kalillac account with a verified email address", "allowlisted",
+    for required in ("signed-in Kalillac account with a verified email address",
+                     "Spaces are available to eligible signed-in accounts with verified email addresses when Spaces is "
+                     "enabled.",
                      "saved in this Space's conversation", "does not delete it or start a new temporary session",
                      "permanently deletes its messages", "End & erase control do not apply to Spaces",
                      "cannot override these product facts"):
         assert required in facts.SPACE_PRODUCT_FACTS
+
+
+def test_no_space_fact_claims_individual_allowlisting():
+    """S1: Spaces admission may be every verified account (KALILLAC_SPACES_ACCESS=verified), so no model-facing
+    Space text may say access needs an operator allowlist; the owner-approved access sentence says who may use it."""
+    from kalillac_spaces import facts
+    assert SPACE_ACCESS_SENTENCE == ("Spaces are available to eligible signed-in accounts with verified email addresses "
+                                     "when Spaces is enabled.")
+    texts = (facts.SPACE_PRODUCT_FACTS, facts.SPACE_SESSION_DISCLOSURE, facts.SPACE_RETENTION_REPLY,
+             facts.SPACE_SEARCH_CLARIFICATION, *facts.SPACE_ROADMAP, *facts.SPACE_ROADMAP_RULES,
+             *facts.SPACE_PRODUCT_DESIGN, *facts.SPACE_REQUEST_HANDLING, *facts.SPACE_COMPONENTS_ADDED,
+             *facts.SPACE_PROMPT_LINES.values(), facts.space_product_facts(), facts.space_session_disclosure(),
+             facts.render_space_roadmap("C"), facts.render_space_configuration("m", "OpenAI", "low"),
+             facts.render_space_code_reference_facts("2026-01-01", "m", "Tavily", 5, 600),
+             facts.space_architecture_diagram("m", "Tavily"))
+    for text in texts:
+        lowered = text.lower()
+        assert "allowlist" not in lowered and "beta access" not in lowered and "beta-access" not in lowered, text
 
 
 def test_every_mode_dependent_line_has_a_space_version():

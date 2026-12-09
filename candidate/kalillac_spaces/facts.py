@@ -43,8 +43,8 @@ OWNER_AUTHORITY_SENTENCE = (
 
 SPACE_FACT_LINES = (
     "This conversation is in a Space: an account-owned workspace in Kalillac's private Spaces beta. It is not Free Chat.",
-    "Spaces require a signed-in Kalillac account with a verified email address. During the beta, access is limited "
-    "to accounts the operator has allowlisted.",
+    "Spaces require a signed-in Kalillac account with a verified email address. Spaces are available to eligible "
+    "signed-in accounts with verified email addresses when Spaces is enabled.",
     "Each completed exchange (the user's message and Kalillac's reply) is saved in this Space's conversation in "
     "Kalillac's database, under the account. Refreshing, reloading, closing the page or signing out does not delete "
     "it or start a new temporary session; it is available again after signing in.",
@@ -121,7 +121,7 @@ SPACE_PROMPT_LINES = {
         "For recall or availability, you may identify this Space conversation's saved messages as the source; never "
         "imply access to other conversations, other Spaces or other accounts.",
     "session_context":
-        "- This conversation is in a Space (see KALILLAC SPACES facts): a signed-in, verified, beta-allowlisted "
+        "- This conversation is in a Space (see KALILLAC SPACES facts): a signed-in, verified, eligible "
         "account is required, and completed exchanges are saved in Kalillac's database until the conversation or "
         "Space is deleted.",
     "session_accessibility":
@@ -197,7 +197,8 @@ def space_session_disclosure(free_chat_requested: bool = False) -> str:
         + "\n".join("- " + line for line in SPACE_FACT_LINES[1:6])
         + "\n- Claims about this response's search use require authoritative execution context; configuration alone "
           "is insufficient."
-        + "\n- PUBLIC AVAILABILITY: Spaces is a private beta for allowlisted, verified accounts. Accounts and paid "
+        + "\n- PUBLIC AVAILABILITY: Spaces is a private beta; Spaces are available to eligible signed-in accounts "
+          "with verified email addresses when Spaces is enabled. Accounts and paid "
           "plans have not publicly launched; do not imply public signup, and do not invent a signup URL or action."
     )
     return text + ("\n\n" + free_chat_section() if free_chat_requested else "")
@@ -206,14 +207,14 @@ def space_session_disclosure(free_chat_requested: bool = False) -> str:
 SPACE_SESSION_DISCLOSURE = space_session_disclosure()
 
 SPACE_PRODUCT_DESIGN = (
-    "In a Space, a signed-in Kalillac account with a verified email address is required; the beta is limited to "
-    "allowlisted accounts.",
+    "In a Space, a signed-in Kalillac account with a verified email address is required. Spaces are available to "
+    "eligible signed-in accounts with verified email addresses when Spaces is enabled.",
     "Completed exchanges are saved per conversation in Kalillac's database under the account, and deleted only when "
     "the owner deletes the conversation or the Space.",
 )
 
 SPACE_REQUEST_HANDLING = (
-    "/api/spaces checks the signed-in account session, Spaces beta access and email verification, then requires a "
+    "/api/spaces checks the signed-in account session, Spaces eligibility and email verification, then requires a "
     "same-origin JSON request.",
     "A send takes a one-reply-at-a-time lease on the conversation and reads the owner's preferences and recent "
     "saved messages.",
@@ -230,7 +231,8 @@ SPACE_DIRECT_PATHS = (
 
 SPACE_ROADMAP = (
     "Spaces is the implemented, account-based way to keep conversations: completed exchanges are saved today. It is "
-    "a private beta limited to allowlisted, verified accounts and is not publicly launched.",
+    "a private beta and is not publicly launched. Spaces are available to eligible signed-in accounts with verified "
+    "email addresses when Spaces is enabled.",
     "Explicit Space memory is not implemented. Saying \"remember\" in a Space stores nothing outside the "
     "conversation.",
 )
@@ -239,13 +241,14 @@ SPACE_ROADMAP_RULES = (
     "Present Spaces as an implemented private beta, never as merely planned and never as a public launch; never "
     "invent a launch date or plan names.",
     "Keep accounts, Spaces and memory distinct: a Space saves its conversation; there is no separate memory store.",
-    "Paid plans and billing have not launched; Spaces beta access comes from the operator allowlist, not payment.",
+    "Paid plans and billing have not launched; Spaces access depends on an eligible signed-in account with a verified "
+    "email address, not on payment.",
     "When discussing how Kalillac makes money, state the established commercial direction as Kalillac's plan.",
 )
 
 SPACE_COMPONENTS_ADDED = (
     "/api/spaces",
-    "account session, beta-access and email-verification check",
+    "account session, Spaces-eligibility and email-verification check",
     "Spaces database (spaces, conversations, messages)",
 )
 
@@ -296,7 +299,7 @@ def render_space_roadmap(configuration: str) -> str:
 
 def render_space_configuration(model: str, provider: str, reasoning_effort: str) -> str:
     return (
-        "Spaces: enabled for this request (private beta; allowlisted accounts with a verified email). "
+        "Spaces: enabled for this request (private beta; eligible signed-in accounts with a verified email). "
         f"Model: `{model}` through {provider}, reasoning effort `{reasoning_effort}`, with no automatic fallback. "
         "Accounts and paid plans have not publicly launched."
     )
@@ -310,7 +313,7 @@ def render_space_code_reference_facts(verified_on: str, model: str, search_provi
 Deployment/network details are recorded facts (verification date {verified_on}), not a probe of the public website's deployed revision.
 - Network: Browser -> Cloudflare (public HTTPS) -> Nginx (origin HTTPS :443, Full strict) -> Uvicorn/FastAPI (local HTTP 127.0.0.1:8001).
 - Nginx terminates the separate Cloudflare-to-origin TLS connection using a Cloudflare Origin CA certificate. Nginx also listens on HTTP :80, but that is not the verified production Cloudflare origin path.
-- /api/spaces checks the signed-in account session, Spaces beta access (an operator allowlist of account ids) and email verification, then requires a same-origin JSON request with no unknown fields.
+- /api/spaces checks the signed-in account session, Spaces eligibility (the operator's Spaces access setting) and email verification, then requires a same-origin JSON request with no unknown fields.
 - Storage: account-owned spaces, conversations and messages in the database, with ownership enforced by composite foreign keys; deleting a conversation or Space hard-deletes its messages by cascade.
 - A send takes a one-reply-at-a-time lease on the conversation (a server attempt token), reads the owner's preferences and recent saved messages, generates with OpenAI {model} under one send budget, then rechecks access and saves the message, the reply and the usage charge in one transaction. A completed exchange is replayed by its idempotency key without regenerating or charging again.
 - Provider behavior: every model request goes to OpenAI {model}; there is no automatic fallback model or provider. Live search sends {search_provider} a query built from the current message only, limited to {search_limit} searches per rolling {search_window}-second window per account.
@@ -332,8 +335,8 @@ SPACE_RETENTION_REPLY = (
 )
 
 SPACE_ACCESS_SENTENCE = (
-    "Spaces need a signed-in Kalillac account with a verified email address, and during the private beta only "
-    "allowlisted accounts can use them."
+    "Spaces are available to eligible signed-in accounts with verified email addresses when Spaces is "
+    "enabled."
 )
 
 SPACE_SEARCH_CLARIFICATION = (
@@ -380,7 +383,7 @@ def _render_space_reply(family, *, identity, network, providers, design, model_t
     if family == "how_it_works":
         steps = [
             "Your browser sends the message to kalillac.ai over HTTPS with your account's session cookie.",
-            "Kalillac checks the signed-in session, your Spaces beta access and email verification, and that the "
+            "Kalillac checks the signed-in session, your Spaces eligibility and email verification, and that the "
             "request is a same-origin JSON request.",
             "It takes a one-reply-at-a-time lease on this conversation and reads the Space's preferences and the "
             "conversation's recent saved messages.",
@@ -406,7 +409,7 @@ def space_architecture_diagram(model: str, search_provider: str) -> str:
         "```text",
         "Browser (signed in)",
         "  -> HTTPS -> Cloudflare -> Nginx -> Uvicorn/FastAPI   (recorded deployment path)",
-        "  -> /api/spaces: account session + Spaces beta access + email verification",
+        "  -> /api/spaces: account session + Spaces eligibility + email verification",
         "  -> conversation lease (one reply at a time)",
         "  -> context: Space preferences + recent saved messages",
         "  -> one send budget, daily allowance, provider limits",
