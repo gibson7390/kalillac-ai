@@ -975,7 +975,7 @@ for role in $runtime_roles; do
     (umask 077 && printf '%s' "$password" >"$creds/$role")
     runtime_credentials+=" $role:$creds/$role"
 done
-ROLLBACK_DIR=$work/rollback DB_NAME=$db DB_OS_USER=postgres POST_MIGRATION_LOGIN_ROLES=$runtime_roles \
+ROLLBACK_DIR=$work/rollback DB_NAME=$db DB_SCHEMA=kalillac DB_OS_USER=postgres POST_MIGRATION_LOGIN_ROLES=$runtime_roles \
 RUNTIME_CREDENTIALS=${runtime_credentials# } RELEASE_COMMIT=$GITHUB_SHA RELEASE_SHORT=${GITHUB_SHA:0:8} \
 DEPLOYMENT_ID=launch-schema-rehearsal KD_BIN=$bin KD_SOCKET=$src/socket KD_PORT=$src_port KD_OS_USER=$OS_USER \
     bash -c 'source deploy/release/lib.sh
