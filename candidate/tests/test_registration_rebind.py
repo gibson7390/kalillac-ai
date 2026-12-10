@@ -137,23 +137,42 @@ def test_a_rebind_does_not_relax_the_evidence_or_activation_checks():
 # --- the recovery target's own identity (outside the database and the recovery point) ---------------------------
 import os
 import shutil
+from pathlib import Path
 import sys as _sys
 
 posix_only = pytest.mark.skipif(_sys.platform == "win32", reason="POSIX paths, inodes and ctime")
 
 
-def _target(tmp_path, name="target-a"):
-    root = tmp_path / name
-    (root / "socket").mkdir(parents=True)
+@pytest.fixture
+def trusted(monkeypatch):
+    """A directory under the (root-owned or own) home: an ancestry the custody check accepts, unlike /tmp (1777)."""
+    import tempfile
+    monkeypatch.setattr(rs, "CUSTODY_UIDS", (0, os.getuid()))
+    base = Path(tempfile.mkdtemp(prefix="kalillac-anchor-", dir=str(Path.home())))
+    os.chmod(base, 0o755)
+    yield base
+    shutil.rmtree(base, ignore_errors=True)
+
+
+def _target(base, name="target-a"):
+    """A registered target after registration_rebind.py custody: root and socket/ 0711, registration 0444, pg/ 0700."""
+    root = base / name
+    root.mkdir()
+    (root / "pg").mkdir(mode=0o700)
+    (root / "socket").mkdir(mode=0o711)
     (root / rs.TARGET_REGISTRATION).write_text('{"id": "x"}')
+    os.chmod(root / rs.TARGET_REGISTRATION, 0o444)
+    os.chmod(root, 0o711)
     r, f = os.lstat(root), os.lstat(root / rs.TARGET_REGISTRATION)
     anchor = {"id": "0123456789abcdef" * 2, "root": str(root), "root_device": r.st_dev, "root_inode": r.st_ino,
-              "registration_inode": f.st_ino, "registration_ctime_ns": f.st_ctime_ns}
+              "registration_inode": f.st_ino, "registration_ctime_ns": f.st_ctime_ns,
+              "socket_inode": os.lstat(root / "socket").st_ino, "pg_inode": os.lstat(root / "pg").st_ino,
+              "database_uid": os.getuid()}
     return root, anchor
 
 
-def _anchored(tmp_path):
-    root, anchor = _target(tmp_path)
+def _anchored(base):
+    root, anchor = _target(base)
     activation, evidence, rebind = _documents()
     rebind["target"].update(endpoint_identity=f"{root}/socket:55501", recovery_target=anchor)
     ordinary = RECOVERY.set(host=f"{root}/socket")
@@ -161,23 +180,24 @@ def _anchored(tmp_path):
 
 
 @posix_only
-def test_the_registered_recovery_target_is_accepted(tmp_path):
-    root, activation, evidence, rebind, ordinary = _anchored(tmp_path)
+def test_the_registered_recovery_target_is_accepted(trusted):
+    root, activation, evidence, rebind, ordinary = _anchored(trusted)
     _accepts(activation, evidence, ordinary, rebind)
     rs._rebind_anchor(rebind, ordinary)
 
 
 @posix_only
-def test_a_physical_clone_at_the_same_endpoint_with_copied_artifacts_is_refused(tmp_path):
+def test_a_physical_clone_at_the_same_endpoint_with_copied_artifacts_is_refused(trusted):
     """The database copy keeps system identifier, oid, receipt, files and rebind; the target registration is
     another (copied, re-created) or absent, at the very same root path and socket endpoint."""
-    root, activation, evidence, rebind, ordinary = _anchored(tmp_path)
+    root, activation, evidence, rebind, ordinary = _anchored(trusted)
     _accepts(activation, evidence, ordinary, rebind)                      # same live sysid:oid as the original
-    original = tmp_path / "moved-away"
+    original = trusted / "moved-away"
     root.rename(original)
     shutil.copytree(original, root, copy_function=shutil.copy2)          # cloned host tree: registration copied
     with pytest.raises(RegistrationUnavailable):
         rs._rebind_anchor(rebind, ordinary)
+    os.chmod(root, 0o755)
     (root / rs.TARGET_REGISTRATION).unlink()                              # registration absent
     with pytest.raises(RegistrationUnavailable):
         rs._rebind_anchor(rebind, ordinary)
@@ -187,16 +207,46 @@ def test_a_physical_clone_at_the_same_endpoint_with_copied_artifacts_is_refused(
 
 
 @posix_only
-def test_another_endpoint_or_a_tampered_anchor_is_refused(tmp_path):
-    root, activation, evidence, rebind, ordinary = _anchored(tmp_path)
+@pytest.mark.parametrize("change", ["cluster_replaced", "socket_replaced", "not_in_custody", "writable_socket_dir",
+                                    "group_readable_pg", "writable_ancestor"])
+def test_a_substituted_cluster_or_broken_custody_under_the_intact_root_is_refused(trusted, monkeypatch, change):
+    """r2 finding 1: the root and its registration file stay exactly as anchored; only what lies beneath (pg/,
+    socket/) or the custody around it changes."""
+    root, activation, evidence, rebind, ordinary = _anchored(trusted)
+    rs._rebind_anchor(rebind, ordinary)
+    if change in ("cluster_replaced", "socket_replaced"):
+        name = "pg" if change == "cluster_replaced" else "socket"
+        os.chmod(root, 0o755)                     # (a privileged actor: the database UID cannot, see the tooling)
+        (root / name).rename(root / (name + "-old"))
+        (root / name).mkdir(mode=0o700 if name == "pg" else 0o711)
+        (root / (name + "-old")).rmdir()
+        os.chmod(root, 0o711)
+    elif change == "not_in_custody":
+        monkeypatch.setattr(rs, "CUSTODY_UIDS", (2 ** 31 - 7,))              # root/socket owned by another UID
+    elif change == "writable_socket_dir":
+        os.chmod(root / "socket", 0o733)
+    elif change == "group_readable_pg":
+        os.chmod(root / "pg", 0o750)
+    else:
+        os.chmod(trusted, 0o777)
+    assert os.lstat(root).st_ino == rebind["target"]["recovery_target"]["root_inode"]
+    with pytest.raises(RegistrationUnavailable):
+        rs._rebind_anchor(rebind, ordinary)
+
+
+@posix_only
+def test_another_endpoint_or_a_tampered_anchor_is_refused(trusted):
+    root, activation, evidence, rebind, ordinary = _anchored(trusted)
     with pytest.raises(RegistrationUnavailable):
         rs._rebind_anchor(rebind, RECOVERY.set(host="/srv/elsewhere/socket"))
     for key, value in [("root_inode", 1), ("registration_inode", 1), ("registration_ctime_ns", 1), ("id", "x"),
-                       ("root", str(root) + "/.."), ("root_device", True)]:
+                       ("root", str(root) + "/.."), ("root_device", True), ("socket_inode", 1), ("pg_inode", 1),
+                       ("database_uid", os.getuid() + 1)]:
         bad = copy.deepcopy(rebind)
         bad["target"]["recovery_target"][key] = value
         with pytest.raises(RegistrationUnavailable):
             rs._rebind_anchor(bad, ordinary)
+    os.chmod(root, 0o755)
     os.link(root / rs.TARGET_REGISTRATION, root / "second-name")       # an extra link to the registration
     with pytest.raises(RegistrationUnavailable):
         rs._rebind_anchor(rebind, ordinary)

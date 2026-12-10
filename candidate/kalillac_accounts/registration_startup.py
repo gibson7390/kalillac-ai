@@ -95,13 +95,17 @@ def _rebind_shape(activation,evidence,rebind,live_target):
     if (target["database_name"],target["endpoint_identity"])==(rebind["source"]["database_name"],rebind["source"]["endpoint_identity"]):raise RegistrationUnavailable()
 
 # The recovery target's own identity, independent of the database and of the recovery point: deploy/recovery's
-# registration file (.kalillac-dr-target.json) in the target root, created on that host by register-target. The
-# rebind records the root's device/inode and the registration file's inode and ctime; the served endpoint must be the
-# target's socket directory. A physical copy of the database (same system identifier and oid) served anywhere else,
-# or with the registration file absent, re-created or copied, is refused. Trust boundary: an actor able to clone the
-# whole trusted recovery host, or to replace the cluster behind this socket on it, is outside what this can detect.
+# registration file (.kalillac-dr-target.json) in the target root, created on that host by register-target, after
+# root took custody of the target (registration_rebind.py custody: root and socket/ root:root 0711, the registration
+# file root:root 0444, pg/ the database UID's alone; root proved the live postmaster serves that pg/ on that socket).
+# The rebind records the root, socket/ and pg/ inodes, the database UID and the registration file's inode and ctime;
+# this process re-checks them live, with the custody's ownership and modes and a root-owned ancestry, and the served
+# endpoint must be the target's socket directory. A physical copy of the database served anywhere else, a target not
+# in root custody, a replaced pg/ or socket/, or a registration absent, re-created or copied, is refused. Trust
+# boundary: root and the host are trusted; an actor able to clone the whole trusted recovery host is outside it.
 TARGET_REGISTRATION=".kalillac-dr-target.json"
-ANCHOR_FIELDS={"id","root","root_device","root_inode","registration_inode","registration_ctime_ns"}
+ANCHOR_FIELDS={"id","root","root_device","root_inode","registration_inode","registration_ctime_ns","socket_inode","pg_inode","database_uid"}
+CUSTODY_UIDS=(0,)
 
 def _rebind_anchor(rebind,ordinary):
     import re,stat as st
@@ -112,10 +116,14 @@ def _rebind_anchor(rebind,ordinary):
     if not isinstance(root,str) or not root.startswith("/") or "\0" in root or any(c in ("",".","..") for c in root.split("/")[1:]):raise RegistrationUnavailable()
     if (ordinary.host or "")!=root+"/socket":raise RegistrationUnavailable()
     try:
-        r=os.lstat(root);f=os.lstat(root+"/"+TARGET_REGISTRATION)
+        parents=[os.lstat("/"+"/".join(root.split("/")[1:i])) for i in range(1,len(root.split("/")))]
+        r,s,g,f=(os.lstat(root+n) for n in ("","/socket","/pg","/"+TARGET_REGISTRATION))
     except OSError:raise RegistrationUnavailable() from None
-    if not st.S_ISDIR(r.st_mode) or (r.st_dev,r.st_ino)!=(anchor["root_device"],anchor["root_inode"]):raise RegistrationUnavailable()
-    if not st.S_ISREG(f.st_mode) or f.st_nlink!=1 or (f.st_dev,f.st_ino,f.st_ctime_ns)!=(anchor["root_device"],anchor["registration_inode"],anchor["registration_ctime_ns"]):raise RegistrationUnavailable()
+    if any(not st.S_ISDIR(p.st_mode) or p.st_uid not in CUSTODY_UIDS or p.st_mode&0o022 for p in parents):raise RegistrationUnavailable()
+    if any(x.st_uid not in CUSTODY_UIDS or x.st_mode&0o022 or x.st_dev!=anchor["root_device"] for x in (r,s,f)) or g.st_dev!=anchor["root_device"]:raise RegistrationUnavailable()
+    if not st.S_ISDIR(r.st_mode) or r.st_ino!=anchor["root_inode"] or not st.S_ISDIR(s.st_mode) or s.st_ino!=anchor["socket_inode"]:raise RegistrationUnavailable()
+    if not st.S_ISDIR(g.st_mode) or g.st_ino!=anchor["pg_inode"] or g.st_uid!=anchor["database_uid"] or g.st_mode&0o077:raise RegistrationUnavailable()
+    if not st.S_ISREG(f.st_mode) or f.st_nlink!=1 or (f.st_ino,f.st_ctime_ns)!=(anchor["registration_inode"],anchor["registration_ctime_ns"]):raise RegistrationUnavailable()
 
 def _evidence_shape(activation,evidence,ordinary,rebind=None):
     import re
