@@ -721,9 +721,12 @@ app_preflight() {   # app_preflight <live pid> <release dir>
 # Database sessions through local peer authentication as the database OS user: no password is read,
 # passed or printed. psql_ro runs read-only; psql_admin is used only by the migration window's login
 # fence (window.sh).
-psql_ro() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" \
+# PSQL_ROUTE: empty (the cluster's default socket), or (-h <socket directory> -p <port>), which restore-handoff.sh
+# sets to the registered recovery target's after verifying its custody and live cluster: every session then names it.
+PSQL_ROUTE=()
+psql_ro() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 ${PSQL_ROUTE[@]+"${PSQL_ROUTE[@]}"} -d "$DB_NAME" \
     -c 'SET default_transaction_read_only = on' -c "$1" 2>/dev/null; }
-psql_admin() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" -c "$1"; }
+psql_admin() { runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 ${PSQL_ROUTE[@]+"${PSQL_ROUTE[@]}"} -d "$DB_NAME" -c "$1"; }
 
 # The database's recorded revision (read-only; several heads are joined with commas).
 db_revision() {
@@ -1247,7 +1250,7 @@ rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a 
         fi
         verifier=$(scram_verifier <"$new") && [[ $verifier =~ $SCRAM_RE ]] \
             || { log "CREDENTIAL: could not derive the verifier for $role"; return 1; }
-        runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 -d "$DB_NAME" >/dev/null \
+        runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 ${PSQL_ROUTE[@]+"${PSQL_ROUTE[@]}"} -d "$DB_NAME" >/dev/null \
             <<<"ALTER ROLE $role PASSWORD '$verifier';" \
             || { log "CREDENTIAL: the password of $role was not replaced; $new holds the new one"; return 1; }
         stored=$(psql_ro "SELECT rolpassword FROM pg_catalog.pg_authid WHERE rolname = '$role'") \

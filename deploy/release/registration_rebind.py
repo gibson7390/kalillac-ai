@@ -4,6 +4,8 @@
     restore-handoff.sh only, as root with the system interpreter; the restored receipt as JSON on stdin:
     registration_rebind.py <check|apply> --protected-dir D --authorization A --recovery-target ROOT --point P \
         --target-identity SYSID:OID --database N --endpoint SOCKETDIR:PORT --deployment-id ID --role ROLE
+    registration_rebind.py custody  --recovery-target ROOT --database N    (operator, as root, after the restore)
+    registration_rebind.py endpoint --recovery-target ROOT --database N    (restore-handoff.sh: "ENDPOINT dir port")
 
 Registration's activation evidence binds the database name and endpoint it was activated on; recovery restores into
 an isolated kalillac_dr_* database on another port (deploy/recovery's guard). The release accepts that only through
@@ -27,15 +29,26 @@ it, and only when all of the following hold.
   and every value is this restore's: the point, restorecheck's qualified target identity, the target deploy/recovery
   registered at --recovery-target for this database (restore_binding.target: id, device and inode), its socket
   directory as the endpoint, DEPLOYMENT_ID, and the live receipt's activation (matching the protected files).
-* The rebind also records the registered target's root device/inode and its registration file's inode and ctime,
-  which the release checks live. TRUST BOUNDARY: this binds the rebind to the recovery target as provisioned on
-  its host, outside the database and the recovery point, so a physical copy of the database and the copied
-  recovery artifacts are refused elsewhere. Someone able to clone the whole trusted recovery host, or to replace the
-  cluster behind the target's socket on that host, is outside it.
+* CUSTODY. deploy/recovery's register-target leaves the target root, its socket directory and its registration file
+  owned by the recovery (database) UID, which could rename pg/ and serve another cluster at the same socket. After
+  the restore, root takes custody (`custody`): it proves the live postmaster serves exactly the registered pg/ on
+  the registered socket and port (postmaster.pid; /proc/<pid>/cwd is pg/; its listening descriptor is the one Unix
+  socket bound at <root>/socket/.s.PGSQL.<port>), then makes the root and socket/ root:root 0711 and the
+  registration file root:root 0444, and proves it again. From then on the database UID can neither rename pg/ nor
+  create, replace or remove an entry in the root or in socket/, so no other cluster can be served at that socket
+  (a stopped postmaster leaves it unservable: fail closed); pg/ stays the database UID's, 0700, unreadable to the
+  application UID, which only traverses root and socket/ (0711) to the socket. `check`, `apply` and `endpoint`
+  require custody and repeat the live proof; the rebind records the root, socket/ and pg/ inodes, the database UID
+  and the registration file's inode and ctime, which the release checks live (ownership and modes included).
+  TRUST BOUNDARY: root and the host are trusted; the recovery UID is trusted for the restore it performs until
+  custody, and not after. Someone able to clone the whole trusted recovery host (root included) is outside it.
 
 PUBLICATION. A temporary file (root:<activation group> 0440, fsynced) is hard-linked to the final name (no-clobber),
 then the temporary is unlinked and the directory fsynced. Every interrupted state is completed or cleaned on the
-next apply: a partial or complete temporary without a final is replaced; a final linked twice to that temporary
+next apply: a temporary without a final is removed and rewritten only when it is provably this tool's own interrupted
+write of these exact bytes (regular, one link, root-owned, root:root or root:<activation group>, 0600 as created or
+0440 as completed, holding a prefix of the expected bytes, the whole of them when 0440); any other temporary is
+refused and left in place. A final linked twice to that temporary
 (stopped between link and unlink) is completed if it holds exactly the expected bytes; a final holding exactly those
 bytes is PRESENT. Anything else (other bytes, another inode, another link) is refused. `check` classifies the same
 states read-only. Prints REGISTRATION_REBIND_READY (check), REGISTRATION_REBIND_WRITTEN or
@@ -244,20 +257,123 @@ def read_file(path: Path, limit: int) -> bytes:
     return path.read_bytes()
 
 
-def recovery_anchor(root: str, database: str, endpoint: str) -> dict:
-    """The target deploy/recovery registered for this database (restore_binding.target: the registration file names
-    it, for this very directory), and the live facts the release re-checks."""
+TARGET_ENTRIES = {"pg", "socket", TARGET_REGISTRATION}     # and restore/ (deploy/recovery's restore state), if present
+
+
+def _registered(root: str, database: str):
     try:
-        base, target_id = restore_binding.target(root, database=database)
+        base, identity = restore_binding._registration(root, database=database)
     except restore_binding.Refused as error:
         raise Refused(f"the recovery target is not registered for this database: {error}") from None
-    if endpoint.rpartition(":")[0] != f"{base}/socket":
-        raise Refused("the endpoint is not the registered recovery target's socket directory")
-    r, f = os.lstat(base), os.lstat(base / TARGET_REGISTRATION)
-    if not stat.S_ISDIR(r.st_mode) or not stat.S_ISREG(f.st_mode) or f.st_nlink != 1 or f.st_dev != r.st_dev:
-        raise Refused("the recovery target's registration is not a single file in its root")
-    return {"id": target_id, "root": str(base), "root_device": r.st_dev, "root_inode": r.st_ino,
-            "registration_inode": f.st_ino, "registration_ctime_ns": f.st_ctime_ns}
+    port, user = identity.get("port"), identity.get("user")
+    if type(port) is not int or not 1024 <= port <= 65535 or port == 5432 \
+            or not isinstance(user, str) or not re.fullmatch(PATTERNS["role"], user):
+        raise Refused("the target's registration names no valid port and database user")
+    try:
+        uid = __import__("pwd").getpwnam(user).pw_uid
+    except KeyError:
+        raise Refused("the target's database user does not exist") from None
+    return base, identity, port, uid
+
+
+def _layout(base: Path, uid: int, *, custodied: bool):
+    """The root's ancestry, entries and ownership: root:root and not group/other writable once custodied."""
+    for parent in base.parents:
+        p = os.lstat(parent)
+        if not stat.S_ISDIR(p.st_mode) or p.st_uid not in TRUSTED_UIDS or p.st_mode & 0o022:
+            raise Refused("an ancestor of the recovery target is not root-owned or is writable by others")
+    names = set(os.listdir(base))
+    if not TARGET_ENTRIES <= names <= TARGET_ENTRIES | {"restore"}:
+        raise Refused("the recovery target's root holds other entries than pg, socket, restore and its registration")
+    r, s, g, f = (os.lstat(base / n) for n in ("", "socket", "pg", TARGET_REGISTRATION))
+    if "restore" in names and not stat.S_ISDIR(os.lstat(base / "restore").st_mode):
+        raise Refused("the recovery target's restore entry is not a directory")
+    if not (stat.S_ISDIR(r.st_mode) and stat.S_ISDIR(s.st_mode) and stat.S_ISDIR(g.st_mode)
+            and stat.S_ISREG(f.st_mode) and f.st_nlink == 1
+            and r.st_dev == s.st_dev == g.st_dev == f.st_dev):
+        raise Refused("the recovery target's root, pg, socket and registration are not its own entries")
+    if g.st_uid != uid or g.st_mode & 0o077:
+        raise Refused("the recovery target's pg/ is not the database user's alone")
+    if custodied:
+        if any(x.st_uid not in TRUSTED_UIDS or x.st_mode & 0o022 for x in (r, s, f)) \
+                or (r.st_mode & 0o011) != 0o011 or (s.st_mode & 0o011) != 0o011:
+            raise Refused("the recovery target is not in root custody (registration-rebind custody first)")
+    return r, s, g, f
+
+
+def _served(base: Path, port: int, uid: int):
+    """The live postmaster serving <root>/socket/.s.PGSQL.<port> is the registered pg/'s (read through /proc)."""
+    pg, socket = base / "pg", base / "socket"
+    path = f"{socket}/.s.PGSQL.{port}"
+    try:
+        fd = os.open(pg / "postmaster.pid", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            lines = os.read(fd, 4096).decode("ascii").split("\n")
+        finally:
+            os.close(fd)
+        pid = int(lines[0])
+        if lines[1] != str(pg) or lines[3] != str(port) or lines[4] != str(socket):
+            raise Refused("the postmaster of pg/ is not configured for the registered socket and port")
+        if os.stat(f"/proc/{pid}").st_uid != uid or not os.path.samestat(os.stat(f"/proc/{pid}/cwd"), os.lstat(pg)):
+            raise Refused("the running postmaster is not the database user's, serving pg/")
+        listening = []
+        with open("/proc/net/unix", encoding="ascii") as table:
+            next(table)
+            for row in table:
+                fields = row.split()
+                # accepted connections carry the listener's path too: only __SO_ACCEPTCON entries listen
+                if len(fields) == 8 and fields[7] == path and int(fields[3], 16) & 0x10000:
+                    listening.append(fields[6])
+        if len(listening) != 1:
+            raise Refused("the registered socket is not exactly one listening socket")
+        held = {os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd")}
+        if f"socket:[{listening[0]}]" not in held:
+            raise Refused("the registered socket is not the postmaster's")
+        sock = os.lstat(path)
+        if not stat.S_ISSOCK(sock.st_mode) or sock.st_uid != uid:
+            raise Refused("the registered socket file is not the database user's socket")
+    except (OSError, ValueError, IndexError, UnicodeError, StopIteration):
+        raise Refused("the cluster serving the registered socket cannot be shown to be pg/") from None
+
+
+def custody(root: str, database: str) -> str:
+    """Root takes custody of a registered, running recovery target (see CUSTODY). Idempotent: run again after a
+    restart (root hands socket/ back to the database UID for the start, then this seals it again), it changes only
+    what is not already sealed, so the registration file's ctime, recorded by a rebind, is kept."""
+    base, identity, port, uid = _registered(root, database)
+    _layout(base, uid, custodied=False)
+    _served(base, port, uid)
+    owner = 0 if os.geteuid() == 0 else os.geteuid()       # tests as an ordinary user: TRUSTED_UIDS widened
+    for path, mode in ((base / "socket", 0o711), (base / TARGET_REGISTRATION, 0o444), (base, 0o711)):
+        st = os.lstat(path)                  # only what differs: a sealed entry keeps its ctime (the rebind's anchor)
+        if (st.st_uid, st.st_gid) != (owner, os.getegid()):
+            os.chown(path, owner, os.getegid(), follow_symlinks=False)
+        if stat.S_IMODE(st.st_mode) != mode:
+            os.chmod(path, mode)
+    _fsync_dir(base)
+    _fsync_dir(base.parent)
+    target(root, database)                  # proven again, now that the database UID can change nothing here
+    return f"REGISTRATION_TARGET_CUSTODY {identity['id']}"
+
+
+def target(root: str, database: str):
+    """A registered target in root custody, served live by its own pg/: (base, identity, port, uid, stats)."""
+    base, identity, port, uid = _registered(root, database)
+    stats = _layout(base, uid, custodied=True)
+    _served(base, port, uid)
+    _registered(root, database)             # the registration still names this root (device, inode)
+    return base, identity, port, uid, stats
+
+
+def recovery_anchor(root: str, database: str, endpoint: str) -> dict:
+    """The target deploy/recovery registered for this database, in root custody and served by its own pg/, and the
+    live facts the release re-checks."""
+    base, identity, port, uid, (r, s, g, f) = target(root, database)
+    if endpoint != f"{base}/socket:{port}":
+        raise Refused("the endpoint is not the registered recovery target's socket directory and port")
+    return {"id": identity["id"], "root": str(base), "root_device": r.st_dev, "root_inode": r.st_ino,
+            "registration_inode": f.st_ino, "registration_ctime_ns": f.st_ctime_ns,
+            "socket_inode": s.st_ino, "pg_inode": g.st_ino, "database_uid": uid}
 
 
 def plan(o, row, verify=ssh_verify) -> bytes:
@@ -322,13 +438,34 @@ def _holds(path: Path, raw: bytes, links: int, gid=None):
     return path.read_bytes() == raw
 
 
+def _own_temporary(path: Path, raw: bytes, gid) -> bool:
+    """This tool's own interrupted write of these exact bytes (see PUBLICATION), read without following a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        mode = stat.S_IMODE(st.st_mode)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid not in TRUSTED_UIDS \
+                or st.st_gid not in {os.getegid(), gid} or mode not in (0o600, 0o440) or st.st_size > len(raw) \
+                or (mode == 0o440 and st.st_size != len(raw)):
+            return False
+        data = os.read(fd, len(raw) + 1)
+        if not os.path.samestat(st, os.lstat(path)):
+            return False
+        return len(data) == st.st_size and raw.startswith(data)
+    finally:
+        os.close(fd)
+
+
 def publication_state(d: Path, raw: bytes, gid) -> str:
     """absent | stale_temporary | linked_pair | present; anything else refuses."""
     final, temporary = d / REBIND_NAME, d / TEMPORARY_NAME
     has_final, has_temporary = os.path.lexists(final), os.path.lexists(temporary)
     if not has_final:
-        if has_temporary and not stat.S_ISREG(os.lstat(temporary).st_mode):
-            raise Refused("the interrupted temporary is not a regular file")
+        if has_temporary and not _own_temporary(temporary, raw, gid):
+            raise Refused("an unrecognized temporary is in place: refused and left as found")
         return "stale_temporary" if has_temporary else "absent"
     if has_temporary:
         if os.path.samestat(os.lstat(final), os.lstat(temporary)) and _holds(final, raw, 2, gid):
@@ -362,8 +499,8 @@ def apply(o, row, verify=ssh_verify, stop_at=None) -> str:
         if publication_state(d, raw, gid) != "present":
             raise Refused("the interrupted publication could not be completed")
         return "REGISTRATION_REBIND_WRITTEN"
-    if state == "stale_temporary":
-        os.unlink(temporary)                 # never linked: no reader ever saw it
+    if state == "stale_temporary":           # provably our own interrupted write: never linked, no reader saw it
+        os.unlink(temporary)
         _fsync_dir(d)
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -399,17 +536,28 @@ def check(o, row, verify=ssh_verify) -> str:
 def main(argv=None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("mode", choices=("check", "apply"))
+    parser.add_argument("mode", choices=("check", "apply", "custody", "endpoint"))
+    target_only = argv is not None and argv[:1] in (["custody"], ["endpoint"]) or \
+        argv is None and sys.argv[1:2] in (["custody"], ["endpoint"])
     for flag in ("protected-dir", "authorization", "recovery-target", "point", "target-identity", "database",
                  "endpoint", "deployment-id", "role"):
-        parser.add_argument("--" + flag, required=True)
+        parser.add_argument("--" + flag, required=not target_only or flag in ("recovery-target", "database"))
     o = parser.parse_args(argv)
     try:
         if sys.platform != "linux" or os.geteuid() != 0:
             raise Refused("run as root on the recovery host, by restore-handoff.sh")
-        for path in (o.protected_dir, o.recovery_target):
+        for path in (o.protected_dir or "/", o.recovery_target):
             if not path.startswith("/") or ".." in path.split("/"):
                 raise Refused("paths must be absolute")
+        if not re.fullmatch(PATTERNS["database"], o.database):
+            raise Refused("invalid --database")
+        if o.mode == "custody":
+            print(custody(o.recovery_target, o.database))
+            return 0
+        if o.mode == "endpoint":
+            base, _, port, _, _ = target(o.recovery_target, o.database)
+            print(f"ENDPOINT {base}/socket {port}")
+            return 0
         row = strict(sys.stdin.buffer.read(4096), "the restored receipt")
         print(check(o, row) if o.mode == "check" else apply(o, row))
         return 0

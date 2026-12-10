@@ -6,7 +6,9 @@ Real ssh-keygen keys and signatures, real file trees (trusted ancestry from "/")
 registration file, and the protected files registration_activation.documents() writes; the rebind written is judged
 by the RELEASE's own registration_startup checks (live anchor included). Covers the three independent findings:
 physical clone identity (same endpoint, copied artifacts), signer trust (fixed policy, machine-key separation,
-ancestry, path replacement during verification) and interrupted publication at every boundary.
+ancestry, path replacement during verification) and interrupted publication at every boundary; and the three r2
+findings: recovery-target custody (the cluster substituted beneath the intact root and registration), temporary
+provenance (an unrelated temporary is refused and preserved) and the handoff's explicit database routing.
 """
 import json
 import os
@@ -46,23 +48,40 @@ def keygen(path):
     return Path(str(path) + ".pub").read_text().split()[:2]
 
 
+# The recovery (database) OS user: a separate unprivileged UID when run as root, else the test's own user.
+if sys.platform == "linux":
+    import pwd
+    DB_USER = pwd.getpwnam("nobody") if os.geteuid() == 0 else pwd.getpwuid(os.getuid())
+
+
+def as_db_user(*argv):
+    """A command as the recovery UID (root only: runuser), its exit status."""
+    return subprocess.run(["runuser", "-u", DB_USER.pw_name, "--", *map(str, argv)], capture_output=True).returncode
+
+
 def register(root):
-    """deploy/recovery register-target's file, for this directory."""
+    """deploy/recovery register-target's layout and file, for this directory: everything the recovery UID's, private."""
+    root.mkdir(mode=0o700)
     for name in ("pg", "socket"):
-        (root / name).mkdir(mode=0o700, parents=True)
+        (root / name).mkdir(mode=0o700)
     info = root.stat()
     (root / rr.TARGET_REGISTRATION).write_text(json.dumps(
         {"format": 1, "purpose": "isolated-rehearsal", "id": TID, "device": info.st_dev, "inode": info.st_ino,
-         "database": DR_DB, "port": 55501, "user": "kalillac_dr", "system_id": TARGET.split(":")[0]}))
+         "database": DR_DB, "port": 55501, "user": DB_USER.pw_name, "system_id": TARGET.split(":")[0]}))
     os.chmod(root / rr.TARGET_REGISTRATION, 0o600)
+    for path in (root, root / "pg", root / "socket", root / rr.TARGET_REGISTRATION):
+        os.chown(path, DB_USER.pw_uid, DB_USER.pw_gid)
 
 
 @pytest.fixture
 def s(monkeypatch):
-    parent = Path("/root") if os.geteuid() == 0 else Path.home()
+    parent = Path("/run") if os.geteuid() == 0 else Path.home()     # traversable by the recovery UID
     base = Path(tempfile.mkdtemp(prefix="kalillac-rebind-test-", dir=parent))
     os.chmod(base, 0o755)
     monkeypatch.setattr(rr, "TRUSTED_UIDS", (0, os.getuid()))
+    # No postmaster here: the live proof (/proc) is the real-PostgreSQL rehearsal's; every call is recorded.
+    served = []
+    monkeypatch.setattr(rr, "_served", lambda base, port, uid: served.append((str(base), port, uid)))
     try:
         recovery = base / "etc/kalillac/recovery"
         recovery.mkdir(parents=True, mode=0o755)
@@ -84,10 +103,12 @@ def s(monkeypatch):
             os.chmod(protected / name, 0o440)
         root = base / "target-a"
         register(root)
+        assert rr.custody(str(root), DR_DB) == f"REGISTRATION_TARGET_CUSTODY {TID}"
+        assert served == [(str(root), 55501, DB_USER.pw_uid)] * 2         # before and after sealing
         endpoint = f"{root}/socket:55501"
         auth_dir = base / "authorization"
         auth_dir.mkdir(mode=0o755)
-        st = Namespace(base=base, keys=keys, recovery=recovery, protected=protected, root=root, auth=auth_dir / "rebind",
+        st = Namespace(base=base, keys=keys, served=served, recovery=recovery, protected=protected, root=root, auth=auth_dir / "rebind",
                        activation=activation, endpoint=endpoint,
                        row={"state": "active_zero_legacy", **{k: activation[k] for k in rr.ROW_KEYS}},
                        o=Namespace(protected_dir=str(protected), authorization=str(auth_dir / "rebind"),
@@ -119,6 +140,7 @@ def release(rebind_raw, protected, host, live=TARGET):
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
     startup = pytest.importorskip("kalillac_accounts.registration_startup")
+    startup.CUSTODY_UIDS = (0, os.getuid())
     from sqlalchemy.engine import make_url
     activation = json.loads((protected / ra.FILES["activation"]).read_bytes())
     evidence = json.loads((protected / ra.FILES["evidence"]).read_bytes())
@@ -164,6 +186,7 @@ def test_a_physical_clone_at_the_same_endpoint_with_copied_artifacts_is_refused(
         release(raw, s.protected, f"{s.root}/socket")
     shutil.rmtree(s.root)                                            # re-registered at the same path: a new file
     register(s.root)
+    rr.custody(str(s.root), DR_DB)
     with pytest.raises(RegistrationUnavailable):
         release(raw, s.protected, f"{s.root}/socket")
     (s.root / rr.TARGET_REGISTRATION).unlink()                        # registration absent
@@ -182,6 +205,86 @@ def test_an_authorization_for_another_registered_target_or_a_tcp_endpoint_is_ref
     o = Namespace(**{**vars(s.o), "endpoint": "127.0.0.1:55501"})
     with pytest.raises(rr.Refused):
         rr.check(o, s.row)
+
+
+# --- r2 finding 1: recovery-target custody -----------------------------------------------------------------------
+@linux
+def test_custody_makes_root_socket_and_registration_root_owned_and_pg_the_database_users(s):
+    modes = {n: os.lstat(s.root / n) for n in ("", "socket", "pg", rr.TARGET_REGISTRATION)}
+    assert [oct(m.st_mode & 0o777) for m in modes.values()] == ["0o711", "0o711", "0o700", "0o444"]
+    if os.geteuid() == 0:
+        assert [m.st_uid for m in modes.values()] == [0, 0, DB_USER.pw_uid, 0]
+    assert rr.custody(str(s.root), DR_DB) == f"REGISTRATION_TARGET_CUSTODY {TID}"     # idempotent
+
+
+@linux
+def test_a_target_not_in_custody_or_not_shown_served_by_its_pg_is_refused(s, monkeypatch):
+    os.chmod(s.root, 0o700)                                              # as register-target leaves it
+    with pytest.raises(rr.Refused, match="not in root custody"):
+        rr.check(s.o, s.row)
+    os.chmod(s.root, 0o711)
+    rr.check(s.o, s.row)
+
+    def not_served(base, port, uid):
+        raise rr.Refused("the cluster serving the registered socket cannot be shown to be pg/")
+    monkeypatch.setattr(rr, "_served", not_served)
+    with pytest.raises(rr.Refused, match="cannot be shown"):
+        rr.check(s.o, s.row)
+    assert not (s.protected / rr.REBIND_NAME).exists()
+
+
+@linux
+def test_the_real_served_proof_refuses_a_target_with_no_postmaster(s, monkeypatch):
+    monkeypatch.undo()
+    monkeypatch.setattr(rr, "TRUSTED_UIDS", (0, os.getuid()))
+    with pytest.raises(rr.Refused, match="cannot be shown to be pg/"):
+        rr._served(s.root, 55501, DB_USER.pw_uid)
+
+
+@linux
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="a separate recovery UID (runuser)")
+def test_the_recovery_uid_cannot_substitute_the_cluster_beneath_the_intact_root(s):
+    """Codex r2 finding 1, exactly: the recovery UID renames pg/ and creates another, the root and registration file
+    untouched. Before custody the substitution is possible and custody refuses the result; after custody the
+    recovery UID can no longer do it at all, and a substitution by anyone else is refused by the release."""
+    rr.apply(s.o, s.row)
+    raw = (s.protected / rr.REBIND_NAME).read_bytes()
+    release(raw, s.protected, f"{s.root}/socket")
+    anchor = json.loads(raw)["target"]["recovery_target"]
+    # after custody: every substitution step is denied to the recovery UID
+    assert as_db_user("mv", s.root / "pg", s.root / "pg-old") != 0
+    assert as_db_user("mkdir", s.root / "pg-new") != 0
+    assert as_db_user("mv", s.root / "socket", s.root / "socket-old") != 0
+    assert as_db_user("touch", s.root / "socket" / ".s.PGSQL.55501") != 0
+    assert as_db_user("sh", "-c", f"echo {{}} > {s.root / rr.TARGET_REGISTRATION}") != 0
+    assert as_db_user("ls", s.root) != 0 and as_db_user("test", "-x", s.root) == 0      # traverse, not list
+    assert sorted(os.listdir(s.root)) == sorted(rr.TARGET_ENTRIES)
+    assert rr.check(s.o, s.row) == "REGISTRATION_REBIND_READY"
+    release(raw, s.protected, f"{s.root}/socket")
+    # the same substitution by a privileged actor, root and registration intact: the release refuses it
+    from kalillac_accounts.registration_crypto import RegistrationUnavailable
+    (s.root / "pg").rename(s.base / "pg-old")
+    (s.root / "pg").mkdir(mode=0o700)
+    os.chown(s.root / "pg", DB_USER.pw_uid, DB_USER.pw_gid)
+    assert (os.lstat(s.root).st_ino, os.lstat(s.root / rr.TARGET_REGISTRATION).st_ino) == (
+        anchor["root_inode"], anchor["registration_inode"])
+    with pytest.raises(RegistrationUnavailable):
+        release(raw, s.protected, f"{s.root}/socket")
+    # before custody (as register-target leaves it): the recovery UID can substitute, and custody refuses that
+    os.rmdir(s.root / "pg")
+    (s.base / "pg-old").rename(s.root / "pg")
+    for path, mode in ((s.root, 0o700), (s.root / "socket", 0o700), (s.root / rr.TARGET_REGISTRATION, 0o600)):
+        os.chown(path, DB_USER.pw_uid, DB_USER.pw_gid)
+        os.chmod(path, mode)
+    assert as_db_user("mv", s.root / "pg", s.root / "pg-old") == 0
+    assert as_db_user("mkdir", "-m", "700", s.root / "pg") == 0
+    with pytest.raises(rr.Refused, match="other entries"):
+        rr.custody(str(s.root), DR_DB)
+    with pytest.raises(rr.Refused, match="other entries"):
+        rr.check(s.o, s.row)
+    assert as_db_user("rmdir", s.root / "pg") == 0 and as_db_user("mv", s.root / "pg-old", s.root / "pg") == 0
+    with pytest.raises(rr.Refused, match="not in root custody"):           # restored, but no longer in custody
+        rr.check(s.o, s.row)
 
 
 # --- finding 2: signer trust -------------------------------------------------------------------------------------
@@ -291,6 +394,54 @@ def test_an_interrupted_publication_of_other_bytes_is_refused_and_left_as_found(
 
 
 @linux
+@pytest.mark.parametrize("kind", ["other_owner", "writable", "other_bytes", "longer", "wrong_mode", "two_links",
+                                  "symbolic_link", "directory"])
+def test_an_unrelated_temporary_is_refused_and_preserved(s, kind):
+    """r2 finding 2: only this tool's own interrupted write of these exact bytes may be removed and rewritten."""
+    raw = rr.plan(s.o, s.row)
+    temporary = s.protected / rr.TEMPORARY_NAME
+    if kind == "symbolic_link":
+        (s.base / "elsewhere").write_bytes(raw)
+        temporary.symlink_to(s.base / "elsewhere")
+    elif kind == "directory":
+        temporary.mkdir()
+    else:
+        temporary.write_bytes({"other_bytes": b"unrelated synthetic staging object", "longer": raw + b"\n"}
+                              .get(kind, raw[:10]))
+        os.chmod(temporary, {"writable": 0o666, "wrong_mode": 0o644}.get(kind, 0o600))
+        if kind == "other_owner":
+            if os.geteuid() != 0:
+                pytest.skip("another owner needs root")
+            os.chown(temporary, DB_USER.pw_uid, DB_USER.pw_gid)
+        if kind == "two_links":
+            os.link(temporary, s.base / "second-name")
+    before = (os.lstat(temporary).st_ino, os.lstat(temporary).st_mode,
+              None if kind == "directory" else os.readlink(temporary) if kind == "symbolic_link"
+              else temporary.read_bytes())
+    for attempt in (rr.check, rr.apply):
+        with pytest.raises(rr.Refused, match="unrecognized temporary"):
+            attempt(s.o, s.row)
+    assert (os.lstat(temporary).st_ino, os.lstat(temporary).st_mode,
+            None if kind == "directory" else os.readlink(temporary) if kind == "symbolic_link"
+            else temporary.read_bytes()) == before
+    assert not (s.protected / rr.REBIND_NAME).exists()
+
+
+@linux
+@pytest.mark.parametrize("length", ["empty", "prefix", "whole_0600", "whole_0440"])
+def test_our_own_interrupted_temporary_is_resumed(s, length):
+    raw = rr.plan(s.o, s.row)
+    temporary = s.protected / rr.TEMPORARY_NAME
+    temporary.write_bytes({"empty": b"", "prefix": raw[:7]}.get(length, raw))
+    if length == "whole_0440":
+        os.chown(temporary, os.geteuid(), os.lstat(s.protected / ra.FILES["activation"]).st_gid)
+    os.chmod(temporary, 0o440 if length == "whole_0440" else 0o600)
+    assert rr.check(s.o, s.row) == "REGISTRATION_REBIND_READY"
+    assert rr.apply(s.o, s.row) == "REGISTRATION_REBIND_WRITTEN"
+    assert not temporary.exists() and (s.protected / rr.REBIND_NAME).read_bytes() == raw
+
+
+@linux
 def test_an_unsigned_or_other_authorization_never_completes_an_interruption(s):
     rr.apply(s.o, s.row, stop_at="linked")
     Path(str(s.auth) + ".sig").unlink()
@@ -363,5 +514,52 @@ def test_hosted_deploy_tooling_selects_the_rehearsal_and_these_tests():
     assert "deploy/release/tests/test_registration_rebind.py" in workflow
     script = (HERE / "tests/registration-rebind-rehearsal.py").read_text(encoding="utf-8")
     for marker in ("CLONE_SAME_TARGET_TUPLE", "CLONE_APP_REFUSED", "UNREGISTERED_APP_REFUSED",
-                   "REBIND_INTERRUPTED_RETRY_WRITTEN", "REGISTRATION_REBIND_REHEARSAL_PASS"):
+                   "REBIND_INTERRUPTED_RETRY_WRITTEN", "REGISTRATION_REBIND_REHEARSAL_PASS",
+                   "CUSTODY_SUBSTITUTED_CLUSTER_REFUSED", "CLUSTER_SUBSTITUTION_DENIED", "SOCKET_TAKEOVER_DENIED",
+                   "APP_UID_PG_DENIED", "ROUTE_RESTORECHECK_REGISTERED_ENDPOINT", "ROUTE_PSQL_RO_REGISTERED_ENDPOINT"):
         assert marker in script
+    assert "--app-os-user runner" in job
+
+
+# --- r2 finding 3: the handoff's database routing -----------------------------------------------------------------
+def test_restorecheck_names_the_registered_socket_and_port_and_verifies_the_server(monkeypatch):
+    import restorecheck
+    calls = []
+
+    def psql(argv, **kwargs):
+        calls.append((argv, kwargs["env"]))
+        reply = b"/srv/t/socket 55501" if answer[0] else b"/var/run/postgresql 5432"
+        return subprocess.CompletedProcess(argv, 0, stdout=reply, stderr=b"")
+    answer = [True]
+    monkeypatch.setattr(restorecheck.shutil, "which", lambda tool, **_: "/usr/bin/" + tool)
+    monkeypatch.setattr(restorecheck.subprocess, "run", psql)
+    monkeypatch.setenv("PGHOST", "/var/run/postgresql")
+    monkeypatch.setenv("PGPORT", "5432")
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    args = Namespace(database=DR_DB, db_os_user="nobody", socket="/srv/t/socket", port=55501)
+    restorecheck.Psql(args)
+    argv, env = calls[-1]
+    assert argv[:4] == ["/usr/bin/runuser", "-u", "nobody", "--"]
+    assert argv[argv.index("-h") + 1] == "/srv/t/socket" and argv[argv.index("-p") + 1] == "55501"
+    assert not any(k.startswith("PG") for k in env)
+    answer[0] = False                                                    # another server answers
+    with pytest.raises(restorecheck.Refused, match="not the one at --socket"):
+        restorecheck.Psql(args)
+
+
+def test_every_handoff_database_session_is_routed_to_the_registered_target():
+    import re
+    handoff = (HERE / "restore-handoff.sh").read_text(encoding="utf-8")
+    lib = (HERE / "lib.sh").read_text(encoding="utf-8")
+    for source in (handoff, lib):
+        for line in source.splitlines():
+            if re.search(r'runuser -u "\$DB_OS_USER" -- psql', line):
+                assert 'PSQL_ROUTE[@]' in line or 'PSQL_ROUTE[@]' in source[source.index(line):][:400].split(
+                    "\n", 2)[1], line
+    assert '--db-os-user "$DB_OS_USER" \\\n        --socket "$TARGET_SOCKET" --port "$TARGET_PORT"' in handoff
+    preflight = handoff[handoff.index('log "Preflight"'):]
+    routed = preflight.index('PSQL_ROUTE=(-h "$TARGET_SOCKET" -p "$TARGET_PORT")')
+    assert preflight.index("for pg_variable in ${!PG@}; do unset") < routed
+    assert preflight.index("registration_rebind.py\" endpoint") < routed
+    assert routed < preflight.index("$(psql_ro ") and routed < preflight.index("$(db_revision)")
+    assert '$reg_endpoint == "$TARGET_SOCKET:$TARGET_PORT"' in handoff

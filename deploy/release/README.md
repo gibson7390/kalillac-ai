@@ -846,6 +846,23 @@ a handoff argument, and it must share no key with the machine-attestation allowl
     activation_id=<registration-activation.json's activation_id>
     evidence_sha256=<its evidence_sha256>
 
+Before the handoff, root takes custody of the restored, running target:
+
+    registration_rebind.py custody --recovery-target RECOVERY_TARGET --database DB_NAME
+
+It proves through `/proc` that the live postmaster serves exactly the registered `pg/` on the registered socket and
+port. It then makes the root and `socket/` `root:root 0711`, and the registration file `root:root 0444`. `pg/` stays
+the database UID's, `0700`. From then on the database UID can't rename `pg/` and can't create, replace or remove
+anything in the root or in `socket/`. The application UID only traverses to the socket. A stopped postmaster leaves
+the socket unservable (fail closed). Restart procedure, all as root: remove the stale `.s.PGSQL.<port>` and its
+`.lock`, give `socket/` back to the database UID, have it start the cluster, then run `custody` again. It changes only
+what isn't already sealed, so the rebind's anchor stays valid.
+
+Every database session of the handoff names the target's socket and port explicitly, with every `PG*` variable unset:
+`restorecheck.py --db-os-user --socket --port`, then `psql_ro`, `psql_admin`, the rotation and the halt through
+`PSQL_ROUTE`. `registration_rebind.py endpoint` verifies custody and the served cluster first. `restorecheck.py`
+requires the server reached to report that socket and port.
+
 How the authorization is checked and used:
 
 * **Acquisition.** The authorization, its signature and both allowlists are opened from `/` without following links,
@@ -855,15 +872,24 @@ How the authorization is checked and used:
   target and the registered recovery target. Nothing changes on refusal.
 * **Publication.** It writes `registration-activation.json.rebind.json` behind the traffic fence. The write uses a
   temporary file, then a no-clobber link, then unlink and fsync. An identical retry completes any interrupted state;
-  other bytes are refused.
+  other bytes are refused. A leftover temporary is removed only when it is provably this tool's own write of these
+  bytes: regular, one link, root-owned, `0600` or `0440`, and a prefix of the expected bytes. Any other temporary is
+  refused and left in place.
 * **Exposure.** It requires the live email-first registration contract before exposure.
 * **What the release accepts.** The release accepts the rebind only on the live `target_identity` it names, served
-  from that registered target's socket directory. The target's root device and inode, and its registration file's
-  inode and ctime, must be unchanged.
+  from that registered target's socket directory. These must be unchanged and still in custody:
+  * the target's root, `socket/` and `pg/` inodes;
+  * the database UID that owns `pg/`;
+  * the registration file's inode and ctime;
+  * the ownership and modes.
 
-**Trust boundary.** A physical copy of the database and of the recovery artifacts is refused anywhere else, and
-also at the same path once the target registration is copied, re-created or absent. Cloning the whole trusted
-recovery host, or replacing the cluster behind that socket on it, is outside this check.
+**Trust boundary.** Root and the host are trusted. The recovery UID is trusted for the restore it performs, until
+custody, and not after. These are refused:
+* a physical copy of the database and of the recovery artifacts, anywhere else;
+* that copy at the same path, once the target registration is copied, re-created or absent;
+* a cluster substituted or served beneath the intact root.
+
+Cloning the whole trusted recovery host, root included, is outside this check.
 
 The activation, evidence, keyring and receipt are never rewritten. `REGISTRATION_PROTECTED_DIR` is not in the
 recovery point: restore it from custody first on another host. Remove the rebind file before the original database

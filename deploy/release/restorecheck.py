@@ -90,6 +90,10 @@ Usage (as root; peer authentication, no password):
         --point <32 hex> --reconciliation R.json --operator-signers O [--empty-table finance_ledger_buckets ...]
 or, in a rehearsal as the cluster's OS user, against a private socket:
     python3 -I -B restorecheck.py --socket /path/socket --port 55482 --database ... (same checks)
+or both (restore-handoff.sh: the registered recovery target's socket directory and port, as its OS user's peer):
+    python3 -I -B restorecheck.py --db-os-user U --socket /target/socket --port 55501 --database ... (same checks)
+With --socket, psql is given -h and -p explicitly (never libpq's defaults or an inherited PG* variable: the
+environment is replaced) and the server must report exactly that socket directory and port before any check.
 
 Prints one JSON line per check (counts only), then one outcome line `{"point": ..., "target": <the restored
 database>, "revision": ..., "status": "restore_qualified" | "restore_refused"}` (the line monitoring records with
@@ -379,6 +383,10 @@ class Psql:
             if not runuser:
                 raise Refused("runuser is required")
             self.argv = [runuser, "-u", args.db_os_user, "--"] + self.argv
+        if args.socket:
+            route = self.value("SELECT current_setting('unix_socket_directories') || ' ' || current_setting('port')")
+            if route != f"{args.socket} {args.port}":
+                raise Refused("the server reached is not the one at --socket and --port")
 
     def value(self, sql):
         result = subprocess.run(self.argv + ["-c", "BEGIN TRANSACTION READ ONLY", "-c", sql, "-c", "ROLLBACK"],
@@ -449,13 +457,14 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
     parser.add_argument("--reconciliation")
     parser.add_argument("--reconciliation-signature")
     parser.add_argument("--operator-signers")
-    target = parser.add_mutually_exclusive_group(required=True)
-    target.add_argument("--db-os-user")
-    target.add_argument("--socket")
+    parser.add_argument("--db-os-user")
+    parser.add_argument("--socket")
     parser.add_argument("--port", type=int, default=5432)
     args = parser.parse_args(argv)
     try:
         name(args.database, "--database")
+        if args.db_os_user is None and args.socket is None:
+            raise Refused("name --db-os-user, --socket, or both")
         if args.db_os_user is not None:
             name(args.db_os_user, "--db-os-user")
         if args.socket is not None and not args.socket.startswith("/"):

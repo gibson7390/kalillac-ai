@@ -197,8 +197,8 @@ restored_filestore_served() {
 }
 # restorecheck <arguments...>: restorecheck.py, live and read-only, as the database OS user's peer.
 restorecheck() {
-    ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restorecheck.py" --db-os-user "$DB_OS_USER" --database "$DB_NAME" \
-        --revision "$DB_REVISION" "$@"
+    ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restorecheck.py" --db-os-user "$DB_OS_USER" \
+        --socket "$TARGET_SOCKET" --port "$TARGET_PORT" --database "$DB_NAME" --revision "$DB_REVISION" "$@"
 }
 # restore_identity: "<cluster system identifier>:<database oid>", as restorecheck.py's target_identity reads it.
 restore_identity() {
@@ -244,11 +244,11 @@ halt_note() {   # halt_note <step|check> <name> <ok|failed|verified|unverified> 
 }
 halt_sql() {      # halt_sql <statement>: as the database OS user's peer, bounded
     timeout -k 5 "$HALT_STEP_SECONDS" runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 \
-        -d "$DB_NAME" -c "$1" 2>/dev/null
+        ${PSQL_ROUTE[@]+"${PSQL_ROUTE[@]}"} -d "$DB_NAME" -c "$1" 2>/dev/null
 }
 halt_sql_ro() {   # halt_sql_ro <query>: the same, read-only
     timeout -k 5 "$HALT_CHECK_SECONDS" runuser -u "$DB_OS_USER" -- psql -X -A -t -q -v ON_ERROR_STOP=1 \
-        -d "$DB_NAME" -c 'SET default_transaction_read_only = on' -c "$1" 2>/dev/null
+        ${PSQL_ROUTE[@]+"${PSQL_ROUTE[@]}"} -d "$DB_NAME" -c 'SET default_transaction_read_only = on' -c "$1" 2>/dev/null
 }
 halt_unit_state() {   # <unit>: its ActiveState, or "unknown" when systemd does not answer within the bound
     local state
@@ -461,6 +461,21 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 log "Preflight"
 require_root_and_tools
 for tool in psql systemd-run timeout pgrep; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
+# Every database session of this handoff (restorecheck.py, psql_ro, psql_admin, the credential rotation, the halt)
+# names the registered recovery target's socket directory and port explicitly: never libpq's defaults or an
+# inherited PG* variable (all unset here). registration_rebind.py endpoint first verifies root custody of the target
+# and that its live postmaster serves exactly the registered pg/ on that socket; restorecheck.py then requires the
+# server reached to report that socket and port.
+for pg_variable in ${!PG@}; do unset "$pg_variable"; done
+[[ -n $RECOVERY_TARGET && -n $RECOVERY_FILES_ROOT ]] \
+    || die "RECOVERY_TARGET (the registered recovery target) and RECOVERY_FILES_ROOT (the served copy of its FileStore) are required"
+target_route=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/registration_rebind.py" endpoint --recovery-target "$RECOVERY_TARGET" \
+               --database "$DB_NAME") || die "the recovery target is not in root custody or not served by its own cluster: $target_route"
+[[ $target_route =~ ^ENDPOINT\ (/[A-Za-z0-9._/-]+)\ ([0-9]{4,5})$ ]] || die "the recovery target's endpoint is malformed"
+TARGET_SOCKET=${BASH_REMATCH[1]} TARGET_PORT=${BASH_REMATCH[2]}
+[[ $TARGET_SOCKET == "$RECOVERY_TARGET/socket" ]] || die "the recovery target's socket is not RECOVERY_TARGET/socket"
+PSQL_ROUTE=(-h "$TARGET_SOCKET" -p "$TARGET_PORT")
+log "database sessions: $TARGET_SOCKET port $TARGET_PORT (the registered recovery target, in root custody)"
 # registration_rebind <check|apply>: the restored receipt (read live) against the protected activation and the
 # operator's authorization for this point, target (IDENTITY), DB_NAME, the unit's endpoint and DEPLOYMENT_ID.
 registration_rebind() {
@@ -519,12 +534,12 @@ case $registration_state in
         reg_unit=$(credential_probe registration-unit "${SERVICE%.service}.service") \
             || die "registration is active: the unit's registration settings cannot be read: $(tail -n 1 <<<"$reg_unit")"
         read -r reg_name reg_endpoint reg_role reg_activation reg_keyring reg_credential <<<"$reg_unit"
-        [[ $reg_name == "$DB_NAME" && $reg_role == "${REGISTRATION_ROLE:-kalillac_registration}" \
+        [[ $reg_name == "$DB_NAME" && $reg_endpoint == "$TARGET_SOCKET:$TARGET_PORT" && $reg_role == "${REGISTRATION_ROLE:-kalillac_registration}" \
            && " $POST_MIGRATION_LOGIN_ROLES " == *" $reg_role "* \
            && $reg_activation == "$REGISTRATION_PROTECTED_DIR/registration-activation.json" \
            && $reg_keyring == "$REGISTRATION_PROTECTED_DIR/registration-keyring.json" \
            && $reg_credential == "$REGISTRATION_PROTECTED_DIR/registration-credential.json" ]] \
-            || die "registration is active: the unit's next start does not name DB_NAME, REGISTRATION_ROLE and REGISTRATION_PROTECTED_DIR's files"
+            || die "registration is active: the unit's next start does not name DB_NAME, the target's socket and port, REGISTRATION_ROLE and REGISTRATION_PROTECTED_DIR's files"
         REG_ACTIVE=1 ;;
     *) die "the restored registration state is unrecognized" ;;
 esac
