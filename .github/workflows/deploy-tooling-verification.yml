@@ -83,6 +83,14 @@ jobs:
       - name: An interpreter with the release's database requirements (section 14 authenticates through it)
         run: python3 -m venv "$RUNNER_TEMP/probe-venv" && "$RUNNER_TEMP/probe-venv/bin/pip" install --quiet -r requirements-database.txt
 
+      # Activated disaster recovery of registration on this runner's PostgreSQL 16, as root: the signed rebind onto a
+      # registered recovery target, an interrupted publication completed, the release's own acceptance as
+      # kalillac_app, and a cold physical clone at the same socket endpoint (same system identifier and oid) refused.
+      - name: Registration recovery rebind rehearsal (real PostgreSQL 16, physical clone refused)
+        run: >-
+          sudo python3 -I deploy/release/tests/registration-rebind-rehearsal.py --pg-bin /usr/lib/postgresql/16/bin
+          --app-python "$RUNNER_TEMP/probe-venv/bin/python" --db-os-user postgres
+
       - name: Disposable-environment stage / activate / rollback verification (real systemd)
         run: >-
           sudo bash deploy/release/tests/disposable-systemd.sh "$RUNNER_TEMP/package" "$RUNNER_TEMP/evidence"

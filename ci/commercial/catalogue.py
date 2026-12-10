@@ -152,7 +152,7 @@ SF_SUITES = (
     "tests/test_account_storage.py", "tests/test_account_preferences.py", "tests/test_response_length.py")
 SF_SLICE2 = ("tests/test_password_work.py", "tests/test_password_work_routes.py",
              "tests/test_registration_rate_limit.py", "tests/test_kalillac_server.py")
-SF_SLICE3 = ("tests/test_registration_v2.py", "tests/test_registration_security.py",
+SF_SLICE3 = ("tests/test_registration_v2.py", "tests/test_registration_security.py", "tests/test_registration_rebind.py",
              "tests/test_unsafe_request_guard.py")
 SF_V1_02D = (
     "tests/test_v1_authority.py", "tests/test_v1_authority_postgres.py", "tests/test_v1_session_end.py",

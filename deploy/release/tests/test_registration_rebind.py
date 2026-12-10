@@ -354,3 +354,14 @@ def test_registration_unit_refuses_unplain_settings(monkeypatch, change):
     monkeypatch.setattr(cp, "Unit", _unit({**GOOD_UNIT, **change}))
     with pytest.raises(cp.Refused):
         cp.cmd_registration_unit(["kalillac.service"])
+
+
+def test_hosted_deploy_tooling_selects_the_rehearsal_and_these_tests():
+    workflow = (REPO / ".github/workflows/deploy-tooling-verification.yml").read_text(encoding="utf-8")
+    job = workflow[workflow.index("  disposable-systemd:"):workflow.index("  preflight-real-application:")]
+    assert "sudo python3 -I deploy/release/tests/registration-rebind-rehearsal.py" in job
+    assert "deploy/release/tests/test_registration_rebind.py" in workflow
+    script = (HERE / "tests/registration-rebind-rehearsal.py").read_text(encoding="utf-8")
+    for marker in ("CLONE_SAME_TARGET_TUPLE", "CLONE_APP_REFUSED", "UNREGISTERED_APP_REFUSED",
+                   "REBIND_INTERRUPTED_RETRY_WRITTEN", "REGISTRATION_REBIND_REHEARSAL_PASS"):
+        assert marker in script
