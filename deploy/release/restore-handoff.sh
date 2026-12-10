@@ -470,7 +470,7 @@ registration_rebind() {
           'evidence_sha256', evidence_sha256, 'legacy_unverified_count', legacy_unverified_count)
           FROM $DB_SCHEMA.account_registration_activation") || { log "the restored registration receipt cannot be read"; return 1; }
     out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/registration_rebind.py" "$1" --protected-dir "$REGISTRATION_PROTECTED_DIR" \
-          --authorization "$REGISTRATION_REBIND_AUTHORIZATION" --operator-signers "$OPERATOR_SIGNERS" \
+          --authorization "$REGISTRATION_REBIND_AUTHORIZATION" --recovery-target "$RECOVERY_TARGET" \
           --point "$RESTORE_POINT" --target-identity "$IDENTITY" --database "$DB_NAME" --endpoint "$reg_endpoint" \
           --deployment-id "$DEPLOYMENT_ID" --role "$reg_role" <<<"$row")
     log "registration rebind ($1): $out"
@@ -504,8 +504,9 @@ fi
 acquire_deploy_lock
 # Registration's receipt binds the database name and endpoint it was activated on; a recovery target has its own.
 # Active registration is carried only through registration_rebind.py: the recovery operator's signed authorization
-# (REGISTRATION_REBIND_AUTHORIZATION, its .sig beside it, verified against the operator signers) for exactly this
-# point, qualified target, database, endpoint and deployment. Checked in this preflight (nothing changed on refusal),
+# (REGISTRATION_REBIND_AUTHORIZATION, its .sig beside it, verified against the tool's fixed owner signer policy, never
+# a handoff argument) for exactly this point, qualified target, the registered RECOVERY_TARGET, database, its socket
+# endpoint and deployment. Checked in this preflight (nothing changed on refusal),
 # written behind the traffic fence before the start, and proven by the live registration contract before exposure.
 registration_state=$(psql_ro "SELECT state FROM $DB_SCHEMA.account_registration_activation") \
     || die "the restored registration state cannot be read"

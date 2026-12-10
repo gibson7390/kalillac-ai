@@ -252,7 +252,7 @@ def cmd_registration_unit(args: list[str]) -> str:
     files = [values.get(k, "").strip() for k in ("KALILLAC_ACCOUNT_REGISTRATION_ACTIVATION_FILE",
                                                  "KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE",
                                                  "KALILLAC_ACCOUNT_REGISTRATION_DATABASE_CREDENTIAL_FILE")]
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}", host) or not re.fullmatch(r"[0-9]{1,5}", port) \
+    if not (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}", host) or re.fullmatch(r"/[A-Za-z0-9._/-]{1,250}", host)) or not re.fullmatch(r"[0-9]{1,5}", port) \
             or not ROLE_RE.match(name) or not ROLE_RE.match(role) \
             or not all(f.startswith("/") and not re.search(r"\s", f) for f in files):
         raise Refused(f"{unit_name} does not set plain registration settings (host, port, name, role, the three files)")

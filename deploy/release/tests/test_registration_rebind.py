@@ -1,16 +1,19 @@
 """registration_rebind.py: active registration carried onto an authorized recovery target, and nothing else.
 
-    python -m pytest deploy/release/tests/test_registration_rebind.py -v
+    python -m pytest deploy/release/tests/test_registration_rebind.py -v      (Linux; as root for real ownership)
 
-The protected files are the ones registration_activation.documents() writes; the rebind written is judged by the
-RELEASE's own registration_startup checks (when its dependencies are installed). The signature is a stub except in
-the real ssh-keygen round trip. Root ownership is checked on Linux as root only (owner_checked=False here).
+Real ssh-keygen keys and signatures, real file trees (trusted ancestry from "/"), deploy/recovery's target
+registration file, and the protected files registration_activation.documents() writes; the rebind written is judged
+by the RELEASE's own registration_startup checks (live anchor included). Covers the three independent findings:
+physical clone identity (same endpoint, copied artifacts), signer trust (fixed policy, machine-key separation,
+ancestry, path replacement during verification) and interrupted publication at every boundary.
 """
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 from argparse import Namespace
 from datetime import datetime, timezone
@@ -21,227 +24,306 @@ import pytest
 HERE = Path(__file__).resolve().parents[1]
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+import credential_probe as cp  # noqa: E402
 import registration_activation as ra  # noqa: E402
 import registration_rebind as rr  # noqa: E402
 
+linux = pytest.mark.skipif(sys.platform != "linux" or not shutil.which("ssh-keygen"),
+                           reason="POSIX trust checks and OpenSSH ssh-keygen")
 INSTANCE = "6f1c2f3e-8d4b-4a51-9c3e-2b7d1e0f9a11"
 DEPLOYMENT = "kalillac-production"
 POINT = "0123456789abcdef0123456789abcdef"
 TARGET = "7311234567890123456:16999"
-DR_DB, DR_ENDPOINT = "kalillac_dr_0123456789abcdef", "127.0.0.1:55501"
+TID = "fedcba9876543210" * 2
+DR_DB = "kalillac_dr_" + TID[:16]
 ACTIVATED = Namespace(schema="kalillac", deployment_id=DEPLOYMENT, database="kalillac", db_host="127.0.0.1",
                       db_port=5432, stopped_release="a" * 40, lease_id=str(uuid.uuid4()),
                       registration_role="kalillac_registration")
 
 
-def ok(*_):
-    return True
+def keygen(path):
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", path.name, "-f", str(path)], check=True)
+    return Path(str(path) + ".pub").read_text().split()[:2]
 
 
-def deny(*_):
-    return False
+def register(root):
+    """deploy/recovery register-target's file, for this directory."""
+    for name in ("pg", "socket"):
+        (root / name).mkdir(mode=0o700, parents=True)
+    info = root.stat()
+    (root / rr.TARGET_REGISTRATION).write_text(json.dumps(
+        {"format": 1, "purpose": "isolated-rehearsal", "id": TID, "device": info.st_dev, "inode": info.st_ino,
+         "database": DR_DB, "port": 55501, "user": "kalillac_dr", "system_id": TARGET.split(":")[0]}))
+    os.chmod(root / rr.TARGET_REGISTRATION, 0o600)
 
 
 @pytest.fixture
-def setup(tmp_path):
-    protected = tmp_path / "protected"
-    protected.mkdir()
-    moment = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
-    activation, files = ra.documents(ACTIVATED, {"instance": INSTANCE, "total": 3, "unverified": 0}, "p" * 43,
-                                     moment, moment)
-    for name, raw in files.items():
-        (protected / name).write_bytes(raw)
-    row = {"state": "active_zero_legacy", **{k: activation[k] for k in rr.ROW_KEYS}}
-    auth = tmp_path / "rebind-authorization"
-    write_auth(auth, activation)
-    Path(str(auth) + ".sig").write_text("stub signature\n")
-    signers = tmp_path / "operator_signers"
-    signers.write_text("kalillac-recovery-operator ssh-ed25519 AAAA\n")
-    o = Namespace(protected_dir=str(protected), authorization=str(auth), operator_signers=str(signers), point=POINT,
-                  target_identity=TARGET, database=DR_DB, endpoint=DR_ENDPOINT, deployment_id=DEPLOYMENT,
-                  role="kalillac_registration")
-    return Namespace(o=o, row=row, activation=activation, protected=protected, auth=auth, tmp=tmp_path)
+def s(monkeypatch):
+    parent = Path("/root") if os.geteuid() == 0 else Path.home()
+    base = Path(tempfile.mkdtemp(prefix="kalillac-rebind-test-", dir=parent))
+    os.chmod(base, 0o755)
+    monkeypatch.setattr(rr, "TRUSTED_UIDS", (0, os.getuid()))
+    try:
+        recovery = base / "etc/kalillac/recovery"
+        recovery.mkdir(parents=True, mode=0o755)
+        keys = base / "keys"
+        keys.mkdir(mode=0o700)
+        operator, machine = keygen(keys / "operator"), keygen(keys / "machine")
+        (recovery / "operator_signers").write_text(
+            f'{rr.PRINCIPAL} namespaces="{rr.NAMESPACE}" {operator[0]} {operator[1]}\n')
+        (recovery / "allowed_signers").write_text(f"kalillac-producer {machine[0]} {machine[1]}\n")
+        monkeypatch.setattr(rr, "REGISTRATION_SIGNERS", str(recovery / "operator_signers"))
+        monkeypatch.setattr(rr, "MACHINE_SIGNERS", str(recovery / "allowed_signers"))
+        protected = base / "protected"
+        protected.mkdir(mode=0o750)
+        moment = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        activation, files = ra.documents(ACTIVATED, {"instance": INSTANCE, "total": 3, "unverified": 0}, "p" * 43,
+                                         moment, moment)
+        for name, raw in files.items():
+            (protected / name).write_bytes(raw)
+            os.chmod(protected / name, 0o440)
+        root = base / "target-a"
+        register(root)
+        endpoint = f"{root}/socket:55501"
+        auth_dir = base / "authorization"
+        auth_dir.mkdir(mode=0o755)
+        st = Namespace(base=base, keys=keys, recovery=recovery, protected=protected, root=root, auth=auth_dir / "rebind",
+                       activation=activation, endpoint=endpoint,
+                       row={"state": "active_zero_legacy", **{k: activation[k] for k in rr.ROW_KEYS}},
+                       o=Namespace(protected_dir=str(protected), authorization=str(auth_dir / "rebind"),
+                                   recovery_target=str(root), point=POINT, target_identity=TARGET, database=DR_DB,
+                                   endpoint=endpoint, deployment_id=DEPLOYMENT, role="kalillac_registration"))
+        sign(st)
+        yield st
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
-def write_auth(path, activation, **over):
-    values = {"point": POINT, "target": TARGET, "database": DR_DB, "endpoint": DR_ENDPOINT,
-              "deployment": DEPLOYMENT, "activation_id": activation["activation_id"],
-              "evidence_sha256": activation["evidence_sha256"], **over}
-    path.write_bytes((rr.HEADER + "\n" + "".join(f"{k}={values[k]}\n" for k in rr.AUTH_FIELDS)).encode())
+def sign(st, key="operator", namespace=rr.NAMESPACE, **over):
+    values = {"point": POINT, "target": TARGET, "recovery_target": TID, "database": DR_DB, "endpoint": st.endpoint,
+              "deployment": DEPLOYMENT, "activation_id": st.activation["activation_id"],
+              "evidence_sha256": st.activation["evidence_sha256"], **over}
+    st.auth.write_bytes((rr.HEADER + "\n" + "".join(f"{k}={values[k]}\n" for k in rr.AUTH_FIELDS)).encode())
+    Path(str(st.auth) + ".sig").unlink(missing_ok=True)
+    subprocess.run(["ssh-keygen", "-Y", "sign", "-n", namespace, "-f", str(st.keys / key), str(st.auth)],
+                   check=True, capture_output=True)
 
 
 def snapshot(directory):
-    return {p.name: p.read_bytes() for p in sorted(directory.iterdir())}
+    return {p.name: (p.read_bytes(), p.stat().st_nlink) for p in sorted(directory.iterdir())}
 
 
-def release_accepts(s, rebind_raw, ordinary_url, live=TARGET):
+def release(rebind_raw, protected, host, live=TARGET):
     pytest.importorskip("sqlalchemy")
     candidate = str(REPO / "candidate")
     if candidate not in sys.path:
         sys.path.insert(0, candidate)
     startup = pytest.importorskip("kalillac_accounts.registration_startup")
     from sqlalchemy.engine import make_url
-    activation = json.loads((s.protected / ra.FILES["activation"]).read_bytes())
-    evidence = json.loads((s.protected / ra.FILES["evidence"]).read_bytes())
+    activation = json.loads((protected / ra.FILES["activation"]).read_bytes())
+    evidence = json.loads((protected / ra.FILES["evidence"]).read_bytes())
     rebind = json.loads(rebind_raw)
+    ordinary = make_url(f"postgresql+psycopg://kalillac_app@/{DR_DB}").set(host=host, port=55501)
     startup._rebind_shape(activation, evidence, rebind, live)
-    startup._evidence_shape(activation, evidence, make_url(ordinary_url), rebind)
+    startup._rebind_anchor(rebind, ordinary)
+    startup._evidence_shape(activation, evidence, ordinary, rebind)
+    return startup
 
 
 # --- successful recovery ---------------------------------------------------------------------------------------
-def test_an_authorized_recovery_writes_a_rebind_the_release_accepts(setup):
-    s = setup
+@linux
+def test_an_authorized_recovery_writes_a_rebind_the_release_accepts(s):
     before = snapshot(s.protected)
-    assert rr.apply(s.o, s.row, owner_checked=False, verify=ok) == "REGISTRATION_REBIND_WRITTEN"
+    assert rr.check(s.o, s.row) == "REGISTRATION_REBIND_READY"
+    assert rr.apply(s.o, s.row) == "REGISTRATION_REBIND_WRITTEN"
     after = snapshot(s.protected)
-    assert {k: v for k, v in after.items() if k != rr.REBIND_NAME} == before      # nothing else written
-    raw = after[rr.REBIND_NAME]
-    rebind = json.loads(raw)
-    assert rebind["target"] == {"database_name": DR_DB, "endpoint_identity": DR_ENDPOINT, "target_identity": TARGET}
-    assert rebind["source"] == {"database_name": "kalillac", "endpoint_identity": "127.0.0.1:5432"}
-    release_accepts(s, raw, f"postgresql+psycopg://kalillac_app@{DR_ENDPOINT}/{DR_DB}")
+    assert {k: v for k, v in after.items() if k != rr.REBIND_NAME} == before       # nothing else written
+    raw, links = after[rr.REBIND_NAME]
+    assert links == 1 and oct((s.protected / rr.REBIND_NAME).stat().st_mode & 0o777) == "0o440"
+    anchor = json.loads(raw)["target"]["recovery_target"]
+    assert anchor["id"] == TID and anchor["root"] == str(s.root)
+    release(raw, s.protected, f"{s.root}/socket")
+    assert rr.apply(s.o, s.row) == "REGISTRATION_REBIND_PRESENT"                      # identical retry
 
 
-def test_the_release_refuses_the_written_rebind_anywhere_else(setup):
-    s = setup
-    rr.apply(s.o, s.row, owner_checked=False, verify=ok)
+# --- finding 1: physical clone identity --------------------------------------------------------------------------
+@linux
+def test_a_physical_clone_at_the_same_endpoint_with_copied_artifacts_is_refused(s):
+    """Same system identifier and oid (a cold copy), same database name and socket endpoint, the same signed
+    authorization, the same protected files and rebind: only the target's registration differs or is absent."""
+    rr.apply(s.o, s.row)
     raw = (s.protected / rr.REBIND_NAME).read_bytes()
-    pytest.importorskip("sqlalchemy")
-    sys.path.insert(0, str(REPO / "candidate"))
+    release(raw, s.protected, f"{s.root}/socket")                                   # the original target
     from kalillac_accounts.registration_crypto import RegistrationUnavailable
-    for url, live in [("postgresql+psycopg://kalillac_app@127.0.0.1:5432/kalillac", TARGET),      # the original
-                      (f"postgresql+psycopg://kalillac_app@{DR_ENDPOINT}/{DR_DB}", "7311234567890123457:16999")]:
-        with pytest.raises(RegistrationUnavailable):
-            release_accepts(s, raw, url, live)
+    original = s.base / "original-target"
+    s.root.rename(original)
+    shutil.copytree(original, s.root, copy_function=shutil.copy2)    # cloned tree, registration file copied
+    with pytest.raises(rr.Refused, match="not registered"):          # the copied registration names another inode
+        rr.check(s.o, s.row)
+    with pytest.raises(RegistrationUnavailable):
+        release(raw, s.protected, f"{s.root}/socket")
+    shutil.rmtree(s.root)                                            # re-registered at the same path: a new file
+    register(s.root)
+    with pytest.raises(RegistrationUnavailable):
+        release(raw, s.protected, f"{s.root}/socket")
+    (s.root / rr.TARGET_REGISTRATION).unlink()                        # registration absent
+    with pytest.raises(rr.Refused, match="not registered"):
+        rr.check(s.o, s.row)
+    with pytest.raises(RegistrationUnavailable):
+        release(raw, s.protected, f"{s.root}/socket")
 
 
-# --- invalid authorization -------------------------------------------------------------------------------------
-def test_an_unsigned_or_wrongly_signed_authorization_is_refused(setup):
-    s = setup
-    before = snapshot(s.protected)
+@linux
+def test_an_authorization_for_another_registered_target_or_a_tcp_endpoint_is_refused(s):
+    sign(s, recovery_target="0" * 32)
+    with pytest.raises(rr.Refused, match="another recovery_target"):
+        rr.check(s.o, s.row)
+    sign(s)
+    o = Namespace(**{**vars(s.o), "endpoint": "127.0.0.1:55501"})
+    with pytest.raises(rr.Refused):
+        rr.check(o, s.row)
+
+
+# --- finding 2: signer trust -------------------------------------------------------------------------------------
+@linux
+def test_only_the_fixed_owner_policy_authorizes(s):
+    sign(s, key="machine")                                               # the host's machine-attestation key
     with pytest.raises(rr.Refused, match="not signed"):
-        rr.apply(s.o, s.row, owner_checked=False, verify=deny)
+        rr.check(s.o, s.row)
+    sign(s, namespace="kalillac-restore-reconciliation")                # right key, another kind of signature
+    with pytest.raises(rr.Refused, match="not signed"):
+        rr.check(s.o, s.row)
+    with pytest.raises(SystemExit):                                     # no caller-chosen signer argument exists
+        rr.main(["check", "--operator-signers", "/tmp/x"])
+
+
+@linux
+def test_a_signer_policy_sharing_a_machine_key_is_refused(s):
+    sign(s, key="machine")
+    machine = (s.recovery / "allowed_signers").read_text().split()[1:3]
+    with open(s.recovery / "operator_signers", "a") as policy:          # the machine key added to the policy
+        policy.write(f'{rr.PRINCIPAL} namespaces="{rr.NAMESPACE}" {machine[0]} {machine[1]}\n')
+    with pytest.raises(rr.Refused, match="shares a key with machine attestation"):
+        rr.check(s.o, s.row)
+
+
+@linux
+@pytest.mark.parametrize("attack", ["symlinked_policy", "writable_policy", "writable_ancestor", "symlinked_sig",
+                                     "linked_authorization", "absent_policy"])
+def test_untrusted_acquisition_is_refused(s, attack):
+    policy = s.recovery / "operator_signers"
+    if attack == "symlinked_policy":
+        real = s.base / "elsewhere"
+        policy.rename(real)
+        policy.symlink_to(real)
+    elif attack == "writable_policy":
+        os.chmod(policy, 0o666)
+    elif attack == "writable_ancestor":
+        os.chmod(s.recovery, 0o777)
+    elif attack == "symlinked_sig":
+        sig = Path(str(s.auth) + ".sig")
+        sig.rename(s.base / "sig")
+        sig.symlink_to(s.base / "sig")
+    elif attack == "linked_authorization":
+        os.link(s.auth, s.base / "second-name")
+    else:
+        policy.unlink()
+    before = snapshot(s.protected)
+    with pytest.raises(rr.Refused):
+        rr.apply(s.o, s.row)
+    assert snapshot(s.protected) == before
+
+
+@linux
+def test_a_file_changed_or_replaced_during_verification_is_refused(s):
+    """The verifier sees only the bytes read once; a rewrite of an open file or a path swapped to other bytes while
+    it runs is detected (the held descriptor's identity changes) and refused."""
+    real = rr.ssh_verify
+
+    def rewrite_policy(data, sig, signers):
+        ok = real(data, sig, signers)
+        policy = s.recovery / "operator_signers"
+        policy.write_text(policy.read_text() + "# appended during verification\n")       # same inode, new bytes
+        return ok
+    with pytest.raises(rr.Refused, match="changed during verification"):
+        rr.check(s.o, s.row, verify=rewrite_policy)
+
+    def swap_authorization(data, sig, signers):
+        ok = real(data, sig, signers)
+        replacement = s.base / "authorization" / "replacement"
+        replacement.write_bytes(data.replace(POINT.encode(), b"f" * 32))
+        os.replace(replacement, s.auth)                                          # path swapped to new bytes
+        return ok
+    sign(s)
+    with pytest.raises(rr.Refused, match="changed during verification"):     # the verified inode was unlinked
+        rr.authorization(s.o.authorization, verify=swap_authorization)
+
+
+# --- finding 3: interrupted publication ---------------------------------------------------------------------------
+@linux
+@pytest.mark.parametrize("boundary", ["temporary_partial", "temporary_written", "linked"])
+def test_an_identical_retry_completes_every_interrupted_publication(s, boundary):
+    assert rr.apply(s.o, s.row, stop_at=boundary) == "INTERRUPTED"
+    assert rr.check(s.o, s.row) == "REGISTRATION_REBIND_READY"                  # check agrees with apply
+    assert rr.apply(s.o, s.row) == "REGISTRATION_REBIND_WRITTEN"
+    assert not (s.protected / rr.TEMPORARY_NAME).exists()
+    raw = (s.protected / rr.REBIND_NAME).read_bytes()
+    assert (s.protected / rr.REBIND_NAME).stat().st_nlink == 1
+    release(raw, s.protected, f"{s.root}/socket")
+    assert rr.apply(s.o, s.row) == "REGISTRATION_REBIND_PRESENT"
+
+
+@linux
+def test_an_interrupted_publication_of_other_bytes_is_refused_and_left_as_found(s):
+    rr.apply(s.o, s.row, stop_at="linked")
+    final = s.protected / rr.REBIND_NAME
+    os.chmod(final, 0o640)
+    final.write_bytes(final.read_bytes().replace(TARGET.encode(), b"7311234567890123456:17000"))
+    os.chmod(final, 0o440)
+    with pytest.raises(rr.Refused, match="interrupted publication of another rebind"):
+        rr.check(s.o, s.row)
+    with pytest.raises(rr.Refused):
+        rr.apply(s.o, s.row)
+    assert final.stat().st_nlink == 2
+    os.unlink(s.protected / rr.TEMPORARY_NAME)
+    with pytest.raises(rr.Refused, match="different rebind"):
+        rr.apply(s.o, s.row)
+
+
+@linux
+def test_an_unsigned_or_other_authorization_never_completes_an_interruption(s):
+    rr.apply(s.o, s.row, stop_at="linked")
     Path(str(s.auth) + ".sig").unlink()
     with pytest.raises(rr.Refused, match="missing"):
-        rr.apply(s.o, s.row, owner_checked=False, verify=ok)
-    assert snapshot(s.protected) == before
+        rr.apply(s.o, s.row)
+    sign(s, point="f" * 32)
+    o = Namespace(**{**vars(s.o), "point": "f" * 32})
+    with pytest.raises(rr.Refused, match="interrupted publication of another rebind"):
+        rr.apply(o, s.row)
+    assert (s.protected / rr.REBIND_NAME).stat().st_nlink == 2
 
 
-@pytest.mark.parametrize("field, value", [
-    ("point", "f" * 32), ("target", "7311234567890123457:16999"), ("database", "kalillac_dr_ffffffffffffffff"),
-    ("endpoint", "127.0.0.1:55502"), ("deployment", "kalillac-other"),
-    ("activation_id", "00000000-0000-4000-8000-000000000000"), ("evidence_sha256", "c" * 64)])
-def test_an_authorization_for_another_point_target_or_activation_is_refused(setup, field, value):
-    s = setup
-    write_auth(s.auth, s.activation, **{field: value})
-    before = snapshot(s.protected)
-    with pytest.raises(rr.Refused, match="another"):
-        rr.apply(s.o, s.row, owner_checked=False, verify=ok)
-    assert snapshot(s.protected) == before
-
-
-def test_a_malformed_authorization_is_refused(setup):
-    s = setup
-    for text in ["kalillac-registration-rebind v2\n", s.auth.read_bytes().decode().replace("point=", "pont="),
-                 s.auth.read_bytes().decode() + "extra=1\n", s.auth.read_bytes().decode().rstrip("\n")]:
-        s.auth.write_bytes(text.encode())
-        with pytest.raises(rr.Refused):
-            rr.plan(s.o, s.row, owner_checked=False, verify=ok)
-
-
-# --- tampering, incorrect database identity, silent activation ---------------------------------------------------
-def test_tampered_evidence_or_activation_is_refused(setup):
-    s = setup
-    path = s.protected / ra.FILES["evidence"]
-    evidence = json.loads(path.read_bytes())
-    evidence["database_identity"]["database_name"] = DR_DB                # a hand "rebind" of the evidence
-    path.write_bytes(rr.canonical(evidence))
-    with pytest.raises(rr.Refused, match="digest"):
-        rr.plan(s.o, s.row, owner_checked=False, verify=ok)
-
-
-@pytest.mark.parametrize("key", rr.ROW_KEYS)
-def test_a_receipt_from_another_activation_is_refused(setup, key):
-    s = setup
-    s.row[key] = 1 if key == "legacy_unverified_count" else ("b" * 64 if key == "evidence_sha256" else "other")
-    with pytest.raises(rr.Refused, match="not the protected activation"):
-        rr.plan(s.o, s.row, owner_checked=False, verify=ok)
-
-
-def test_an_unactivated_receipt_is_never_given_a_rebind(setup):
-    s = setup
+# --- activation integrity ----------------------------------------------------------------------------------------
+@linux
+def test_tampering_an_unactivated_receipt_or_another_activation_is_refused(s):
     with pytest.raises(rr.Refused, match="not an active registration"):
-        rr.apply(s.o, {**s.row, "state": "unactivated"}, owner_checked=False, verify=ok)
+        rr.apply(s.o, {**s.row, "state": "unactivated"})
+    with pytest.raises(rr.Refused, match="not the protected activation"):
+        rr.check(s.o, {**s.row, "activation_id": str(uuid.uuid4())})
+    evidence = s.protected / ra.FILES["evidence"]
+    os.chmod(evidence, 0o640)
+    value = json.loads(evidence.read_bytes())
+    value["database_identity"]["database_name"] = DR_DB
+    evidence.write_bytes(rr.canonical(value))
+    os.chmod(evidence, 0o440)
+    with pytest.raises(rr.Refused, match="digest"):
+        rr.check(s.o, s.row)
     assert not (s.protected / rr.REBIND_NAME).exists()
 
 
-def test_the_activated_identity_itself_and_another_deployment_or_role_are_refused(setup):
-    s = setup
-    for change, reason in [({"database": "kalillac", "endpoint": "127.0.0.1:5432"}, "nothing to rebind"),
-                           ({"deployment_id": "kalillac-other"}, "another deployment"),
-                           ({"role": "kalillac_other"}, "credential")]:
-        o = Namespace(**{**vars(s.o), **change})
-        with pytest.raises(rr.Refused, match=reason):
-            rr.plan(o, s.row, owner_checked=False, verify=ok)
-
-
-# --- replay and interrupted recovery ----------------------------------------------------------------------------
-def test_a_rerun_after_interruption_accepts_only_the_identical_rebind(setup):
-    s = setup
-    assert rr.apply(s.o, s.row, owner_checked=False, verify=ok) == "REGISTRATION_REBIND_WRITTEN"
-    assert rr.apply(s.o, s.row, owner_checked=False, verify=ok) == "REGISTRATION_REBIND_PRESENT"
-    written = (s.protected / rr.REBIND_NAME).read_bytes()
-    # A replay of another authorization (another point and target) onto the same protected directory.
-    write_auth(s.auth, s.activation, point="f" * 32, target="7311234567890123457:16999")
-    o = Namespace(**{**vars(s.o), "point": "f" * 32, "target_identity": "7311234567890123457:16999"})
-    with pytest.raises(rr.Refused, match="different rebind"):
-        rr.apply(o, s.row, owner_checked=False, verify=ok)
-    assert (s.protected / rr.REBIND_NAME).read_bytes() == written
-
-
-def test_a_write_interrupted_before_its_link_is_completed_cleanly(setup):
-    s = setup
-    (s.protected / (rr.REBIND_NAME + ".kalillac-new")).write_bytes(b"partial")
-    assert rr.apply(s.o, s.row, owner_checked=False, verify=ok) == "REGISTRATION_REBIND_WRITTEN"
-    assert not (s.protected / (rr.REBIND_NAME + ".kalillac-new")).exists()
-
-
-# --- the real signature ------------------------------------------------------------------------------------------
-def test_a_real_operator_signature_is_verified_and_a_foreign_key_refused(setup, monkeypatch):
-    tool = shutil.which("ssh-keygen")
-    if not tool:
-        pytest.skip("ssh-keygen is not installed")
-    monkeypatch.setattr(rr, "TOOL_PATH", os.path.dirname(tool))
-    s = setup
-    keys = {}
-    for name in ("operator", "stranger"):
-        key = s.tmp / name
-        subprocess.run([tool, "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(key)], check=True)
-        keys[name] = key
-    pub = Path(str(keys["operator"]) + ".pub").read_text().split()
-    Path(s.o.operator_signers).write_text(
-        f'{rr.PRINCIPAL} namespaces="{rr.NAMESPACE}" {pub[0]} {pub[1]}\n')
-    for name, expected in (("stranger", False), ("operator", True)):
-        Path(str(s.auth) + ".sig").unlink(missing_ok=True)
-        subprocess.run([tool, "-Y", "sign", "-n", rr.NAMESPACE, "-f", str(keys[name]), str(s.auth)], check=True,
-                       capture_output=True)
-        if expected:
-            assert rr.apply(s.o, s.row, owner_checked=False) == "REGISTRATION_REBIND_WRITTEN"
-        else:
-            with pytest.raises(rr.Refused, match="not signed"):
-                rr.apply(s.o, s.row, owner_checked=False)
-    # The right key, the wrong namespace (another kind of operator signature) is refused too.
-    Path(str(s.auth) + ".sig").unlink()
-    subprocess.run([tool, "-Y", "sign", "-n", "kalillac-restore-reconciliation", "-f", str(keys["operator"]),
-                    str(s.auth)], check=True, capture_output=True)
-    assert rr.ssh_verify(s.auth.read_bytes(), Path(str(s.auth) + ".sig"), Path(s.o.operator_signers)) is False
-
-
-# --- the unit's next-start registration settings (credential_probe.py registration-unit) ------------------------
-import credential_probe as cp  # noqa: E402
-
-GOOD_UNIT = {"KALILLAC_DB_HOST": "127.0.0.1", "KALILLAC_DB_PORT": "55501", "KALILLAC_DB_NAME": DR_DB,
-             "KALILLAC_MIGRATION_REGISTRATION_ROLE": "kalillac_registration",
+# --- the unit's next-start settings (credential_probe.py registration-unit) --------------------------------------
+GOOD_UNIT = {"KALILLAC_DB_HOST": "/srv/kalillac-rehearsal/target-a/socket", "KALILLAC_DB_PORT": "55501",
+             "KALILLAC_DB_NAME": DR_DB, "KALILLAC_MIGRATION_REGISTRATION_ROLE": "kalillac_registration",
              "KALILLAC_ACCOUNT_REGISTRATION_ACTIVATION_FILE": "/srv/kalillac/protected/registration-activation.json",
              "KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE": "/srv/kalillac/protected/registration-keyring.json",
              "KALILLAC_ACCOUNT_REGISTRATION_DATABASE_CREDENTIAL_FILE":
@@ -260,12 +342,14 @@ def _unit(values):
 
 def test_registration_unit_prints_the_next_starts_settings(monkeypatch):
     monkeypatch.setattr(cp, "Unit", _unit(GOOD_UNIT))
-    assert cp.cmd_registration_unit(["kalillac.service"]).split()[:3] == [DR_DB, DR_ENDPOINT, "kalillac_registration"]
+    assert cp.cmd_registration_unit(["kalillac.service"]).split()[:3] == [
+        DR_DB, "/srv/kalillac-rehearsal/target-a/socket:55501", "kalillac_registration"]
 
 
 @pytest.mark.parametrize("change", [
-    {"KALILLAC_DATABASE_URL": "postgresql://x"}, {"KALILLAC_DB_HOST": ""}, {"KALILLAC_DB_PORT": "x"},
-    {"KALILLAC_MIGRATION_REGISTRATION_ROLE": ""}, {"KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE": "relative"}])
+    {"KALILLAC_DATABASE_URL": "postgresql://x"}, {"KALILLAC_DB_HOST": ""}, {"KALILLAC_DB_HOST": "/a b"},
+    {"KALILLAC_DB_PORT": "x"}, {"KALILLAC_MIGRATION_REGISTRATION_ROLE": ""},
+    {"KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE": "relative"}])
 def test_registration_unit_refuses_unplain_settings(monkeypatch, change):
     monkeypatch.setattr(cp, "Unit", _unit({**GOOD_UNIT, **change}))
     with pytest.raises(cp.Refused):

@@ -829,27 +829,45 @@ Every later release window (`window.sh`) rotates the registration login like any
 password into the JSON credential, in the 43-character form the bootstrap requires.
 
 The registration evidence binds the activated database name and endpoint; a recovery target is always another
-(`kalillac_dr_*`, a non-production port). A restore with active registration is carried only through
-`registration_rebind.py` and `REGISTRATION_REBIND_AUTHORIZATION`: a file the recovery operator signs offline
-(`ssh-keygen -Y sign -n kalillac-registration-rebind`, principal `kalillac-recovery-operator`, verified against the
-handoff's operator signers), one line each:
+(`kalillac_dr_*`, a non-production port, served on its socket directory). A restore with active registration is
+carried only through `registration_rebind.py` and `REGISTRATION_REBIND_AUTHORIZATION`, a file the recovery
+operator signs offline with the key in the fixed owner policy `/etc/kalillac/recovery/operator_signers`
+(`ssh-keygen -Y sign -n kalillac-registration-rebind`, principal `kalillac-recovery-operator`). The policy is never
+a handoff argument, and it must share no key with the machine-attestation allowlist
+`/etc/kalillac/recovery/allowed_signers`. The file has one line each:
 
-    kalillac-registration-rebind v1
+    kalillac-registration-rebind v2
     point=<the restore point>
     target=<restorecheck's target_identity: system identifier:database oid>
+    recovery_target=<the id deploy/recovery registered for RECOVERY_TARGET>
     database=<DB_NAME>
-    endpoint=<the unit's KALILLAC_DB_HOST:KALILLAC_DB_PORT>
+    endpoint=<RECOVERY_TARGET/socket:port, the unit's KALILLAC_DB_HOST:KALILLAC_DB_PORT>
     deployment=<DEPLOYMENT_ID>
     activation_id=<registration-activation.json's activation_id>
     evidence_sha256=<its evidence_sha256>
 
-The handoff checks it in preflight against the live receipt, the protected files and the qualified target (nothing
-changes on refusal), writes `registration-activation.json.rebind.json` once behind the traffic fence (a halted rerun
-accepts only the identical file), and requires the live email-first registration contract before exposure. The
-release accepts the rebind only on the live `target_identity` it names. The activation, evidence, keyring and
-receipt are never rewritten. `REGISTRATION_PROTECTED_DIR` is not in the recovery point: restore it from custody
-first on another host. Remove the rebind file before the original database serves again. Keep public C2R off until
-this path has been exercised on an activated rehearsal restore.
+How the authorization is checked and used:
+
+* **Acquisition.** The authorization, its signature and both allowlists are opened from `/` without following links,
+  under root-owned ancestors that are not writable by others. They are read once and verified as those exact bytes,
+  and refused if they change during verification.
+* **Preflight.** The handoff checks the authorization against the live receipt, the protected files, the qualified
+  target and the registered recovery target. Nothing changes on refusal.
+* **Publication.** It writes `registration-activation.json.rebind.json` behind the traffic fence. The write uses a
+  temporary file, then a no-clobber link, then unlink and fsync. An identical retry completes any interrupted state;
+  other bytes are refused.
+* **Exposure.** It requires the live email-first registration contract before exposure.
+* **What the release accepts.** The release accepts the rebind only on the live `target_identity` it names, served
+  from that registered target's socket directory. The target's root device and inode, and its registration file's
+  inode and ctime, must be unchanged.
+
+**Trust boundary.** A physical copy of the database and of the recovery artifacts is refused anywhere else, and
+also at the same path once the target registration is copied, re-created or absent. Cloning the whole trusted
+recovery host, or replacing the cluster behind that socket on it, is outside this check.
+
+The activation, evidence, keyring and receipt are never rewritten. `REGISTRATION_PROTECTED_DIR` is not in the
+recovery point: restore it from custody first on another host. Remove the rebind file before the original database
+serves again. Keep public C2R off until this path has been exercised on an activated rehearsal restore.
 
 On failure after a billing profile's exposure (phase `exposed`), nothing is rolled back: billing stays on under
 the profile, the service keeps running (started again if it stopped), the writers run, and the run ends
