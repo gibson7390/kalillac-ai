@@ -28,16 +28,24 @@ finish() {
                 emit "DIAG provision apt-command-failed"
             fi
         fi
-        emit "RESULT $phase FAIL $step exit=$rc"
-    elif [[ $phase == provision ]]; then
-        emit 'RESULT provision PASS'
-    else
-        return
     fi
-    sync
-    systemctl --no-block poweroff
+    if ! timeout --kill-after=2s 10s sync >"$work/shutdown.log" 2>&1; then
+        emit "DIAG $phase shutdown-sync-failed"
+        if ((rc == 0)); then rc=1; step=shutdown; fi
+    fi
+    if ((rc == 0)); then emit "RESULT $phase PASS"
+    else emit "RESULT $phase FAIL $step exit=$rc"; fi
+    emit "CHECK $phase shutdown-requested"
+    if ! timeout --kill-after=2s 10s systemctl --no-block poweroff >>"$work/shutdown.log" 2>&1; then
+        emit "DIAG $phase poweroff-request-failed"
+        if ((rc == 0)); then rc=1; fi
+    fi
+    exit "$rc"
 }
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 stage admission
 [[ $EUID == 0 && $(ps -p 1 -o comm=) == systemd ]]
 systemd-detect-virt --vm --quiet
@@ -85,7 +93,10 @@ for ((i=0; i<20; i++)); do
 done
 mkdir -p "$work/input"
 mount -o ro,nodev,nosuid,noexec /dev/disk/by-label/MAINT_CI "$work/input"
-install -m 0700 "$work/input/guest.sh" "$work/guest.sh"
+scenario=$(<"$work/input/case")
+case "$scenario" in clean|mount-refusal|state-failure|early-failure|late-failure) ;; *) exit 2 ;; esac
+phase=$scenario
+install -m 0700 "$work/input/guest.sh" "$work/input/guest-session.sh" "$work/"
 umount "$work/input"
 stage protected-session
-tmux -S /root/kalillac-maint.tmux new-session -d -s qualification "$work/guest.sh"
+/bin/bash "$work/guest-session.sh" supervise "$scenario" "$work" >/dev/ttyS0

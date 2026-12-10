@@ -34,9 +34,10 @@ def materialize(filename, digest, *keys):
 
 
 materialize("archive.tar.gz", sys.argv[2], "MAINT_V3_PART_1", "MAINT_V3_PART_2")
-materialize("guest.sh", "2ff5ee2266939f1d04a8b4df9c1b1e4e4727d9370c026d1302677c07afb29a98", "MAINT_V3_SCENARIOS")
+materialize("guest.sh", "e227da6f39d4747d89765e72768a7d4e5cf2a5a34a8149cb3f71cfbc4f147fd5", "MAINT_V3_SCENARIOS")
 PY
 unset MAINT_V3_PART_1 MAINT_V3_PART_2 MAINT_V3_SCENARIOS
+install -m 0700 "$here/guest-session.sh" "$work/input/guest-session.sh"
 
 free_mib() { df -Pm "$work" | awk 'NR == 2 {print $4}'; }
 memory_mib=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
@@ -182,14 +183,10 @@ boot() {
     local case_name=$1 disk=$2 iso=$3 limit=$4 network=$5 rc=0 observed=''
     local console="$work/$case_name.console"
     vm_command "$disk" "$iso" "$console" "$network"
-    timeout --kill-after=10s "$limit" "${vm[@]}" >"$work/$case_name.qemu" 2>&1 || rc=$?
+    python3 -I "$here/serial-watch.py" "$console" "$work/$case_name.records" "$work/$case_name.qemu" \
+        timeout --kill-after=10s "$limit" "${vm[@]}" || rc=$?
     report_qemu "$case_name" "$network"
-    if [[ -f $console ]]; then
-        observed=$(tail -c 65536 "$console" | tr -d '\r' |
-            sed -nE '/^MAINT_CI (CHECK|DIAG|STAGE|RESULT|TOOL) [a-zA-Z0-9 ._:+~=-]{1,150}$/p' |
-            tail -n 80)
-        [[ -z $observed ]] || printf '%s\n' "$observed"
-    fi
+    if [[ -f $work/$case_name.records ]]; then observed=$(<"$work/$case_name.records"); fi
     printf '%s qemu_exit=%s remaining_disk_mib=%s\n' "$case_name" "$rc" "$(free_mib)"
     if ((rc == 124 || rc == 137)); then
         printf 'MAINT_CI DIAG %s guest-deadline limit-seconds=%s\n' "$case_name" "$limit"
@@ -206,7 +203,10 @@ boot() {
                 }'
         fi
     fi
-    ((rc == 0)) && [[ $(grep -Fxc "MAINT_CI RESULT $case_name PASS" <<<"$observed") == 1 ]]
+    ((rc == 0)) &&
+        [[ $(grep -Fxc "MAINT_CI CHECK $case_name shutdown-requested" <<<"$observed") == 1 ]] &&
+        [[ $(grep -Fxc "MAINT_CI RESULT $case_name PASS" <<<"$observed") == 1 ]] &&
+        ! grep -Fxq "MAINT_CI DIAG $case_name poweroff-request-failed" <<<"$observed"
 }
 
 # Before the package is attached, permit outbound-only networking for Ubuntu
@@ -221,8 +221,16 @@ for case_name in clean mount-refusal state-failure early-failure late-failure; d
     printf '%s\n' "$case_name" >"$work/input/case"
     genisoimage -quiet -R -V MAINT_CI -o "$work/input.iso" "$work/input"
     qemu-img create -q -f qcow2 -F qcow2 -b "$work/provisioned.qcow2" "$work/case.qcow2"
-    if ! boot "$case_name" "$work/case.qcow2" "$work/input.iso" 300 offline; then failed=1; fi
+    case_failed=0
+    boot "$case_name" "$work/case.qcow2" "$work/input.iso" 300 offline || case_failed=1
     rm -- "$work/case.qcow2" "$work/input.iso"
+    if ((case_failed)); then
+        failed=1
+        if ! grep -Fsxq "MAINT_CI CHECK $case_name scenario-entered" "$work/$case_name.records"; then
+            printf 'MAINT_CI DIAG %s common-startup-failure remaining-scenarios-skipped\n' "$case_name"
+            break
+        fi
+    fi
 done
 ((failed == 0))
 printf 'MAINTENANCE_V3_QUALIFICATION_PASS %s\n' "$archive_sha"
