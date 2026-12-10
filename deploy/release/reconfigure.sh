@@ -555,16 +555,6 @@ reg_tool() {
         --protected-dir "$REGISTRATION_PROTECTED_DIR" --login-credential "$REG_LOGIN_FILE" --run-dir "$REG_RUN_DIR" \
         --release-cwd "$NEW_CWD" --venv-python "$VENV_PYTHON" --expect-latch active
 }
-# GET /api/account/registration-contract through process <pid>'s listener: email-first-v1, echoing a fresh nonce.
-verify_registration_contract() {
-    local nonce out
-    nonce=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
-    out=$(curl -sS --max-time 10 -H "X-Kalillac-Registration-Nonce: $nonce" -w ' %{http_code}' \
-          "$LOCAL_BASE/api/account/registration-contract") || return 1
-    [[ $out == "{\"contract\":\"email-first-v1\",\"nonce\":\"$nonce\"} 200" ]] \
-        || { log "registration contract: ${out:0:120}"; return 1; }
-    log "registration contract: email-first-v1 (registration V2 started with the activated database)"
-}
 
 # Stripe's secrets reach the service only as systemd credentials. With billing on, the service loads
 # stripe_secret_key and stripe_webhook_secret (LoadCredential=, kalillac_billing/config.py reads them from

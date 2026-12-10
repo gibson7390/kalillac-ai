@@ -237,6 +237,28 @@ def cmd_db_user(args: list[str]) -> str:
     return f"{user} {'enabled' if enabled else 'disabled'}"
 
 
+def cmd_registration_unit(args: list[str]) -> str:
+    """What the unit's NEXT start gives registration_startup (restore-handoff.sh, the service stopped): the database
+    name and host:port its ordinary URL is built from, its registration role and the three protected file settings.
+    Non-secret values only; refused when KALILLAC_DATABASE_URL would override the component settings."""
+    (unit_name,) = args
+    values = Unit(unit_name).environment()["values"]
+    if values.get("KALILLAC_DATABASE_URL", "").strip():
+        raise Refused(f"{unit_name} sets KALILLAC_DATABASE_URL: registration needs KALILLAC_DB_HOST/PORT/NAME")
+    host = values.get("KALILLAC_DB_HOST", "").strip()
+    port = values.get("KALILLAC_DB_PORT", "").strip() or "5432"
+    name = values.get("KALILLAC_DB_NAME", "").strip() or "kalillac"
+    role = values.get("KALILLAC_MIGRATION_REGISTRATION_ROLE", "").strip()
+    files = [values.get(k, "").strip() for k in ("KALILLAC_ACCOUNT_REGISTRATION_ACTIVATION_FILE",
+                                                 "KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE",
+                                                 "KALILLAC_ACCOUNT_REGISTRATION_DATABASE_CREDENTIAL_FILE")]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}", host) or not re.fullmatch(r"[0-9]{1,5}", port) \
+            or not ROLE_RE.match(name) or not ROLE_RE.match(role) \
+            or not all(f.startswith("/") and not re.search(r"\s", f) for f in files):
+        raise Refused(f"{unit_name} does not set plain registration settings (host, port, name, role, the three files)")
+    return " ".join([name, f"{host}:{port}", role, *files])
+
+
 def cmd_load_credentials(args: list[str]) -> str:
     (unit_name,) = args
     lines = []
@@ -603,7 +625,7 @@ def cmd_env_secret(args: list[str]) -> str:
 
 COMMANDS = {"unit": cmd_unit, "db-user": cmd_db_user, "load-credentials": cmd_load_credentials, "process": cmd_process, "scram": cmd_scram,
             "authenticate": cmd_authenticate, "stripe-unit": cmd_stripe_unit, "stripe-process": cmd_stripe_process,
-            "env-secret": cmd_env_secret}
+            "env-secret": cmd_env_secret, "registration-unit": cmd_registration_unit}
 
 
 def main(argv: list[str]) -> int:

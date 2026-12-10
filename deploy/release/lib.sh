@@ -1174,6 +1174,16 @@ b64 = lambda raw: base64.b64encode(raw).decode()
 sys.stdout.write("SCRAM-SHA-256$%d:%s$%s:%s" % (rounds, b64(salt), b64(hashlib.sha256(client).digest()), b64(server)))'
 }
 readonly SCRAM_RE='^SCRAM-SHA-256\$4096:[A-Za-z0-9+/]{22}==\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$'
+# GET /api/account/registration-contract through process <pid>'s listener: email-first-v1, echoing a fresh nonce.
+verify_registration_contract() {
+    local nonce out
+    nonce=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+    out=$(curl -sS --max-time 10 -H "X-Kalillac-Registration-Nonce: $nonce" -w ' %{http_code}' \
+          "$LOCAL_BASE/api/account/registration-contract") || return 1
+    [[ $out == "{\"contract\":\"email-first-v1\",\"nonce\":\"$nonce\"} 200" ]] \
+        || { log "registration contract: ${out:0:120}"; return 1; }
+    log "registration contract: email-first-v1 (registration V2 started with the activated database)"
+}
 # Registration V2 (R-d): once the database's registration activation is recorded, the registration login's password is
 # also in REGISTRATION_PROTECTED_DIR/registration-credential.json, the JSON credential registration V2 logs in with
 # (format_version, role, database_instance_id, deployment_id, password: 32 random bytes in canonical unpadded

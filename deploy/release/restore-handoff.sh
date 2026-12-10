@@ -461,6 +461,22 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 log "Preflight"
 require_root_and_tools
 for tool in psql systemd-run timeout pgrep; do command -v "$tool" >/dev/null || die "missing tool: $tool"; done
+# registration_rebind <check|apply>: the restored receipt (read live) against the protected activation and the
+# operator's authorization for this point, target (IDENTITY), DB_NAME, the unit's endpoint and DEPLOYMENT_ID.
+registration_rebind() {
+    local row out
+    row=$(psql_ro "SELECT json_build_object('state', state, 'database_instance_id', database_instance_id,
+          'activation_id', activation_id, 'cutover_id', cutover_id, 'deployment_id', deployment_id,
+          'evidence_sha256', evidence_sha256, 'legacy_unverified_count', legacy_unverified_count)
+          FROM $DB_SCHEMA.account_registration_activation") || { log "the restored registration receipt cannot be read"; return 1; }
+    out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/registration_rebind.py" "$1" --protected-dir "$REGISTRATION_PROTECTED_DIR" \
+          --authorization "$REGISTRATION_REBIND_AUTHORIZATION" --operator-signers "$OPERATOR_SIGNERS" \
+          --point "$RESTORE_POINT" --target-identity "$IDENTITY" --database "$DB_NAME" --endpoint "$reg_endpoint" \
+          --deployment-id "$DEPLOYMENT_ID" --role "$reg_role" <<<"$row")
+    log "registration rebind ($1): $out"
+    [[ $out == REGISTRATION_REBIND_READY || $out == REGISTRATION_REBIND_WRITTEN || $out == REGISTRATION_REBIND_PRESENT ]]
+}
+
 UNVERIFIED_HALT=$ROLLBACK_PARENT/restore-handoff-unverified-$DB_NAME
 [[ ! -e $UNVERIFIED_HALT && ! -L $UNVERIFIED_HALT ]] \
     || die "an earlier handoff halted without showing its fence ($UNVERIFIED_HALT): establish it by hand, re-enable $SERVICE if it was enabled, then remove that record"
@@ -486,13 +502,29 @@ else
     traffic_fence_ready
 fi
 acquire_deploy_lock
-# Registration's receipt binds the old database name, endpoint and deployment. This handoff rebinds V1
-# authority, but has no corresponding registration rebind. Stop before touching a qualified restore.
+# Registration's receipt binds the database name and endpoint it was activated on; a recovery target has its own.
+# Active registration is carried only through registration_rebind.py: the recovery operator's signed authorization
+# (REGISTRATION_REBIND_AUTHORIZATION, its .sig beside it, verified against the operator signers) for exactly this
+# point, qualified target, database, endpoint and deployment. Checked in this preflight (nothing changed on refusal),
+# written behind the traffic fence before the start, and proven by the live registration contract before exposure.
 registration_state=$(psql_ro "SELECT state FROM $DB_SCHEMA.account_registration_activation") \
     || die "the restored registration state cannot be read"
+REG_ACTIVE=0
 case $registration_state in
     unactivated) ;;
-    active_zero_legacy) die "this handoff cannot rebind active registration to a new database and deployment" ;;
+    active_zero_legacy)
+        [[ -n ${REGISTRATION_PROTECTED_DIR:-} && -n ${REGISTRATION_REBIND_AUTHORIZATION:-} ]] \
+            || die "registration is active: REGISTRATION_PROTECTED_DIR and a signed REGISTRATION_REBIND_AUTHORIZATION are required"
+        reg_unit=$(credential_probe registration-unit "${SERVICE%.service}.service") \
+            || die "registration is active: the unit's registration settings cannot be read: $(tail -n 1 <<<"$reg_unit")"
+        read -r reg_name reg_endpoint reg_role reg_activation reg_keyring reg_credential <<<"$reg_unit"
+        [[ $reg_name == "$DB_NAME" && $reg_role == "${REGISTRATION_ROLE:-kalillac_registration}" \
+           && " $POST_MIGRATION_LOGIN_ROLES " == *" $reg_role "* \
+           && $reg_activation == "$REGISTRATION_PROTECTED_DIR/registration-activation.json" \
+           && $reg_keyring == "$REGISTRATION_PROTECTED_DIR/registration-keyring.json" \
+           && $reg_credential == "$REGISTRATION_PROTECTED_DIR/registration-credential.json" ]] \
+            || die "registration is active: the unit's next start does not name DB_NAME, REGISTRATION_ROLE and REGISTRATION_PROTECTED_DIR's files"
+        REG_ACTIVE=1 ;;
     *) die "the restored registration state is unrecognized" ;;
 esac
 # The recovery authority: a live qualification of exactly this point, evidence and target, or, on a rerun of a
@@ -529,6 +561,7 @@ FILESTORE=$(restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT"
 [[ $FILESTORE =~ ^files=([0-9]+)\ bytes=[0-9]+\ tree=[0-9a-f]{64}$ ]] || die "the FileStore binding is unreadable"
 RESTORED_FILES=${BASH_REMATCH[1]}
 log "FileStore: $RECOVERY_FILES_ROOT holds exactly the point's restored FileStore ($FILESTORE)"
+((REG_ACTIVE == 0)) || registration_rebind check || die "registration is active and this restore is not authorized to carry it"
 log "Preflight passed: restored database at $DB_REVISION, release $RELEASE_SHORT, deployment $DEPLOYMENT_ID, latch [$latch]"
 
 ROLLBACK_DIR=$ROLLBACK_PARENT/restore-handoff-$RELEASE_SHORT-$TS
@@ -593,6 +626,10 @@ judged=$(restore_binding reconciled "$ROLLBACK_DIR/state/reconcile-dry-run.txt" 
 log "reconciled: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-apply.txt") ($judged)"
 
 # ================================================================ 5. qualified startup (still fenced)
+if ((REG_ACTIVE)); then
+    PHASE=registration
+    registration_rebind apply || die "the registration rebind could not be written"
+fi
 PHASE=started
 [[ $(restore_identity) == "$IDENTITY" ]] || die "the database is no longer the qualified restore target"
 systemctl start "$SERVICE"
@@ -607,6 +644,7 @@ verify_process_isolation "$NEW_PID" required
 db_check
 [[ $(v1_latch) == "active $DEPLOYMENT_ID $RELEASE_COMMIT" ]] || die "the V1 latch changed while the service started"
 listener_owned_by "$NEW_PID" || die "port $LISTEN_PORT is not held by $NEW_PID"
+((REG_ACTIVE == 0)) || verify_registration_contract || die "registration V2 did not start on the restored database"
 traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
 
 # ================================================================ 6. public exposure

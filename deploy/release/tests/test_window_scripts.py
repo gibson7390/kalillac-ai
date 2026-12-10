@@ -392,10 +392,11 @@ def test_the_restore_handoff_order_fenced_until_verified():
         "runtime_credential_loaders_stopped", "runtime_credentials_ok", "e2_inputs_ok", "service_context",
         "v1_latch", "acquire_deploy_lock",
         'SELECT state FROM $DB_SCHEMA.account_registration_activation',
-        'unactivated) ;;', 'active_zero_legacy) die "this handoff cannot rebind active registration',
+        'unactivated) ;;', 'active_zero_legacy)', 'credential_probe registration-unit', 'REG_ACTIVE=1 ;;',
         'restorecheck "${fenced[@]}"', "restore_binding qualified",      # the live qualification, judged whole
         'restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME"',
         '--identity "$IDENTITY" --files-root "$RECOVERY_FILES_ROOT"',     # the qualified database's own cluster
+        '((REG_ACTIVE == 0)) || registration_rebind check || die',        # authorized for this target, read-only
         "traffic_fence_on",                                              # 1. nothing public from here
         "restore_fence_holds rotation $POST_MIGRATION_LOGIN_ROLES",       # the actual fence, before any change
         "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",
@@ -407,10 +408,12 @@ def test_the_restore_handoff_order_fenced_until_verified():
         'reconcile apply --apply --expect-stripe-mode "$STRIPE_MODE" --include-active --expect-target "$IDENTITY"',
         "restore_binding reconciled",                                    # per account, not the exit code
         '--identity "$IDENTITY") \\',                                  # every account, on the qualified target
+        'registration_rebind apply || die',                               # behind the fence, before the start
         '[[ $(restore_identity) == "$IDENTITY" ]]',                     # still the qualified target
         'systemctl start "$SERVICE"', "wait_healthy", 'runtime_credentials_consumed "$ROTATED_AT" "$NEW_PID"',
         'restored_filestore_served "$NEW_PID" || die',                  # the FileStore restored with it
         "verify_running", "verify_flags", "verify_process_isolation", "db_check",
+        '((REG_ACTIVE == 0)) || verify_registration_contract || die',   # registration V2 live, still fenced
         "traffic_fence_proven running",                                  # the fence shown on the public path
         "traffic_fence_off",                                             # 6. exposure only after all of it
         "verify_public", "DONE=1", "KALILLAC_RESTORE_HANDOFF_COMPLETE"])
