@@ -34,7 +34,7 @@ def materialize(filename, digest, *keys):
 
 
 materialize("archive.tar.gz", sys.argv[2], "MAINT_V3_PART_1", "MAINT_V3_PART_2")
-materialize("guest.sh", "e227da6f39d4747d89765e72768a7d4e5cf2a5a34a8149cb3f71cfbc4f147fd5", "MAINT_V3_SCENARIOS")
+materialize("guest.sh", "be7cf7954d09bb52425a463392c67a72624b51199eaeece46a8a68feb2445e92", "MAINT_V3_SCENARIOS")
 PY
 unset MAINT_V3_PART_1 MAINT_V3_PART_2 MAINT_V3_SCENARIOS
 install -m 0700 "$here/guest-session.sh" "$work/input/guest-session.sh"
