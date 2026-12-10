@@ -7,13 +7,30 @@ work=/run/qualification-bootstrap
 mkdir -p "$work"
 phase=$1
 step=admission
+emit() { printf '\nMAINT_CI %s\n' "$*" >/dev/ttyS0; }
+stage() {
+    step=$1
+    emit "STAGE $phase $step"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
     if ((rc != 0)); then
-        printf 'MAINT_CI RESULT %s FAIL %s exit=%s\n' "$phase" "$step" "$rc" >/dev/ttyS0
+        if [[ $step == apt-update || $step == apt-install ]]; then
+            if grep -Eqi 'Temporary failure resolving|Could not resolve' "$work/apt.log"; then
+                emit "DIAG provision apt-dns-failure"
+            elif grep -Eqi 'Could not connect|Connection timed out|Network is unreachable' "$work/apt.log"; then
+                emit "DIAG provision apt-network-failure"
+            elif grep -Eqi 'Unable to locate package|no installation candidate' "$work/apt.log"; then
+                emit "DIAG provision apt-package-unavailable"
+            else
+                emit "DIAG provision apt-command-failed"
+            fi
+        fi
+        emit "RESULT $phase FAIL $step exit=$rc"
     elif [[ $phase == provision ]]; then
-        printf 'MAINT_CI RESULT provision PASS\n' >/dev/ttyS0
+        emit 'RESULT provision PASS'
     else
         return
     fi
@@ -21,20 +38,22 @@ finish() {
     systemctl --no-block poweroff
 }
 trap finish EXIT
+stage admission
 [[ $EUID == 0 && $(ps -p 1 -o comm=) == systemd ]]
 systemd-detect-virt --vm --quiet
 
 if [[ $phase == provision ]]; then
-    step=dependencies
+    stage apt-update
     export DEBIAN_FRONTEND=noninteractive
-    apt-get -o Acquire::Retries=0 update >"$work/apt.log" 2>&1
+    apt-get -o Acquire::Retries=0 -o APT::Update::Error-Mode=any update >"$work/apt.log" 2>&1
+    stage apt-install
     apt-get -o Acquire::Retries=0 install -y --no-install-recommends \
-        age cryptsetup curl git nginx nftables openssl postgresql-16 python3 rsync tmux >>"$work/apt.log" 2>&1
-    step=guest-capacity
+        age cryptsetup curl git nginx nftables openssl postgresql-16 python3 rsync tmux >"$work/apt.log" 2>&1
+    stage guest-capacity
     free_mib=$(df -Pm / | awk 'NR == 2 { print $4 }')
+    emit "CHECK provision root-available-mib $free_mib"
     ((free_mib >= 24576))
-    printf 'MAINT_CI CHECK provision root-available-mib %s\n' "$free_mib" >/dev/ttyS0
-    step=guest-service
+    stage guest-service
     systemctl disable systemd-networkd-wait-online.service >>"$work/apt.log" 2>&1
     touch /etc/cloud/cloud-init.disabled
     cat >/etc/systemd/system/maintenance-ci.service <<'UNIT'
@@ -55,8 +74,11 @@ UNIT
     exit 0
 fi
 
+stage offline-network
 [[ $phase == case && $(ls -A /sys/class/net) == lo ]]
-step=readonly-input
+stage postgres-admission
+systemctl is-active --quiet postgresql@16-main.service
+stage readonly-input
 for ((i=0; i<20; i++)); do
     [[ ! -b /dev/disk/by-label/MAINT_CI ]] || break
     sleep 1
@@ -65,5 +87,5 @@ mkdir -p "$work/input"
 mount -o ro,nodev,nosuid,noexec /dev/disk/by-label/MAINT_CI "$work/input"
 install -m 0700 "$work/input/guest.sh" "$work/guest.sh"
 umount "$work/input"
-step=protected-session
+stage protected-session
 tmux -S /root/kalillac-maint.tmux new-session -d -s qualification "$work/guest.sh"
