@@ -1,0 +1,31 @@
+name: maintenance-v3-qualification
+
+on:
+  push:
+    branches: ["verify/maintenance/v3.0.0"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maintenance-v3-qualification
+  cancel-in-progress: false
+
+jobs:
+  isolated-guest:
+    if: github.repository == 'gibson7390/kalillac-ai' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: maintenance-v3-qualification
+    steps:
+      - name: Check out the exact verification commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Run the pinned maintenance package in disposable Ubuntu guests
+        env:
+          MAINT_V3_PART_1: ${{ secrets.MAINT_V3_PART_1 }}
+          MAINT_V3_PART_2: ${{ secrets.MAINT_V3_PART_2 }}
+          MAINT_V3_SCENARIOS: ${{ secrets.MAINT_V3_SCENARIOS }}
+        run: bash .github/scripts/maintenance-v3/run.sh
