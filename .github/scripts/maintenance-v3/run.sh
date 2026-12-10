@@ -37,7 +37,7 @@ materialize("archive.tar.gz", sys.argv[2], "MAINT_V3_PART_1", "MAINT_V3_PART_2")
 materialize("guest.sh", "be7cf7954d09bb52425a463392c67a72624b51199eaeece46a8a68feb2445e92", "MAINT_V3_SCENARIOS")
 PY
 unset MAINT_V3_PART_1 MAINT_V3_PART_2 MAINT_V3_SCENARIOS
-install -m 0700 "$here/guest-session.sh" "$work/input/guest-session.sh"
+install -m 0700 "$here/guest-session.py" "$work/input/guest-session.py"
 
 free_mib() { df -Pm "$work" | awk 'NR == 2 {print $4}'; }
 memory_mib=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
@@ -179,6 +179,27 @@ if ! kvm_available || ! probe kvm; then
 fi
 printf 'QEMU admitted accelerator=%s cpu=%s memory_mib=2048 vcpus=2 machine=pc\n' "$accel" "$cpu"
 
+case_evidence() {
+    local name=$1 records=$2 specific step
+    case "$name" in
+        clean) specific=encrypted-postgresql-state-and-credential-bind ;;
+        mount-refusal) specific=live-mounts-refused-before-changes ;;
+        state-failure) specific=app-database-and-edge-unchanged ;;
+        early-failure) specific=archived-stale-counts-not-used ;;
+        late-failure) specific=rollback-after-published-credential-bind ;;
+        *) return 1 ;;
+    esac
+    # Prove entry, case-specific work and completion independently of bootstrap.
+    for step in tmux-launch-ok worker-started driver-started offline-systemd-ext4-no-swap \
+        exact-package installed-utilities fixture-ready scenario-entered "$specific" \
+        scenario-completed driver-exit=0; do
+        if [[ $(grep -Fxc "MAINT_CI CHECK $name $step" <<<"$records") != 1 ]]; then
+            printf 'MAINT_CI DIAG %s required-evidence-missing %s\n' "$name" "$step"
+            return 1
+        fi
+    done
+}
+
 boot() {
     local case_name=$1 disk=$2 iso=$3 limit=$4 network=$5 rc=0 observed=''
     local console="$work/$case_name.console"
@@ -203,10 +224,17 @@ boot() {
                 }'
         fi
     fi
-    ((rc == 0)) &&
-        [[ $(grep -Fxc "MAINT_CI CHECK $case_name shutdown-requested" <<<"$observed") == 1 ]] &&
-        [[ $(grep -Fxc "MAINT_CI RESULT $case_name PASS" <<<"$observed") == 1 ]] &&
-        ! grep -Fxq "MAINT_CI DIAG $case_name poweroff-request-failed" <<<"$observed"
+    if [[ $(grep -Fxc "MAINT_CI CHECK $case_name shutdown-requested" <<<"$observed") != 1 ]]; then
+        printf 'MAINT_CI DIAG %s guest-shutdown-record-missing-or-duplicate\n' "$case_name"
+        return 1
+    fi
+    if grep -Fq "MAINT_CI RESULT $case_name FAIL " <<<"$observed"; then return 1; fi
+    if [[ $(grep -Fxc "MAINT_CI RESULT $case_name PASS" <<<"$observed") != 1 ]]; then
+        printf 'MAINT_CI DIAG %s guest-result-record-missing-or-duplicate\n' "$case_name"
+        return 1
+    fi
+    ((rc == 0)) && ! grep -Fxq "MAINT_CI DIAG $case_name poweroff-request-failed" <<<"$observed" || return 1
+    if [[ $network == offline ]]; then case_evidence "$case_name" "$observed"; fi
 }
 
 # Before the package is attached, permit outbound-only networking for Ubuntu
