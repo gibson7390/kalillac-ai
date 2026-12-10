@@ -71,7 +71,7 @@ def _utc_timestamp(value):
 # Authorized disaster recovery (the only way registration's bound database may change): a protected
 # <activation>.rebind.json, written by deploy/release/registration_rebind.py only after it verified the recovery
 # operator's signed authorization for this recovery point, this exact restored cluster/database (target_identity
-# "<system identifier>:<database oid>"), database name, endpoint and deployment. It binds the original activation
+# "<system identifier>:<database oid>"), registered recovery target, database name, endpoint and deployment. It binds the original activation
 # (ids, deployment, evidence digest) and the original identity, and names the target this process must be serving.
 # The activation, its evidence and the database receipt are never changed, so the rebind cannot create, forge or
 # re-activate anything; it cannot be replayed on another cluster or database (target_identity is read live).
@@ -89,10 +89,33 @@ def _rebind_shape(activation,evidence,rebind,live_target):
     identity=evidence["database_identity"]
     if not isinstance(identity,dict) or rebind["source"]!={"database_name":identity.get("database_name"),"endpoint_identity":identity.get("endpoint_identity")}:raise RegistrationUnavailable()
     target=rebind["target"]
-    if not isinstance(target,dict) or set(target)!={"database_name","endpoint_identity","target_identity"}:raise RegistrationUnavailable()
-    if not all(isinstance(v,str) for v in target.values()) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}",target["database_name"]):raise RegistrationUnavailable()
+    if not isinstance(target,dict) or set(target)!={"database_name","endpoint_identity","target_identity","recovery_target"}:raise RegistrationUnavailable()
+    if not all(isinstance(target[k],str) for k in ("database_name","endpoint_identity","target_identity")) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}",target["database_name"]):raise RegistrationUnavailable()
     if not re.fullmatch(r"[0-9]{1,20}:[0-9]{1,10}",target["target_identity"]) or target["target_identity"]!=live_target:raise RegistrationUnavailable()
     if (target["database_name"],target["endpoint_identity"])==(rebind["source"]["database_name"],rebind["source"]["endpoint_identity"]):raise RegistrationUnavailable()
+
+# The recovery target's own identity, independent of the database and of the recovery point: deploy/recovery's
+# registration file (.kalillac-dr-target.json) in the target root, created on that host by register-target. The
+# rebind records the root's device/inode and the registration file's inode and ctime; the served endpoint must be the
+# target's socket directory. A physical copy of the database (same system identifier and oid) served anywhere else,
+# or with the registration file absent, re-created or copied, is refused. Trust boundary: an actor able to clone the
+# whole trusted recovery host, or to replace the cluster behind this socket on it, is outside what this can detect.
+TARGET_REGISTRATION=".kalillac-dr-target.json"
+ANCHOR_FIELDS={"id","root","root_device","root_inode","registration_inode","registration_ctime_ns"}
+
+def _rebind_anchor(rebind,ordinary):
+    import re,stat as st
+    anchor=rebind["target"]["recovery_target"]
+    if not isinstance(anchor,dict) or set(anchor)!=ANCHOR_FIELDS or not isinstance(anchor["id"],str) or not re.fullmatch("[0-9a-f]{32}",anchor["id"]):raise RegistrationUnavailable()
+    if any(type(anchor[k]) is not int or anchor[k]<0 for k in ANCHOR_FIELDS-{"id","root"}):raise RegistrationUnavailable()
+    root=anchor["root"]
+    if not isinstance(root,str) or not root.startswith("/") or "\0" in root or any(c in ("",".","..") for c in root.split("/")[1:]):raise RegistrationUnavailable()
+    if (ordinary.host or "")!=root+"/socket":raise RegistrationUnavailable()
+    try:
+        r=os.lstat(root);f=os.lstat(root+"/"+TARGET_REGISTRATION)
+    except OSError:raise RegistrationUnavailable() from None
+    if not st.S_ISDIR(r.st_mode) or (r.st_dev,r.st_ino)!=(anchor["root_device"],anchor["root_inode"]):raise RegistrationUnavailable()
+    if not st.S_ISREG(f.st_mode) or f.st_nlink!=1 or (f.st_dev,f.st_ino,f.st_ctime_ns)!=(anchor["root_device"],anchor["registration_inode"],anchor["registration_ctime_ns"]):raise RegistrationUnavailable()
 
 def _evidence_shape(activation,evidence,ordinary,rebind=None):
     import re
@@ -325,6 +348,7 @@ def bootstrap(factory,gateway,env=None):
                 live_target=s.execute(text(TARGET_SQL)).scalar_one()
                 s.rollback()
             _rebind_shape(activation,evidence,rebind,live_target)
+            _rebind_anchor(rebind,ordinary)
         _evidence_shape(activation,evidence,ordinary,rebind)
         canonical=__import__("json").dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
         if hashlib.sha256(canonical).hexdigest()!=activation["evidence_sha256"]:raise RegistrationUnavailable()

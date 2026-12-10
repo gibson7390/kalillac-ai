@@ -18,7 +18,11 @@ from kalillac_accounts.registration_crypto import RegistrationUnavailable
 INSTANCE = "6f1c2f3e-8d4b-4a51-9c3e-2b7d1e0f9a11"
 CUTOVER = "0b6f3c1e-2a4d-4e8f-9c1b-3d5e7f9a1b2c"
 PRODUCTION = make_url("postgresql+psycopg://kalillac_app@127.0.0.1:5432/kalillac")
-RECOVERY = make_url("postgresql+psycopg://kalillac_app@127.0.0.1:55501/kalillac_dr_0123456789abcdef")
+ROOT = "/srv/kalillac-rehearsal/target-a"
+RECOVERY = make_url("postgresql+psycopg://kalillac_app@/kalillac_dr_0123456789abcdef").set(host=ROOT + "/socket",
+                                                                                         port=55501)
+ANCHOR = {"id": "0123456789abcdef" * 2, "root": ROOT, "root_device": 64769, "root_inode": 1310721,
+          "registration_inode": 1310724, "registration_ctime_ns": 1765380000123456789}
 TARGET = "7311234567890123456:16999"
 POINT = "a" * 32
 
@@ -44,8 +48,8 @@ def _documents():
                                             "evidence_sha256")},
               "recovery_point": POINT,
               "source": {"database_name": "kalillac", "endpoint_identity": "127.0.0.1:5432"},
-              "target": {"database_name": "kalillac_dr_0123456789abcdef", "endpoint_identity": "127.0.0.1:55501",
-                         "target_identity": TARGET},
+              "target": {"database_name": "kalillac_dr_0123456789abcdef", "endpoint_identity": ROOT + "/socket:55501",
+                         "target_identity": TARGET, "recovery_target": dict(ANCHOR)},
               "authorization_sha256": "b" * 64}
     return activation, evidence, rebind
 
@@ -70,7 +74,7 @@ def test_an_authorized_rebind_serves_registration_on_the_recovered_database():
 
 def test_with_a_rebind_the_original_or_any_other_database_is_refused():
     activation, evidence, rebind = _documents()
-    other = make_url("postgresql+psycopg://kalillac_app@127.0.0.1:55502/kalillac_dr_0123456789abcdef")
+    other = RECOVERY.set(port=55502)
     for ordinary in (PRODUCTION, other):
         with pytest.raises(RegistrationUnavailable):
             _accepts(activation, evidence, ordinary, rebind)
@@ -128,3 +132,71 @@ def test_a_rebind_does_not_relax_the_evidence_or_activation_checks():
     bad_activation = dict(activation, inventory_at="2026-12-11T00:00:00Z")     # inventory after activation
     with pytest.raises(RegistrationUnavailable):
         _accepts(bad_activation, evidence, RECOVERY, rebind)
+
+
+# --- the recovery target's own identity (outside the database and the recovery point) ---------------------------
+import os
+import shutil
+import sys as _sys
+
+posix_only = pytest.mark.skipif(_sys.platform == "win32", reason="POSIX paths, inodes and ctime")
+
+
+def _target(tmp_path, name="target-a"):
+    root = tmp_path / name
+    (root / "socket").mkdir(parents=True)
+    (root / rs.TARGET_REGISTRATION).write_text('{"id": "x"}')
+    r, f = os.lstat(root), os.lstat(root / rs.TARGET_REGISTRATION)
+    anchor = {"id": "0123456789abcdef" * 2, "root": str(root), "root_device": r.st_dev, "root_inode": r.st_ino,
+              "registration_inode": f.st_ino, "registration_ctime_ns": f.st_ctime_ns}
+    return root, anchor
+
+
+def _anchored(tmp_path):
+    root, anchor = _target(tmp_path)
+    activation, evidence, rebind = _documents()
+    rebind["target"].update(endpoint_identity=f"{root}/socket:55501", recovery_target=anchor)
+    ordinary = RECOVERY.set(host=f"{root}/socket")
+    return root, activation, evidence, rebind, ordinary
+
+
+@posix_only
+def test_the_registered_recovery_target_is_accepted(tmp_path):
+    root, activation, evidence, rebind, ordinary = _anchored(tmp_path)
+    _accepts(activation, evidence, ordinary, rebind)
+    rs._rebind_anchor(rebind, ordinary)
+
+
+@posix_only
+def test_a_physical_clone_at_the_same_endpoint_with_copied_artifacts_is_refused(tmp_path):
+    """The database copy keeps system identifier, oid, receipt, files and rebind; the target registration is
+    another (copied, re-created) or absent, at the very same root path and socket endpoint."""
+    root, activation, evidence, rebind, ordinary = _anchored(tmp_path)
+    _accepts(activation, evidence, ordinary, rebind)                      # same live sysid:oid as the original
+    original = tmp_path / "moved-away"
+    root.rename(original)
+    shutil.copytree(original, root, copy_function=shutil.copy2)          # cloned host tree: registration copied
+    with pytest.raises(RegistrationUnavailable):
+        rs._rebind_anchor(rebind, ordinary)
+    (root / rs.TARGET_REGISTRATION).unlink()                              # registration absent
+    with pytest.raises(RegistrationUnavailable):
+        rs._rebind_anchor(rebind, ordinary)
+    shutil.rmtree(root)
+    with pytest.raises(RegistrationUnavailable):                          # no target at all
+        rs._rebind_anchor(rebind, ordinary)
+
+
+@posix_only
+def test_another_endpoint_or_a_tampered_anchor_is_refused(tmp_path):
+    root, activation, evidence, rebind, ordinary = _anchored(tmp_path)
+    with pytest.raises(RegistrationUnavailable):
+        rs._rebind_anchor(rebind, RECOVERY.set(host="/srv/elsewhere/socket"))
+    for key, value in [("root_inode", 1), ("registration_inode", 1), ("registration_ctime_ns", 1), ("id", "x"),
+                       ("root", str(root) + "/.."), ("root_device", True)]:
+        bad = copy.deepcopy(rebind)
+        bad["target"]["recovery_target"][key] = value
+        with pytest.raises(RegistrationUnavailable):
+            rs._rebind_anchor(bad, ordinary)
+    os.link(root / rs.TARGET_REGISTRATION, root / "second-name")       # an extra link to the registration
+    with pytest.raises(RegistrationUnavailable):
+        rs._rebind_anchor(rebind, ordinary)
