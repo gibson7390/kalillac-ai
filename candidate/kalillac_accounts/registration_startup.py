@@ -68,7 +68,33 @@ def _utc_timestamp(value):
     if parsed.utcoffset()!=timedelta(0):raise RegistrationUnavailable()
     return parsed
 
-def _evidence_shape(activation,evidence,ordinary):
+# Authorized disaster recovery (the only way registration's bound database may change): a protected
+# <activation>.rebind.json, written by deploy/release/registration_rebind.py only after it verified the recovery
+# operator's signed authorization for this recovery point, this exact restored cluster/database (target_identity
+# "<system identifier>:<database oid>"), database name, endpoint and deployment. It binds the original activation
+# (ids, deployment, evidence digest) and the original identity, and names the target this process must be serving.
+# The activation, its evidence and the database receipt are never changed, so the rebind cannot create, forge or
+# re-activate anything; it cannot be replayed on another cluster or database (target_identity is read live).
+REBIND_PURPOSE="kalillac-registration-recovery-rebind"
+REBIND_FIELDS={"format_version","purpose","activation_id","cutover_id","database_instance_id","deployment_id","evidence_sha256","recovery_point","source","target","authorization_sha256"}
+TARGET_SQL=("SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text"
+            " FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
+
+def _rebind_shape(activation,evidence,rebind,live_target):
+    import re
+    if not isinstance(rebind,dict) or set(rebind)!=REBIND_FIELDS or type(rebind["format_version"]) is not int or rebind["format_version"]!=1 or rebind["purpose"]!=REBIND_PURPOSE:raise RegistrationUnavailable()
+    if any(rebind[k]!=activation[k] for k in ("activation_id","cutover_id","database_instance_id","deployment_id","evidence_sha256")):raise RegistrationUnavailable()
+    if not isinstance(rebind["recovery_point"],str) or not re.fullmatch("[0-9a-f]{32}",rebind["recovery_point"]):raise RegistrationUnavailable()
+    if not isinstance(rebind["authorization_sha256"],str) or not re.fullmatch("[0-9a-f]{64}",rebind["authorization_sha256"]):raise RegistrationUnavailable()
+    identity=evidence["database_identity"]
+    if not isinstance(identity,dict) or rebind["source"]!={"database_name":identity.get("database_name"),"endpoint_identity":identity.get("endpoint_identity")}:raise RegistrationUnavailable()
+    target=rebind["target"]
+    if not isinstance(target,dict) or set(target)!={"database_name","endpoint_identity","target_identity"}:raise RegistrationUnavailable()
+    if not all(isinstance(v,str) for v in target.values()) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}",target["database_name"]):raise RegistrationUnavailable()
+    if not re.fullmatch(r"[0-9]{1,20}:[0-9]{1,10}",target["target_identity"]) or target["target_identity"]!=live_target:raise RegistrationUnavailable()
+    if (target["database_name"],target["endpoint_identity"])==(rebind["source"]["database_name"],rebind["source"]["endpoint_identity"]):raise RegistrationUnavailable()
+
+def _evidence_shape(activation,evidence,ordinary,rebind=None):
     import re
     for key in ("database_instance_id","activation_id","cutover_id"):_uuid(activation[key])
     if not isinstance(activation["deployment_id"],str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",activation["deployment_id"]):raise RegistrationUnavailable()
@@ -84,7 +110,8 @@ def _evidence_shape(activation,evidence,ordinary):
     if not isinstance(evidence["aggregates"],dict) or not aggregates(evidence["aggregates"]):raise RegistrationUnavailable()
     identity=evidence["database_identity"]
     if not isinstance(identity,dict) or set(identity)!={"database_instance_id","database_name","endpoint_identity"}:raise RegistrationUnavailable()
-    if identity["database_instance_id"]!=activation["database_instance_id"] or identity["database_name"]!=ordinary.database or identity["endpoint_identity"]!=(ordinary.host or "")+":"+str(ordinary.port or 5432):raise RegistrationUnavailable()
+    bound=identity if rebind is None else rebind["target"]
+    if identity["database_instance_id"]!=activation["database_instance_id"] or bound["database_name"]!=ordinary.database or bound["endpoint_identity"]!=(ordinary.host or "")+":"+str(ordinary.port or 5432):raise RegistrationUnavailable()
     writer=evidence["writer_exclusion"]
     if not isinstance(writer,dict) or set(writer)!={"stopped_release","lease_id","cutover_id"}:raise RegistrationUnavailable()
     if not isinstance(writer["stopped_release"],str) or not re.fullmatch("[0-9a-f]{40}",writer["stopped_release"]) or _uuid(writer["lease_id"])!=writer["lease_id"] or writer["cutover_id"]!=activation["cutover_id"]:raise RegistrationUnavailable()
@@ -291,7 +318,14 @@ def bootstrap(factory,gateway,env=None):
         if not isinstance(activation,dict) or set(activation)!=expected or type(activation["format_version"]) is not int or activation["format_version"]!=1 or type(activation["policy_version"]) is not int or activation["policy_version"]!=1 or type(activation["legacy_unverified_count"]) is not int or activation["legacy_unverified_count"]!=0 or activation["schema_revision"]!="0011_registration_intents":raise RegistrationUnavailable()
         evidence_fields={"query_text","query_sha256","aggregates","database_identity","schema_revision","inventory_at","cutover_id","deployment_id","writer_exclusion"}
         if not isinstance(evidence,dict) or set(evidence)!=evidence_fields:raise RegistrationUnavailable()
-        _evidence_shape(activation,evidence,ordinary)
+        rebind_path=activation_path+".rebind.json"
+        rebind=strict_json(read_protected(rebind_path,8192)) if os.path.lexists(rebind_path) else None
+        if rebind is not None:
+            with factory() as s:
+                live_target=s.execute(text(TARGET_SQL)).scalar_one()
+                s.rollback()
+            _rebind_shape(activation,evidence,rebind,live_target)
+        _evidence_shape(activation,evidence,ordinary,rebind)
         canonical=__import__("json").dumps(evidence,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode()
         if hashlib.sha256(canonical).hexdigest()!=activation["evidence_sha256"]:raise RegistrationUnavailable()
         if hashlib.sha256(evidence["query_text"].encode("utf-8")).hexdigest()!=evidence["query_sha256"]:raise RegistrationUnavailable()
