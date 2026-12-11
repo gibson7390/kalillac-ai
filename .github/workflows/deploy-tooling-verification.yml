@@ -22,11 +22,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Runner caps (owner budget: 40 runner-minutes for this workflow): 18 + 12 + 10. Measured on 40b30cd9 (run
-  # 47596442999): disposable-systemd 7.2 min, preflight-real-application 0.9 min.
+  # Ordinary runner cap is 40 minutes. The dedicated activated handoff qualification cap is 57 minutes.
   disposable-systemd:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-') && 35 || 18 }}
     steps:
       - name: Check out the repository with full history (the package bundles f347e50f..54e38ecf)
         uses: actions/checkout@v4
@@ -92,6 +91,41 @@ jobs:
           sudo python3 -I deploy/release/tests/registration-rebind-rehearsal.py --pg-bin /usr/lib/postgresql/16/bin
           --app-python "$RUNNER_TEMP/probe-venv/bin/python" --db-os-user postgres --app-os-user runner
 
+      - name: Require the complete activated restore handoff
+        if: startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/verify/deploy-tooling/registration-rebind-${GITHUB_SHA:0:8}"
+          test "$GITHUB_EVENT_NAME" = push
+          pin_file=deploy/release/tests/activated-restore-pins.txt
+          test -f "$pin_file" || { echo 'Corrected application, tooling and descriptor pins have not been enrolled'; exit 1; }
+          mapfile -t pins <"$pin_file"
+          [[ ${#pins[@]} == 3 && ${pins[0]} =~ ^application=([a-f0-9]{40})$ ]]
+          release=${BASH_REMATCH[1]}
+          [[ ${pins[1]} =~ ^tooling=([a-f0-9]{40})$ ]]
+          tooling=${BASH_REMATCH[1]}
+          [[ ${pins[2]} =~ ^descriptor_sha256=([a-f0-9]{64})$ ]]
+          descriptor=${BASH_REMATCH[1]}
+          git merge-base --is-ancestor "$release" "$tooling"
+          git merge-base --is-ancestor "$tooling" "$GITHUB_SHA"
+          short=${release:0:8}
+          git show "$tooling:deploy/release/releases/$short.env" | sha256sum --check <(printf '%s  -\n' "$descriptor")
+          tooling_tree="$RUNNER_TEMP/activated-tooling"
+          git worktree add --quiet --detach "$tooling_tree" "$tooling"
+          trap 'git worktree remove --force "$tooling_tree"' EXIT
+          (cd "$tooling_tree" && bash deploy/release/package.sh "$short" "$RUNNER_TEMP/activated-package")
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends age nginx nftables acl
+          "$RUNNER_TEMP/probe-venv/bin/pip" install --quiet -r "$tooling_tree/requirements-production-lock.txt"
+          evidence="$RUNNER_TEMP/activated-handoff-evidence"
+          install -d -m 0755 "$evidence"
+          cp "$RUNNER_TEMP/activated-package/"{PACKAGE.txt,SHA256SUMS} "$evidence/"
+          printf 'integration=%s\ndescriptor_sha256=%s\n' "$GITHUB_SHA" "$descriptor" >"$evidence/identity.txt"
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash deploy/release/tests/activated-restore-fixture.sh \
+            "$RUNNER_TEMP/activated-package" "$RUNNER_TEMP/probe-venv" "$release" "$tooling" |& tee "$evidence/qualification.txt"
+          grep -qx 'ACTIVATED_RESTORE_QUALIFICATION_PASS' "$evidence/qualification.txt"
+
       - name: Disposable-environment stage / activate / rollback verification (real systemd)
         run: >-
           sudo bash deploy/release/tests/disposable-systemd.sh "$RUNNER_TEMP/package" "$RUNNER_TEMP/evidence"
@@ -110,6 +144,7 @@ jobs:
           name: deploy-tooling-evidence
           path: |
             ${{ runner.temp }}/evidence
+            ${{ runner.temp }}/activated-handoff-evidence
             ${{ runner.temp }}/package/SHA256SUMS
             ${{ runner.temp }}/package/PACKAGE.txt
           if-no-files-found: warn
