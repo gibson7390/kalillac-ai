@@ -30,6 +30,7 @@ private=$fixture/private
 probe=$fixture/runtime-check.py
 src=$fixture/source target=$fixture/target
 vault=$fixture/vault snapshot=$fixture/snapshot
+target3=$fixture/target3 snapshot2=$fixture/snapshot2
 short=${release:0:8}
 id=$(openssl rand -hex 5)
 point=$(openssl rand -hex 16)
@@ -39,16 +40,22 @@ deployment=hosted-activated-handoff
 # A recovery is a new deployment: the restored V1 latch and registration activation keep the source's (D1); the
 # recovery runs as its own (D2), authorized by the operator's signed rebind and bound into V1 by the V1 rebind.
 recovery_deployment=hosted-activated-recovery
-source_port=55381 target_port=55382 app_port=55383 tls_port=55384
+# The second recovery restores D2's own state onto a fresh registered target (target3) as D3.
+third_deployment=hosted-activated-recovery-d3
+point3=$(openssl rand -hex 16)
+target3_id=$(openssl rand -hex 16)
+database3=kalillac_dr_${target3_id:0:16}
+source_port=55381 target_port=55382 app_port=55383 tls_port=55384 target3_port=55385
 app=khapp_$id rec=khrec_$id db=khdb_$id edge=khedge_$id
 service=kalillac-deploytest-$id.service
+service3=kalillac-deploytest-$id-d3.service
 edge_service=${service%.service}-nginx.service
 egress=kh_fixture_$id
 appdir=$fixture/releases/kalillac-release-$short
 recovery_etc=/etc/kalillac/recovery
 stage=admission
-source_owner=$rec target_owner=$rec
-mounted=no
+source_owner=$rec target_owner=$rec target3_owner=$rec
+mounted=no mounted2=no
 created_etc=no created_recovery_etc=no installed_signers=no
 users=()
 cleanup() {
@@ -59,8 +66,8 @@ cleanup() {
         printf 'ACTIVATED_FIXTURE_FAILED stage=%s exit=%s\n' "$stage" "$rc"
         systemctl show "$service" "$edge_service" -p Id -p ActiveState -p Result --no-pager 2>/dev/null
     fi
-    systemctl stop "$edge_service" "$service" 2>/dev/null
-    for unit in "$service" "$edge_service"; do
+    systemctl stop "$edge_service" "$service" "$service3" 2>/dev/null
+    for unit in "$service" "$service3" "$edge_service"; do
         rm -f -- "/run/systemd/system/$unit"
     done
     systemctl daemon-reload
@@ -69,6 +76,9 @@ cleanup() {
     fi
     if [[ -f $target/pg/postmaster.pid ]]; then
         runuser -u "$target_owner" -- "$pg/pg_ctl" -D "$target/pg" -m immediate -w -t 15 stop >/dev/null
+    fi
+    if [[ -f $target3/pg/postmaster.pid ]]; then
+        runuser -u "$target3_owner" -- "$pg/pg_ctl" -D "$target3/pg" -m immediate -w -t 15 stop >/dev/null
     fi
     nft delete table inet "$egress" 2>/dev/null
     if [[ -f $private/fence-table ]]; then
@@ -79,7 +89,10 @@ cleanup() {
     fi
     [[ $created_recovery_etc == yes ]] && rmdir -- "$recovery_etc"
     [[ $created_etc == yes ]] && rmdir -- /etc/kalillac
-    if [[ $mounted != yes ]] || umount -- "$snapshot"; then
+    unmounted=yes
+    if [[ $mounted == yes ]] && ! umount -- "$snapshot"; then unmounted=no; fi
+    if [[ $mounted2 == yes ]] && ! umount -- "$snapshot2"; then unmounted=no; fi
+    if [[ $unmounted == yes ]]; then        # never remove through a mount that is still in place
         [[ $fixture =~ ^/run/kalillac-activated-handoff\.[A-Za-z0-9]+$ ]] && rm -rf -- "$fixture"
     fi
     if [[ $venv =~ ^/var/lib/kalillac-activated-runtime\.[A-Za-z0-9]+$ ]]; then rm -rf -- "$venv"; fi
@@ -102,7 +115,7 @@ fixture_step() {
     shift
     local rc=0 log=$private/$stage.log diagnostic_mode=summary
     "$@" >"$log" 2>&1 || rc=$?
-    if [[ $stage == activated-handoff ]]; then
+    if [[ $stage == activated-handoff || $stage == second-recovery-handoff ]]; then
         /usr/bin/python3 -I -B "$probe" diagnose "$log" handoff
     fi
     if ((rc == 0)); then
@@ -371,16 +384,16 @@ target_owner=$db
 fixture_step postgres-start-target-custodian pg_start "$db" "$target" "$target_port" "''"
 # initdb's bootstrap role must retain SUPERUSER. Clear its credentials and fence all new sessions.
 fixture_step target-disable-recovery-db-role target_sql -c "ALTER ROLE $rec NOLOGIN PASSWORD NULL"
-take_custody() {
+take_custody() {   # take_custody <target> <database> <target id>
     local receipt
-    receipt=$(python3 -I -B "$package/registration_rebind.py" custody --recovery-target "$target" \
-        --database "$database" --db-os-user "$db") || { printf '%s\n' "$receipt"; return 1; }
-    [[ $receipt == "REGISTRATION_TARGET_CUSTODY $target_id" &&
-       $(stat -c '%u:%g:%a' "$target") == 0:0:711 &&
-       $(stat -c '%u:%g:%a' "$target/socket") == 0:0:711 &&
-       $(stat -c '%u:%g:%a' "$target/.kalillac-dr-target.json") == 0:0:444 ]]
+    receipt=$(python3 -I -B "$package/registration_rebind.py" custody --recovery-target "$1" \
+        --database "$2" --db-os-user "$db") || { printf '%s\n' "$receipt"; return 1; }
+    [[ $receipt == "REGISTRATION_TARGET_CUSTODY $3" &&
+       $(stat -c '%u:%g:%a' "$1") == 0:0:711 &&
+       $(stat -c '%u:%g:%a' "$1/socket") == 0:0:711 &&
+       $(stat -c '%u:%g:%a' "$1/.kalillac-dr-target.json") == 0:0:444 ]]
 }
-fixture_step target-custody take_custody
+fixture_step target-custody take_custody "$target" "$database" "$target_id"
 mark target-custody-assertions
 [[ $(target_sql -c "SELECT NOT rolcanlogin AND rolpassword IS NULL FROM pg_authid WHERE rolname = '$rec'") == t ]]
 target_rejects_recovery_login() {
@@ -463,7 +476,6 @@ if nft list table inet kalillac_traffic_fence >/dev/null 2>&1; then exit 1; fi  
 touch "$private/fence-table"
 fixture_step activated-handoff bash "$script/activated-restore-handoff.sh" "$fixture" "$release" "$tooling"
 
-mark physical-cluster-substitution
 clone_fence() (
     set -- "$short"
     export KALILLAC_DEPLOY_ENV="$fixture/disposable.env"
@@ -472,6 +484,62 @@ clone_fence() (
         load_all_conf &&
         traffic_fence_on
 )
+mark second-recovery-point
+# A signed encrypted point of D2's own state, taken by the same recovery tool with the service stopped behind the edge
+# fence. In custody the cluster's pg/ belongs to the database identity, which alone may read it (the tool admits only
+# directories of root or its own user): the point is taken as that identity, from its own copy of the vault's keys,
+# then handed by root to the recovery identity, as an operator moves a point between hosts.
+fixture_step d2-edge-fence clone_fence
+fixture_step d2-stop-app systemctl stop "$service"
+vault2=$fixture/vault-d2 collection2=$fixture/collection-d2
+install -d -o "$db" -g "$db" -m 0700 "$vault2" "$collection2"
+for key in signing recipients allowed_signers registration-key; do
+    install -o "$db" -g "$db" -m 0600 "$vault/$key" "$vault2/$key"
+done
+fixture_step d2-checkout-clone as "$db" git clone --quiet --branch "${ref#refs/heads/}" "$bundle" "$vault2/release"
+fixture_step d2-checkout-pin as "$db" git -C "$vault2/release" -c advice.detachedHead=false checkout --quiet --detach "$release"
+dump_d2_roles() {
+    as "$db" "$pg/pg_dumpall" -h "$target/socket" -p "$target_port" -U "$db" --roles-only \
+        | sed -E "/^(CREATE|ALTER) ROLE ($rec|$db)( |;)/d"
+}
+fixture_step d2-export-roles dump_d2_roles
+install -d -o "$db" -g "$db" -m 0755 "$fixture/d2-files" "$snapshot2"
+cp -a "$fixture/served-files/." "$fixture/d2-files/"
+chown -R "$db:$db" "$fixture/d2-files"
+fixture_step d2-snapshot-bind mount --bind "$fixture/d2-files" "$snapshot2"
+mounted2=yes
+fixture_step d2-snapshot-read-only mount -o remount,bind,ro "$snapshot2"
+fixture_step d2-recovery-descriptor python3 -I -B "$probe" source "$vault2" "$target" "$snapshot2" "$vault2/release" \
+    "$release" "$revision" "$recovery_deployment" "$point3" "$target_port" "$db" "$target_system" "$instance" \
+    "$database" source.json
+chown "$db:$db" "$vault2/"{source.json,custody.json}
+d2_dr() {
+    as "$db" "$venv/bin/python3" -B "$appdir/deploy/recovery/recovery.py" "$@"
+}
+d2_authorized() {
+    local response token rc
+    if response=$(d2_dr "$@"); then
+        token=$(python3 -I -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="dry_run"; print(r["authorization"])' <<<"$response") || return
+    else
+        rc=$?
+        printf '%s\n' "$response"
+        return "$rc"
+    fi
+    d2_dr "$@" --authorize "$token" --apply
+}
+fixture_step d2-recovery-create d2_authorized create --source "$vault2/source.json" --destination "$collection2" \
+    --point "$point3" --recipients "$vault2/recipients" --signing-key "$vault2/signing" \
+    --allowed-signers "$vault2/allowed_signers" --custody "$vault2/custody.json"
+fixture_step d2-snapshot-unmount umount -- "$snapshot2"
+mounted2=no
+# The finished point, handed to the recovery identity, verified by it with its own keys before any restore.
+chown -R "$rec:$rec" "$collection2"
+fixture_step d2-recovery-inspect dr inspect --collection "$collection2" --point "$point3" \
+    --allowed-signers "$vault/allowed_signers" --identity "$vault/decrypt" --custody "$vault/custody.json"
+printf '%s\n' "$point3" >"$fixture/point3"
+printf '%s\n' ACTIVATED_SECOND_RECOVERY_POINT_PASS
+
+mark physical-cluster-substitution
 fixture_step clone-edge-fence clone_fence
 fixture_step clone-stop-app systemctl stop "$service"
 fixture_step clone-stop-original-postgres as "$db" "$pg/pg_ctl" -D "$target/pg" -m fast -w -t 20 stop
@@ -511,4 +579,73 @@ done
 ((attempt < 30))
 fixture_step clone-edge-remains-fenced edge_status
 [[ $(<"$private/clone-edge-remains-fenced.log") =~ ^5[0-9][0-9]$ ]]
-printf '%s\n' ACTIVATED_HANDOFF_COLD_CLONE_REFUSED ACTIVATED_RESTORE_QUALIFICATION_PASS
+printf '%s\n' ACTIVATED_HANDOFF_COLD_CLONE_REFUSED
+
+mark second-recovery-target
+# D2's point restored onto a fresh target, registered and taken into independent root custody exactly as the first.
+fixture_step second-stop-clone-app systemctl stop "$service"
+target3_sql() { query "$target3_owner" "$target3_owner" "$target3/socket" "$target3_port" "$database3" "$@"; }
+install -d -o "$rec" -g "$rec" -m 0700 "$target3" "$target3/socket"
+fixture_step postgres-init-target3 as "$rec" "$pg/initdb" -D "$target3/pg" -U "$rec" \
+    --auth-local=peer --auth-host=scram-sha-256 --no-locale --encoding=UTF8
+cat >"$target3/pg/pg_hba.conf" <<HBA
+local all $rec peer
+local all $db peer
+local all all scram-sha-256
+HBA
+fixture_step postgres-start-target3 pg_start "$rec" "$target3" "$target3_port" "''"
+fixture_step target3-db-initialize query "$rec" "$rec" "$target3/socket" "$target3_port" postgres \
+    -c "CREATE ROLE $db SUPERUSER LOGIN" -c "CREATE DATABASE $database3"
+fixture_step target3-import-roles target3_sql <"$private/d2-export-roles.log"
+target3_admin_password=$(openssl rand -hex 24)
+fixture_step target3-configure-roles target3_sql -c "ALTER ROLE fixture_admin PASSWORD '$target3_admin_password';
+    ALTER ROLE kalillac_migrate NOLOGIN; ALTER ROLE kalillac_app NOLOGIN; ALTER ROLE kalillac_registration NOLOGIN;
+    ALTER ROLE kalillac_v1_service NOLOGIN; ALTER ROLE kalillac_v1_operator NOLOGIN;
+    REVOKE CONNECT ON DATABASE $database3 FROM PUBLIC;
+    GRANT CONNECT ON DATABASE $database3 TO kalillac_app, kalillac_registration, kalillac_migrate,
+        kalillac_v1_service, kalillac_v1_operator"
+target3_system=$(target3_sql -c 'SELECT system_identifier FROM pg_control_system()')
+fixture_step recovery-register-target3 authorized register-target --target "$target3" --target-id "$target3_id" \
+    --port "$target3_port" --system-id "$target3_system" --user "$rec"
+fixture_step recovery-restore-d2-point authorized restore --target "$target3" --target-id "$target3_id" \
+    --collection "$collection2" --point "$point3" --allowed-signers "$vault/allowed_signers" \
+    --identity "$vault/decrypt" --custody "$vault/custody.json" --application "$dr_checkout"
+[[ $(target3_sql -c 'SELECT version_num FROM kalillac.alembic_version') == "$revision" ]]
+cmp "$fixture/d2-files/$sample.bin" "$target3/restore/files/$sample.bin"
+install -d -o "$app" -g "$app" -m 0700 "$fixture/served-files3"
+cp -a "$target3/restore/files/." "$fixture/served-files3/"
+chown -R "$app:$app" "$fixture/served-files3"
+fixture_step postgres-stop-target3-for-custody as "$rec" "$pg/pg_ctl" -D "$target3/pg" -m fast -w -t 20 stop
+chown root:root "$target3"
+chmod 0755 "$target3"
+chown -R root:root "$target3/restore"
+chown -R "$db:$db" "$target3/pg" "$target3/socket"
+target3_owner=$db
+fixture_step postgres-start-target3-custodian pg_start "$db" "$target3" "$target3_port" "''"
+fixture_step target3-disable-recovery-db-role target3_sql -c "ALTER ROLE $rec NOLOGIN PASSWORD NULL"
+fixture_step target3-custody take_custody "$target3" "$database3" "$target3_id"
+for user in "$rec" "$app" "$db"; do
+    if as "$user" test -w "$target3" || as "$user" test -w "$target3/socket" ||
+        as "$user" test -w "$target3/.kalillac-dr-target.json"; then exit 1; fi
+done
+printf '%s\n' ACTIVATED_SECOND_RECOVERY_TARGET_CUSTODY_PASS
+v1_credential kalillac_v1_operator "$third_deployment" | protected "$fixture/operator/target3-operator.json"
+v1_credential kalillac_v1_service "$third_deployment" | protected "$fixture/operator/target3-service.json"
+printf 'postgresql+psycopg://fixture_admin:%s@/%s?host=%s/socket&port=%s' \
+    "$target3_admin_password" "$database3" "$target3" "$target3_port" | protected "$fixture/operator/target3-admin.url"
+cat >"$private/v13.env" <<ENV
+KALILLAC_V1_TRANSITION_ADMIN_URL_FILE=$fixture/operator/target3-admin.url
+KALILLAC_V1_OPERATOR_CREDENTIALS_FILE=$fixture/operator/target3-operator.json
+KALILLAC_V1_OPERATOR_RECORD_FILE=$fixture/records/target3.jsonl
+ENV
+target3_identity=$(target3_sql -c "SELECT system_identifier || ':' || (SELECT oid FROM pg_database WHERE datname=current_database()) FROM pg_control_system()")
+fixture_step second-authority-files python3 -I -B "$probe" authorization "$fixture" "$point3" "$target3_identity" \
+    "$target3_id" "$database3" "$target3_port" "$third_deployment" target3 3
+fixture_step sign-second-registration ssh-keygen -q -Y sign -n kalillac-registration-rebind -f "$private/operator" "$fixture/authorization3"
+fixture_step sign-second-reconciliation ssh-keygen -q -Y sign -n kalillac-restore-reconciliation -f "$private/operator" "$fixture/reconciliation3.json"
+fixture_step define-second-runtime python3 -I -B "$probe" runtime "$fixture" "$appdir" "$venv" "$release" \
+    "$third_deployment" "$database3" "$target3_port" "$app_port" "$tls_port" "$app" "$rec" "$db" "$edge" "$service3" 3
+fixture_step install-second-application-unit install -m 0644 "$private/app3.service" "/run/systemd/system/$service3"
+fixture_step systemd-load-second-unit systemctl daemon-reload
+fixture_step second-recovery-handoff bash "$script/activated-second-recovery.sh" "$fixture" "$release" "$tooling"
+printf '%s\n' ACTIVATED_RESTORE_QUALIFICATION_PASS

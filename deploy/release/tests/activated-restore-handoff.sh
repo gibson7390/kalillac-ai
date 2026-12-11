@@ -72,38 +72,19 @@ before=$(fingerprint)
 logdir=$(mktemp -d -- "$fixture/handoff-log.XXXXXX")
 stage=unsigned
 trap 'printf "ACTIVATED_HANDOFF_FAILED stage=%s line=%s\n" "$stage" "$LINENO" >&2' ERR
+helper=$(dirname "$(realpath -e -- "$0")")/activated-restore-fixture.py
 diagnose() {
-    # Select fixed phase messages only. Never export child output, curl bodies, paths, or secrets.
-    local log=$1 marker
-    for marker in 'restorecheck.py does not qualify' 'restore target' 'registration rebind (check)' \
-        'traffic fence on:' 'runtime access could not be bound' 'LOGIN restored' 'rebind dry run' \
-        'outstanding obligations' 'did not become healthy' 'registration contract:' 'traffic fence lifted:' \
-        'registration rebind (apply)' 'issued for recovery deployment' 'the rebind did not apply and verify' \
-        'the V1 latch is not bound to'; do
-        if grep -Fq -- "$marker" "$log"; then printf 'ACTIVATED_HANDOFF_DIAGNOSTIC %s\n' "$marker"; fi
-    done
-    # The outcome itself, as fixed identifiers or sentences cut at the first character outside a fixed set (so no
-    # path, URL, credential or row): the handoff's halt (RESTORE_HANDOFF_HALTED[_UNVERIFIED], every halt step and
-    # check, NOT ESTABLISHED), the E2 and reconciliation tools' own refusal or failure line (refused:, failed:,
-    # unexpected_error), and the handoff's ERROR line.
-    {
-        grep -E '^RESTORE_HANDOFF_HALTED(_UNVERIFIED)? in phase [a-z_-]{1,32}( \(line [0-9]{1,5}\))?$' "$log"
-        grep -E '^  NOT ESTABLISHED: [a-z0-9_ ]{1,200}$' "$log" | sed 's/^  //'
-        grep -E '^  halt (step|check) [a-z0-9_]{1,40} (ok|failed|verified|unverified)( [a-z0-9_=-]{1,60})*$' "$log" | sed 's/^  //'
-        grep -E '^(refused|failed and rolled back|failed): ' "$log" |
-            sed -E "s/^([a-z ]+): /\1 - /; s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200 | sed 's/^/tool /'
-        grep -E '^unexpected_error [A-Za-z_][A-Za-z0-9_]{0,63}$' "$log" | sed 's/^/tool /'
-        grep -E '^\[[0-9:Z]{9}\] registration rebind \((check|apply)\): (REFUSED|FAILED): ' "$log" |
-            sed -E "s/^\[[0-9:Z]{9}\] registration rebind \((check|apply)\): (REFUSED|FAILED): /registration rebind \1 \2 - /;
-                    s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200
-        grep -E '^ERROR: ' "$log" | sed -E "s/^ERROR: //; s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200 | sed 's/^/error /'
-    } | awk '!seen[$0]++' | head -n 40 | sed 's/^/ACTIVATED_HANDOFF_DIAGNOSTIC /' || true
+    # The handoff's outcome as fixed classifications only (activated-restore-fixture.py outcome): nothing a child
+    # printed is copied, so no path, URL, credential, row or opaque value is exported.
+    python3 -I -B "$helper" outcome "$1" || true
 }
+holder=""
+trap '[[ -z $holder ]] || kill "$holder" 2>/dev/null || true' EXIT
 install -m 0600 "$fixture/authorization" "$logdir/unsigned"
-handoff() {
+handoff() {   # handoff <authorization> [reconciliation] [environment]
     # Conflicting ambient libpq inputs must not redirect any handoff connection.
     PGHOST=/run/unused-handoff-socket PGPORT=5432 PGHOSTADDR=127.0.0.1 PGDATABASE=postgres \
-    KALILLAC_DEPLOY_ENV="$config" REGISTRATION_REBIND_AUTHORIZATION="$1" CURL_CA_BUNDLE="$fixture/edge-ca.pem" \
+    KALILLAC_DEPLOY_ENV="${3:-$config}" REGISTRATION_REBIND_AUTHORIZATION="$1" CURL_CA_BUNDLE="$fixture/edge-ca.pem" \
         timeout --kill-after=10s 600s bash "$package/restore-handoff.sh" "$point" "${2:-$fixture/reconciliation.json}" \
         /etc/kalillac/recovery/operator_signers disabled
 }
@@ -115,7 +96,6 @@ if systemctl is-active --quiet "$service"; then exit 1; fi
 printf '%s\n' 'ACTIVATED_HANDOFF_UNSIGNED_REFUSED_UNCHANGED'
 
 stage=untrusted-temporary
-helper=$(dirname "$(realpath -e -- "$0")")/activated-restore-fixture.py
 read -r final temporary < <(python3 -I -B "$helper" names "$fixture")
 [[ $final =~ ^[a-zA-Z0-9._-]+$ && $temporary =~ ^[a-zA-Z0-9._-]+$ && $final != "$temporary" ]]
 printf '%s\n' 'untrusted synthetic artifact' >"$protected/$temporary"
@@ -145,20 +125,66 @@ query "DELETE FROM kalillac.account_billing WHERE user_id = '00000000-0000-4000-
 [[ $(fingerprint) == "$before" ]]
 printf '%s\n' ACTIVATED_HANDOFF_OUTSTANDING_OBLIGATIONS_REFUSED_UNCHANGED
 
-stage=interrupted-publication
-python3 -I -B "$helper" interrupt "$fixture" "$protected" "$db_user"
-[[ $(stat -c '%i:%h' -- "$protected/$final") == "$(stat -c '%i:%h' -- "$protected/$temporary")" ]]
+recovery=$(setting DEPLOYMENT_ID)
+# The original activation's files and receipt, kept for the second recovery (D3) to compare against.
+printf '%s\n' "$before_activation" >"$fixture/private/d1-activation.sha256"
+receipt >"$fixture/private/d1-receipt.json"
+
+stage=interrupted-after-v1
+# A real interruption after the V1 rebind committed: the application's port is held, so the service cannot start
+# (phase started), after V1 rebound to D2 and the registration rebind was written. The handoff halts, fenced.
+coproc HOLD { exec python3 -I -c '
+import socket, sys
+s = socket.socket()
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(16)
+print("held", flush=True)
+while True:
+    s.accept()[0].close()' "${local_base##*:}"; }
+holder=$HOLD_PID
+read -r -t 10 held <&"${HOLD[0]}"
+[[ $held == held ]]
+if handoff "$fixture/authorization" >"$logdir/interrupted.log" 2>&1; then exit 1; fi
+kill "$holder"
+wait "$holder" 2>/dev/null || true
+holder=""
+grep -Eqx 'RESTORE_HANDOFF_HALTED in phase started( \(line [0-9]+\))?' "$logdir/interrupted.log" ||
+    { diagnose "$logdir/interrupted.log"; exit 1; }
+grep -Fq 'registration rebind (apply): REGISTRATION_REBIND_WRITTEN' "$logdir/interrupted.log"
+mapfile -t runs < <(find "$fixture/rollbacks" -mindepth 1 -maxdepth 1 -type d -name 'restore-handoff-*')
+[[ ${#runs[@]} == 1 ]]
+grep -qxF "v1_rebound=$recovery $2" "${runs[0]}/state/state.txt"   # written only once the latch read "active D2"
+grep -qxF 'halt step v1_refence ok' "${runs[0]}/state/halt.txt"     # the committed rebind, fenced again
+[[ -f $protected/$final && ! -e $protected/$temporary && $(stat -c %h -- "$protected/$final") == 1 ]]
+[[ $(receipt | sha256sum) == "$before_receipt" && $(activation_files) == "$before_activation" ]]
+if systemctl is-active --quiet "$service"; then exit 1; fi
+printf '%s\n' ACTIVATED_HANDOFF_HALTED_AFTER_V1_COMMIT
+
+stage=other-deployment
+# The halted handoff's authorization and qualification belong to D2: another deployment cannot continue it.
+sed "s/^DEPLOYMENT_ID=.*/DEPLOYMENT_ID=$recovery-other/" "$config" >"$logdir/other-deployment.env"
+halted=$(fingerprint)
+if handoff "$fixture/authorization" "" "$logdir/other-deployment.env" >"$logdir/other-deployment.log" 2>&1; then exit 1; fi
+grep -Eqx 'RESTORE_HANDOFF_HALTED in phase preflight( \(line [0-9]+\))?' "$logdir/other-deployment.log" ||
+    { diagnose "$logdir/other-deployment.log"; exit 1; }
+[[ $(fingerprint) == "$halted" && $(receipt | sha256sum) == "$before_receipt" ]]
+printf '%s\n' ACTIVATED_HANDOFF_OTHER_DEPLOYMENT_CONTINUATION_REFUSED_UNCHANGED
+
+stage=continuation
+# The registration publication interrupted after V1 committed: the crash state between its link and its unlink.
+ln -- "$protected/$final" "$protected/$temporary"
 [[ $(stat -c %h -- "$protected/$final") == 2 ]]
 handoff "$fixture/authorization" >"$logdir/signed.log" 2>&1 || { diagnose "$logdir/signed.log"; exit 1; }
+grep -Fq "a halted handoff's qualification is continued" "$logdir/signed.log"
 [[ -f $protected/$final && ! -e $protected/$temporary && $(stat -c %h -- "$protected/$final") == 1 ]]
-printf '%s\n' ACTIVATED_HANDOFF_LINKED_PUBLICATION_COMPLETED
+printf '%s\n' ACTIVATED_HANDOFF_SAME_DEPLOYMENT_CONTINUATION_PASS ACTIVATED_HANDOFF_LINKED_PUBLICATION_COMPLETED
 stage=evidence
 grep -Fq "database sessions: $target/socket port $port (the registered recovery target, in root custody)" "$logdir/signed.log"
 grep -Fq "Payments:         billing disabled: no financial obligation outstanding on $target_identity (no Stripe reconciliation)" "$logdir/signed.log"
 grep -qxF "OBLIGATIONS_NONE $target_identity" "$fixture"/rollbacks/restore-handoff-*/state/obligations.txt
 printf '%s\n' ACTIVATED_HANDOFF_REGISTERED_PEER_ROUTE_PASS ACTIVATED_HANDOFF_BILLING_DISABLED_ZERO_OBLIGATIONS_PASS
 awk '
-    /traffic fence on: connections/ && step == 0 { step=1 }
+    /traffic fence on: connections|the traffic fence of an earlier, halted handoff is in place: kept/ && step == 0 { step=1 }
     /registration rebind \(apply\): REGISTRATION_REBIND_WRITTEN$/ && step == 1 { step=2 }
     /registration contract: email-first-v1/ && step == 2 { step=3 }
     /traffic fence proven: the public path answered HTTP 5[0-9][0-9], the fence refused [1-9][0-9]* packet/ && step == 3 { step=4 }
@@ -169,7 +195,6 @@ awk '
 [[ $(receipt | sha256sum) == "$before_receipt" && $(activation_files) == "$before_activation" ]]
 # The recovery deployment: V1 and registration both run as DEPLOYMENT_ID (D2), a new deployment; the activation, its
 # evidence and the receipt keep the original (D1); the rebind binds both; the credential is issued for D2.
-recovery=$(setting DEPLOYMENT_ID)
 original=$(query 'SELECT deployment_id FROM kalillac.account_registration_activation')
 [[ $recovery =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && -n $original && $recovery != "$original" ]]
 [[ $(query "SELECT state || ' ' || deployment_id FROM kalillac.account_security_activation") == "active $recovery" ]]

@@ -39,7 +39,8 @@ jobs:
       - name: Shell syntax and shellcheck (errors)
         run: |
           if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
-            scripts=(deploy/release/tests/activated-restore-fixture.sh deploy/release/tests/edge-readiness.sh)
+            scripts=(deploy/release/tests/activated-restore-fixture.sh deploy/release/tests/activated-restore-handoff.sh
+              deploy/release/tests/activated-second-recovery.sh deploy/release/tests/edge-readiness.sh)
           else
             scripts=(deploy/release/*.sh deploy/release/tests/*.sh)
           fi
@@ -108,25 +109,41 @@ jobs:
           install -d -m 0755 "$evidence"
           python3 -m venv "$RUNNER_TEMP/probe-venv"
           python="$RUNNER_TEMP/probe-venv/bin/python"
-          "$python" -m pip install --quiet -r requirements-dev.txt -r requirements-database.txt
+          "$python" -m pip install --quiet -r requirements-production-lock.txt -r requirements-dev.txt \
+            -r requirements-database.txt
           /usr/bin/git --version
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends nginx
           sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp "$python" -I -B -m pytest \
             deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py \
             deploy/release/tests/test_handoff_diagnostics.py deploy/release/tests/test_recovery_deployment_binding.py \
-            -v -rA -p no:cacheprovider \
+            deploy/release/tests/test_activated_fixture_sequence.py -v -rA -p no:cacheprovider \
             --junitxml="$evidence/context-tests.xml"
           python3 -I - "$evidence/context-tests.xml" <<'PY'
           import sys
           from xml.etree import ElementTree
 
           cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 25 or any(
+          if len(cases) != 48 or any(
               case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
           ):
-              raise SystemExit("Expected 3 context, 9 edge readiness, 2 diagnostic and 11 recovery deployment tests, all passing")
+              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment and 5 sequence tests, all passing")
           print("ACTIVATED_FIXTURE_CONTEXT_TESTS_PASS")
+          PY
+          # The application preflight and commercial catalogue checks, which need the release's pinned dependencies (the
+          # 19 local failures of r9's broad run were these, without them): the changed release imports and passes here.
+          "$python" -I -B -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_commercialcheck.py \
+            -v -rA -p no:cacheprovider --junitxml="$evidence/dependency-tests.xml"
+          python3 -I - "$evidence/dependency-tests.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
+          if len(cases) != 43 or any(
+              case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
+          ):
+              raise SystemExit("Expected every preflight and commercial catalogue test to pass with the pinned dependencies")
+          print("ACTIVATED_FIXTURE_DEPENDENCY_TESTS_PASS")
           PY
 
       # Activated disaster recovery of registration on this runner's PostgreSQL 16, as root: root custody of the
@@ -172,8 +189,10 @@ jobs:
           git worktree add --quiet --detach "$tooling_tree" "$tooling"
           trap 'git worktree remove --force "$tooling_tree"' EXIT
           (cd "$tooling_tree" && bash deploy/release/package.sh "$short" "$RUNNER_TEMP/activated-package")
-          # The Git bundle container can vary between builds. Verify the rest against the delivered manifest.
-          LC_ALL=C awk '$2 !~ /\.bundle$/ {print $1 "  " $2}' "$RUNNER_TEMP/activated-package/SHA256SUMS" \
+          # The Git bundle container can vary between builds. Verify the rest against the delivered manifest, in the
+          # canonical GNU text form: a binary-mode "*" before a name (sha256sum on Windows) is not part of the name.
+          LC_ALL=C awk '{name = $2; sub(/^\*/, "", name)} name !~ /\.bundle$/ {print $1 "  " name}' \
+            "$RUNNER_TEMP/activated-package/SHA256SUMS" \
             | LC_ALL=C sort | sha256sum --check <(printf '%s  -\n' "$static_manifest")
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends age nginx nftables acl python3-venv
@@ -191,6 +210,9 @@ jobs:
             ACTIVATED_HANDOFF_UNSIGNED_REFUSED_UNCHANGED \
             ACTIVATED_HANDOFF_UNTRUSTED_TEMPORARY_REFUSED_UNCHANGED \
             ACTIVATED_HANDOFF_OUTSTANDING_OBLIGATIONS_REFUSED_UNCHANGED \
+            ACTIVATED_HANDOFF_HALTED_AFTER_V1_COMMIT \
+            ACTIVATED_HANDOFF_OTHER_DEPLOYMENT_CONTINUATION_REFUSED_UNCHANGED \
+            ACTIVATED_HANDOFF_SAME_DEPLOYMENT_CONTINUATION_PASS \
             ACTIVATED_HANDOFF_LINKED_PUBLICATION_COMPLETED \
             ACTIVATED_HANDOFF_REGISTERED_PEER_ROUTE_PASS \
             ACTIVATED_HANDOFF_BILLING_DISABLED_ZERO_OBLIGATIONS_PASS \
@@ -198,13 +220,19 @@ jobs:
             ACTIVATED_HANDOFF_SIGNED_SYSTEMD_EDGE_AND_REGISTRATION_PASS \
             KALILLAC_RESTORE_HANDOFF_COMPLETE \
             ACTIVATED_HANDOFF_CLONE_SAME_CONTROL_TUPLE \
+            ACTIVATED_SECOND_RECOVERY_POINT_PASS \
             ACTIVATED_HANDOFF_COLD_CLONE_REFUSED \
+            ACTIVATED_SECOND_RECOVERY_TARGET_CUSTODY_PASS \
+            ACTIVATED_SECOND_RECOVERY_REUSED_AUTHORIZATION_REFUSED_UNCHANGED \
+            ACTIVATED_SECOND_RECOVERY_PREVIOUS_REBIND_REFUSED_UNCHANGED \
+            ACTIVATED_SECOND_RECOVERY_D3_PASS \
             ACTIVATED_RESTORE_QUALIFICATION_PASS; do
             grep -qxF "$marker" "$evidence/qualification.txt"
           done
           if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
             for substep in identity-{application,recovery,database,edge}-working-directory \
-              identity-recovery-git-bundle activate-registration recovery-checkout-{clone,pin}; do
+              identity-recovery-git-bundle activate-registration recovery-checkout-{clone,pin} \
+              d2-recovery-create recovery-restore-d2-point target3-custody second-recovery-handoff; do
               grep -qxF "ACTIVATED_FIXTURE_SUBSTEP_PASS stage=$substep" "$evidence/qualification.txt"
             done
           fi
@@ -259,7 +287,7 @@ jobs:
           -r requirements-dev.txt
 
       - name: Application preflight against the real release code; verifier unit tests
-        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py deploy/release/tests/test_handoff_diagnostics.py deploy/release/tests/test_recovery_deployment_binding.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
+        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py deploy/release/tests/test_handoff_diagnostics.py deploy/release/tests/test_recovery_deployment_binding.py deploy/release/tests/test_activated_fixture_sequence.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
 
   stripe-verification-tools:
     if: ${{ !startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-') }}

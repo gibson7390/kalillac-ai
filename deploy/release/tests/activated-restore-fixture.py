@@ -8,7 +8,6 @@ import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 
 def public_path(path):
@@ -155,26 +154,142 @@ HANDOFF_MARKERS = {
     "ACTIVATED_HANDOFF_UNSIGNED_REFUSED_UNCHANGED",
     "ACTIVATED_HANDOFF_UNTRUSTED_TEMPORARY_REFUSED_UNCHANGED",
     "ACTIVATED_HANDOFF_OUTSTANDING_OBLIGATIONS_REFUSED_UNCHANGED",
+    "ACTIVATED_HANDOFF_HALTED_AFTER_V1_COMMIT",
+    "ACTIVATED_HANDOFF_OTHER_DEPLOYMENT_CONTINUATION_REFUSED_UNCHANGED",
+    "ACTIVATED_HANDOFF_SAME_DEPLOYMENT_CONTINUATION_PASS",
     "ACTIVATED_HANDOFF_LINKED_PUBLICATION_COMPLETED",
     "ACTIVATED_HANDOFF_REGISTERED_PEER_ROUTE_PASS",
     "ACTIVATED_HANDOFF_BILLING_DISABLED_ZERO_OBLIGATIONS_PASS",
     "ACTIVATED_HANDOFF_RECOVERY_DEPLOYMENT_PASS",
     "ACTIVATED_HANDOFF_SIGNED_SYSTEMD_EDGE_AND_REGISTRATION_PASS",
     "KALILLAC_RESTORE_HANDOFF_COMPLETE",
+    "ACTIVATED_SECOND_RECOVERY_REUSED_AUTHORIZATION_REFUSED_UNCHANGED",
+    "ACTIVATED_SECOND_RECOVERY_PREVIOUS_REBIND_REFUSED_UNCHANGED",
+    "ACTIVATED_SECOND_RECOVERY_D3_PASS",
 }
+# The handoff's outcome, exported as fixed classifications only. Nothing a child process printed is copied: every
+# exported word comes from the vocabularies below, chosen by matching the log, so no path, URL, credential, row or
+# opaque value can reach the qualification log (test_handoff_diagnostics.py plants one in every family).
+PROGRESS = ("restorecheck.py does not qualify", "restore target", "registration rebind (check)", "traffic fence on:",
+            "runtime access could not be bound", "LOGIN restored", "rebind dry run", "outstanding obligations",
+            "did not become healthy", "registration contract:", "traffic fence lifted:", "registration rebind (apply)",
+            "issued for recovery deployment", "the rebind did not apply and verify", "the V1 latch is not bound to",
+            "a halted handoff's qualification is continued", "the traffic fence of an earlier, halted handoff")
+PHASES = ("preflight", "fenced", "credentials", "rebind", "reconciliation", "registration", "started", "exposed")
+HALT_NAMES = ("edge_fence_on", "service_stop", "service_kill", "transient_unit_stop", "v1_latch_read", "v1_refence",
+              "login_roles_nologin", "login_role_sessions_end", "service_disable", "unverified_record", "edge_fence",
+              "service_stopped", "transient_units_ended", "application_processes", "database_fence", "s_and_p_fenced",
+              "login_role_sessions")
+HALT_REASONS = ("nft_refused", "stop_failed_or_timed_out", "kill_failed", "no_qualified_target", "no_committed_rebind",
+                "statement_failed_or_timed_out", "write_failed", "unreadable", "no_edge_user_configured",
+                "reject_rule_absent", "public_path_not_shown_refused", "not_shown")
+HALT_TYPED = (r"exit_[0-9]{1,3}", r"remaining=[0-9]{1,6}",
+              r"active_state=(?:active|inactive|failed|activating|deactivating|reloading|unknown)",
+              r"was_(?:enabled|enabled-runtime|disabled|static|masked|linked|indirect|generated|transient|unknown)")
+TOOL_KINDS = {"refused": "refused", "failed and rolled back": "failed_and_rolled_back", "failed": "failed"}
+TOOL_CLASSES = (("operator_record", r"operator record"), ("deployment_binding", r"DEPLOYMENT_ID|deployment"),
+                ("service_login", r"log in|login"), ("credentials", r"credential|password"), ("latch", r"latch"),
+                ("target_identity", r"target|identity"), ("timeout", r"timed out|timeout"),
+                ("privileges", r"privilege|permission|denied"), ("connection", r"connect|socket"))
+EXCEPTIONS = ("OperationalError", "InterfaceError", "ProgrammingError", "DatabaseError", "InsufficientPrivilege",
+              "TimeoutExpired", "CalledProcessError", "PermissionError", "FileNotFoundError", "OSError",
+              "ConnectionError", "ValueError", "KeyError", "RuntimeError", "JSONDecodeError")
+AUTH_FIELDS = ("point", "target", "recovery_target", "database", "endpoint", "recovery_deployment", "activation_id",
+               "evidence_sha256")
+REBIND_CLASSES = (("authorization_unsigned", r"signature is missing"),
+                  ("authorization_wrong_signer", r"not signed by the recovery operator"),
+                  ("activation_deployment_reused", r"a recovery is a new deployment"),
+                  ("credential_not_issued_for_recovery_deployment", r"not issued for the recovery deployment"),
+                  ("credential_other_role_or_instance", r"another role or database instance"),
+                  ("publication_untrusted_temporary", r"unrecognized temporary"),
+                  ("publication_foreign_linked_pair", r"interrupted publication of another rebind"),
+                  ("publication_previous_rebind", r"a different rebind is already in place"),
+                  ("target_custody", r"custody|not served by its own cluster"),
+                  ("recovery_target_unregistered", r"not registered for this database|recovery target"),
+                  ("receipt_mismatch", r"restored receipt"), ("evidence_mismatch", r"evidence"),
+                  ("activation_file", r"activation file"))
+ERROR_CLASSES = (("v1_rebind_dry_run", r"rebind dry run did not pass"),
+                 ("v1_rebind_apply", r"rebind did not apply and verify"),
+                 ("v1_rebind_settle", r"rebind's unit did not end"), ("v1_latch_binding", r"V1 latch is not bound"),
+                 ("v1_latch_changed", r"V1 latch changed"), ("v1_fence", r"V1 fence does not hold"),
+                 ("restore_fence", r"restore fence does not hold"),
+                 ("credential_rotation", r"runtime access could not be bound"),
+                 ("login_restore", r"LOGIN could not be restored"),
+                 ("obligations", r"outstanding obligations|financial obligations"),
+                 ("registration_rebind_apply", r"registration rebind could not be written"),
+                 ("registration_rebind_check", r"not authorized to carry it"),
+                 ("service_health", r"did not become healthy"), ("service_stability", r"did not stay healthy"),
+                 ("runtime_credentials_not_consumed", r"rotated runtime credentials"),
+                 ("filestore_served", r"does not serve the FileStore|FileStore is not bound"),
+                 ("registration_contract", r"registration V2 did not start"),
+                 ("continuation_binding", r"not its continuation"),
+                 ("qualification", r"does not qualify"), ("target_custody", r"not in root custody"),
+                 ("restore_identity", r"no longer the qualified restore target"),
+                 ("traffic_fence", r"traffic fence"))
+GATE_STAGES = ("unsigned", "untrusted-temporary", "outstanding-obligations", "interrupted-after-v1",
+               "other-deployment", "continuation", "evidence", "second-reused-authorization",
+               "second-previous-rebind", "second-recovery", "second-evidence")
+
+
+def _alternatives(words):
+    return "(?:" + "|".join(re.escape(word) for word in words) + ")"
+
+
+def _classify(text, classes):
+    return next((name for name, pattern in classes if re.search(pattern, text)), "other")
+
+
+def outcome_lines(text):
+    """The fixed classification of one handoff log: progress reached, the halt, and every refusal or error."""
+    lines = [f"progress {marker}" for marker in PROGRESS if marker in text]
+    for line in text.splitlines():
+        if m := re.fullmatch(r"RESTORE_HANDOFF_HALTED(_UNVERIFIED)? in phase ([a-z_-]+)(?: \(line [0-9]+\))?", line):
+            phase = m[2] if m[2] in PHASES else "other"
+            lines.append(f"halted{'_unverified' if m[1] else ''} phase={phase}")
+        elif m := re.fullmatch(r"  NOT ESTABLISHED: ([a-z0-9_ ]+)", line):
+            lines.append("not_established " + " ".join(n if n in HALT_NAMES else "other" for n in m[1].split()))
+        elif m := re.fullmatch(r"  halt (step|check) ([a-z0-9_]+) (ok|failed|verified|unverified)(?: (.*))?", line):
+            reason = m[4] or ""
+            if reason and reason not in HALT_REASONS and not any(re.fullmatch(p, reason) for p in HALT_TYPED):
+                reason = "unit" if m[2] in ("transient_unit_stop", "transient_units_ended") else "other"
+            name = m[2] if m[2] in HALT_NAMES else "other"
+            lines.append(f"halt {m[1]} {name} {m[3]}" + (f" {reason}" if reason else ""))
+        elif m := re.fullmatch(r"(refused|failed and rolled back|failed): (.*)", line):
+            lines.append(f"tool {TOOL_KINDS[m[1]]} class={_classify(m[2], TOOL_CLASSES)}")
+        elif m := re.fullmatch(r"unexpected_error (\S+)", line):
+            lines.append(f"tool unexpected_error {m[1] if m[1] in EXCEPTIONS else 'other'}")
+        elif m := re.fullmatch(r"\[[0-9:Z]{9}\] registration rebind \((check|apply)\): (REFUSED|FAILED): (.*)", line):
+            field = re.search(r"the rebind authorization names another (\S+)$", m[3])
+            reason = (f"authorization_names_another_{field[1]}" if field and field[1] in AUTH_FIELDS
+                      else _classify(m[3], REBIND_CLASSES))
+            lines.append(f"registration rebind {m[1]} {m[2]} reason={reason}")
+        elif m := re.fullmatch(r"ERROR: (.*)", line):
+            lines.append(f"error class={_classify(m[1], ERROR_CLASSES)}")
+    return list(dict.fromkeys(lines))[:40]
+
+
+def outcome(log):
+    with open(log, "rb") as stream:
+        text = stream.read(1 << 20).decode("utf-8", errors="replace")
+    for line in outcome_lines(text):
+        print(f"ACTIVATED_HANDOFF_DIAGNOSTIC {line}")
+
+
 HANDOFF_DIAGNOSTICS = (
-    r"ACTIVATED_HANDOFF_FAILED stage=(?:unsigned|untrusted-temporary|outstanding-obligations|interrupted-publication|evidence) line=[0-9]{1,4}",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC (?:restorecheck\.py does not qualify|restore target|registration rebind \(check\)|"
-    r"traffic fence on:|runtime access could not be bound|LOGIN restored|rebind dry run|outstanding obligations|"
-    r"did not become healthy|registration contract:|traffic fence lifted:|registration rebind \(apply\)|"
-    r"issued for recovery deployment|the rebind did not apply and verify|the V1 latch is not bound to)",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC registration rebind (?:check|apply) (?:REFUSED|FAILED) - [A-Za-z0-9 ,.;_'()=-]{0,200}",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC RESTORE_HANDOFF_HALTED(?:_UNVERIFIED)? in phase [a-z_-]{1,32}(?: \(line [0-9]{1,5}\))?",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC NOT ESTABLISHED: [a-z0-9_ ]{1,200}",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC halt (?:step|check) [a-z0-9_]{1,40} (?:ok|failed|verified|unverified)(?: [a-z0-9_=-]{1,60})*",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC tool (?:refused|failed and rolled back|failed) - [A-Za-z0-9 ,.;_'()=-]{0,200}",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC tool unexpected_error [A-Za-z_][A-Za-z0-9_]{0,63}",
-    r"ACTIVATED_HANDOFF_DIAGNOSTIC error [A-Za-z0-9 ,.;_'()=-]{0,200}",
+    rf"ACTIVATED_HANDOFF_FAILED stage={_alternatives(GATE_STAGES)} line=[0-9]{{1,4}}",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC progress {_alternatives(PROGRESS)}",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC halted(?:_unverified)? phase=(?:{_alternatives(PHASES)}|other)",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC not_established (?:{_alternatives(HALT_NAMES)}|other)"
+    rf"(?: (?:{_alternatives(HALT_NAMES)}|other)){{0,20}}",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC halt (?:step|check) (?:{_alternatives(HALT_NAMES)}|other) "
+    rf"(?:ok|failed|verified|unverified)(?: (?:{_alternatives(HALT_REASONS)}|{'|'.join(HALT_TYPED)}|unit|other))?",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC tool {_alternatives(TOOL_KINDS.values())} "
+    rf"class=(?:{_alternatives(name for name, _ in TOOL_CLASSES)}|other)",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC tool unexpected_error (?:{_alternatives(EXCEPTIONS)}|other)",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC registration rebind (?:check|apply) (?:REFUSED|FAILED) "
+    rf"reason=(?:authorization_names_another_{_alternatives(AUTH_FIELDS)}|"
+    rf"{_alternatives(name for name, _ in REBIND_CLASSES)}|other)",
+    rf"ACTIVATED_HANDOFF_DIAGNOSTIC error class=(?:{_alternatives(name for name, _ in ERROR_CLASSES)}|other)",
 )
 
 
@@ -182,12 +297,14 @@ def write_json(path, value):
     path.write_text(json.dumps(value) + "\n")
 
 
-def source(vault, src, snapshot, appdir, release, revision, deployment, point, port, user, system, instance):
+def source(vault, src, snapshot, appdir, release, revision, deployment, point, port, user, system, instance,
+           database="kalillac", name="source.json"):
+    """The recovery source profile: the original source cluster, or (second recovery) the cluster serving D2."""
     vault, src, snapshot = map(Path, (vault, src, snapshot))
     info = snapshot.stat()
-    write_json(vault / "source.json", {
+    write_json(vault / name, {
         "deployment": deployment, "source_sha": release, "revision": revision, "pg": str(src / "pg"),
-        "socket": str(src / "socket"), "database": "kalillac", "user": user, "port": int(port),
+        "socket": str(src / "socket"), "database": database, "user": user, "port": int(port),
         "system_id": system, "files": str(snapshot), "application": appdir, "activation": instance,
         "files_inode": info.st_ino, "files_device": info.st_dev, "maintenance_id": point,
         "configuration": ["KALILLAC_DEPLOYMENT_ID", "KALILLAC_DB_NAME", "KALILLAC_FILES_ROOT"],
@@ -203,19 +320,22 @@ def rebind_module(fixture):
     return importlib.import_module("registration_rebind")
 
 
-def authorization(fixture, point, identity, target_id, database, port, recovery_deployment):
+def authorization(fixture, point, identity, target_id, database, port, recovery_deployment, target="target",
+                  suffix=""):
+    """The operator's documents for one recovery: <target> is the registered target's directory in the fixture; the
+    second recovery (D3) writes authorization<suffix> and its reconciliations beside the first recovery's."""
     fixture = Path(fixture)
     rr = rebind_module(fixture)
     activation = json.loads((fixture / "protected" / rr.FILES["activation"]).read_text())
     fields = {
         "point": point, "target": identity, "recovery_target": target_id, "database": database,
-        "endpoint": f"{fixture}/target/socket:{port}", "recovery_deployment": recovery_deployment,
+        "endpoint": f"{fixture}/{target}/socket:{port}", "recovery_deployment": recovery_deployment,
         "activation_id": activation["activation_id"], "evidence_sha256": activation["evidence_sha256"],
     }
     if set(fields) != set(rr.AUTH_FIELDS):
         raise RuntimeError("the reviewed signer contract changed; update the fixture to match the delivered tooling")
     document = rr.HEADER + "\n" + "".join(f"{key}={fields[key]}\n" for key in rr.AUTH_FIELDS)
-    (fixture / "authorization").write_text(document)
+    (fixture / f"authorization{suffix}").write_text(document)
     reconciliation = {
         "format": "kalillac-restore-reconciliation v1", "point": point, "database": database,
         "prepared_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -223,43 +343,9 @@ def authorization(fixture, point, identity, target_id, database, port, recovery_
         "billing": {"reconciled": False, "linked_subscriptions": 0, "pending_checkouts": 0,
                     "unsettled_reservations": 0, "open_billing_cases": 0, "closures_in_progress": 0},
     }
-    write_json(fixture / "reconciliation.json", reconciliation)
+    write_json(fixture / f"reconciliation{suffix}.json", reconciliation)
     reconciliation["billing"].update(reconciled=True, pending_checkouts=1)
-    write_json(fixture / "reconciliation-obligation.json", reconciliation)
-
-
-def interrupt(fixture, protected, db_os_user):
-    fixture, protected = Path(fixture), Path(protected)
-    rr = rebind_module(fixture)
-    auth_file = fixture / "authorization"
-    fields = rr.authorization(str(auth_file))
-    # An apply runs only after the credential rotation issued the registration credential for the recovery deployment
-    # (restore-handoff.sh): so does the one interrupted here. Issued as lib.sh's registration_json_stage does.
-    credential = protected / rr.FILES["credential"]
-    issued = json.loads(credential.read_bytes())
-    issued["deployment_id"] = fields["recovery_deployment"]
-    st = credential.stat()
-    staged = protected / (rr.FILES["credential"] + ".kalillac-new")
-    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    os.write(fd, json.dumps(issued, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
-    os.fsync(fd)
-    os.fchown(fd, st.st_uid, st.st_gid)
-    os.fchmod(fd, st.st_mode & 0o777)
-    os.close(fd)
-    os.replace(staged, credential)
-    options = SimpleNamespace(
-        authorization=str(auth_file), protected_dir=str(protected), recovery_target=str(fixture / "target"),
-        target_identity=fields["target"], database=fields["database"], endpoint=fields["endpoint"],
-        point=fields["point"], deployment_id=fields["recovery_deployment"], role="kalillac_registration",
-        db_os_user=db_os_user,
-    )
-    row = json.loads((fixture / "private/row.json").read_text())
-    if rr.apply(options, row, stop_at="linked") != "INTERRUPTED":
-        raise RuntimeError("the production publication did not stop at the linked state")
-    final = protected / rr.REBIND_NAME
-    temporary = protected / rr.TEMPORARY_NAME
-    if not final.samefile(temporary) or final.stat().st_nlink != 2:
-        raise RuntimeError("the interrupted publication did not leave the linked pair")
+    write_json(fixture / f"reconciliation-obligation{suffix}.json", reconciliation)
 
 
 def names(fixture):
@@ -271,19 +357,19 @@ def env_file(path, settings):
     path.write_text("".join(f"{key}={value}\n" for key, value in settings.items()))
 
 
-def service_settings(profile, fixture, origin, deployment, release, database, pg_port):
+def service_settings(profile, fixture, origin, deployment, release, database, pg_port, variant=""):
     settings = {key: "true" for key in profile["FLAGS_ON"].split()}
     settings.update({key: "false" for key in profile["FLAGS_OFF"].split()})
     settings.update(item.split("=", 1) for item in profile["FLAG_VALUES"].split())
     settings.update({
         "KALILLAC_DEPLOYMENT_ID": deployment, "KALILLAC_RELEASE_SHA": release,
         "KALILLAC_SITE_ORIGIN": origin, "OPENAI_MODEL": "gpt-6-luna", "OPENAI_REASONING_EFFORT": "low",
-        "KALILLAC_ACCOUNT_COOKIE_SECURE": "true", "KALILLAC_DB_HOST": f"{fixture}/target/socket",
+        "KALILLAC_ACCOUNT_COOKIE_SECURE": "true", "KALILLAC_DB_HOST": f"{fixture}/target{variant}/socket",
         "KALILLAC_DB_PORT": pg_port, "KALILLAC_DB_NAME": database, "KALILLAC_DB_USER": "kalillac_app",
         "KALILLAC_MIGRATION_REGISTRATION_ROLE": "kalillac_registration",
         "KALILLAC_V1_SECURITY_SERVICE_ROLE": "kalillac_v1_service", "KALILLAC_V1_SECURITY_OPERATOR_ROLE": "kalillac_v1_operator",
         "KALILLAC_V1_SECURITY_EXECUTOR_ROLE": "kalillac_v1_executor", "KALILLAC_ADMIN_ROLE": "kalillac_admin",
-        "KALILLAC_V1_SERVICE_CREDENTIALS_FILE": f"{fixture}/operator/target-service.json",
+        "KALILLAC_V1_SERVICE_CREDENTIALS_FILE": f"{fixture}/operator/target{variant}-service.json",
         "KALILLAC_ACCOUNT_REGISTRATION_URL": f"{origin}/account/create/confirm",
         "KALILLAC_ACCOUNT_RECOVERY_URL": f"{origin}/account/recovery/confirm",
         "KALILLAC_ACCOUNT_REGISTRATION_KEYRING_FILE": f"{fixture}/protected/registration-keyring.json",
@@ -291,7 +377,7 @@ def service_settings(profile, fixture, origin, deployment, release, database, pg
         "KALILLAC_ACCOUNT_REGISTRATION_DATABASE_CREDENTIAL_FILE": f"{fixture}/protected/registration-credential.json",
         "KALILLAC_EMAIL_PROVIDER": "resend", "KALILLAC_EMAIL_FROM": "fixture@example.test",
         "KALILLAC_RESEND_API_KEY": "re_fixture_never_sent",
-        "KALILLAC_FILES_ROOT": f"{fixture}/served-files", "KALILLAC_OPS_STATE_DIR": f"{fixture}/metrics",
+        "KALILLAC_FILES_ROOT": f"{fixture}/served-files{variant}", "KALILLAC_OPS_STATE_DIR": f"{fixture}/metrics",
         "KALILLAC_USAGE_LIMIT_FREE_DAILY": 10, "KALILLAC_USAGE_LIMIT_PAID_DAILY": 20,
         "KALILLAC_ACCOUNT_DAILY_PROVIDER_ATTEMPTS_FREE": 20, "KALILLAC_ACCOUNT_DAILY_PROVIDER_ATTEMPTS_PAID": 40,
         "KALILLAC_REQUEST_DEADLINE_SECONDS": 60, "KALILLAC_REQUEST_QUEUE_WAIT_SECONDS": 5,
@@ -327,7 +413,10 @@ def service_settings(profile, fixture, origin, deployment, release, database, pg
     return settings
 
 
-def runtime(fixture, appdir, venv, release, deployment, database, pg_port, app_port, tls_port, app, rec, db, edge, service):
+def runtime(fixture, appdir, venv, release, deployment, database, pg_port, app_port, tls_port, app, rec, db, edge, service,
+            variant=""):
+    """The disposable environment, the service unit and the edge. variant "3" (the second recovery, D3) writes only
+    its own environment and unit, for target3 and served-files3, beside the first recovery's."""
     fixture, appdir = Path(fixture), Path(appdir)
     private = fixture / "private"
     origin = f"https://127.0.0.1:{tls_port}"
@@ -338,14 +427,15 @@ def runtime(fixture, appdir, venv, release, deployment, database, pg_port, app_p
     assert profile["PROFILE_NAME"] == "C2R" and profile["PROFILE_V1_LATCH"] == "active"
     assert "KALILLAC_ACCOUNT_REGISTRATION_V2_ENABLED" in profile["FLAGS_ON"].split()
     assert "KALILLAC_BILLING_ENABLED" in profile["FLAGS_OFF"].split()
-    active.write_text("\n".join(f"PROFILE_RELEASE={release}" if line.startswith("PROFILE_RELEASE=") else line
-                                for line in profile_text) + "\n")
     candidate = appdir / "candidate"
     launcher = "launch-production.py"
     argv = [f"{venv}/bin/python3", f"{venv}/bin/uvicorn", "app_fastapi_candidate:api",
             "--host", "127.0.0.1", "--port", app_port, "--workers", "1"]
-    (appdir / launcher).write_text(f"import os\nos.execv({argv[0]!r}, {argv!r})\n")
-    env_file(fixture / "disposable.env", {
+    if not variant:
+        active.write_text("\n".join(f"PROFILE_RELEASE={release}" if line.startswith("PROFILE_RELEASE=") else line
+                                    for line in profile_text) + "\n")
+        (appdir / launcher).write_text(f"import os\nos.execv({argv[0]!r}, {argv!r})\n")
+    env_file(fixture / f"disposable{variant}.env", {
         "ENVIRONMENT_KIND": "disposable-test", "SERVICE": service, "RELEASE_PARENT": fixture / "releases",
         "RELEASE_PREFIX": "kalillac-release-", "VENV": venv, "DROPIN_DIR": f"/run/systemd/system/{service}.d",
         "ROLLBACK_PARENT": fixture / "rollbacks", "LISTEN_HOST": "127.0.0.1", "LISTEN_PORT": app_port,
@@ -356,18 +446,19 @@ def runtime(fixture, appdir, venv, release, deployment, database, pg_port, app_p
         "DB_CHECK": "psql-peer", "DB_OS_USER": db, "DB_NAME": database, "DB_SCHEMA": "kalillac",
         "POST_MIGRATION_LOGIN_ROLES": "kalillac_app kalillac_registration",
         "RUNTIME_CREDENTIALS": f"kalillac_app:{private}/app-password kalillac_registration:{private}/registration-password",
-        "V1_TRANSITION_ENV_FILE": private / "v1.env", "DEPLOYMENT_ID": deployment, "EDGE_USER": edge,
-        "RECOVERY_TARGET": fixture / "target", "RECOVERY_FILES_ROOT": fixture / "served-files",
+        "V1_TRANSITION_ENV_FILE": private / f"v1{variant}.env", "DEPLOYMENT_ID": deployment, "EDGE_USER": edge,
+        "RECOVERY_TARGET": fixture / f"target{variant}", "RECOVERY_FILES_ROOT": fixture / f"served-files{variant}",
         "REGISTRATION_PROTECTED_DIR": fixture / "protected", "REGISTRATION_ROLE": "kalillac_registration",
         "RECOVERY_OS_USER": rec, "OPS_USER": edge, "OPS_STATE_DIR": fixture / "ops",
     })
-    env_file(private / "app.env", service_settings(profile, fixture, origin, deployment, release, database, pg_port))
-    (private / "app.service").write_text(f"""[Service]
+    env_file(private / f"app{variant}.env",
+             service_settings(profile, fixture, origin, deployment, release, database, pg_port, variant))
+    (private / f"app{variant}.service").write_text(f"""[Service]
 Type=exec
 User={app}
 Group={app}
 WorkingDirectory={candidate}
-EnvironmentFile={private}/app.env
+EnvironmentFile={private}/app{variant}.env
 Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 LoadCredential=kalillac_db_password:{private}/app-password
 LoadCredential=kalillac_registration_db_password:{private}/registration-password
@@ -376,6 +467,8 @@ NoNewPrivileges=yes
 TimeoutStartSec=30s
 TimeoutStopSec=15s
 """)
+    if variant:
+        return
     (private / "nginx.conf").write_text(f"""user {edge};
 worker_processes 1;
 pid {private}/nginx.pid;
@@ -402,7 +495,7 @@ TimeoutStopSec=15s
 
 
 if __name__ == "__main__":
-    commands = {"source": source, "authorization": authorization, "runtime": runtime, "interrupt": interrupt,
-                "names": names, "legacy": legacy, "ancestry": ancestry, "access": access, "imports": imports,
-                "diagnose": diagnose}
+    commands = {"source": source, "authorization": authorization, "runtime": runtime, "names": names,
+                "legacy": legacy, "ancestry": ancestry, "access": access, "imports": imports, "diagnose": diagnose,
+                "outcome": outcome}
     commands[sys.argv[1]](*sys.argv[2:])
