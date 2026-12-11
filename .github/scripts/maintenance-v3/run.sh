@@ -7,7 +7,7 @@ ulimit -c 0
 
 image_url=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img
 image_sha=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
-archive_sha=6ee90ebf3dc20cf93d532a924cd4bb5e122fb0f3840f58392ff0092bb95c177f
+archive_sha=c64d0c2a97605a5ab409d4f657ced8a31e5648b0219f1f47181d49415edac096
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
 work=$(mktemp -d "${RUNNER_TEMP:?}/maintenance-v3.XXXXXX")
@@ -34,7 +34,7 @@ def materialize(filename, digest, *keys):
 
 
 materialize("archive.tar.gz", sys.argv[2], "MAINT_V3_PART_1", "MAINT_V3_PART_2")
-materialize("guest.sh", "be7cf7954d09bb52425a463392c67a72624b51199eaeece46a8a68feb2445e92", "MAINT_V3_SCENARIOS")
+materialize("guest.sh", "21d5abbbc62489a5bb284b9d9497f88603f374ebbac60df1be3e55f38b453485", "MAINT_V3_SCENARIOS")
 PY
 unset MAINT_V3_PART_1 MAINT_V3_PART_2 MAINT_V3_SCENARIOS
 install -m 0700 "$here/guest-session.py" "$work/input/guest-session.py"
@@ -191,7 +191,7 @@ case_evidence() {
     esac
     # Prove entry, case-specific work and completion independently of bootstrap.
     for step in tmux-launch-ok worker-started driver-started offline-systemd-ext4-no-swap \
-        exact-package installed-utilities fixture-ready scenario-entered "$specific" \
+        exact-package installed-utilities production-like-fixture-identity fixture-ready scenario-entered "$specific" \
         scenario-completed driver-exit=0; do
         if [[ $(grep -Fxc "MAINT_CI CHECK $name $step" <<<"$records") != 1 ]]; then
             printf 'MAINT_CI DIAG %s required-evidence-missing %s\n' "$name" "$step"
