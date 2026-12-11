@@ -49,6 +49,7 @@ source_port=55381 target_port=55382 app_port=55383 tls_port=55384 target3_port=5
 app=khapp_$id rec=khrec_$id db=khdb_$id edge=khedge_$id
 service=kalillac-deploytest-$id.service
 service3=kalillac-deploytest-$id-d3.service
+retired_decoy=kalillac-deploytest-$id-retired.service
 edge_service=${service%.service}-nginx.service
 egress=kh_fixture_$id
 appdir=$fixture/releases/kalillac-release-$short
@@ -66,8 +67,8 @@ cleanup() {
         printf 'ACTIVATED_FIXTURE_FAILED stage=%s exit=%s\n' "$stage" "$rc"
         systemctl show "$service" "$edge_service" -p Id -p ActiveState -p Result --no-pager 2>/dev/null
     fi
-    systemctl stop "$edge_service" "$service" "$service3" 2>/dev/null
-    for unit in "$service" "$service3" "$edge_service"; do
+    systemctl stop "$edge_service" "$service" "$service3" "$retired_decoy" 2>/dev/null
+    for unit in "$service" "$service3" "$retired_decoy" "$edge_service"; do
         rm -f -- "/run/systemd/system/$unit"
     done
     systemctl daemon-reload
@@ -581,9 +582,29 @@ fixture_step clone-edge-remains-fenced edge_status
 [[ $(<"$private/clone-edge-remains-fenced.log") =~ ^5[0-9][0-9]$ ]]
 printf '%s\n' ACTIVATED_HANDOFF_COLD_CLONE_REFUSED
 
+mark retire-d2-service
+# D2's synthetic service is retired before D3's is installed: stopped and shown inactive, its unit configuration
+# removed and systemd reloaded, so it no longer loads the runtime credentials the D3 handoff rotates (the production
+# preflight, runtime_credentials_ok, refuses any other installed unit that loads them, running or not).
+fixture_step d2-service-stop systemctl stop "$service"
+d2_service_inactive() {
+    if systemctl is-active --quiet "$service"; then return 1; fi
+    [[ $(systemctl show -p ActiveState --value "$service") =~ ^(inactive|failed)$ ]]
+}
+fixture_step d2-service-inactive d2_service_inactive
+systemctl reset-failed "$service" 2>/dev/null || true
+rm -f -- "/run/systemd/system/$service"
+[[ $service =~ ^kalillac-deploytest-[a-f0-9]{10}\.service$ ]]
+rm -rf -- "/run/systemd/system/$service.d"
+fixture_step d2-service-retire-reload systemctl daemon-reload
+d2_service_retired() {
+    [[ $(systemctl show -p LoadState --value "$service") == not-found && ! -e /run/systemd/system/$service ]]
+}
+fixture_step d2-service-retired d2_service_retired
+printf '%s\n' ACTIVATED_D2_SERVICE_RETIRED
+
 mark second-recovery-target
 # D2's point restored onto a fresh target, registered and taken into independent root custody exactly as the first.
-fixture_step second-stop-clone-app systemctl stop "$service"
 target3_sql() { query "$target3_owner" "$target3_owner" "$target3/socket" "$target3_port" "$database3" "$@"; }
 install -d -o "$rec" -g "$rec" -m 0700 "$target3" "$target3/socket"
 fixture_step postgres-init-target3 as "$rec" "$pg/initdb" -D "$target3/pg" -U "$rec" \
@@ -647,5 +668,34 @@ fixture_step define-second-runtime python3 -I -B "$probe" runtime "$fixture" "$a
     "$third_deployment" "$database3" "$target3_port" "$app_port" "$tls_port" "$app" "$rec" "$db" "$edge" "$service3" 3
 fixture_step install-second-application-unit install -m 0644 "$private/app3.service" "/run/systemd/system/$service3"
 fixture_step systemd-load-second-unit systemctl daemon-reload
+# The packaged credential preflight (lib.sh, unchanged) against D3's configuration: the installed units that load the
+# runtime credentials are exactly D3's service, and runtime_credentials_ok passes. Negative control: an additional
+# unit loading the same credentials, installed and never started, is refused; once removed, the preflight passes.
+packaged_credentials() (   # packaged_credentials <loaders|preflight>
+    set -euo pipefail
+    export KALILLAC_DEPLOY_ENV="$fixture/disposable3.env"
+    # shellcheck source=/dev/null
+    source "$package/lib.sh"
+    load_all_conf
+    case $1 in
+        loaders) runtime_credential_loaders ;;
+        preflight) runtime_credentials_ok && printf '%s\n' RUNTIME_CREDENTIALS_PREFLIGHT_PASS ;;
+    esac
+)
+fixture_step second-credential-loaders packaged_credentials loaders
+[[ $(<"$private/second-credential-loaders.log") == "$service3" ]]
+fixture_step second-credential-preflight packaged_credentials preflight
+grep -qx RUNTIME_CREDENTIALS_PREFLIGHT_PASS "$private/second-credential-preflight.log"
+install -m 0644 "$private/app.service" "/run/systemd/system/$retired_decoy"
+fixture_step credential-decoy-load systemctl daemon-reload
+if systemctl is-active --quiet "$retired_decoy"; then exit 1; fi
+if packaged_credentials preflight >"$private/credential-decoy-refused.log" 2>&1; then exit 1; fi
+grep -Fq "ERROR: $retired_decoy loads the runtime credential $private/app-password but is neither $service3 nor a writer unit" \
+    "$private/credential-decoy-refused.log"
+rm -f -- "/run/systemd/system/$retired_decoy"
+fixture_step credential-decoy-unload systemctl daemon-reload
+fixture_step second-credential-preflight-final packaged_credentials preflight
+grep -qx RUNTIME_CREDENTIALS_PREFLIGHT_PASS "$private/second-credential-preflight-final.log"
+printf '%s\n' ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS
 fixture_step second-recovery-handoff bash "$script/activated-second-recovery.sh" "$fixture" "$release" "$tooling"
 printf '%s\n' ACTIVATED_RESTORE_QUALIFICATION_PASS

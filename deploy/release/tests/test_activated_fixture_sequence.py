@@ -49,10 +49,20 @@ def test_the_second_recovery_is_d2s_own_point_on_a_fresh_custodied_target():
            '"$recovery_deployment" "$point3"', "fixture_step d2-recovery-create d2_authorized",
            'chown -R "$rec:$rec" "$collection2"', "fixture_step d2-recovery-inspect dr inspect",
            "ACTIVATED_SECOND_RECOVERY_POINT_PASS", "mark physical-cluster-substitution",
-           "ACTIVATED_HANDOFF_COLD_CLONE_REFUSED", "mark second-recovery-target", "postgres-init-target3",
+           "ACTIVATED_HANDOFF_COLD_CLONE_REFUSED", "mark retire-d2-service", "fixture_step d2-service-stop",
+           "fixture_step d2-service-inactive", 'rm -f -- "/run/systemd/system/$service"',
+           "fixture_step d2-service-retire-reload", "fixture_step d2-service-retired", "ACTIVATED_D2_SERVICE_RETIRED",
+           "mark second-recovery-target", "postgres-init-target3",
            "recovery-register-target3", "recovery-restore-d2-point", "target3-custody take_custody",
            "ACTIVATED_SECOND_RECOVERY_TARGET_CUSTODY_PASS", '"$third_deployment" target3 3',
+           "fixture_step install-second-application-unit", "fixture_step systemd-load-second-unit",
+           "fixture_step second-credential-loaders", "fixture_step second-credential-preflight packaged",
+           "fixture_step credential-decoy-load", "credential-decoy-refused.log", "fixture_step credential-decoy-unload",
+           "fixture_step second-credential-preflight-final", "ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS",
            "fixture_step second-recovery-handoff", "ACTIVATED_RESTORE_QUALIFICATION_PASS")
+    # D2's unit is gone before D3's is installed; nothing after the retirement installs or starts D2's service again.
+    after = FIXTURE[FIXTURE.index("fixture_step d2-service-retired"):]
+    assert 'systemctl start "$service"' not in after and '"/run/systemd/system/$service"' not in after
     assert FIXTURE.rstrip().endswith("printf '%s\\n' ACTIVATED_RESTORE_QUALIFICATION_PASS")
     # Every D3 credential, URL and authorization names target3 and D3, never D2's target.
     d3 = FIXTURE[FIXTURE.index("mark second-recovery-target"):]
@@ -78,7 +88,7 @@ def test_every_marker_the_workflow_requires_is_printed_and_published():
     block = WORKFLOW[WORKFLOW.index("for marker in \\"):WORKFLOW.index('grep -qxF "$marker"')]
     required = re.findall(r"^\s+([A-Z0-9_]+) \\$|^\s+([A-Z0-9_]+); do$", block, re.M)
     required = [a or b for a, b in required]
-    assert len(required) == 23
+    assert len(required) == 25
     for marker in required:
         printed_by_gate = marker in GATE or marker in SECOND
         assert printed_by_gate or marker in FIXTURE, marker

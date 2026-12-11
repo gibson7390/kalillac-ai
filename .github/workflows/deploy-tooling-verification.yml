@@ -117,17 +117,17 @@ jobs:
           sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp "$python" -I -B -m pytest \
             deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py \
             deploy/release/tests/test_handoff_diagnostics.py deploy/release/tests/test_recovery_deployment_binding.py \
-            deploy/release/tests/test_activated_fixture_sequence.py -v -rA -p no:cacheprovider \
-            --junitxml="$evidence/context-tests.xml"
+            deploy/release/tests/test_activated_fixture_sequence.py deploy/release/tests/test_activated_credential_units.py \
+            -v -rA -p no:cacheprovider --junitxml="$evidence/context-tests.xml"
           python3 -I - "$evidence/context-tests.xml" <<'PY'
           import sys
           from xml.etree import ElementTree
 
           cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 48 or any(
+          if len(cases) != 52 or any(
               case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
           ):
-              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment and 5 sequence tests, all passing")
+              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment, 5 sequence and 4 credential unit tests, all passing")
           print("ACTIVATED_FIXTURE_CONTEXT_TESTS_PASS")
           PY
           # The application preflight and commercial catalogue checks, which need the release's pinned dependencies (the
@@ -222,7 +222,9 @@ jobs:
             ACTIVATED_HANDOFF_CLONE_SAME_CONTROL_TUPLE \
             ACTIVATED_SECOND_RECOVERY_POINT_PASS \
             ACTIVATED_HANDOFF_COLD_CLONE_REFUSED \
+            ACTIVATED_D2_SERVICE_RETIRED \
             ACTIVATED_SECOND_RECOVERY_TARGET_CUSTODY_PASS \
+            ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS \
             ACTIVATED_SECOND_RECOVERY_REUSED_AUTHORIZATION_REFUSED_UNCHANGED \
             ACTIVATED_SECOND_RECOVERY_PREVIOUS_REBIND_REFUSED_UNCHANGED \
             ACTIVATED_SECOND_RECOVERY_D3_PASS \
@@ -232,7 +234,9 @@ jobs:
           if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
             for substep in identity-{application,recovery,database,edge}-working-directory \
               identity-recovery-git-bundle activate-registration recovery-checkout-{clone,pin} \
-              d2-recovery-create recovery-restore-d2-point target3-custody second-recovery-handoff; do
+              d2-recovery-create d2-service-inactive d2-service-retired recovery-restore-d2-point target3-custody \
+              second-credential-loaders second-credential-preflight credential-decoy-unload \
+              second-credential-preflight-final second-recovery-handoff; do
               grep -qxF "ACTIVATED_FIXTURE_SUBSTEP_PASS stage=$substep" "$evidence/qualification.txt"
             done
           fi
@@ -287,7 +291,7 @@ jobs:
           -r requirements-dev.txt
 
       - name: Application preflight against the real release code; verifier unit tests
-        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py deploy/release/tests/test_handoff_diagnostics.py deploy/release/tests/test_recovery_deployment_binding.py deploy/release/tests/test_activated_fixture_sequence.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
+        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py deploy/release/tests/test_handoff_diagnostics.py deploy/release/tests/test_recovery_deployment_binding.py deploy/release/tests/test_activated_fixture_sequence.py deploy/release/tests/test_activated_credential_units.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
 
   stripe-verification-tools:
     if: ${{ !startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-') }}
