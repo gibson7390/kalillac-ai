@@ -22,11 +22,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Runner caps (owner budget: 40 runner-minutes for this workflow): 18 + 12 + 10. Measured on 40b30cd9 (run
-  # 47596442999): disposable-systemd 7.2 min, preflight-real-application 0.9 min.
+  # Ordinary runner cap is 40 minutes. The initial handoff matrix cap is 57 minutes.
+  # The dedicated harness correction ref runs disposable-systemd only, capped at 35 minutes.
   disposable-systemd:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-') && 35 || 18 }}
     steps:
       - name: Check out the repository with full history (the package bundles f347e50f..54e38ecf)
         uses: actions/checkout@v4
@@ -78,9 +78,11 @@ jobs:
           test -z "$(git status --porcelain -- deploy/release)"
 
       - name: Build the upload package from this commit (the disposable test's 54e38ecf transition)
+        id: disposable-package
         run: bash deploy/release/package.sh 54e38ecf "$RUNNER_TEMP/package"
 
       - name: An interpreter with the release's database requirements (section 14 authenticates through it)
+        id: disposable-venv
         run: python3 -m venv "$RUNNER_TEMP/probe-venv" && "$RUNNER_TEMP/probe-venv/bin/pip" install --quiet -r requirements-database.txt
 
       # Activated disaster recovery of registration on this runner's PostgreSQL 16, as root: root custody of the
@@ -88,11 +90,75 @@ jobs:
       # unable to substitute afterwards), the signed rebind, an interrupted publication completed, the release's own
       # acceptance as kalillac_app from a separate application UID, explicit socket/port routing, a whole-root clone.
       - name: Registration recovery rebind rehearsal (real PostgreSQL 16, custody, clones refused)
+        if: ${{ !startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-') }}
         run: >-
           sudo python3 -I deploy/release/tests/registration-rebind-rehearsal.py --pg-bin /usr/lib/postgresql/16/bin
           --app-python "$RUNNER_TEMP/probe-venv/bin/python" --db-os-user postgres --app-os-user runner
 
+      - name: Require the complete activated restore handoff
+        if: startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-')
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            "refs/heads/verify/deploy-tooling/registration-rebind-${GITHUB_SHA:0:8}"|\
+            "refs/heads/verify/deploy-tooling/registration-rebind-harness-${GITHUB_SHA:0:8}") ;;
+            *) exit 1 ;;
+          esac
+          test "$GITHUB_EVENT_NAME" = push
+          pin_file=deploy/release/tests/activated-restore-pins.txt
+          test -f "$pin_file" || { echo 'Corrected application, tooling and descriptor pins have not been enrolled'; exit 1; }
+          mapfile -t pins <"$pin_file"
+          [[ ${#pins[@]} == 5 && ${pins[0]} =~ ^application=([a-f0-9]{40})$ ]]
+          release=${BASH_REMATCH[1]}
+          [[ ${pins[1]} =~ ^tooling=([a-f0-9]{40})$ ]]
+          tooling=${BASH_REMATCH[1]}
+          [[ ${pins[2]} =~ ^descriptor_sha256=([a-f0-9]{64})$ ]]
+          descriptor=${BASH_REMATCH[1]}
+          [[ ${pins[3]} =~ ^manifest_sha256=([a-f0-9]{64})$ ]]
+          manifest=${BASH_REMATCH[1]}
+          [[ ${pins[4]} =~ ^static_manifest_sha256=([a-f0-9]{64})$ ]]
+          static_manifest=${BASH_REMATCH[1]}
+          git merge-base --is-ancestor "$release" "$tooling"
+          git merge-base --is-ancestor "$tooling" "$GITHUB_SHA"
+          short=${release:0:8}
+          git show "$tooling:deploy/release/releases/$short.env" | sha256sum --check <(printf '%s  -\n' "$descriptor")
+          tooling_tree="$RUNNER_TEMP/activated-tooling"
+          git worktree add --quiet --detach "$tooling_tree" "$tooling"
+          trap 'git worktree remove --force "$tooling_tree"' EXIT
+          (cd "$tooling_tree" && bash deploy/release/package.sh "$short" "$RUNNER_TEMP/activated-package")
+          # The Git bundle container can vary between builds. Verify the rest against the delivered manifest.
+          LC_ALL=C awk '$2 !~ /\.bundle$/ {print $1 "  " $2}' "$RUNNER_TEMP/activated-package/SHA256SUMS" \
+            | LC_ALL=C sort | sha256sum --check <(printf '%s  -\n' "$static_manifest")
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends age nginx nftables acl python3-venv
+          evidence="$RUNNER_TEMP/activated-handoff-evidence"
+          install -d -m 0755 "$evidence"
+          cp "$RUNNER_TEMP/activated-package/"{PACKAGE.txt,SHA256SUMS} "$evidence/"
+          printf 'integration=%s\ndescriptor_sha256=%s\nproduction_manifest_sha256=%s\nstatic_manifest_sha256=%s\n' \
+            "$GITHUB_SHA" "$descriptor" "$manifest" "$static_manifest" >"$evidence/identity.txt"
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash deploy/release/tests/activated-restore-fixture.sh \
+            "$RUNNER_TEMP/activated-package" "$RUNNER_TEMP/probe-venv" "$release" "$tooling" |& tee "$evidence/qualification.txt"
+          for marker in \
+            ACTIVATED_FIXTURE_ISOLATED_RUNTIME_PASS \
+            ACTIVATED_FIXTURE_SIGNED_ENCRYPTED_RESTORE_PASS \
+            ACTIVATED_FIXTURE_ROOT_CUSTODY_PASS \
+            ACTIVATED_HANDOFF_UNSIGNED_REFUSED_UNCHANGED \
+            ACTIVATED_HANDOFF_UNTRUSTED_TEMPORARY_REFUSED_UNCHANGED \
+            ACTIVATED_HANDOFF_OUTSTANDING_OBLIGATIONS_REFUSED_UNCHANGED \
+            ACTIVATED_HANDOFF_LINKED_PUBLICATION_COMPLETED \
+            ACTIVATED_HANDOFF_REGISTERED_PEER_ROUTE_PASS \
+            ACTIVATED_HANDOFF_BILLING_DISABLED_ZERO_OBLIGATIONS_PASS \
+            ACTIVATED_HANDOFF_SIGNED_SYSTEMD_EDGE_AND_REGISTRATION_PASS \
+            KALILLAC_RESTORE_HANDOFF_COMPLETE \
+            ACTIVATED_HANDOFF_CLONE_SAME_CONTROL_TUPLE \
+            ACTIVATED_HANDOFF_COLD_CLONE_REFUSED \
+            ACTIVATED_RESTORE_QUALIFICATION_PASS; do
+            grep -qxF "$marker" "$evidence/qualification.txt"
+          done
+
       - name: Disposable-environment stage / activate / rollback verification (real systemd)
+        if: ${{ !cancelled() && steps.disposable-package.outcome == 'success' && steps.disposable-venv.outcome == 'success' }}
         run: >-
           sudo bash deploy/release/tests/disposable-systemd.sh "$RUNNER_TEMP/package" "$RUNNER_TEMP/evidence"
           "$RUNNER_TEMP/probe-venv/bin/python" "$GITHUB_WORKSPACE/candidate"
@@ -110,11 +176,13 @@ jobs:
           name: deploy-tooling-evidence
           path: |
             ${{ runner.temp }}/evidence
+            ${{ runner.temp }}/activated-handoff-evidence
             ${{ runner.temp }}/package/SHA256SUMS
             ${{ runner.temp }}/package/PACKAGE.txt
           if-no-files-found: warn
 
   preflight-real-application:
+    if: ${{ !startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
@@ -142,6 +210,7 @@ jobs:
         run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
 
   stripe-verification-tools:
+    if: ${{ !startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-') }}
     # The Stripe test-mode probe and webhook-check tools (candidate/tools/stripe_probes.py, stripe_webhook_check.py)
     # against fake transports and the application's real billing route in-process. Nothing reaches Stripe: no key
     # exists here, and the tools refuse to run under CI.
