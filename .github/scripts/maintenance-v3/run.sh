@@ -34,7 +34,7 @@ def materialize(filename, digest, *keys):
 
 
 materialize("archive.tar.gz", sys.argv[2], "MAINT_V3_PART_1", "MAINT_V3_PART_2")
-materialize("guest.sh", "21d5abbbc62489a5bb284b9d9497f88603f374ebbac60df1be3e55f38b453485", "MAINT_V3_SCENARIOS")
+materialize("guest.sh", "f358a3f45ead86950323d30278ff091d1b63b89fa4fa3b61718353b20d25c3e8", "MAINT_V3_SCENARIOS")
 PY
 unset MAINT_V3_PART_1 MAINT_V3_PART_2 MAINT_V3_SCENARIOS
 install -m 0700 "$here/guest-session.py" "$work/input/guest-session.py"
@@ -180,7 +180,7 @@ fi
 printf 'QEMU admitted accelerator=%s cpu=%s memory_mib=2048 vcpus=2 machine=pc\n' "$accel" "$cpu"
 
 case_evidence() {
-    local name=$1 records=$2 specific step
+    local name=$1 records=$2 specific step restored=()
     case "$name" in
         clean) specific=encrypted-postgresql-state-and-credential-bind ;;
         mount-refusal) specific=live-mounts-refused-before-changes ;;
@@ -189,10 +189,12 @@ case_evidence() {
         late-failure) specific=rollback-after-published-credential-bind ;;
         *) return 1 ;;
     esac
+    # Each rollback case also needs the driver's independent rollback verdict.
+    case "$name" in clean|early-failure|late-failure) restored=(original-storage-login-and-edge-restored) ;; esac
     # Prove entry, case-specific work and completion independently of bootstrap.
     for step in tmux-launch-ok worker-started driver-started offline-systemd-ext4-no-swap \
         exact-package installed-utilities production-like-fixture-identity fixture-ready scenario-entered "$specific" \
-        scenario-completed driver-exit=0; do
+        "${restored[@]}" scenario-completed driver-exit=0; do
         if [[ $(grep -Fxc "MAINT_CI CHECK $name $step" <<<"$records") != 1 ]]; then
             printf 'MAINT_CI DIAG %s required-evidence-missing %s\n' "$name" "$step"
             return 1
