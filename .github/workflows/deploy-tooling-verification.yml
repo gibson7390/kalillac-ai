@@ -27,6 +27,8 @@ jobs:
   disposable-systemd:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-') && 35 || 18 }}
+    env:
+      ACTIVATED_HANDOFF_ONLY: ${{ startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-handoff-') && 'yes' || 'no' }}
     steps:
       - name: Check out the repository with full history (the package bundles f347e50f..54e38ecf)
         uses: actions/checkout@v4
@@ -36,16 +38,23 @@ jobs:
 
       - name: Shell syntax and shellcheck (errors)
         run: |
-          for f in deploy/release/*.sh deploy/release/tests/*.sh; do bash -n "$f"; done
+          if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
+            scripts=(deploy/release/tests/activated-restore-fixture.sh)
+          else
+            scripts=(deploy/release/*.sh deploy/release/tests/*.sh)
+          fi
+          for f in "${scripts[@]}"; do bash -n "$f"; done
           shellcheck --version | head -n 2
-          shellcheck -S error -s bash deploy/release/*.sh deploy/release/tests/*.sh
+          shellcheck -S error -s bash "${scripts[@]}"
 
       - name: Start the runner's local PostgreSQL (read-only database check section)
+        if: env.ACTIVATED_HANDOFF_ONLY != 'yes'
         run: |
           sudo systemctl start postgresql
           sudo -u postgres psql -XAtqc 'select version()'
 
       - name: Packaging cannot be steered by Git replacement objects
+        if: env.ACTIVATED_HANDOFF_ONLY != 'yes'
         run: bash deploy/release/tests/git-provenance.sh "$GITHUB_WORKSPACE" "$GITHUB_SHA"
 
       - name: Confirm the checked-out commit is the pushed candidate (no merge commit)
@@ -56,6 +65,7 @@ jobs:
           echo "candidate $head"
 
       - name: The launch release facts (N1) describe THIS candidate, and its package carries it
+        if: env.ACTIVATED_HANDOFF_ONLY != 'yes'
         run: |
           set -euo pipefail
           t=deploy/release/releases/N1-0034.env.template
@@ -79,11 +89,41 @@ jobs:
 
       - name: Build the upload package from this commit (the disposable test's 54e38ecf transition)
         id: disposable-package
+        if: env.ACTIVATED_HANDOFF_ONLY != 'yes'
         run: bash deploy/release/package.sh 54e38ecf "$RUNNER_TEMP/package"
 
       - name: An interpreter with the release's database requirements (section 14 authenticates through it)
         id: disposable-venv
+        if: env.ACTIVATED_HANDOFF_ONLY != 'yes'
         run: python3 -m venv "$RUNNER_TEMP/probe-venv" && "$RUNNER_TEMP/probe-venv/bin/pip" install --quiet -r requirements-database.txt
+
+      - name: Regression for the activated fixture's isolated working directory
+        if: env.ACTIVATED_HANDOFF_ONLY == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/heads/verify/deploy-tooling/registration-rebind-harness-handoff-${GITHUB_SHA:0:8}"
+          evidence="$RUNNER_TEMP/activated-handoff-evidence"
+          install -d -m 0755 "$evidence"
+          python3 -m venv "$RUNNER_TEMP/probe-venv"
+          python="$RUNNER_TEMP/probe-venv/bin/python"
+          "$python" -m pip install --quiet -r requirements-dev.txt
+          /usr/bin/git --version
+          sudo env -i PATH=/usr/bin:/bin TMPDIR=/tmp "$python" -I -B -m pytest \
+            deploy/release/tests/test_activated_fixture_context.py -v -rA -p no:cacheprovider \
+            --junitxml="$evidence/context-tests.xml"
+          python3 -I - "$evidence/context-tests.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
+          if len(cases) != 3 or any(
+              case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
+          ):
+              raise SystemExit("Expected three passing fixture context tests")
+          print("ACTIVATED_FIXTURE_CONTEXT_TESTS_PASS")
+          PY
 
       # Activated disaster recovery of registration on this runner's PostgreSQL 16, as root: root custody of the
       # registered recovery target (the cluster substituted beneath it and a same-path clone refused, the recovery UID
@@ -102,6 +142,7 @@ jobs:
           set -euo pipefail
           case "$GITHUB_REF" in
             "refs/heads/verify/deploy-tooling/registration-rebind-${GITHUB_SHA:0:8}"|\
+            "refs/heads/verify/deploy-tooling/registration-rebind-harness-handoff-${GITHUB_SHA:0:8}"|\
             "refs/heads/verify/deploy-tooling/registration-rebind-harness-${GITHUB_SHA:0:8}") ;;
             *) exit 1 ;;
           esac
@@ -156,6 +197,12 @@ jobs:
             ACTIVATED_RESTORE_QUALIFICATION_PASS; do
             grep -qxF "$marker" "$evidence/qualification.txt"
           done
+          if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
+            for substep in identity-{application,recovery,database,edge}-working-directory \
+              identity-recovery-git-bundle activate-registration recovery-checkout-{clone,pin}; do
+              grep -qxF "ACTIVATED_FIXTURE_SUBSTEP_PASS stage=$substep" "$evidence/qualification.txt"
+            done
+          fi
 
       - name: Disposable-environment stage / activate / rollback verification (real systemd)
         if: ${{ !cancelled() && steps.disposable-package.outcome == 'success' && steps.disposable-venv.outcome == 'success' }}
@@ -166,7 +213,7 @@ jobs:
       # envcheck's staging admission against this runner's own systemd (ubuntu-24.04, as on the staging server):
       # the typed ExecStartPreEx shape and "+" flag it relies on, the exact drop-in admitted, every variant refused.
       - name: The staging guard drop-in against real systemd (typed ExecStartPreEx, exact ordered guards)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.ACTIVATED_HANDOFF_ONLY != 'yes' }}
         run: sudo python3 -I deploy/staging/digitalocean/tests/real_systemd_guards.py
 
       - name: Keep the logs
