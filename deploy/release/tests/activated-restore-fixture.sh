@@ -9,7 +9,7 @@ export LC_ALL=C
     exit 2
 }
 package=$(realpath -e -- "$1")
-venv=$(realpath -e -- "$2")
+runner_venv=$(realpath -e -- "$2")
 release=$3 tooling=$4
 [[ $release =~ ^[a-f0-9]{40}$ && $tooling =~ ^[a-f0-9]{40}$ ]]
 (cd "$package" && sha256sum --check --strict --quiet SHA256SUMS)
@@ -18,10 +18,11 @@ grep -qx "tooling_commit=$tooling" "$package/PACKAGE.txt"
 pg=/usr/lib/postgresql/16/bin
 "$pg/postgres" --version | grep -Eq '^postgres \(PostgreSQL\) 16\.'
 for utility in age age-keygen ssh-keygen nginx nft mount openssl; do command -v "$utility" >/dev/null; done
-[[ -x $venv/bin/python3 ]]
 script=$(dirname "$(realpath -e -- "$0")")
 fixture=$(mktemp -d /run/kalillac-activated-handoff.XXXXXXXX)
+venv=""
 private=$fixture/private
+probe=$fixture/runtime-check.py
 src=$fixture/source target=$fixture/target
 vault=$fixture/vault snapshot=$fixture/snapshot
 short=${release:0:8}
@@ -44,7 +45,7 @@ created_etc=no created_recovery_etc=no installed_signers=no
 users=()
 cleanup() {
     local rc=$? user unit
-    trap - EXIT
+    trap - EXIT ERR
     set +e
     if ((rc != 0)); then
         printf 'ACTIVATED_FIXTURE_FAILED stage=%s exit=%s\n' "$stage" "$rc"
@@ -73,6 +74,7 @@ cleanup() {
     if [[ $mounted != yes ]] || umount -- "$snapshot"; then
         [[ $fixture =~ ^/run/kalillac-activated-handoff\.[A-Za-z0-9]+$ ]] && rm -rf -- "$fixture"
     fi
+    if [[ $venv =~ ^/var/lib/kalillac-activated-runtime\.[A-Za-z0-9]+$ ]]; then rm -rf -- "$venv"; fi
     for user in "${users[@]}"; do userdel "$user" 2>/dev/null; done
     exit "$rc"
 }
@@ -81,6 +83,21 @@ trap 'exit 143' TERM HUP INT
 trap 'printf "ACTIVATED_FIXTURE_ERROR stage=%s line=%s\n" "$stage" "$LINENO"' ERR
 mark() { stage=$1; printf 'ACTIVATED_FIXTURE_STAGE %s\n' "$stage"; }
 as() { local user=$1; shift; runuser -u "$user" -- env -i PATH=/usr/bin:/bin HOME="$fixture" LC_ALL=C "$@"; }
+fixture_step() {
+    mark "$1"
+    shift
+    local rc log=$private/$stage.log diagnostic_mode=summary
+    if "$@" >"$log" 2>&1; then
+        printf 'ACTIVATED_FIXTURE_SUBSTEP_PASS stage=%s\n' "$stage"
+        return
+    else
+        rc=$?
+    fi
+    printf 'ACTIVATED_FIXTURE_SUBSTEP_FAILED stage=%s exit=%d\n' "$stage" "$rc"
+    case $stage in identity-*|runtime-protected-ancestry) diagnostic_mode=probe ;; esac
+    /usr/bin/python3 -I -B "$probe" diagnose "$log" "$diagnostic_mode" || true
+    return "$rc"
+}
 query() {
     local user=$1 role=$2 socket=$3 port=$4 dbname=$5; shift 5
     as "$user" "$pg/psql" -XAtqw -v ON_ERROR_STOP=1 -h "$socket" -p "$port" -U "$role" -d "$dbname" "$@"
@@ -94,10 +111,13 @@ mark stage-fixture
 chmod 0755 "$fixture"
 mkdir -m 0700 "$private"
 exec 2>>"$private/diagnostics"
+install -m 0644 -- "$script/activated-restore-fixture.py" "$probe"
 mkdir -m 0755 "$fixture/releases" "$fixture/www" "$fixture/www/app"
 mkdir -p "$fixture/rollbacks/profile"
 cp -a -- "$package" "$fixture/package"
 package=$fixture/package
+chown -hR root:root "$package"
+chmod -R a+rX,go-w "$package"
 bundle=$package/kalillac-source-$short.bundle
 ref=$(git bundle list-heads "$bundle" | awk -v sha="$release" '$1 == sha && $2 ~ /^refs\/heads\// {print $2; exit}')
 [[ -n $ref ]]
@@ -116,6 +136,14 @@ install -d -o "$app" -g "$app" -m 0700 "$fixture/records" "$fixture/served-files
 install -d -o "$app" -g "$app" -m 0700 "$fixture/metrics"
 install -d -o "$edge" -g "$edge" -m 0700 "$fixture/ops"
 install -d -m 0700 "$private/activation"
+venv=$(mktemp -d /var/lib/kalillac-activated-runtime.XXXXXXXX)
+fixture_step runtime-protected-ancestry /usr/bin/python3 -I -B "$probe" ancestry \
+    "$fixture" "$venv" "$package" "$appdir/candidate" "$private" "$fixture/protected" "$fixture/operator"
+fixture_step runtime-create /usr/bin/python3 -I -m venv --copies "$venv"
+fixture_step runtime-dependencies env -i PATH=/usr/bin:/bin HOME="$private" LC_ALL=C PIP_CONFIG_FILE=/dev/null \
+    "$venv/bin/python3" -I -m pip install --disable-pip-version-check --no-input --no-cache-dir \
+    -r "$appdir/requirements-production-lock.txt" -r "$appdir/requirements-database.txt"
+chmod -R a+rX,go-w "$venv"
 printf '%s\n' "$point" >"$fixture/point"
 nft -f - <<NFT
 table inet $egress {
@@ -125,6 +153,24 @@ table inet $egress {
     }
 }
 NFT
+for identity in "root:root" "application:$app" "recovery:$rec" "database:$db" "edge:$edge"; do
+    role=${identity%%:*}
+    user=${identity#*:}
+    legacy_log=$private/legacy-$role.log
+    if as "$user" /usr/bin/python3 -I -B "$probe" legacy "$runner_venv" >"$legacy_log" 2>&1 &&
+       as "$user" "$runner_venv/bin/python3" -I -B -c 'pass' >>"$legacy_log" 2>&1; then
+        printf 'ACTIVATED_FIXTURE_LEGACY_INTERPRETER role=%s access=ok\n' "$role"
+    else
+        printf 'ACTIVATED_FIXTURE_LEGACY_INTERPRETER role=%s access=refused\n' "$role"
+        /usr/bin/python3 -I -B "$probe" diagnose "$legacy_log" probe || true
+    fi
+    # Running through runuser verifies exec and traversal, including native library imports.
+    fixture_step "identity-$role-access" as "$user" /usr/bin/python3 -I -B "$probe" access \
+        "$fixture" "$venv" "$package" "$appdir" "$role"
+    fixture_step "identity-$role-imports" as "$user" "$venv/bin/python3" -I -B "$probe" imports "$venv"
+done
+fixture_step identity-recovery-provision-entrypoint as "$rec" "$venv/bin/python3" -I -B "$package/provision_roles.py" --help
+printf '%s\n' ACTIVATED_FIXTURE_ISOLATED_RUNTIME_PASS
 mark postgres-16
 as "$rec" "$pg/initdb" -D "$src/pg" -U "$rec" --auth-local=peer --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
 as "$rec" "$pg/initdb" -D "$target/pg" -U "$rec" --auth-local=peer --auth-host=scram-sha-256 --no-locale --encoding=UTF8 >/dev/null
@@ -175,19 +221,17 @@ roles_env=(KALILLAC_DB_ENABLED=1 KALILLAC_MIGRATION_OWNER_ROLE=kalillac_owner KA
     KALILLAC_MIGRATION_REGISTRATION_ROLE=kalillac_registration KALILLAC_V1_SECURITY_SERVICE_ROLE=kalillac_v1_service
     KALILLAC_V1_SECURITY_EXECUTOR_ROLE=kalillac_v1_executor KALILLAC_V1_SECURITY_OPERATOR_ROLE=kalillac_v1_operator
     KALILLAC_ADMIN_ROLE=kalillac_admin)
-mark migrate
-(
-    cd "$appdir/candidate"
-    env "${roles_env[@]}" KALILLAC_DATABASE_URL="postgresql+psycopg://kalillac_migrate:$migrate_password@127.0.0.1:$source_port/kalillac" \
-        "$venv/bin/python3" -B -m alembic -c alembic.ini upgrade 0015_finance_ledger
-) >"$private/migrate.log" 2>&1
-as "$rec" "$venv/bin/python3" -I -B "$package/provision_roles.py" apply --socket "$src/socket" --port "$source_port" \
-    --database kalillac --operator-role kalillac_v1_operator --admin-role kalillac_admin >>"$private/migrate.log" 2>&1
-(
-    cd "$appdir/candidate"
-    env "${roles_env[@]}" KALILLAC_DATABASE_URL="postgresql+psycopg://kalillac_migrate:$migrate_password@127.0.0.1:$source_port/kalillac" \
-        "$venv/bin/python3" -B -m alembic -c alembic.ini upgrade head
-) >>"$private/migrate.log" 2>&1
+fixture_alembic() (
+    cd "$appdir/candidate" &&
+        env -i PATH=/usr/bin:/bin HOME="$private" LC_ALL=C "${roles_env[@]}" \
+        KALILLAC_DATABASE_URL="postgresql+psycopg://kalillac_migrate:$migrate_password@127.0.0.1:$source_port/kalillac" \
+        "$venv/bin/python3" -B -m alembic -c alembic.ini upgrade "$1"
+)
+fixture_step migrate-0015 fixture_alembic 0015_finance_ledger
+fixture_step provision-roles as "$rec" "$venv/bin/python3" -I -B "$package/provision_roles.py" apply \
+    --socket "$src/socket" --port "$source_port" --database kalillac --operator-role kalillac_v1_operator \
+    --admin-role kalillac_admin
+fixture_step migrate-head fixture_alembic head
 revision=$(source_sql -c 'SELECT version_num FROM kalillac.alembic_version')
 instance=$(source_sql -c 'SELECT database_instance_id FROM kalillac.account_registration_activation')
 # A verified synthetic legacy account, written before registration activation with the real guards enabled.

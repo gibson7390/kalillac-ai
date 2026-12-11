@@ -2,10 +2,115 @@
 
 import importlib
 import json
+import os
+import re
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+
+
+def public_path(path):
+    """Only fixture and runner paths, without arbitrary text from exception messages."""
+    value = str(path)
+    return value if re.fullmatch(r"/[A-Za-z0-9._/-]{1,240}", value) else "<fixture-path>"
+
+
+def access_path(value, flags):
+    """Report the first failing directory search or final file access as the current UID."""
+    path = Path(value)
+    for target, required in [(parent, os.X_OK) for parent in reversed(path.parents)] + [(path, flags)]:
+        try:
+            target.stat()
+        except OSError as error:
+            print(f"access_failed path={public_path(target)} errno={error.errno}")
+            return False
+        if not os.access(target, required):
+            print(f"access_denied path={public_path(target)} mode={stat.S_IMODE(target.stat().st_mode):04o}")
+            return False
+    return True
+
+
+def legacy(venv):
+    if not access_path(Path(venv) / "bin/python3", os.X_OK):
+        raise SystemExit(126)
+
+
+def ancestry(*paths):
+    for value in paths:
+        path = Path(value)
+        for hop in (path, *path.parents):
+            details = hop.lstat()
+            if not stat.S_ISDIR(details.st_mode) or details.st_uid != 0 or details.st_mode & 0o022:
+                print(f"unprotected_ancestor path={public_path(hop)}")
+                raise SystemExit(1)
+
+
+def access(fixture, venv, package, checkout, role):
+    fixture, venv, package, checkout = map(Path, (fixture, venv, package, checkout))
+    required = [(venv / "bin/python3", os.X_OK), (venv / "pyvenv.cfg", os.R_OK),
+                (venv / "bin/uvicorn", os.R_OK), (checkout / "candidate/alembic.ini", os.R_OK),
+                (checkout / "candidate/migrations/env.py", os.R_OK), (package / "SHA256SUMS", os.R_OK)]
+    if not all(access_path(path, flags) for path, flags in required):
+        raise SystemExit(126)
+    for row in (package / "SHA256SUMS").read_text().splitlines():
+        name = row.split(maxsplit=1)[1].removeprefix("*")
+        if not access_path(package / name, os.R_OK):
+            raise SystemExit(126)
+    if role != "root" and (os.access(fixture / "private", os.X_OK)
+                           or any(os.access(path, os.W_OK) for path in (fixture, venv, package, checkout))):
+        print("unexpected_access fixture_inputs_or_private_scratch")
+        raise SystemExit(1)
+    if os.access(fixture / "protected", os.X_OK) != (role in ("root", "application")):
+        print("unexpected_access protected_registration_directory")
+        raise SystemExit(1)
+    if os.access(fixture / "operator", os.X_OK) != (role in ("root", "application")):
+        print("unexpected_access protected_operator_directory")
+        raise SystemExit(1)
+
+
+def imports(venv):
+    if Path(sys.prefix) != Path(venv) or sys.prefix == sys.base_prefix:
+        print("unexpected_python_prefix")
+        raise SystemExit(1)
+    for module in ("alembic", "argon2", "cryptography", "fastapi", "gradio", "httpx", "langchain_core",
+                   "psycopg", "pydantic", "sqlalchemy", "starlette", "tavily", "uvicorn"):
+        try:
+            importlib.import_module(module)
+        except Exception:
+            print(f"import_failed module={module}")
+            raise SystemExit(1) from None
+
+
+def diagnose(log, mode="summary"):
+    """Emit a bounded classification and structured, allowlisted probe records."""
+    with open(log, "rb") as stream:
+        stream.seek(max(0, stream.seek(0, os.SEEK_END) - 16384))
+        output = stream.read().decode("utf-8", errors="replace")
+    patterns = (
+        r"access_failed path=(?:/[A-Za-z0-9._/-]{1,240}|<fixture-path>) errno=[0-9]{1,3}",
+        r"access_denied path=(?:/[A-Za-z0-9._/-]{1,240}|<fixture-path>) mode=[0-7]{4}",
+        r"unprotected_ancestor path=(?:/[A-Za-z0-9._/-]{1,240}|<fixture-path>)",
+        r"unexpected_access (?:fixture_inputs_or_private_scratch|protected_registration_directory|protected_operator_directory)",
+        r"unexpected_python_prefix",
+        r"import_failed module=(?:alembic|argon2|cryptography|fastapi|gradio|httpx|langchain_core|psycopg|pydantic|sqlalchemy|starlette|tavily|uvicorn)",
+    )
+    records = []
+    if mode == "probe":
+        records = [line for line in output.splitlines() if any(re.fullmatch(pattern, line) for pattern in patterns)]
+    reasons = (("permission_denied", r"permission denied|operation not permitted|(?m:^access_denied )"),
+               ("missing_path_or_executable", r"no such file|command not found"),
+               ("dependency_import", r"ImportError|ModuleNotFoundError|failed to map segment"),
+               ("postgres_authentication", r"authentication failed|no pg_hba.conf entry"),
+               ("postgres_connection", r"connection refused|could not connect|connection timed out"),
+               ("database_privileges", r"InsufficientPrivilege|must be (?:owner|superuser)"),
+               ("migration_revision", r"Can't locate revision|Can't find Python file|No config file"),
+               ("dependency_install", r"No matching distribution|ResolutionImpossible|Could not find a version"))
+    category = next((name for name, pattern in reasons if re.search(pattern, output, re.IGNORECASE)), "unclassified")
+    for line in dict.fromkeys(records[-5:]):
+        print(f"ACTIVATED_FIXTURE_DIAGNOSTIC {line}")
+    print(f"ACTIVATED_FIXTURE_DIAGNOSTIC category={category}")
 
 
 def write_json(path, value):
@@ -207,5 +312,7 @@ TimeoutStopSec=15s
 
 
 if __name__ == "__main__":
-    commands = {"source": source, "authorization": authorization, "runtime": runtime, "interrupt": interrupt, "names": names}
+    commands = {"source": source, "authorization": authorization, "runtime": runtime, "interrupt": interrupt,
+                "names": names, "legacy": legacy, "ancestry": ancestry, "access": access, "imports": imports,
+                "diagnose": diagnose}
     commands[sys.argv[1]](*sys.argv[2:])
