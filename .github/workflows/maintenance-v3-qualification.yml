@@ -15,7 +15,7 @@ jobs:
   isolated-guest:
     if: github.repository == 'gibson7390/kalillac-ai' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 70
     environment: maintenance-v3-qualification
     steps:
       - name: Check out the exact verification commit

@@ -189,7 +189,7 @@ def stop_client(client, tmux):
     return True
 
 
-def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX, serial=None):
+def supervise(case, work, startup_seconds=12, session_seconds=480, tmux=TMUX, serial=None):
     stop_signal = None
 
     def report(kind, detail):

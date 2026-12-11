@@ -9,6 +9,13 @@ image_url=https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu
 image_sha=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94
 archive_sha=c64d0c2a97605a5ab409d4f657ced8a31e5648b0219f1f47181d49415edac096
 here=$(cd -- "$(dirname -- "$0")" && pwd)
+# Execution budget (seconds). Each case guest gets case_limit: about 85 s of
+# software-emulated boot, the in-guest driver session (480 s, guest-session.py)
+# and power-off. budget_limit leaves 2 of the job's 70 minutes for checkout and
+# teardown; a case that cannot finish inside it is refused and fails the run.
+provision_limit=900
+case_limit=600
+budget_limit=4080
 [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
 work=$(mktemp -d "${RUNNER_TEMP:?}/maintenance-v3.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -242,17 +249,23 @@ boot() {
 # Before the package is attached, permit outbound-only networking for Ubuntu
 # dependencies. No guest NIC exists during seeding or any qualification case.
 (( $(free_mib) >= 8192 ))
-boot provision "$work/provisioned.qcow2" "$work/provision.iso" 660 provision
+boot provision "$work/provisioned.qcow2" "$work/provision.iso" "$provision_limit" provision
 qemu-img check "$work/provisioned.qcow2"
 
 failed=0
 for case_name in clean mount-refusal state-failure early-failure late-failure; do
+    # Start a case only if its whole deadline, kill grace and evidence fit the budget.
+    if ((SECONDS + case_limit + 30 > budget_limit)); then
+        printf 'MAINT_CI DIAG %s host-budget-exhausted elapsed-seconds=%s\n' "$case_name" "$SECONDS"
+        failed=1
+        break
+    fi
     (( $(free_mib) >= 4096 ))
     printf '%s\n' "$case_name" >"$work/input/case"
     genisoimage -quiet -R -V MAINT_CI -o "$work/input.iso" "$work/input"
     qemu-img create -q -f qcow2 -F qcow2 -b "$work/provisioned.qcow2" "$work/case.qcow2"
     case_failed=0
-    boot "$case_name" "$work/case.qcow2" "$work/input.iso" 300 offline || case_failed=1
+    boot "$case_name" "$work/case.qcow2" "$work/input.iso" "$case_limit" offline || case_failed=1
     rm -- "$work/case.qcow2" "$work/input.iso"
     if ((case_failed)); then
         failed=1
