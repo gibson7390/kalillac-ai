@@ -259,6 +259,22 @@ def cmd_registration_unit(args: list[str]) -> str:
     return " ".join([name, f"{host}:{port}", role, *files])
 
 
+def cmd_billing_unit(args: list[str]) -> str:
+    """Whether the unit's NEXT start enables billing, by the application's own reading of KALILLAC_BILLING_ENABLED
+    (kalillac_billing.config.billing_enabled): "enabled" or "disabled". A value that is neither, or one passed in
+    from outside the unit, is refused: the billing-disabled recovery path is never chosen on a guess."""
+    (unit_name,) = args
+    environment = Unit(unit_name).environment()
+    if "KALILLAC_BILLING_ENABLED" in environment["passed"]:
+        raise Refused(f"{unit_name} passes KALILLAC_BILLING_ENABLED in from outside the unit")
+    value = environment["values"].get("KALILLAC_BILLING_ENABLED", "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return "enabled"
+    if value in ("", "0", "false", "no", "off"):
+        return "disabled"
+    raise Refused(f"{unit_name} sets KALILLAC_BILLING_ENABLED to a value that is neither on nor off")
+
+
 def cmd_load_credentials(args: list[str]) -> str:
     (unit_name,) = args
     lines = []
@@ -625,7 +641,8 @@ def cmd_env_secret(args: list[str]) -> str:
 
 COMMANDS = {"unit": cmd_unit, "db-user": cmd_db_user, "load-credentials": cmd_load_credentials, "process": cmd_process, "scram": cmd_scram,
             "authenticate": cmd_authenticate, "stripe-unit": cmd_stripe_unit, "stripe-process": cmd_stripe_process,
-            "env-secret": cmd_env_secret, "registration-unit": cmd_registration_unit}
+            "env-secret": cmd_env_secret, "registration-unit": cmd_registration_unit,
+            "billing-unit": cmd_billing_unit}
 
 
 def main(argv: list[str]) -> int:

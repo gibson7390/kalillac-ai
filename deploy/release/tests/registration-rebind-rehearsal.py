@@ -23,6 +23,9 @@ signer policy and a separate machine-attestation key. The application runs as a 
   APP_UID_PG_DENIED                                        the application UID cannot list or read pg/
   ROUTE_ENDPOINT_VERIFIED, ROUTE_RESTORECHECK_REGISTERED_ENDPOINT, ROUTE_WRONG_PORT_REFUSED,
   ROUTE_PSQL_RO_REGISTERED_ENDPOINT                        r2 finding 3: explicit socket and port, hostile PG* set
+  BILLING_DISABLED_NO_OBLIGATIONS_PASS, BILLING_DISABLED_OUTSTANDING_REFUSED, BILLING_DISABLED_CLOSURE_REFUSED,
+  BILLING_DISABLED_UNVERIFIABLE_REFUSED                    the C2R (billing off) path: restorecheck.py --obligations,
+                                                           routed, on the target's real billing tables
   SOCKET_TAKEOVER_DENIED                                   the original stopped, the recovery UID cannot serve a
                                                            clone (or anything) at the registered socket
   CUSTODY_RESTART_BY_ROOT_VERIFIED / APP_ACCEPTS_AFTER_RESTART   root's restart procedure keeps the anchor
@@ -34,6 +37,8 @@ Synthetic data only; no provider, network listener or production material. The w
 removed at the end.
 """
 import argparse
+import contextlib
+import io
 import json
 import os
 import pwd
@@ -322,6 +327,45 @@ def main():
                         env={**env, **hostile, "PATH": f"{tools}:{bins}:/usr/sbin:/usr/bin:/bin"}).stdout.strip()
             assert shell == f"{DB} {target_identity}", shell
             mark(f"ROUTE_PSQL_RO_REGISTERED_ENDPOINT {shell}")
+            # --- the billing-disabled (C2R) recovery path: every live obligation count must be 0 -------------
+            sql("CREATE TABLE kalillac.alembic_version (version_num text);"
+                " INSERT INTO kalillac.alembic_version VALUES ('0039_billing_closure_guard');"
+                " CREATE TABLE kalillac.account_billing (stripe_subscription_id text, subscription_status text,"
+                " stripe_checkout_session_id text, checkout_attempt_id uuid, closure_operation_id uuid);"
+                " CREATE TABLE kalillac.finance_reservations (state text);"
+                " CREATE TABLE kalillac.billing_cases (review_status text);"
+                " INSERT INTO kalillac.account_billing VALUES ('sub_x', 'canceled', NULL, NULL, NULL);"
+                " INSERT INTO kalillac.finance_reservations VALUES ('settled');"
+                " INSERT INTO kalillac.billing_cases VALUES ('closed')", db=DB)
+
+            def obligations():
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = restorecheck.main(["--obligations", "--db-os-user", user, "--socket", str(socket_dir),
+                                              "--port", str(PORT), "--database", DB,
+                                              "--revision", "0039_billing_closure_guard"])
+                return code, out.getvalue().strip().splitlines()[-1]
+            assert obligations() == (0, f"OBLIGATIONS_NONE {target_identity}"), obligations()
+            mark(f"BILLING_DISABLED_NO_OBLIGATIONS_PASS {obligations()[1]}")
+            sql("UPDATE kalillac.account_billing SET stripe_checkout_session_id = 'cs_x'", db=DB)
+            code, line = obligations()
+            assert code == 2 and line == "OBLIGATIONS_OUTSTANDING pending_checkouts", line
+            mark(f"BILLING_DISABLED_OUTSTANDING_REFUSED ({line})")
+            sql("UPDATE kalillac.account_billing SET stripe_checkout_session_id = NULL,"
+                " closure_operation_id = gen_random_uuid()", db=DB)
+            code, line = obligations()
+            assert code == 2 and line == "OBLIGATIONS_OUTSTANDING closures_in_progress", line
+            mark(f"BILLING_DISABLED_CLOSURE_REFUSED ({line})")
+            sql("UPDATE kalillac.account_billing SET closure_operation_id = NULL;"
+                " DROP TABLE kalillac.billing_cases", db=DB)
+            refusals = [obligations()]
+            sql("CREATE TABLE kalillac.billing_cases (review_status text);"
+                " UPDATE kalillac.alembic_version SET version_num = '0034_commercial_checkout_fence'", db=DB)
+            refusals.append(obligations())
+            assert all(r == (2, "OBLIGATIONS_UNVERIFIED") for r in refusals), refusals
+            mark("BILLING_DISABLED_UNVERIFIABLE_REFUSED (a table missing; another revision)")
+            sql("UPDATE kalillac.alembic_version SET version_num = '0039_billing_closure_guard'", db=DB)
+            assert obligations()[0] == 0
         finally:
             restorecheck.shutil.which = real_which
             for key in hostile:

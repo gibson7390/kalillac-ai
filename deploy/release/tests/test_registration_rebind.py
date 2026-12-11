@@ -516,7 +516,9 @@ def test_hosted_deploy_tooling_selects_the_rehearsal_and_these_tests():
     for marker in ("CLONE_SAME_TARGET_TUPLE", "CLONE_APP_REFUSED", "UNREGISTERED_APP_REFUSED",
                    "REBIND_INTERRUPTED_RETRY_WRITTEN", "REGISTRATION_REBIND_REHEARSAL_PASS",
                    "CUSTODY_SUBSTITUTED_CLUSTER_REFUSED", "CLUSTER_SUBSTITUTION_DENIED", "SOCKET_TAKEOVER_DENIED",
-                   "APP_UID_PG_DENIED", "ROUTE_RESTORECHECK_REGISTERED_ENDPOINT", "ROUTE_PSQL_RO_REGISTERED_ENDPOINT"):
+                   "APP_UID_PG_DENIED", "ROUTE_RESTORECHECK_REGISTERED_ENDPOINT", "ROUTE_PSQL_RO_REGISTERED_ENDPOINT",
+                   "BILLING_DISABLED_NO_OBLIGATIONS_PASS", "BILLING_DISABLED_OUTSTANDING_REFUSED",
+                   "BILLING_DISABLED_CLOSURE_REFUSED", "BILLING_DISABLED_UNVERIFIABLE_REFUSED"):
         assert marker in script
     assert "--app-os-user runner" in job
 
@@ -563,3 +565,121 @@ def test_every_handoff_database_session_is_routed_to_the_registered_target():
     assert preflight.index("registration_rebind.py\" endpoint") < routed
     assert routed < preflight.index("$(psql_ro ") and routed < preflight.index("$(db_revision)")
     assert '$reg_endpoint == "$TARGET_SOCKET:$TARGET_PORT"' in handoff
+
+
+# --- supplemental: the billing-disabled (C2R) recovery path -------------------------------------------------------
+def _obligations(answers, extra=()):
+    import contextlib
+    import io
+    import restorecheck
+
+    class Fake:
+        def __init__(self, args):
+            pass
+
+        def value(self, sql):
+            if isinstance(answers, Exception):
+                raise answers
+            if sql == restorecheck.REVISION_SQL:
+                return answers.get("revision", "0039_billing_closure_guard")
+            if sql == restorecheck.IDENTITY_SQL:
+                return TARGET
+            key = next(k for k, q in restorecheck.billing_queries(39) if q == sql)
+            return answers.get(key, "0")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = restorecheck.main(["--obligations", "--db-os-user", "nobody", "--socket", "/t/socket", "--port", "55501",
+                                  "--database", DR_DB, "--revision", "0039_billing_closure_guard", *extra],
+                                 psql_factory=Fake)
+    return code, out.getvalue().strip().splitlines()[-1]
+
+
+def test_obligations_none_passes_only_when_every_count_is_zero():
+    assert _obligations({}) == (0, f"OBLIGATIONS_NONE {TARGET}")
+
+
+@pytest.mark.parametrize("key", ["linked_subscriptions", "pending_checkouts", "unsettled_reservations",
+                                 "open_billing_cases", "closures_in_progress"])
+def test_any_outstanding_obligation_refuses(key):
+    assert _obligations({key: "1"}) == (2, f"OBLIGATIONS_OUTSTANDING {key}")
+
+
+@pytest.mark.parametrize("answers,extra", [
+    ({"revision": "0034_commercial_checkout_fence"}, ()), ({"pending_checkouts": ""}, ()),
+    ({"pending_checkouts": "-1"}, ()), (RuntimeError("psql failed"), ()),
+    ({}, ("--reconciliation", "/r.json")), ({}, ("--fenced-role", "kalillac_app")), ({}, ("--fence",))])
+def test_ambiguous_or_unverifiable_obligations_refuse(answers, extra):
+    assert _obligations(answers, extra) == (2, "OBLIGATIONS_UNVERIFIED")
+
+
+@pytest.mark.parametrize("value,verdict", [("", "disabled"), ("0", "disabled"), ("off", "disabled"),
+                                           (" False ", "disabled"), ("1", "enabled"), ("ON", "enabled"),
+                                           ("yes", "enabled"), ("maybe", None), ("2", None)])
+def test_billing_unit_reads_the_applications_flag_and_refuses_ambiguity(monkeypatch, value, verdict):
+    monkeypatch.setattr(cp, "Unit", _unit({**GOOD_UNIT, "KALILLAC_BILLING_ENABLED": value}))
+    if verdict is None:
+        with pytest.raises(cp.Refused):
+            cp.cmd_billing_unit(["kalillac.service"])
+    else:
+        assert cp.cmd_billing_unit(["kalillac.service"]) == verdict
+
+
+def test_billing_unit_refuses_a_flag_passed_in_from_outside(monkeypatch):
+    class U:
+        def __init__(self, name):
+            self.name = name
+
+        def environment(self):
+            return {"values": {}, "passed": {"KALILLAC_BILLING_ENABLED"}}
+    monkeypatch.setattr(cp, "Unit", U)
+    with pytest.raises(cp.Refused, match="from outside"):
+        cp.cmd_billing_unit(["kalillac.service"])
+
+
+def test_the_handoff_verifies_zero_obligations_before_any_change_and_never_reconciles_with_billing_off():
+    handoff = (HERE / "restore-handoff.sh").read_text(encoding="utf-8")
+    body = handoff[handoff.index('log "Preflight"'):]
+    preflight = body[:body.index("PHASE=fenced")]
+    assert "BILLING_MODE=$(credential_probe billing-unit" in preflight
+    assert preflight.index("no_obligations ||") < preflight.index('log "Preflight passed')
+    assert "pass 'disabled', not a Stripe mode" in preflight and "name the Stripe mode (live|test)" in preflight
+    rec = body[body.index("PHASE=reconciliation"):body.index("# ================================================================ 5.")]
+    enabled, disabled = rec.split("\nelse\n")
+    assert enabled.startswith("PHASE=reconciliation\nif [[ $BILLING_MODE == enabled ]]; then")
+    assert "reconcile list" in enabled and "reconcile apply" in enabled and "restore_binding reconciled" in enabled
+    assert "reconcile" not in disabled.replace("reconciliation", "") and "no_obligations ||" in disabled
+    started = body[body.index("PHASE=started"):body.index("PHASE=exposed")]
+    assert '! truthy "$(proc_env "$NEW_PID" KALILLAC_BILLING_ENABLED)"' in started
+    assert "<live|test|disabled>" in handoff and 'echo "Payments:         $PAYMENTS"' in handoff
+
+
+@pytest.mark.skipif(not shutil.which("bash") or sys.platform != "linux", reason="the handoff's own bash function")
+@pytest.mark.parametrize("output,status,expected", [
+    (f"OBLIGATIONS_NONE {TARGET}", 0, 0), ("OBLIGATIONS_NONE 1:2", 0, 1),
+    ("OBLIGATIONS_OUTSTANDING pending_checkouts", 2, 1), ("OBLIGATIONS_UNVERIFIED", 2, 1),
+    (f"OBLIGATIONS_NONE {TARGET}", 2, 1)])
+def test_the_handoffs_no_obligations_judges_the_exact_target(output, status, expected):
+    handoff = (HERE / "restore-handoff.sh").read_text(encoding="utf-8")
+    function = handoff[handoff.index("no_obligations() {"):]
+    function = function[:function.index("\n}\n") + 3]
+    script = (f"set -euo pipefail\nIDENTITY={TARGET}\nrestorecheck() {{ echo '{{}}'; echo '{output}'; return {status}; }}\n"
+              f"{function}\nno_obligations")
+    assert subprocess.run(["bash", "-c", script], capture_output=True).returncode == expected
+
+
+@linux
+@pytest.mark.skipif(sys.platform != "linux" or os.geteuid() != 0, reason="a database OS user distinct from the recovery UID")
+def test_a_database_os_user_distinct_from_the_recovery_identity_is_named_explicitly(s):
+    """Codex's fixture: the recovery identity registered the target; another OS user owns the data and runs the
+    cluster. Custody and the rebind accept that user only when named (--db-os-user); the default stays the
+    registered one, and the release checks the named one."""
+    other = pwd.getpwnam("daemon")
+    os.chown(s.root / "pg", other.pw_uid, other.pw_gid)
+    with pytest.raises(rr.Refused, match="not the database user's"):
+        rr.check(s.o, s.row)
+    assert rr.custody(str(s.root), DR_DB, "daemon") == f"REGISTRATION_TARGET_CUSTODY {TID}"
+    o = Namespace(**{**vars(s.o), "db_os_user": "daemon"})
+    assert rr.apply(o, s.row) == "REGISTRATION_REBIND_WRITTEN"
+    raw = (s.protected / rr.REBIND_NAME).read_bytes()
+    assert json.loads(raw)["target"]["recovery_target"]["database_uid"] == other.pw_uid
+    release(raw, s.protected, f"{s.root}/socket")

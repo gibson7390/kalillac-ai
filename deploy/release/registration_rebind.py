@@ -6,6 +6,8 @@
         --target-identity SYSID:OID --database N --endpoint SOCKETDIR:PORT --deployment-id ID --role ROLE
     registration_rebind.py custody  --recovery-target ROOT --database N    (operator, as root, after the restore)
     registration_rebind.py endpoint --recovery-target ROOT --database N    (restore-handoff.sh: "ENDPOINT dir port")
+    (every mode also takes --db-os-user U: the OS user that owns pg/ and runs the postmaster, when the operator
+    moved the data to a database user other than the recovery identity the registration names; default that one)
 
 Registration's activation evidence binds the database name and endpoint it was activated on; recovery restores into
 an isolated kalillac_dr_* database on another port (deploy/recovery's guard). The release accepts that only through
@@ -260,12 +262,12 @@ def read_file(path: Path, limit: int) -> bytes:
 TARGET_ENTRIES = {"pg", "socket", TARGET_REGISTRATION}     # and restore/ (deploy/recovery's restore state), if present
 
 
-def _registered(root: str, database: str):
+def _registered(root: str, database: str, db_user=None):
     try:
         base, identity = restore_binding._registration(root, database=database)
     except restore_binding.Refused as error:
         raise Refused(f"the recovery target is not registered for this database: {error}") from None
-    port, user = identity.get("port"), identity.get("user")
+    port, user = identity.get("port"), db_user or identity.get("user")   # the database OS user, else the registered one
     if type(port) is not int or not 1024 <= port <= 65535 or port == 5432 \
             or not isinstance(user, str) or not re.fullmatch(PATTERNS["role"], user):
         raise Refused("the target's registration names no valid port and database user")
@@ -336,11 +338,11 @@ def _served(base: Path, port: int, uid: int):
         raise Refused("the cluster serving the registered socket cannot be shown to be pg/") from None
 
 
-def custody(root: str, database: str) -> str:
+def custody(root: str, database: str, db_user=None) -> str:
     """Root takes custody of a registered, running recovery target (see CUSTODY). Idempotent: run again after a
     restart (root hands socket/ back to the database UID for the start, then this seals it again), it changes only
     what is not already sealed, so the registration file's ctime, recorded by a rebind, is kept."""
-    base, identity, port, uid = _registered(root, database)
+    base, identity, port, uid = _registered(root, database, db_user)
     _layout(base, uid, custodied=False)
     _served(base, port, uid)
     owner = 0 if os.geteuid() == 0 else os.geteuid()       # tests as an ordinary user: TRUSTED_UIDS widened
@@ -352,23 +354,23 @@ def custody(root: str, database: str) -> str:
             os.chmod(path, mode)
     _fsync_dir(base)
     _fsync_dir(base.parent)
-    target(root, database)                  # proven again, now that the database UID can change nothing here
+    target(root, database, db_user)         # proven again, now that the database UID can change nothing here
     return f"REGISTRATION_TARGET_CUSTODY {identity['id']}"
 
 
-def target(root: str, database: str):
+def target(root: str, database: str, db_user=None):
     """A registered target in root custody, served live by its own pg/: (base, identity, port, uid, stats)."""
-    base, identity, port, uid = _registered(root, database)
+    base, identity, port, uid = _registered(root, database, db_user)
     stats = _layout(base, uid, custodied=True)
     _served(base, port, uid)
-    _registered(root, database)             # the registration still names this root (device, inode)
+    _registered(root, database, db_user)             # the registration still names this root (device, inode)
     return base, identity, port, uid, stats
 
 
-def recovery_anchor(root: str, database: str, endpoint: str) -> dict:
+def recovery_anchor(root: str, database: str, endpoint: str, db_user=None) -> dict:
     """The target deploy/recovery registered for this database, in root custody and served by its own pg/, and the
     live facts the release re-checks."""
-    base, identity, port, uid, (r, s, g, f) = target(root, database)
+    base, identity, port, uid, (r, s, g, f) = target(root, database, db_user)
     if endpoint != f"{base}/socket:{port}":
         raise Refused("the endpoint is not the registered recovery target's socket directory and port")
     return {"id": identity["id"], "root": str(base), "root_device": r.st_dev, "root_inode": r.st_ino,
@@ -411,7 +413,7 @@ def plan(o, row, verify=ssh_verify) -> bytes:
     source = {"database_name": identity.get("database_name"), "endpoint_identity": identity.get("endpoint_identity")}
     if (source["database_name"], source["endpoint_identity"]) == (o.database, o.endpoint):
         raise Refused("the target is the activated database itself: there is nothing to rebind")
-    anchor = recovery_anchor(o.recovery_target, o.database, o.endpoint)
+    anchor = recovery_anchor(o.recovery_target, o.database, o.endpoint, getattr(o, "db_os_user", None))
     auth = authorization(o.authorization, verify)
     expected = {"point": o.point, "target": o.target_identity, "recovery_target": anchor["id"],
                 "database": o.database, "endpoint": o.endpoint, "deployment": o.deployment_id,
@@ -542,6 +544,7 @@ def main(argv=None) -> int:
     for flag in ("protected-dir", "authorization", "recovery-target", "point", "target-identity", "database",
                  "endpoint", "deployment-id", "role"):
         parser.add_argument("--" + flag, required=not target_only or flag in ("recovery-target", "database"))
+    parser.add_argument("--db-os-user")     # the OS user owning pg/ and running the postmaster (default: registered)
     o = parser.parse_args(argv)
     try:
         if sys.platform != "linux" or os.geteuid() != 0:
@@ -549,13 +552,14 @@ def main(argv=None) -> int:
         for path in (o.protected_dir or "/", o.recovery_target):
             if not path.startswith("/") or ".." in path.split("/"):
                 raise Refused("paths must be absolute")
-        if not re.fullmatch(PATTERNS["database"], o.database):
-            raise Refused("invalid --database")
+        if not re.fullmatch(PATTERNS["database"], o.database) \
+                or (o.db_os_user is not None and not re.fullmatch(PATTERNS["role"], o.db_os_user)):
+            raise Refused("invalid --database or --db-os-user")
         if o.mode == "custody":
-            print(custody(o.recovery_target, o.database))
+            print(custody(o.recovery_target, o.database, o.db_os_user))
             return 0
         if o.mode == "endpoint":
-            base, _, port, _, _ = target(o.recovery_target, o.database)
+            base, _, port, _, _ = target(o.recovery_target, o.database, o.db_os_user)
             print(f"ENDPOINT {base}/socket {port}")
             return 0
         row = strict(sys.stdin.buffer.read(4096), "the restored receipt")

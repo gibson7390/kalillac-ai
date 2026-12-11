@@ -92,6 +92,10 @@ or, in a rehearsal as the cluster's OS user, against a private socket:
     python3 -I -B restorecheck.py --socket /path/socket --port 55482 --database ... (same checks)
 or both (restore-handoff.sh: the registered recovery target's socket directory and port, as its OS user's peer):
     python3 -I -B restorecheck.py --db-os-user U --socket /target/socket --port 55501 --database ... (same checks)
+--obligations (restore-handoff.sh, billing-disabled recovery such as C2R): only the live financial obligations of
+exactly this database (the billing_obligations counts, at --revision), read-only; prints
+`OBLIGATIONS_NONE <target identity>` and exits 0 only when every count is 0, else `OBLIGATIONS_OUTSTANDING ...` or
+`OBLIGATIONS_UNVERIFIED` (exit 2). No reconciliation evidence can stand in for zero.
 With --socket, psql is given -h and -p explicitly (never libpq's defaults or an inherited PG* variable: the
 environment is replaced) and the server must report exactly that socket directory and port before any check.
 
@@ -370,6 +374,19 @@ def billing_verdict(counts, evidence):
     return "reconciled", True
 
 
+def obligations(args, psql):
+    """(identity, counts) of exactly this database at --revision; any doubt refuses."""
+    if psql.value(REVISION_SQL) != args.revision:
+        raise Refused("the database is not at --revision: its obligations are not judged")
+    counts = {key: psql.value(sql) for key, sql in billing_queries(REVISIONS[args.revision])}
+    if not counts or any(not re.fullmatch(r"[0-9]{1,18}", value) for value in counts.values()):
+        raise Refused("an obligation count is not a plain number")
+    identity = psql.value(IDENTITY_SQL)
+    if not IDENTITY.fullmatch(identity):
+        raise Refused("the target identity cannot be read")
+    return identity, counts
+
+
 class Psql:
     def __init__(self, args):
         psql = shutil.which("psql", path="/usr/lib/postgresql/16/bin:/usr/bin:/bin")
@@ -449,6 +466,7 @@ def fence(args, psql):
 def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fence", action="store_true")
+    parser.add_argument("--obligations", action="store_true")
     parser.add_argument("--database", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--fenced-role", action="append", default=[])
@@ -477,6 +495,21 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
             raise Refused("--point: 32 lowercase hex characters")
         if args.fence and (args.point or args.reconciliation or args.reconciliation_signature or args.empty_table):
             raise Refused("--fence reads the catalog fence only: no evidence and no --empty-table")
+        if args.obligations and (args.fence or args.point or args.reconciliation or args.reconciliation_signature
+                                 or args.empty_table or args.fenced_role):
+            raise Refused("--obligations reads the live obligations only: no evidence, fence or role")
+        if args.obligations:
+            try:
+                identity, counts = obligations(args, psql_factory(args))
+            except RuntimeError:
+                raise Refused("the obligations could not be read") from None
+            outstanding = sorted(key for key, value in counts.items() if value != "0")
+            print(json.dumps({"check": "billing_obligations_live", "identity": identity, "counts": counts,
+                              "status": "obligations_outstanding" if outstanding else "obligations_none"},
+                             sort_keys=True))
+            print(("OBLIGATIONS_OUTSTANDING " + " ".join(outstanding)) if outstanding
+                  else f"OBLIGATIONS_NONE {identity}")
+            return 2 if outstanding else 0
         if not args.fenced_role and not args.fence:
             raise Refused("name the application's login roles with --fenced-role")
         for role in args.fenced_role:
@@ -495,7 +528,7 @@ def main(argv=None, psql_factory=Psql, verify=ssh_verify, now=None):
             results, refused = qualify(args, psql_factory(args), evidence, problem)
     except Refused as error:
         print(json.dumps({"status": "refused", "reason": str(error)}))
-        print("FENCE_BROKEN" if args.fence else "RESTORE_REFUSED")
+        print("OBLIGATIONS_UNVERIFIED" if args.obligations else "FENCE_BROKEN" if args.fence else "RESTORE_REFUSED")
         return 2
     if args.fence:
         for result in results:

@@ -46,7 +46,13 @@
 #      recorded in the state), then --apply --expect-stripe-mode <mode>. Both examine EVERY account (bounded pages, no
 #      limit) and say so (`enumeration: complete scanned=N total=N ... target=<identity>`); every listed account
 #      reconciled or unchanged and both enumerations complete on this target (restore_binding.py reconciled), else
-#      halted with the traffic fence on.
+#      halted with the traffic fence on. ONLY when the unit's next start enables billing (credential_probe.py
+#      billing-unit, the application's own reading of KALILLAC_BILLING_ENABLED). With billing disabled (C2R) the
+#      operator passes `disabled` instead of a Stripe mode, Stripe is never called, and the restored database must
+#      have NO outstanding financial obligation (restorecheck.py --obligations, live, on exactly this target: linked
+#      subscriptions, pending checkouts, unsettled reservations, open billing cases, closures in progress all 0):
+#      read in the preflight (before the fence, the rotation or any change) and again here behind the fence; any
+#      count, an unreadable state or another target halts. The running process must then show billing off.
 #   5. qualified startup: the service started on this release; healthy; runtime_credentials_consumed (typed
 #      configuration, the process environment, actual authentication through the application's configuration,
 #      the previous passwords refused); the effective unit, the running process, flags and process isolation;
@@ -70,8 +76,9 @@ RESTORE_POINT=${1:-}
 RECONCILIATION=${2:-}
 OPERATOR_SIGNERS=${3:-}
 STRIPE_MODE=${4:-}
-[[ $RESTORE_POINT =~ ^[0-9a-f]{32}$ && -n $RECONCILIATION && -n $OPERATOR_SIGNERS && ($STRIPE_MODE == live || $STRIPE_MODE == test) ]] \
-    || die "usage: restore-handoff.sh <point> <reconciliation.json> <operator signers> <live|test>"
+[[ $RESTORE_POINT =~ ^[0-9a-f]{32}$ && -n $RECONCILIATION && -n $OPERATOR_SIGNERS \
+   && ($STRIPE_MODE == live || $STRIPE_MODE == test || $STRIPE_MODE == disabled) ]] \
+    || die "usage: restore-handoff.sh <point> <reconciliation.json> <operator signers> <live|test|disabled>"
 load_all_conf
 banner restore-handoff
 
@@ -199,6 +206,12 @@ restored_filestore_served() {
 restorecheck() {
     ${HALT_BOUND[@]+"${HALT_BOUND[@]}"} "$SYSTEM_PYTHON" -I -B "$KD_DIR/restorecheck.py" --db-os-user "$DB_OS_USER" \
         --socket "$TARGET_SOCKET" --port "$TARGET_PORT" --database "$DB_NAME" --revision "$DB_REVISION" "$@"
+}
+# no_obligations: the live financial obligations of exactly the qualified target (IDENTITY) are all 0
+# (restorecheck.py --obligations); its output is kept in OBLIGATIONS_OUT. Billing-disabled recovery only.
+no_obligations() {
+    OBLIGATIONS_OUT=$(restorecheck --obligations 2>&1) || return 1
+    [[ $(tail -n 1 <<<"$OBLIGATIONS_OUT") == "OBLIGATIONS_NONE $IDENTITY" ]]
 }
 # restore_identity: "<cluster system identifier>:<database oid>", as restorecheck.py's target_identity reads it.
 restore_identity() {
@@ -470,7 +483,7 @@ for pg_variable in ${!PG@}; do unset "$pg_variable"; done
 [[ -n $RECOVERY_TARGET && -n $RECOVERY_FILES_ROOT ]] \
     || die "RECOVERY_TARGET (the registered recovery target) and RECOVERY_FILES_ROOT (the served copy of its FileStore) are required"
 target_route=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/registration_rebind.py" endpoint --recovery-target "$RECOVERY_TARGET" \
-               --database "$DB_NAME") || die "the recovery target is not in root custody or not served by its own cluster: $target_route"
+               --database "$DB_NAME" --db-os-user "$DB_OS_USER") || die "the recovery target is not in root custody or not served by its own cluster: $target_route"
 [[ $target_route =~ ^ENDPOINT\ (/[A-Za-z0-9._/-]+)\ ([0-9]{4,5})$ ]] || die "the recovery target's endpoint is malformed"
 TARGET_SOCKET=${BASH_REMATCH[1]} TARGET_PORT=${BASH_REMATCH[2]}
 [[ $TARGET_SOCKET == "$RECOVERY_TARGET/socket" ]] || die "the recovery target's socket is not RECOVERY_TARGET/socket"
@@ -487,7 +500,7 @@ registration_rebind() {
     out=$("$SYSTEM_PYTHON" -I -B "$KD_DIR/registration_rebind.py" "$1" --protected-dir "$REGISTRATION_PROTECTED_DIR" \
           --authorization "$REGISTRATION_REBIND_AUTHORIZATION" --recovery-target "$RECOVERY_TARGET" \
           --point "$RESTORE_POINT" --target-identity "$IDENTITY" --database "$DB_NAME" --endpoint "$reg_endpoint" \
-          --deployment-id "$DEPLOYMENT_ID" --role "$reg_role" <<<"$row")
+          --deployment-id "$DEPLOYMENT_ID" --role "$reg_role" --db-os-user "$DB_OS_USER" <<<"$row")
     log "registration rebind ($1): $out"
     [[ $out == REGISTRATION_REBIND_READY || $out == REGISTRATION_REBIND_WRITTEN || $out == REGISTRATION_REBIND_PRESENT ]]
 }
@@ -578,6 +591,20 @@ FILESTORE=$(restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT"
 RESTORED_FILES=${BASH_REMATCH[1]}
 log "FileStore: $RECOVERY_FILES_ROOT holds exactly the point's restored FileStore ($FILESTORE)"
 ((REG_ACTIVE == 0)) || registration_rebind check || die "registration is active and this restore is not authorized to carry it"
+# Payments (step 4): Stripe reconciliation when the unit's next start enables billing; otherwise (C2R) none may be
+# outstanding at all, shown here before anything changes.
+BILLING_MODE=$(credential_probe billing-unit "${SERVICE%.service}.service") \
+    || die "whether the unit's next start enables billing cannot be read: $(tail -n 1 <<<"$BILLING_MODE")"
+case $BILLING_MODE in
+    enabled) [[ $STRIPE_MODE == live || $STRIPE_MODE == test ]] \
+                 || die "billing is enabled at the unit's next start: name the Stripe mode (live|test), not $STRIPE_MODE" ;;
+    disabled)
+        [[ $STRIPE_MODE == disabled ]] \
+            || die "billing is disabled at the unit's next start (C2R): pass 'disabled', not a Stripe mode"
+        no_obligations || die "billing is disabled and the restored database has outstanding or unverifiable financial obligations: $(tail -n 1 <<<"$OBLIGATIONS_OUT")"
+        log "payments: billing disabled; no financial obligation outstanding on $IDENTITY" ;;
+    *) die "the unit's billing setting is unrecognized" ;;
+esac
 log "Preflight passed: restored database at $DB_REVISION, release $RELEASE_SHORT, deployment $DEPLOYMENT_ID, latch [$latch]"
 
 ROLLBACK_DIR=$ROLLBACK_PARENT/restore-handoff-$RELEASE_SHORT-$TS
@@ -630,16 +657,25 @@ echo "v1_rebound=$DEPLOYMENT_ID $RELEASE_COMMIT" >>"$ROLLBACK_DIR/state/state.tx
 
 # ================================================================ 4. outstanding payments
 PHASE=reconciliation
-reconcile list --include-active --expect-target "$IDENTITY" >"$ROLLBACK_DIR/state/reconcile-dry-run.txt" \
-    || die "the outstanding obligations could not be listed (see $ROLLBACK_DIR/state/reconcile-dry-run.txt)"
-log "outstanding: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-dry-run.txt")"
-reconcile apply --apply --expect-stripe-mode "$STRIPE_MODE" --include-active --expect-target "$IDENTITY" \
-    >"$ROLLBACK_DIR/state/reconcile-apply.txt" \
-    || die "not every outstanding obligation was reconciled with Stripe (see $ROLLBACK_DIR/state/reconcile-apply.txt)"
-judged=$(restore_binding reconciled "$ROLLBACK_DIR/state/reconcile-dry-run.txt" "$ROLLBACK_DIR/state/reconcile-apply.txt" \
-         --identity "$IDENTITY") \
-    || die "the outstanding obligations are not all reconciled: $judged"
-log "reconciled: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-apply.txt") ($judged)"
+if [[ $BILLING_MODE == enabled ]]; then
+    reconcile list --include-active --expect-target "$IDENTITY" >"$ROLLBACK_DIR/state/reconcile-dry-run.txt" \
+        || die "the outstanding obligations could not be listed (see $ROLLBACK_DIR/state/reconcile-dry-run.txt)"
+    log "outstanding: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-dry-run.txt")"
+    reconcile apply --apply --expect-stripe-mode "$STRIPE_MODE" --include-active --expect-target "$IDENTITY" \
+        >"$ROLLBACK_DIR/state/reconcile-apply.txt" \
+        || die "not every outstanding obligation was reconciled with Stripe (see $ROLLBACK_DIR/state/reconcile-apply.txt)"
+    judged=$(restore_binding reconciled "$ROLLBACK_DIR/state/reconcile-dry-run.txt" "$ROLLBACK_DIR/state/reconcile-apply.txt" \
+             --identity "$IDENTITY") \
+        || die "the outstanding obligations are not all reconciled: $judged"
+    log "reconciled: $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-apply.txt") ($judged)"
+    PAYMENTS=$(tail -n 1 "$ROLLBACK_DIR/state/reconcile-apply.txt")
+else
+    no_obligations || { printf '%s\n' "$OBLIGATIONS_OUT" >"$ROLLBACK_DIR/state/obligations.txt"
+                        die "billing is disabled and financial obligations are outstanding or unverifiable (see $ROLLBACK_DIR/state/obligations.txt)"; }
+    printf '%s\n' "$OBLIGATIONS_OUT" >"$ROLLBACK_DIR/state/obligations.txt"
+    PAYMENTS="billing disabled: no financial obligation outstanding on $IDENTITY (no Stripe reconciliation)"
+    log "payments: $PAYMENTS"
+fi
 
 # ================================================================ 5. qualified startup (still fenced)
 if ((REG_ACTIVE)); then
@@ -660,6 +696,8 @@ verify_process_isolation "$NEW_PID" required
 db_check
 [[ $(v1_latch) == "active $DEPLOYMENT_ID $RELEASE_COMMIT" ]] || die "the V1 latch changed while the service started"
 listener_owned_by "$NEW_PID" || die "port $LISTEN_PORT is not held by $NEW_PID"
+[[ $BILLING_MODE == enabled ]] || ! truthy "$(proc_env "$NEW_PID" KALILLAC_BILLING_ENABLED)" \
+    || die "billing is enabled in the running process: the billing-disabled recovery does not hold"
 ((REG_ACTIVE == 0)) || verify_registration_contract || die "registration V2 did not start on the restored database"
 traffic_fence_proven running || die "the traffic fence was not shown to hold on the public path"
 
@@ -673,5 +711,5 @@ DONE=1
 echo "Restored:         $DB_NAME at $DB_REVISION, served by pid $NEW_PID ($RELEASE_SHORT, deployment $DEPLOYMENT_ID)"
 echo "Runtime access:   [$POST_MIGRATION_LOGIN_ROLES] with new passwords; every restored and previous one refused"
 echo "V1 authority:     rebound to $DEPLOYMENT_ID at $RELEASE_COMMIT; the restored S and P credentials refused"
-echo "Payments:         $(tail -n 1 "$ROLLBACK_DIR/state/reconcile-apply.txt")"
+echo "Payments:         $PAYMENTS"
 echo "KALILLAC_RESTORE_HANDOFF_COMPLETE"

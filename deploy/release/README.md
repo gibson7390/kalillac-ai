@@ -863,6 +863,23 @@ Every database session of the handoff names the target's socket and port explici
 `PSQL_ROUTE`. `registration_rebind.py endpoint` verifies custody and the served cluster first. `restorecheck.py`
 requires the server reached to report that socket and port.
 
+With billing off at the unit's next start (C2R), the handoff takes `disabled` as its fourth argument instead of a
+Stripe mode, and Stripe is never called. The restored database must have no outstanding financial obligation, read
+live from exactly the qualified target by `restorecheck.py --obligations`. These counts must all be 0:
+* linked subscriptions;
+* pending checkouts;
+* unsettled reservations;
+* open billing cases;
+* closures in progress.
+
+The counts are read in the preflight, before the fence and the rotation, and again behind the fence before the
+start. Any count, an unreadable state or another target refuses. The running process must show billing off before
+exposure. With billing on, Stripe reconciliation is unchanged. `credential_probe.py billing-unit` reads the setting
+the way the application does, and refuses a value that is neither on nor off.
+
+If the data and the cluster belong to a database OS user other than the recovery identity the registration names,
+`custody`, `endpoint`, `check` and `apply` take it as `--db-os-user`. The handoff passes `DB_OS_USER`.
+
 How the authorization is checked and used:
 
 * **Acquisition.** The authorization, its signature and both allowlists are opened from `/` without following links,
