@@ -43,7 +43,7 @@ def _documents():
                   "deployment_id": "kalillac-production", "schema_revision": "0011_registration_intents",
                   "evidence_sha256": hashlib.sha256(canonical).hexdigest(), "inventory_at": "2026-12-10T12:00:00Z",
                   "activated_at": "2026-12-10T12:00:01Z", "legacy_unverified_count": 0}
-    rebind = {"format_version": 1, "purpose": rs.REBIND_PURPOSE,
+    rebind = {"format_version": 2, "purpose": rs.REBIND_PURPOSE, "recovery_deployment": "kalillac-recovery-1",
               **{k: activation[k] for k in ("activation_id", "cutover_id", "database_instance_id", "deployment_id",
                                             "evidence_sha256")},
               "recovery_point": POINT,
@@ -94,7 +94,9 @@ def _tampered():
                        ("database_instance_id", "00000000-0000-4000-8000-000000000000"),
                        ("deployment_id", "kalillac-other"), ("evidence_sha256", "c" * 64),
                        ("recovery_point", "A" * 32), ("recovery_point", "a" * 31), ("authorization_sha256", "x" * 64),
-                       ("purpose", "something-else"), ("format_version", 2), ("format_version", True),
+                       ("purpose", "something-else"), ("format_version", 1), ("format_version", 3),
+                       ("format_version", True), ("recovery_deployment", "kalillac-production"),
+                       ("recovery_deployment", ""), ("recovery_deployment", "-bad"), ("recovery_deployment", None),
                        ("source", {"database_name": "kalillac", "endpoint_identity": "127.0.0.1:5433"}),
                        ("source", {"database_name": "other", "endpoint_identity": "127.0.0.1:5432"})]:
         cases.append((key, value))
@@ -107,6 +109,21 @@ def test_a_tampered_rebind_is_refused(key, value):
     rebind[key] = value
     with pytest.raises(RegistrationUnavailable):
         _accepts(activation, evidence, RECOVERY, rebind)
+
+
+def test_the_process_runs_as_the_activation_or_the_authorized_recovery_deployment():
+    """Outside recovery (no rebind) registration is the activation's deployment, exactly as before; on a verified rebind
+    it is the recovery deployment the operator authorized (never the activation's), and the activation keeps its own."""
+    activation, evidence, rebind = _documents()
+    assert rs.serving_deployment(activation, None) == "kalillac-production"
+    _accepts(activation, evidence, RECOVERY, rebind)
+    assert rs.serving_deployment(activation, rebind) == "kalillac-recovery-1"
+    assert rebind["deployment_id"] == activation["deployment_id"] == "kalillac-production"
+    v1_shape = copy.deepcopy(rebind)                    # the r7 shape: no recovery deployment, format 1
+    del v1_shape["recovery_deployment"]
+    v1_shape["format_version"] = 1
+    with pytest.raises(RegistrationUnavailable):
+        _accepts(activation, evidence, RECOVERY, v1_shape)
 
 
 def test_extra_or_missing_fields_and_bad_targets_are_refused():

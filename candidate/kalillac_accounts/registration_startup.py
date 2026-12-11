@@ -71,19 +71,26 @@ def _utc_timestamp(value):
 # Authorized disaster recovery (the only way registration's bound database may change): a protected
 # <activation>.rebind.json, written by deploy/release/registration_rebind.py only after it verified the recovery
 # operator's signed authorization for this recovery point, this exact restored cluster/database (target_identity
-# "<system identifier>:<database oid>"), registered recovery target, database name, endpoint and deployment. It binds the original activation
-# (ids, deployment, evidence digest) and the original identity, and names the target this process must be serving.
+# "<system identifier>:<database oid>"), registered recovery target, database name, endpoint and recovery deployment. It binds
+# the original activation (ids, its deployment, evidence digest) and the original identity, names the target this process must
+# be serving, and the RECOVERY deployment the operator authorized: a recovery is a new deployment (as the V1 rebind requires,
+# tools/v1_security_transition.py), never the activation's own, so this process runs as recovery_deployment (its
+# KALILLAC_DEPLOYMENT_ID, the registration credential's deployment) while the activation keeps its original deployment.
 # The activation, its evidence and the database receipt are never changed, so the rebind cannot create, forge or
 # re-activate anything; it cannot be replayed on another cluster or database (target_identity is read live).
+# Format 1 (no recovery deployment: the recovery ran as the activation's own deployment, which V1 refuses) is refused.
 REBIND_PURPOSE="kalillac-registration-recovery-rebind"
-REBIND_FIELDS={"format_version","purpose","activation_id","cutover_id","database_instance_id","deployment_id","evidence_sha256","recovery_point","source","target","authorization_sha256"}
+REBIND_FORMAT=2
+DEPLOYMENT_PATTERN=r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+REBIND_FIELDS={"format_version","purpose","activation_id","cutover_id","database_instance_id","deployment_id","recovery_deployment","evidence_sha256","recovery_point","source","target","authorization_sha256"}
 TARGET_SQL=("SELECT (SELECT system_identifier FROM pg_catalog.pg_control_system())::text || ':' || d.oid::text"
             " FROM pg_catalog.pg_database d WHERE d.datname = pg_catalog.current_database()")
 
 def _rebind_shape(activation,evidence,rebind,live_target):
     import re
-    if not isinstance(rebind,dict) or set(rebind)!=REBIND_FIELDS or type(rebind["format_version"]) is not int or rebind["format_version"]!=1 or rebind["purpose"]!=REBIND_PURPOSE:raise RegistrationUnavailable()
+    if not isinstance(rebind,dict) or set(rebind)!=REBIND_FIELDS or type(rebind["format_version"]) is not int or rebind["format_version"]!=REBIND_FORMAT or rebind["purpose"]!=REBIND_PURPOSE:raise RegistrationUnavailable()
     if any(rebind[k]!=activation[k] for k in ("activation_id","cutover_id","database_instance_id","deployment_id","evidence_sha256")):raise RegistrationUnavailable()
+    if not isinstance(rebind["recovery_deployment"],str) or not re.fullmatch(DEPLOYMENT_PATTERN,rebind["recovery_deployment"]) or rebind["recovery_deployment"]==activation["deployment_id"]:raise RegistrationUnavailable()
     if not isinstance(rebind["recovery_point"],str) or not re.fullmatch("[0-9a-f]{32}",rebind["recovery_point"]):raise RegistrationUnavailable()
     if not isinstance(rebind["authorization_sha256"],str) or not re.fullmatch("[0-9a-f]{64}",rebind["authorization_sha256"]):raise RegistrationUnavailable()
     identity=evidence["database_identity"]
@@ -93,6 +100,11 @@ def _rebind_shape(activation,evidence,rebind,live_target):
     if not all(isinstance(target[k],str) for k in ("database_name","endpoint_identity","target_identity")) or not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}",target["database_name"]):raise RegistrationUnavailable()
     if not re.fullmatch(r"[0-9]{1,20}:[0-9]{1,10}",target["target_identity"]) or target["target_identity"]!=live_target:raise RegistrationUnavailable()
     if (target["database_name"],target["endpoint_identity"])==(rebind["source"]["database_name"],rebind["source"]["endpoint_identity"]):raise RegistrationUnavailable()
+
+def serving_deployment(activation,rebind):
+    """The deployment this process must run as: the activation's own, or, on a verified rebind (_rebind_shape), the
+    operator-authorized recovery deployment it names (never the activation's: a recovery is a new deployment)."""
+    return activation["deployment_id"] if rebind is None else rebind["recovery_deployment"]
 
 # The recovery target's own identity, independent of the database and of the recovery point: deploy/recovery's
 # registration file (.kalillac-dr-target.json) in the target root, created on that host by register-target, after
@@ -386,7 +398,7 @@ def bootstrap(factory,gateway,env=None):
             for k in ["inventory_at","activated_at"]:
                 from datetime import datetime
                 if datetime.fromisoformat(activation[k].replace("Z","+00:00"))!=getattr(row,k):raise RegistrationUnavailable()
-            if activation["deployment_id"]!=deployment or _uuid(activation["database_instance_id"])!=instance:raise RegistrationUnavailable()
+            if serving_deployment(activation,rebind)!=deployment or _uuid(activation["database_instance_id"])!=instance:raise RegistrationUnavailable()
             if effective_privileges(s,role,migration_app_role(),migration_owner_role())=="final":
                 # E1a's grants are in place: only V1 mode may run (a V1-off binary is never a rollback).
                 from os import environ as _environ
