@@ -19,6 +19,11 @@ pg=/usr/lib/postgresql/16/bin
 "$pg/postgres" --version | grep -Eq '^postgres \(PostgreSQL\) 16\.'
 for utility in age age-keygen ssh-keygen nginx nft mount openssl; do command -v "$utility" >/dev/null; done
 script=$(dirname "$(realpath -e -- "$0")")
+# Every isolated identity starts in a directory it can traverse. The workflow runs this script from the checkout
+# beneath /home/runner (0750), runuser keeps the caller's working directory, and git resolves that directory while it
+# discovers a repository: `git clone` as the recovery identity stopped there (hosted run 48707361898, exit 128,
+# permission denied). Every path below is absolute; the steps that need the release's directory cd into it themselves.
+cd /
 fixture=$(mktemp -d /run/kalillac-activated-handoff.XXXXXXXX)
 venv=""
 private=$fixture/private
@@ -177,6 +182,13 @@ for identity in "root:root" "application:$app" "recovery:$rec" "database:$db" "e
         "$fixture" "$venv" "$package" "$appdir" "$role"
     fixture_step "identity-$role-imports" as "$user" "$venv/bin/python3" -I -B "$probe" imports "$venv"
 done
+# The execution context of the later recovery commands, before anything is built: each identity starts at /, and the
+# recovery identity's git reads the package bundle (repository discovery included) as the recovery checkout will.
+for identity in "application:$app" "recovery:$rec" "database:$db" "edge:$edge"; do
+    # shellcheck disable=SC2016  # expanded by the identity's own shell
+    fixture_step "identity-${identity%%:*}-working-directory" as "${identity#*:}" /bin/sh -c 'test "$(pwd -P)" = /'
+done
+fixture_step identity-recovery-git-bundle as "$rec" git ls-remote --heads "$bundle" "$ref"
 fixture_step identity-recovery-provision-entrypoint as "$rec" "$venv/bin/python3" -I -B "$package/provision_roles.py" --help
 printf '%s\n' ACTIVATED_FIXTURE_ISOLATED_RUNTIME_PASS
 fixture_step postgres-init-source as "$rec" "$pg/initdb" -D "$src/pg" -U "$rec" \
@@ -440,7 +452,7 @@ edge_status() {
 }
 fixture_step edge-check-before-handoff edge_status
 [[ $(<"$private/edge-check-before-handoff.log") == 502 ]]
-! nft list table inet kalillac_traffic_fence >/dev/null 2>&1
+if nft list table inet kalillac_traffic_fence >/dev/null 2>&1; then exit 1; fi   # `!` alone never stops set -e
 touch "$private/fence-table"
 fixture_step activated-handoff bash "$script/activated-restore-handoff.sh" "$fixture" "$release" "$tooling"
 
