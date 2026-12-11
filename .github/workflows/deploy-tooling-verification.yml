@@ -110,7 +110,7 @@ jobs:
           python="$RUNNER_TEMP/probe-venv/bin/python"
           "$python" -m pip install --quiet -r requirements-dev.txt
           /usr/bin/git --version
-          sudo env -i PATH=/usr/bin:/bin TMPDIR=/tmp "$python" -I -B -m pytest \
+          sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp "$python" -I -B -m pytest \
             deploy/release/tests/test_activated_fixture_context.py -v -rA -p no:cacheprovider \
             --junitxml="$evidence/context-tests.xml"
           python3 -I - "$evidence/context-tests.xml" <<'PY'

@@ -77,9 +77,30 @@ def test_the_hosted_boundary_and_its_correction_with_the_fixtures_own_helper():
         probe = 'as nobody /bin/sh -c \'test "$(pwd -P)" = /\''
         cwd_stat = "as nobody /usr/bin/python3 -I -c 'import os; os.stat(os.getcwd())'"
 
-        # Before: the inherited working directory is not resolvable by the isolated identity; the probe says so.
-        before = _bash(common + f"{cwd_stat} && echo STAT_OK || echo STAT_DENIED\n{probe} && echo AT_ROOT || echo NOT_AT_ROOT")
-        assert before.stdout.split() == ["STAT_DENIED", "NOT_AT_ROOT"], before
+        # The success marker must come from the switched process after it observes EACCES.
+        before = _bash(common + """as nobody /usr/bin/python3 -I -B - <<'PY'
+import errno
+import os
+import pwd
+
+identity = pwd.getpwnam("nobody")
+if not (os.getuid() == os.geteuid() == identity.pw_uid != 0
+        and os.getgid() == os.getegid() == identity.pw_gid):
+    raise SystemExit("Working-directory probe did not run as nobody")
+cwd = os.getcwd()
+if cwd == "/":
+    raise SystemExit("Negative probe lost the inherited working directory")
+try:
+    os.stat(cwd)
+except OSError as exc:
+    if exc.errno != errno.EACCES:
+        raise
+else:
+    raise SystemExit("Inherited working directory was accessible")
+print("NOBODY_WORKDIR_EACCES")
+PY
+""")
+        assert before.returncode == 0 and before.stdout.splitlines() == ["NOBODY_WORKDIR_EACCES"], before
 
         # After: the fixture's own `cd /`, then the commands of recovery-checkout-clone and -pin and the new probes.
         after = _bash(common + "cd /\n" + "set -e\n" + f"{cwd_stat}\n{probe}\n"
