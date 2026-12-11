@@ -1,5 +1,6 @@
 """Own one attached tmux control client and its protected qualification worker."""
 
+import errno
 import os
 from pathlib import Path
 import re
@@ -17,11 +18,72 @@ TMUX = "/usr/bin/tmux"
 TOOLS = re.compile(r"MAINT_CI TOOL (kernel|util-linux|systemd|cryptsetup-bin|postgresql-16|nginx|nftables|rsync) [a-zA-Z0-9._:+~=-]{1,80}")
 
 
-def emit(record):
-    # Frame each typed record as one system call on the shared serial device.
+class BoundaryError(Exception):
+    def __init__(self, operation, errno=0, written=0):
+        self.operation = operation
+        self.errno = errno or 0
+        self.written = written
+
+
+def io_call(operation, method, *args, **kwargs):
+    try:
+        return method(*args, **kwargs)
+    except OSError as error:
+        raise BoundaryError(operation, error.errno) from None
+
+
+def write_frame(fd, frame):
+    remaining = memoryview(frame)
+    while remaining:
+        written = len(frame) - len(remaining)
+        try:
+            count = os.write(fd, remaining)
+        except OSError as error:
+            raise BoundaryError("serial-write", error.errno, written) from None
+        if not count:
+            raise BoundaryError("serial-zero-write", written=written)
+        remaining = remaining[count:]
+
+
+def emit(record, serial):
     frame = f"\n{record}\n".encode("ascii")
-    if os.write(1, frame) != len(frame):
-        raise OSError("short serial write")
+    if serial is None:
+        write_frame(1, frame)
+        return
+    # Open a fresh descriptor for each frame. Bootstrap has its own serial
+    # writer and can relay an I/O diagnostic without inheriting this descriptor.
+    fd = io_call("serial-open", os.open, serial, os.O_WRONLY | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        write_frame(fd, frame)
+    except BoundaryError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    io_call("serial-close", os.close, fd)
+
+
+def report_io(error):
+    # Bootstrap captures this compact receipt on a pipe, independent of ttyS0.
+    # No exception strings, paths, driver output, or environment values cross it.
+    receipt = f"MAINT_IO {error.operation} {error.errno} {error.written}\n".encode("ascii")
+    try:
+        if os.write(2, receipt) != len(receipt):
+            return 75
+    except OSError:
+        return 75
+    return 74
+
+
+def path_present(path, operation):
+    try:
+        io_call(operation, path.lstat)
+    except BoundaryError as error:
+        if error.errno == errno.ENOENT:
+            return False
+        raise
+    return True
 
 
 def exit_status(code):
@@ -29,8 +91,8 @@ def exit_status(code):
 
 
 def client_failure_reason(path):
-    with path.open("rb") as log:
-        detail = log.read(4096).lower()
+    with io_call("client-log-read-open", path.open, "rb") as log:
+        detail = io_call("client-log-read", log.read, 4096).lower()
     if b"permission denied" in detail or b"operation not permitted" in detail:
         return "permission-denied"
     if b"address already in use" in detail or b"duplicate session" in detail:
@@ -74,26 +136,28 @@ class SessionFailure(Exception):
 
 def stop_client(client, tmux):
     """Close our protected socket and reap the exact client we launched."""
-    client.stdin.close()
+    io_call("client-control-close", client.stdin.close)
     try:
-        client.wait(timeout=3)
+        io_call("client-wait", client.wait, timeout=3)
     except subprocess.TimeoutExpired:
-        client.kill()
-        client.wait()
+        io_call("client-kill", client.kill)
+        io_call("client-wait", client.wait)
     # A server exit can leave an unbound socket inode. Remove only a socket
     # created during this invocation, after confirming there is no listener.
     deadline = time.monotonic() + 2
     requested = False
-    while os.path.lexists(SOCKET):
+    while path_present(SOCKET, "socket-cleanup-stat"):
         if time.monotonic() >= deadline:
             return False
         try:
             metadata = SOCKET.lstat()
         except FileNotFoundError:
             return True
+        except OSError as error:
+            raise BoundaryError("socket-cleanup-stat", error.errno) from None
         if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != 0:
             return False
-        with socket.socket(socket.AF_UNIX) as probe:
+        with io_call("socket-probe-open", socket.socket, socket.AF_UNIX) as probe:
             try:
                 probe.settimeout(0.25)
                 probe.connect(str(SOCKET))
@@ -105,25 +169,31 @@ def stop_client(client, tmux):
                         SOCKET.unlink()
                 except FileNotFoundError:
                     return True
+                except OSError as error:
+                    raise BoundaryError("socket-cleanup-unlink", error.errno) from None
                 continue
             except TimeoutError:
                 pass
+            except OSError as error:
+                raise BoundaryError("socket-probe-connect", error.errno) from None
         if not requested:
             requested = True
             try:
                 subprocess.run([tmux, "-S", SOCKET, "kill-server"], stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
+            except OSError as error:
+                raise BoundaryError("socket-stop-spawn", error.errno) from None
+            except subprocess.TimeoutExpired:
                 return False
         time.sleep(0.05)
     return True
 
 
-def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX):
+def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX, serial=None):
     stop_signal = None
 
     def report(kind, detail):
-        emit(f"MAINT_CI {kind} {case} {detail}")
+        emit(f"MAINT_CI {kind} {case} {detail}", serial)
 
     def interrupted(signum, _frame):
         nonlocal stop_signal
@@ -146,10 +216,10 @@ def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX):
     def drain(records):
         nonlocal last_stage
         while True:
-            offset = records.tell()
-            line = records.readline()
+            offset = io_call("records-tell", records.tell)
+            line = io_call("records-read", records.readline)
             if not line.endswith(b"\n"):
-                records.seek(offset)
+                io_call("records-seek", records.seek, offset)
                 return
             line = line.rstrip(b"\r\n").decode("ascii", errors="replace")
             match = pattern.fullmatch(line)
@@ -161,38 +231,42 @@ def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX):
                 if match[2] == "worker-started" and "worker-started" not in seen:
                     report("CHECK", "tmux-launch-ok")
                 seen.add(match[2])
-            emit(line)
+            emit(line, serial)
 
     try:
         report("STAGE", "tmux-launch")
         check_interruption()
-        parent = SOCKET.parent.stat()
+        parent = io_call("socket-parent-stat", SOCKET.parent.stat)
         if os.geteuid() != 0 or parent.st_uid != 0 or parent.st_mode & 0o077:
             raise SessionFailure("unprotected-socket-parent", 2)
-        if os.path.lexists(SOCKET):
+        if path_present(SOCKET, "socket-check"):
             raise SessionFailure("socket-already-exists", 2)
         status = work / "driver.status"
-        if any(os.path.lexists(path) for path in (status, status.with_suffix(".pending"))):
+        if any(path_present(path, "worker-status-check") for path in (status, status.with_suffix(".pending"))):
             raise SessionFailure("stale-worker-status", 2)
         client_log = work / "tmux.log"
-        with (work / "driver.records").open("x+b") as records, client_log.open("xb") as private:
+        with io_call("records-open", (work / "driver.records").open, "x+b") as records, \
+                io_call("client-log-open", client_log.open, "xb") as private:
             try:
                 # Control mode keeps an attached client with pipe input and no
                 # controlling terminal. Keep stdin open for the whole session.
                 client = subprocess.Popen(
                     [tmux, "-C", "-f", "/dev/null", "-S", SOCKET, "new-session", "-s", "qualification",
-                     sys.executable, "-I", Path(__file__).resolve(), "worker", case, work],
+                     sys.executable, "-I", io_call("worker-path-resolve", Path(__file__).resolve),
+                     "worker", case, work],
                     stdin=subprocess.PIPE, stdout=private, stderr=private, start_new_session=True,
                 )
             except FileNotFoundError:
                 raise SessionFailure("tmux-command-missing", 127) from None
+            except OSError as error:
+                raise BoundaryError("client-spawn", error.errno) from None
             start = heartbeat = time.monotonic()
             while True:
                 check_interruption()
                 drain(records)
-                if status.exists():
+                if path_present(status, "worker-status-check"):
                     drain(records)
-                    value = status.read_bytes()
+                    value = io_call("worker-status-read", status.read_bytes)
                     if not re.fullmatch(rb"(0|[1-9][0-9]{0,2})\n", value) or int(value) > 255:
                         raise SessionFailure("invalid-worker-status", 2)
                     rc = int(value)
@@ -202,8 +276,8 @@ def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX):
                     if not {"worker-started", "driver-started", "scenario-entered", "scenario-completed"} <= seen:
                         raise SessionFailure("driver-exited-before-scenario-completion", 2)
                     break
-                if client.poll() is not None:
-                    if status.exists():
+                if io_call("client-poll", client.poll) is not None:
+                    if path_present(status, "worker-status-check"):
                         continue
                     drain(records)
                     phase = "without-worker-status" if "worker-started" in seen else "before-worker"
@@ -224,16 +298,12 @@ def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX):
         rc = error.code
         try:
             report("DIAG", f"{error.reason} last-stage={last_stage}")
-        except OSError:
-            rc = 74
+        except BoundaryError as io_error:
+            rc = report_io(io_error)
+    except BoundaryError as error:
+        rc = report_io(error)
     except OSError as error:
-        # A failed serial write may also prevent the diagnostic from reaching
-        # the runner. Bootstrap reports the reserved I/O status separately.
-        rc = 74
-        try:
-            report("DIAG", f"supervisor-io-error errno={error.errno or 0}")
-        except OSError:
-            pass
+        rc = report_io(BoundaryError("supervisor-file-close", error.errno))
     finally:
         if client is not None:
             for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -242,15 +312,22 @@ def supervise(case, work, startup_seconds=12, session_seconds=300, tmux=TMUX):
                 if not stop_client(client, tmux):
                     report("DIAG", "tmux-socket-cleanup-failed")
                     rc = rc or 1
-            except OSError:
-                rc = 74
+            except BoundaryError as error:
+                status_code = report_io(error)
+                rc = max(rc, status_code) if rc in (74, 75) else status_code
+            except OSError as error:
+                status_code = report_io(BoundaryError("socket-cleanup-io", error.errno))
+                rc = max(rc, status_code) if rc in (74, 75) else status_code
     return rc
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    mode, scenario, directory = sys.argv[1:]
+    mode, scenario, directory, *arguments = sys.argv[1:]
     if scenario not in CASES or mode not in {"supervise", "worker"}:
         raise SystemExit(2)
-    run = supervise if mode == "supervise" else worker
-    raise SystemExit(run(scenario, Path(directory)))
+    if mode == "supervise" and len(arguments) <= 1:
+        raise SystemExit(supervise(scenario, Path(directory), serial=arguments[0] if arguments else None))
+    if mode == "worker" and not arguments:
+        raise SystemExit(worker(scenario, Path(directory)))
+    raise SystemExit(2)

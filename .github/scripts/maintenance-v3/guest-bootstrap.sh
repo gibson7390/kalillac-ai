@@ -13,6 +13,38 @@ stage() {
     emit "STAGE $phase $step"
 }
 
+run_protected_session() {
+    local receipts line rc=0 accepted=0 operation error_number written
+    # The supervisor sends progress to serial itself. Its typed I/O receipts
+    # reach this shell through a pipe even when that serial descriptor fails.
+    receipts=$(/usr/bin/python3 -I "$work/guest-session.py" supervise "$scenario" "$work" /dev/ttyS0 2>&1) || rc=$?
+    while IFS= read -r line; do
+        [[ $line =~ ^MAINT_IO\ ([a-z-]+)\ ([0-9]{1,3})\ ([0-9]{1,3})$ ]] || continue
+        operation=${BASH_REMATCH[1]}
+        error_number=${BASH_REMATCH[2]}
+        written=${BASH_REMATCH[3]}
+        case "$operation" in
+            serial-open|serial-write|serial-zero-write|serial-close|socket-parent-stat|socket-check|\
+            worker-status-check|worker-status-read|worker-path-resolve|records-open|records-tell|\
+            records-read|records-seek|client-log-open|client-log-read-open|client-log-read|\
+            client-spawn|client-poll|client-control-close|client-wait|client-kill|\
+            socket-cleanup-stat|socket-cleanup-unlink|socket-probe-open|socket-probe-connect|\
+            socket-stop-spawn|socket-cleanup-io|supervisor-file-close)
+                accepted=1
+                emit "DIAG $phase supervisor-io op=$operation errno=$error_number written=$written" || :
+                ;;
+        esac
+    done <<<"$receipts"
+    if ((accepted && rc == 0)); then rc=74; fi
+    case "$rc" in
+        74) ((accepted)) || emit "DIAG $phase supervisor-io-receipt-missing" || : ;;
+        75) emit "DIAG $phase supervisor-io-receipt-write-failed" || : ;;
+        126|127) emit "DIAG $phase protected-supervisor-command-status=$rc" || : ;;
+    esac
+    if ((rc != 0)); then emit "DIAG $phase protected-supervisor-exit=$rc" || :; fi
+    return "$rc"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -99,9 +131,4 @@ phase=$scenario
 install -m 0700 "$work/input/guest.sh" "$work/input/guest-session.py" "$work/"
 umount "$work/input"
 stage protected-session
-rc=0
-/usr/bin/python3 -I "$work/guest-session.py" supervise "$scenario" "$work" >/dev/ttyS0 || rc=$?
-if ((rc != 0)); then
-    emit "DIAG $phase protected-supervisor-exit=$rc" || :
-    exit "$rc"
-fi
+run_protected_session
