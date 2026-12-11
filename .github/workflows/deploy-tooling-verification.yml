@@ -39,7 +39,7 @@ jobs:
       - name: Shell syntax and shellcheck (errors)
         run: |
           if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
-            scripts=(deploy/release/tests/activated-restore-fixture.sh)
+            scripts=(deploy/release/tests/activated-restore-fixture.sh deploy/release/tests/edge-readiness.sh)
           else
             scripts=(deploy/release/*.sh deploy/release/tests/*.sh)
           fi
@@ -97,7 +97,7 @@ jobs:
         if: env.ACTIVATED_HANDOFF_ONLY != 'yes'
         run: python3 -m venv "$RUNNER_TEMP/probe-venv" && "$RUNNER_TEMP/probe-venv/bin/pip" install --quiet -r requirements-database.txt
 
-      - name: Regression for the activated fixture's isolated working directory
+      - name: Regression for the activated fixture's isolated working directory and edge readiness (real systemd, nginx)
         if: env.ACTIVATED_HANDOFF_ONLY == 'yes'
         shell: bash
         run: |
@@ -110,18 +110,21 @@ jobs:
           python="$RUNNER_TEMP/probe-venv/bin/python"
           "$python" -m pip install --quiet -r requirements-dev.txt
           /usr/bin/git --version
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends nginx
           sudo /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin TMPDIR=/tmp "$python" -I -B -m pytest \
-            deploy/release/tests/test_activated_fixture_context.py -v -rA -p no:cacheprovider \
+            deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py \
+            -v -rA -p no:cacheprovider \
             --junitxml="$evidence/context-tests.xml"
           python3 -I - "$evidence/context-tests.xml" <<'PY'
           import sys
           from xml.etree import ElementTree
 
           cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 3 or any(
+          if len(cases) != 12 or any(
               case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
           ):
-              raise SystemExit("Expected three passing fixture context tests")
+              raise SystemExit("Expected three passing fixture context tests and nine passing edge readiness tests")
           print("ACTIVATED_FIXTURE_CONTEXT_TESTS_PASS")
           PY
 
@@ -254,7 +257,7 @@ jobs:
           -r requirements-dev.txt
 
       - name: Application preflight against the real release code; verifier unit tests
-        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/release/tests/test_activated_fixture_context.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
+        run: python -m pytest deploy/release/tests/test_preflight.py deploy/release/tests/test_verifiers.py deploy/release/tests/test_window_helpers.py deploy/release/tests/test_volumecheck.py deploy/release/tests/test_profiles.py deploy/release/tests/test_rehearsalcheck.py deploy/release/tests/test_window_scripts.py deploy/release/tests/test_migration_outcome.py deploy/release/tests/test_commercialcheck.py deploy/release/tests/test_credential_probe.py deploy/release/tests/test_staging_environment.py deploy/release/tests/test_stripe_credentials.py deploy/release/tests/test_recovery_staging.py deploy/release/tests/test_edge_fence.py deploy/release/tests/test_recovery_target.py deploy/release/tests/test_schema_digest.py deploy/release/tests/test_registration_activation.py deploy/release/tests/test_registration_rebind.py deploy/release/tests/test_activated_fixture_context.py deploy/release/tests/test_edge_readiness.py deploy/staging/digitalocean/tests/test_rehearsal_guards.py -v -rA -p no:cacheprovider
 
   stripe-verification-tools:
     if: ${{ !startsWith(github.ref, 'refs/heads/verify/deploy-tooling/registration-rebind-harness-') }}

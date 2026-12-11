@@ -107,7 +107,7 @@ fixture_step() {
         return
     fi
     printf 'ACTIVATED_FIXTURE_SUBSTEP_FAILED stage=%s exit=%d\n' "$stage" "$rc"
-    case $stage in identity-*|runtime-protected-ancestry) diagnostic_mode=probe ;; esac
+    case $stage in identity-*|runtime-protected-ancestry) diagnostic_mode=probe ;; edge-check-*) diagnostic_mode=edge ;; esac
     /usr/bin/python3 -I -B "$probe" diagnose "$log" "$diagnostic_mode" || true
     return "$rc"
 }
@@ -450,8 +450,12 @@ edge_status() {
     curl -sS --max-time 5 --cacert "$fixture/edge-ca.pem" -o /dev/null -w '%{http_code}\n' \
         "https://127.0.0.1:$tls_port/api/health"
 }
-fixture_step edge-check-before-handoff edge_status
-[[ $(<"$private/edge-check-before-handoff.log") == 502 ]]
+# The edge unit is Type=exec: `systemctl start` returns once nginx is exec'd, before it listens (hosted run 48716408378,
+# curl exit 7 under a millisecond later). The gate waits, bounded, for this unit's own 127.0.0.1 listener, then
+# requires the fenced answer, exactly 502 over verified TLS. A stopped unit, a foreign listener, a TLS failure or any
+# other answer refuses at once, with fixed diagnostic records kept in the qualification log.
+fixture_step edge-check-before-handoff bash "$script/edge-readiness.sh" "$edge_service" "$tls_port" "$fixture/edge-ca.pem" 502
+grep -Ex "EDGE_READY listener=127\.0\.0\.1:$tls_port status=502 waited_ms=[0-9]+" "$private/edge-check-before-handoff.log"
 if nft list table inet kalillac_traffic_fence >/dev/null 2>&1; then exit 1; fi   # `!` alone never stops set -e
 touch "$private/fence-table"
 fixture_step activated-handoff bash "$script/activated-restore-handoff.sh" "$fixture" "$release" "$tooling"

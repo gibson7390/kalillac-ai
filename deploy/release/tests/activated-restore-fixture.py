@@ -99,6 +99,12 @@ def diagnose(log, mode="summary"):
     records = []
     if mode == "probe":
         records = [line for line in output.splitlines() if any(re.fullmatch(pattern, line) for pattern in patterns)]
+    if mode == "edge":
+        # edge-readiness.sh prints fixed records only; anything else in the log is never exported.
+        for line in output.splitlines():
+            if re.fullmatch(EDGE_RECORD, line):
+                print(f"ACTIVATED_FIXTURE_DIAGNOSTIC {line}")
+        return
     if mode == "handoff":
         for line in output.splitlines():
             if line in HANDOFF_MARKERS or any(re.fullmatch(pattern, line) for pattern in HANDOFF_DIAGNOSTICS):
@@ -140,6 +146,11 @@ def diagnose(log, mode="summary"):
     print(f"ACTIVATED_FIXTURE_DIAGNOSTIC category={category}")
 
 
+EDGE_RECORD = (r"EDGE_(?:READY listener=127\.0\.0\.1:[0-9]{4,5} status=[0-9]{3} waited_ms=[0-9]{1,7}|"
+               r"NOT_READY reason=[a-z_]{1,32}(?: (?:curl_exit|status)=[0-9]{1,3})?|"
+               r"DIAGNOSTIC (?:unit active=[A-Za-z0-9_-]{1,32} sub=[A-Za-z0-9_-]{1,32} result=[A-Za-z0-9_-]{1,32} "
+               r"exec_main_status=[A-Za-z0-9_-]{1,32} main_pid_running=(?:yes|no)|"
+               r"listener=(?:none|ours|foreign) waited_ms=[0-9]{1,7}|journal=[a-z_]{1,32}))")
 HANDOFF_MARKERS = {
     "ACTIVATED_HANDOFF_UNSIGNED_REFUSED_UNCHANGED",
     "ACTIVATED_HANDOFF_UNTRUSTED_TEMPORARY_REFUSED_UNCHANGED",
