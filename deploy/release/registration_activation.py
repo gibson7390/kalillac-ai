@@ -110,6 +110,18 @@ def stamp(moment):
 
 # ---------------------------------------------------------------- the host (replaced by tests)
 
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _runuser():
+    """runuser's absolute path. Debian and Ubuntu install it in /usr/sbin, so it is looked up there, never through
+    the caller's PATH or the reduced PATH a child is given (provision_roles.py and restorecheck.py do the same)."""
+    path = shutil.which("runuser", path=SYSTEM_PATH)
+    if not path:
+        raise Failed("runuser is not installed")
+    return path
+
+
 class Host:
     """Database and file-system access. Every SQL text here is fixed or built from validated names/values only."""
 
@@ -118,7 +130,7 @@ class Host:
 
     def psql(self, sql):
         """As the database OS user (local peer authentication), one script on standard input; tuples only."""
-        done = subprocess.run(["runuser", "-u", self.o.db_os_user, "--", "psql", "-X", "-A", "-t", "-q",
+        done = subprocess.run([_runuser(), "-u", self.o.db_os_user, "--", "psql", "-X", "-A", "-t", "-q",
                                "-v", "ON_ERROR_STOP=1", "-d", self.o.database], input=sql, capture_output=True,
                               text=True, timeout=120)
         if done.returncode != 0:
@@ -134,7 +146,7 @@ class Host:
         finally:
             os.close(fd)
         try:
-            env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "PGPASSFILE": str(passfile), "PGCONNECT_TIMEOUT": "10"}
+            env = {"PATH": SYSTEM_PATH, "PGPASSFILE": str(passfile), "PGCONNECT_TIMEOUT": "10"}
             done = subprocess.run(["psql", "-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-w",
                                    "-h", self.o.db_host, "-p", str(self.o.db_port), "-U", role, "-d", self.o.database,
                                    "-c", "SELECT session_user || ' ' || system_user"],
@@ -164,7 +176,7 @@ assert (credential["role"], credential["database_instance_id"], credential["depl
 assert hashlib.sha256(credential["password"].encode()).hexdigest() == expected["password_sha256"]
 print("FILES_OK")
 """
-        done = subprocess.run(["runuser", "-u", self.o.service_user, "--", self.o.venv_python, "-I", "-B", "-c", script,
+        done = subprocess.run([_runuser(), "-u", self.o.service_user, "--", self.o.venv_python, "-I", "-B", "-c", script,
                                json.dumps(paths), json.dumps(expected)], cwd=self.o.release_cwd, capture_output=True,
                               text=True, timeout=120, env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
         return done.returncode == 0 and done.stdout.strip().endswith("FILES_OK")

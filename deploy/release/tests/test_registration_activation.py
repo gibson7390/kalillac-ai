@@ -342,3 +342,32 @@ def test_the_documents_pass_the_release_bootstrap_checks(env):
     assert len(password) == 43
     # The timestamps the bootstrap compares with the recorded row parse back to the same instant.
     assert datetime.fromisoformat(activation["inventory_at"]) == now
+
+
+def test_the_real_host_launches_runuser_by_its_system_path_not_the_reduced_child_path(monkeypatch):
+    # Hosted run 48695141577: verify_as_service ran "runuser" under PATH=/usr/bin:/bin, where Debian and Ubuntu do
+    # not install it (/usr/sbin/runuser), so `apply` stopped at FAILED: FileNotFoundError before the commit.
+    looked_up, calls = [], []
+    monkeypatch.setattr(ra.shutil, "which", lambda name, path=None: looked_up.append((name, path)) or "/usr/sbin/runuser")
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout="FILES_OK\n")
+    monkeypatch.setattr(ra.subprocess, "run", run)
+    o = SimpleNamespace(db_os_user="postgres", database="kalillac", service_user="kalillac", venv_python="/opt/v/python3",
+                        release_cwd=Path("/opt/release/candidate"))
+    host = ra.Host(o)
+    host.psql("SELECT 1;\n")
+    assert host.verify_as_service({"keyring": "/k"}, {"activation_id": "a"})
+    assert [argv[0] for argv, _ in calls] == ["/usr/sbin/runuser", "/usr/sbin/runuser"]
+    assert looked_up == [("runuser", ra.SYSTEM_PATH)] * 2 and "/usr/sbin" in ra.SYSTEM_PATH.split(":")
+    assert calls[1][1]["env"]["PATH"] == "/usr/bin:/bin"          # the service user's child keeps its reduced PATH
+
+
+def test_a_missing_runuser_fails_before_any_command(monkeypatch):
+    monkeypatch.setattr(ra.shutil, "which", lambda name, path=None: None)
+    monkeypatch.setattr(ra.subprocess, "run", lambda *a, **k: pytest.fail("no command may run without runuser"))
+    o = SimpleNamespace(db_os_user="postgres", database="kalillac", service_user="kalillac", venv_python="/v/python3",
+                        release_cwd=Path("/r"))
+    with pytest.raises(ra.Failed, match="runuser is not installed"):
+        ra.Host(o).verify_as_service({}, {})
