@@ -124,10 +124,10 @@ jobs:
           from xml.etree import ElementTree
 
           cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 52 or any(
+          if len(cases) != 53 or any(
               case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
           ):
-              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment, 5 sequence and 4 credential unit tests, all passing")
+              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment, 6 sequence and 4 credential unit tests, all passing")
           print("ACTIVATED_FIXTURE_CONTEXT_TESTS_PASS")
           PY
           # The application preflight and commercial catalogue checks, which need the release's pinned dependencies (the

@@ -110,3 +110,36 @@ def test_the_port_holder_is_ready_before_the_handoff_and_refuses_the_application
     result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == ["refused", "98"]                 # EADDRINUSE, as uvicorn's own bind would get
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="bash and GNU stat semantics")
+def test_every_take_custody_invocation_runs_with_its_target_database_and_target_id():
+    """The fixture's own take_custody and each of its invocation lines, verbatim, under set -euo pipefail. Only the
+    custody tool and stat are replaced, to record what each invocation asked for (hosted run 48833992440 halted at
+    clone-custody, which called take_custody without its three arguments)."""
+    definition = re.search(r"^take_custody\(\) \{.*?^\}\n", FIXTURE, re.M | re.S).group(0)
+    invocations = re.findall(r"^fixture_step [a-z0-9-]+ take_custody\b.*\n", FIXTURE, re.M)
+    assert len(invocations) == FIXTURE.replace(definition, "").count("take_custody") == 3   # every use of it
+    script = "\n".join((
+        "set -euo pipefail",
+        "package=/fixture/package db=fixture-db",
+        "target=/fixture/target database=kalillac_restore target_id=target-one",
+        "target3=/fixture/target3 database3=kalillac_restore3 target3_id=target-three",
+        'fixture_step() { printf "%s " "$1" >>"$RECORD"; shift; "$@"; }',
+        'python3() { printf "%s\\n" "$*" >>"$RECORD"; case $6 in',
+        "    /fixture/target) echo 'REGISTRATION_TARGET_CUSTODY target-one' ;;",
+        "    /fixture/target3) echo 'REGISTRATION_TARGET_CUSTODY target-three' ;; *) return 1 ;; esac; }",
+        'stat() { case ${!#} in */.kalillac-dr-target.json) echo 0:0:444 ;; *) echo 0:0:711 ;; esac; }',
+        definition, *invocations, "echo EVERY_TAKE_CUSTODY_PASS"))
+    with __import__("tempfile").NamedTemporaryFile("r") as record:
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                                env={"PATH": "/usr/bin:/bin", "RECORD": record.name})
+        recorded = record.read().splitlines()
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split() == ["EVERY_TAKE_CUSTODY_PASS"]
+    tool = "-I -B /fixture/package/registration_rebind.py custody --recovery-target {} --database {} --db-os-user fixture-db"
+    assert recorded == [
+        "target-custody " + tool.format("/fixture/target", "kalillac_restore"),
+        "clone-custody " + tool.format("/fixture/target", "kalillac_restore"),   # the substituted cluster, same target
+        "target3-custody " + tool.format("/fixture/target3", "kalillac_restore3"),
+    ]

@@ -551,7 +551,7 @@ mv "$target/pg" "$private/original-pg"
 fixture_step clone-copy-stopped-postgres cp -a "$private/original-pg" "$target/substitute"
 mv "$target/substitute" "$target/pg"
 fixture_step clone-start-postgres pg_start "$db" "$target" "$target_port" "''"
-fixture_step clone-custody take_custody
+fixture_step clone-custody take_custody "$target" "$database" "$target_id"
 mark clone-identity-and-login
 [[ $(target_sql -c "SELECT system_identifier || ':' || (SELECT oid FROM pg_database WHERE datname=current_database()) FROM pg_control_system()") == "$target_identity" ]]
 {
