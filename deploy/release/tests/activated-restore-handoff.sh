@@ -78,6 +78,19 @@ diagnose() {
         'outstanding obligations' 'did not become healthy' 'registration contract:' 'traffic fence lifted:'; do
         if grep -Fq -- "$marker" "$log"; then printf 'ACTIVATED_HANDOFF_DIAGNOSTIC %s\n' "$marker"; fi
     done
+    # The outcome itself, as fixed identifiers or sentences cut at the first character outside a fixed set (so no
+    # path, URL, credential or row): the handoff's halt (RESTORE_HANDOFF_HALTED[_UNVERIFIED], every halt step and
+    # check, NOT ESTABLISHED), the E2 and reconciliation tools' own refusal or failure line (refused:, failed:,
+    # unexpected_error), and the handoff's ERROR line.
+    {
+        grep -E '^RESTORE_HANDOFF_HALTED(_UNVERIFIED)? in phase [a-z_-]{1,32}( \(line [0-9]{1,5}\))?$' "$log"
+        grep -E '^  NOT ESTABLISHED: [a-z0-9_ ]{1,200}$' "$log" | sed 's/^  //'
+        grep -E '^  halt (step|check) [a-z0-9_]{1,40} (ok|failed|verified|unverified)( [a-z0-9_=-]{1,60})*$' "$log" | sed 's/^  //'
+        grep -E '^(refused|failed and rolled back|failed): ' "$log" |
+            sed -E "s/^([a-z ]+): /\1 - /; s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200 | sed 's/^/tool /'
+        grep -E '^unexpected_error [A-Za-z_][A-Za-z0-9_]{0,63}$' "$log" | sed 's/^/tool /'
+        grep -E '^ERROR: ' "$log" | sed -E "s/^ERROR: //; s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200 | sed 's/^/error /'
+    } | awk '!seen[$0]++' | head -n 40 | sed 's/^/ACTIVATED_HANDOFF_DIAGNOSTIC /' || true
 }
 install -m 0600 "$fixture/authorization" "$logdir/unsigned"
 handoff() {

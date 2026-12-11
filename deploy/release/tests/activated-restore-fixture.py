@@ -166,6 +166,12 @@ HANDOFF_DIAGNOSTICS = (
     r"ACTIVATED_HANDOFF_DIAGNOSTIC (?:restorecheck\.py does not qualify|restore target|registration rebind \(check\)|"
     r"traffic fence on:|runtime access could not be bound|LOGIN restored|rebind dry run|outstanding obligations|"
     r"did not become healthy|registration contract:|traffic fence lifted:)",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC RESTORE_HANDOFF_HALTED(?:_UNVERIFIED)? in phase [a-z_-]{1,32}(?: \(line [0-9]{1,5}\))?",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC NOT ESTABLISHED: [a-z0-9_ ]{1,200}",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC halt (?:step|check) [a-z0-9_]{1,40} (?:ok|failed|verified|unverified)(?: [a-z0-9_=-]{1,60})*",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC tool (?:refused|failed and rolled back|failed) - [A-Za-z0-9 ,.;_'()=-]{0,200}",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC tool unexpected_error [A-Za-z_][A-Za-z0-9_]{0,63}",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC error [A-Za-z0-9 ,.;_'()=-]{0,200}",
 )
 
 
