@@ -158,6 +158,7 @@ HANDOFF_MARKERS = {
     "ACTIVATED_HANDOFF_LINKED_PUBLICATION_COMPLETED",
     "ACTIVATED_HANDOFF_REGISTERED_PEER_ROUTE_PASS",
     "ACTIVATED_HANDOFF_BILLING_DISABLED_ZERO_OBLIGATIONS_PASS",
+    "ACTIVATED_HANDOFF_RECOVERY_DEPLOYMENT_PASS",
     "ACTIVATED_HANDOFF_SIGNED_SYSTEMD_EDGE_AND_REGISTRATION_PASS",
     "KALILLAC_RESTORE_HANDOFF_COMPLETE",
 }
@@ -165,7 +166,9 @@ HANDOFF_DIAGNOSTICS = (
     r"ACTIVATED_HANDOFF_FAILED stage=(?:unsigned|untrusted-temporary|outstanding-obligations|interrupted-publication|evidence) line=[0-9]{1,4}",
     r"ACTIVATED_HANDOFF_DIAGNOSTIC (?:restorecheck\.py does not qualify|restore target|registration rebind \(check\)|"
     r"traffic fence on:|runtime access could not be bound|LOGIN restored|rebind dry run|outstanding obligations|"
-    r"did not become healthy|registration contract:|traffic fence lifted:)",
+    r"did not become healthy|registration contract:|traffic fence lifted:|registration rebind \(apply\)|"
+    r"issued for recovery deployment|the rebind did not apply and verify|the V1 latch is not bound to)",
+    r"ACTIVATED_HANDOFF_DIAGNOSTIC registration rebind (?:check|apply) (?:REFUSED|FAILED) - [A-Za-z0-9 ,.;_'()=-]{0,200}",
     r"ACTIVATED_HANDOFF_DIAGNOSTIC RESTORE_HANDOFF_HALTED(?:_UNVERIFIED)? in phase [a-z_-]{1,32}(?: \(line [0-9]{1,5}\))?",
     r"ACTIVATED_HANDOFF_DIAGNOSTIC NOT ESTABLISHED: [a-z0-9_ ]{1,200}",
     r"ACTIVATED_HANDOFF_DIAGNOSTIC halt (?:step|check) [a-z0-9_]{1,40} (?:ok|failed|verified|unverified)(?: [a-z0-9_=-]{1,60})*",
@@ -200,13 +203,13 @@ def rebind_module(fixture):
     return importlib.import_module("registration_rebind")
 
 
-def authorization(fixture, point, identity, target_id, database, port, deployment):
+def authorization(fixture, point, identity, target_id, database, port, recovery_deployment):
     fixture = Path(fixture)
     rr = rebind_module(fixture)
     activation = json.loads((fixture / "protected" / rr.FILES["activation"]).read_text())
     fields = {
         "point": point, "target": identity, "recovery_target": target_id, "database": database,
-        "endpoint": f"{fixture}/target/socket:{port}", "deployment": deployment,
+        "endpoint": f"{fixture}/target/socket:{port}", "recovery_deployment": recovery_deployment,
         "activation_id": activation["activation_id"], "evidence_sha256": activation["evidence_sha256"],
     }
     if set(fields) != set(rr.AUTH_FIELDS):
@@ -230,10 +233,24 @@ def interrupt(fixture, protected, db_os_user):
     rr = rebind_module(fixture)
     auth_file = fixture / "authorization"
     fields = rr.authorization(str(auth_file))
+    # An apply runs only after the credential rotation issued the registration credential for the recovery deployment
+    # (restore-handoff.sh): so does the one interrupted here. Issued as lib.sh's registration_json_stage does.
+    credential = protected / rr.FILES["credential"]
+    issued = json.loads(credential.read_bytes())
+    issued["deployment_id"] = fields["recovery_deployment"]
+    st = credential.stat()
+    staged = protected / (rr.FILES["credential"] + ".kalillac-new")
+    fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    os.write(fd, json.dumps(issued, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode())
+    os.fsync(fd)
+    os.fchown(fd, st.st_uid, st.st_gid)
+    os.fchmod(fd, st.st_mode & 0o777)
+    os.close(fd)
+    os.replace(staged, credential)
     options = SimpleNamespace(
         authorization=str(auth_file), protected_dir=str(protected), recovery_target=str(fixture / "target"),
         target_identity=fields["target"], database=fields["database"], endpoint=fields["endpoint"],
-        point=fields["point"], deployment_id=fields["deployment"], role="kalillac_registration",
+        point=fields["point"], deployment_id=fields["recovery_deployment"], role="kalillac_registration",
         db_os_user=db_os_user,
     )
     row = json.loads((fixture / "private/row.json").read_text())

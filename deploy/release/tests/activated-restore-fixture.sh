@@ -36,6 +36,9 @@ point=$(openssl rand -hex 16)
 target_id=$(openssl rand -hex 16)
 database=kalillac_dr_${target_id:0:16}
 deployment=hosted-activated-handoff
+# A recovery is a new deployment: the restored V1 latch and registration activation keep the source's (D1); the
+# recovery runs as its own (D2), authorized by the operator's signed rebind and bound into V1 by the V1 rebind.
+recovery_deployment=hosted-activated-recovery
 source_port=55381 target_port=55382 app_port=55383 tls_port=55384
 app=khapp_$id rec=khrec_$id db=khdb_$id edge=khedge_$id
 service=kalillac-deploytest-$id.service
@@ -260,9 +263,9 @@ fixture_step source-insert-synthetic-account source_sql <<'SQL'
 INSERT INTO kalillac.users (id, email, password_hash, created_at, updated_at, is_active, email_verified_at)
 VALUES ('00000000-0000-4000-8000-0000000000a1', 'fixture@rehearsal.invalid', 'synthetic-never-used', now(), now(), false, now());
 SQL
-v1_credential() {
+v1_credential() {   # v1_credential <role> [deployment, default the source's]
     printf '{"format_version":1,"role":"%s","database_instance_id":"%s","deployment_id":"%s","password":"%s"}\n' \
-        "$1" "$instance" "$deployment" "$(v1_password)"
+        "$1" "$instance" "${2:-$deployment}" "$(v1_password)"
 }
 v1_credential kalillac_v1_service | protected "$fixture/operator/source-service.json"
 v1_credential kalillac_v1_operator | protected "$fixture/operator/source-operator.json"
@@ -402,8 +405,8 @@ for user in "$rec" "$app"; do
     if as "$user" test -w "$target/pg"; then exit 1; fi
 done
 printf '%s\n' ACTIVATED_FIXTURE_ROOT_CUSTODY_PASS
-v1_credential kalillac_v1_operator | protected "$fixture/operator/target-operator.json"
-v1_credential kalillac_v1_service | protected "$fixture/operator/target-service.json"
+v1_credential kalillac_v1_operator "$recovery_deployment" | protected "$fixture/operator/target-operator.json"
+v1_credential kalillac_v1_service "$recovery_deployment" | protected "$fixture/operator/target-service.json"
 printf 'postgresql+psycopg://fixture_admin:%s@/%s?host=%s/socket&port=%s' \
     "$target_admin_password" "$database" "$target" "$target_port" | protected "$fixture/operator/target-admin.url"
 cat >"$private/v1.env" <<ENV
@@ -428,14 +431,14 @@ chmod 0644 "$recovery_etc/operator_signers"
 target_identity=$(target_sql -c "SELECT system_identifier || ':' || (SELECT oid FROM pg_database WHERE datname=current_database()) FROM pg_control_system()")
 target_sql -c 'SELECT row_to_json(r) FROM kalillac.account_registration_activation r' >"$private/row.json"
 fixture_step handoff-authority-files python3 -I -B "$probe" authorization "$fixture" "$point" "$target_identity" "$target_id" \
-    "$database" "$target_port" "$deployment"
+    "$database" "$target_port" "$recovery_deployment"
 fixture_step sign-registration ssh-keygen -q -Y sign -n kalillac-registration-rebind -f "$private/operator" "$fixture/authorization"
 fixture_step sign-reconciliation ssh-keygen -q -Y sign -n kalillac-restore-reconciliation -f "$private/operator" "$fixture/reconciliation.json"
 fixture_step sign-obligation-reconciliation ssh-keygen -q -Y sign -n kalillac-restore-reconciliation -f "$private/operator" "$fixture/reconciliation-obligation.json"
 
 mark systemd-and-loopback-tls
 fixture_step define-service-runtime python3 -I -B "$probe" runtime "$fixture" "$appdir" "$venv" "$release" \
-    "$deployment" "$database" "$target_port" "$app_port" "$tls_port" "$app" "$rec" "$db" "$edge" "$service"
+    "$recovery_deployment" "$database" "$target_port" "$app_port" "$tls_port" "$app" "$rec" "$db" "$edge" "$service"
 chgrp "$app" "$appdir/launch-production.py"
 chmod 0640 "$appdir/launch-production.py"
 fixture_step generate-edge-tls openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 -subj /CN=127.0.0.1 \

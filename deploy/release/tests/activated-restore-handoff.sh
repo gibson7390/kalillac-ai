@@ -54,6 +54,8 @@ receipt() { query 'SELECT row_to_json(r) FROM kalillac.account_registration_acti
 target_identity=$(query "SELECT system_identifier || ':' || (SELECT oid FROM pg_database WHERE datname=current_database()) FROM pg_control_system()")
 [[ $target_identity =~ ^[0-9]+:[0-9]+$ ]]
 before_receipt=$(receipt | sha256sum)
+activation_files() { sha256sum "$protected/registration-activation.json" "$protected/registration-activation.json.evidence.json"; }
+before_activation=$(activation_files)
 fingerprint() {
     find "$protected" -maxdepth 1 -type f -printf '%f %u %g %m %n\n' | sort | sha256sum
     find "$protected" -maxdepth 1 -type f -exec sha256sum {} + | sort | sha256sum
@@ -75,7 +77,9 @@ diagnose() {
     local log=$1 marker
     for marker in 'restorecheck.py does not qualify' 'restore target' 'registration rebind (check)' \
         'traffic fence on:' 'runtime access could not be bound' 'LOGIN restored' 'rebind dry run' \
-        'outstanding obligations' 'did not become healthy' 'registration contract:' 'traffic fence lifted:'; do
+        'outstanding obligations' 'did not become healthy' 'registration contract:' 'traffic fence lifted:' \
+        'registration rebind (apply)' 'issued for recovery deployment' 'the rebind did not apply and verify' \
+        'the V1 latch is not bound to'; do
         if grep -Fq -- "$marker" "$log"; then printf 'ACTIVATED_HANDOFF_DIAGNOSTIC %s\n' "$marker"; fi
     done
     # The outcome itself, as fixed identifiers or sentences cut at the first character outside a fixed set (so no
@@ -89,6 +93,9 @@ diagnose() {
         grep -E '^(refused|failed and rolled back|failed): ' "$log" |
             sed -E "s/^([a-z ]+): /\1 - /; s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200 | sed 's/^/tool /'
         grep -E '^unexpected_error [A-Za-z_][A-Za-z0-9_]{0,63}$' "$log" | sed 's/^/tool /'
+        grep -E '^\[[0-9:Z]{9}\] registration rebind \((check|apply)\): (REFUSED|FAILED): ' "$log" |
+            sed -E "s/^\[[0-9:Z]{9}\] registration rebind \((check|apply)\): (REFUSED|FAILED): /registration rebind \1 \2 - /;
+                    s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200
         grep -E '^ERROR: ' "$log" | sed -E "s/^ERROR: //; s/[^A-Za-z0-9 ,.;_'()=-].*$//" | cut -c1-200 | sed 's/^/error /'
     } | awk '!seen[$0]++' | head -n 40 | sed 's/^/ACTIVATED_HANDOFF_DIAGNOSTIC /' || true
 }
@@ -159,7 +166,27 @@ awk '
     /^KALILLAC_RESTORE_HANDOFF_COMPLETE$/ && step == 5 { step=6 }
     END { exit step != 6 }
 ' "$logdir/signed.log"
-[[ $(receipt | sha256sum) == "$before_receipt" ]]
+[[ $(receipt | sha256sum) == "$before_receipt" && $(activation_files) == "$before_activation" ]]
+# The recovery deployment: V1 and registration both run as DEPLOYMENT_ID (D2), a new deployment; the activation, its
+# evidence and the receipt keep the original (D1); the rebind binds both; the credential is issued for D2.
+recovery=$(setting DEPLOYMENT_ID)
+original=$(query 'SELECT deployment_id FROM kalillac.account_registration_activation')
+[[ $recovery =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && -n $original && $recovery != "$original" ]]
+[[ $(query "SELECT state || ' ' || deployment_id FROM kalillac.account_security_activation") == "active $recovery" ]]
+python3 -I -B - "$protected" "$recovery" "$original" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+protected, recovery, original = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+activation = json.loads((protected / "registration-activation.json").read_bytes())
+rebind = json.loads((protected / "registration-activation.json.rebind.json").read_bytes())
+credential = json.loads((protected / "registration-credential.json").read_bytes())
+assert activation["deployment_id"] == original
+assert rebind["format_version"] == 2 and rebind["deployment_id"] == original and rebind["recovery_deployment"] == recovery
+assert credential["deployment_id"] == recovery and credential["database_instance_id"] == activation["database_instance_id"]
+PY
+printf '%s\n' ACTIVATED_HANDOFF_RECOVERY_DEPLOYMENT_PASS
 systemctl is-active --quiet "$service"
 systemctl is-active --quiet "$edge_unit"
 nonce=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')

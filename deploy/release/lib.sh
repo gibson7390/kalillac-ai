@@ -1195,6 +1195,7 @@ verify_registration_contract() {
 # registration V2 does not refuse the next start. registration_json_role prints the JSON credential's role, or nothing
 # when no activation is recorded; it fails when one is recorded and the credential is missing or unreadable.
 REGISTRATION_JSON_NAME=registration-credential.json
+REGISTRATION_CREDENTIAL_DEPLOYMENT=""   # never inherited: set only by restore-handoff.sh after its verified preflight
 registration_json_role() {
     local state json
     state=$(psql_ro "SELECT CASE WHEN pg_catalog.to_regclass('$DB_SCHEMA.account_registration_activation') IS NULL THEN 'absent'
@@ -1208,12 +1209,17 @@ c = json.loads(open(sys.argv[1], "rb").read())
 assert set(c) == {"format_version", "role", "database_instance_id", "deployment_id", "password"} and c["format_version"] == 1
 sys.stdout.write(c["role"])' "$json" || { log "CREDENTIAL: $json is not a registration credential" >&2; return 1; }
 }
-# registration_json_stage <json> <password file>: <json>.kalillac-new holding the new password, owner and mode kept.
+# registration_json_stage <json> <password file> [deployment]: <json>.kalillac-new holding the new password, owner and
+# mode kept. With a deployment (restore-handoff.sh only: REGISTRATION_CREDENTIAL_DEPLOYMENT, the recovery deployment
+# its preflight verified the operator's signed rebind authorization for) the credential is issued for it; otherwise its
+# deployment is kept.
 registration_json_stage() {
     "$SYSTEM_PYTHON" -I -B -c 'import json, os, sys
 path, password = sys.argv[1], open(sys.argv[2], "rb").read().decode()
 c = json.loads(open(path, "rb").read())
 c["password"] = password
+if len(sys.argv) > 3 and sys.argv[3]:
+    c["deployment_id"] = sys.argv[3]
 st = os.stat(path)
 tmp = path + ".kalillac-new"
 if os.path.lexists(tmp):
@@ -1223,7 +1229,7 @@ os.write(fd, json.dumps(c, sort_keys=True, separators=(",", ":"), ensure_ascii=T
 os.fsync(fd)
 os.fchown(fd, st.st_uid, st.st_gid)
 os.fchmod(fd, st.st_mode & 0o777)
-os.close(fd)' "$1" "$2"
+os.close(fd)' "$1" "$2" "${3:-}"
 }
 rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a new password per role, for this release
     local role path new verifier stored obsolete reg_role json=""
@@ -1243,7 +1249,8 @@ rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a 
             json=$REGISTRATION_PROTECTED_DIR/$REGISTRATION_JSON_NAME
             (umask 077 && "$SYSTEM_PYTHON" -I -B -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(32))' >"$new") || return 1
             [[ $(wc -c <"$new") == 43 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
-            registration_json_stage "$json" "$new" || { log "CREDENTIAL: the registration JSON credential could not be staged"; return 1; }
+            registration_json_stage "$json" "$new" "${REGISTRATION_CREDENTIAL_DEPLOYMENT:-}" \
+                || { log "CREDENTIAL: the registration JSON credential could not be staged"; return 1; }
         else
             (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$new") || return 1
             [[ $(wc -c <"$new") == 64 ]] || { log "CREDENTIAL: could not generate a password for $role"; return 1; }
@@ -1263,7 +1270,7 @@ rotate_runtime_credentials() {   # after `migrated`, before LOGIN comes back: a 
         if [[ $role == "$reg_role" ]]; then
             mv -T -- "$json.kalillac-new" "$json" \
                 || { log "CREDENTIAL: $role has the new password but $json was not replaced: $json.kalillac-new holds it"; return 1; }
-            log "registration V2's JSON credential holds the new password of $role"
+            log "registration V2's JSON credential holds the new password of $role${REGISTRATION_CREDENTIAL_DEPLOYMENT:+, issued for recovery deployment $REGISTRATION_CREDENTIAL_DEPLOYMENT}"
         fi
         mv -T -- "$new" "$path" \
             || { log "CREDENTIAL: $role has the new password but $path was not replaced: $new holds it"; return 1; }

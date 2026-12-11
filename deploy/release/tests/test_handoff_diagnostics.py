@@ -19,6 +19,8 @@ pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="GN
 
 LOG = """\
 [06:38:40Z] registration rebind (check): REGISTRATION_REBIND_READY
+[06:38:40Z] registration rebind (apply): REFUSED: the rebind authorization names another recovery_deployment
+[06:38:42Z] registration V2's JSON credential holds the new password of kalillac_registration, issued for recovery deployment hosted-activated-recovery
 [06:38:41Z] traffic fence on: connections from khedge_1 to port 38001 are refused until verification
 [06:38:43Z] LOGIN restored for [kalillac_app kalillac_registration] with new passwords, behind the traffic fence
 refused: KALILLAC_DEPLOYMENT_ID must name the recovery deployment, not the restored binding's (a rebind of this deployment is resumed only with its own operator record)
@@ -37,6 +39,10 @@ RESTORE_HANDOFF_HALTED_UNVERIFIED in phase rebind (line 650)
 
 EXPECTED = [
     "ACTIVATED_HANDOFF_DIAGNOSTIC registration rebind (check)",
+    "ACTIVATED_HANDOFF_DIAGNOSTIC registration rebind (apply)",
+    "ACTIVATED_HANDOFF_DIAGNOSTIC issued for recovery deployment",
+    "ACTIVATED_HANDOFF_DIAGNOSTIC registration rebind apply REFUSED - the rebind authorization names another "
+    "recovery_deployment",
     "ACTIVATED_HANDOFF_DIAGNOSTIC traffic fence on:",
     "ACTIVATED_HANDOFF_DIAGNOSTIC LOGIN restored",
     "ACTIVATED_HANDOFF_DIAGNOSTIC rebind dry run",

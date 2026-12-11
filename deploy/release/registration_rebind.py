@@ -25,12 +25,21 @@ it, and only when all of the following hold.
   the message on stdin). The descriptors stay open and must be unchanged (device, inode, size, mtime, ctime) after
   verification; values are parsed from the verified bytes only.
 * CONTENT. The operator signed, one line each, in this order:
-      kalillac-registration-rebind v2
+      kalillac-registration-rebind v3
       point=<32 hex>  target=<sysid:oid>  recovery_target=<registered target id>  database=<name>
-      endpoint=<socket dir:port>  deployment=<id>  activation_id=<uuid>  evidence_sha256=<64 hex>
+      endpoint=<socket dir:port>  recovery_deployment=<id>  activation_id=<uuid>  evidence_sha256=<64 hex>
   and every value is this restore's: the point, restorecheck's qualified target identity, the target deploy/recovery
   registered at --recovery-target for this database (restore_binding.target: id, device and inode), its socket
   directory as the endpoint, DEPLOYMENT_ID, and the live receipt's activation (matching the protected files).
+* RECOVERY DEPLOYMENT. A recovery is a new deployment (the V1 rebind refuses the restored binding's own): DEPLOYMENT_ID
+  (--deployment-id) must differ from the activation's deployment, which the activation, its evidence, the receipt and
+  the rebind keep unchanged; the rebind adds recovery_deployment, the one deployment the release then runs registration
+  as. v2 authorizations (whose deployment was the activation's) are refused by their header. The registration
+  credential must be the activation's role and database instance; `apply` also requires it issued for the recovery
+  deployment (restore-handoff.sh issues it in its credential rotation, after `check` verified this authorization).
+  A recovery of a recovered deployment works the same way (its activation is still the original one; DEPLOYMENT_ID is
+  the next new deployment), starting from the activation's own protected files: a previous recovery's rebind (another
+  target) is refused, never replaced.
 * CUSTODY. deploy/recovery's register-target leaves the target root, its socket directory and its registration file
   owned by the recovery (database) UID, which could rename pg/ and serve another cluster at the same socket. After
   the restore, root takes custody (`custody`): it proves the live postmaster serves exactly the registered pg/ on
@@ -87,12 +96,13 @@ ROW_KEYS = ("database_instance_id", "activation_id", "cutover_id", "deployment_i
             "legacy_unverified_count")
 PURPOSE = "kalillac-registration-recovery-rebind"          # registration_startup.REBIND_PURPOSE
 NAMESPACE, PRINCIPAL = "kalillac-registration-rebind", "kalillac-recovery-operator"
-HEADER = "kalillac-registration-rebind v2"
-AUTH_FIELDS = ("point", "target", "recovery_target", "database", "endpoint", "deployment", "activation_id",
+HEADER = "kalillac-registration-rebind v3"
+AUTH_FIELDS = ("point", "target", "recovery_target", "database", "endpoint", "recovery_deployment", "activation_id",
                "evidence_sha256")
+REBIND_FORMAT = 2                                       # registration_startup.REBIND_FORMAT
 PATTERNS = {"point": r"[0-9a-f]{32}", "target": r"[0-9]{1,20}:[0-9]{1,10}", "recovery_target": r"[0-9a-f]{32}",
             "database": r"[a-z_][a-z0-9_]{0,62}", "endpoint": r"/[A-Za-z0-9._/-]{1,250}:[0-9]{1,5}",
-            "deployment": r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+            "deployment": r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", "recovery_deployment": r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}",
             "activation_id": r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
             "evidence_sha256": r"[0-9a-f]{64}", "role": r"[a-z_][a-z0-9_]{0,62}"}
 # The signer policy and the machine-attestation allowlist: fixed, provisioned by the owner, never caller-chosen.
@@ -378,8 +388,9 @@ def recovery_anchor(root: str, database: str, endpoint: str, db_user=None) -> di
             "socket_inode": s.st_ino, "pg_inode": g.st_ino, "database_uid": uid}
 
 
-def plan(o, row, verify=ssh_verify) -> bytes:
-    """Every check, nothing written; returns the exact rebind document's bytes."""
+def plan(o, row, verify=ssh_verify, issued=False) -> bytes:
+    """Every check, nothing written; returns the exact rebind document's bytes. issued (apply): the registration
+    credential must already be issued for the recovery deployment."""
     for key in ("point", "database", "endpoint", "role"):
         if not re.fullmatch(PATTERNS[key], getattr(o, key)):
             raise Refused(f"invalid --{key}")
@@ -401,12 +412,13 @@ def plan(o, row, verify=ssh_verify) -> bytes:
     for key in ROW_KEYS:
         if str(row[key]) != str(activation[key]):
             raise Refused(f"the restored receipt's {key} is not the protected activation's")
-    if activation["deployment_id"] != o.deployment_id:
-        raise Refused("the activation belongs to another deployment")
+    if o.deployment_id == activation["deployment_id"]:
+        raise Refused("a recovery is a new deployment: DEPLOYMENT_ID is the activation's own deployment")
     if not isinstance(credential, dict) or set(credential) != CREDENTIAL_KEYS or credential["role"] != o.role \
-            or credential["database_instance_id"] != activation["database_instance_id"] \
-            or credential["deployment_id"] != o.deployment_id:
-        raise Refused("the registration credential belongs to another role, instance or deployment")
+            or credential["database_instance_id"] != activation["database_instance_id"]:
+        raise Refused("the registration credential belongs to another role or database instance")
+    if issued and credential["deployment_id"] != o.deployment_id:
+        raise Refused("the registration credential is not issued for the recovery deployment")
     identity = evidence["database_identity"]
     if not isinstance(identity, dict) or identity.get("database_instance_id") != activation["database_instance_id"]:
         raise Refused("the evidence names another database instance")
@@ -416,12 +428,12 @@ def plan(o, row, verify=ssh_verify) -> bytes:
     anchor = recovery_anchor(o.recovery_target, o.database, o.endpoint, getattr(o, "db_os_user", None))
     auth = authorization(o.authorization, verify)
     expected = {"point": o.point, "target": o.target_identity, "recovery_target": anchor["id"],
-                "database": o.database, "endpoint": o.endpoint, "deployment": o.deployment_id,
+                "database": o.database, "endpoint": o.endpoint, "recovery_deployment": o.deployment_id,
                 "activation_id": activation["activation_id"], "evidence_sha256": activation["evidence_sha256"]}
     for field, value in expected.items():
         if auth[field] != value:
             raise Refused(f"the rebind authorization names another {field}")
-    rebind = {"format_version": 1, "purpose": PURPOSE,
+    rebind = {"format_version": REBIND_FORMAT, "purpose": PURPOSE, "recovery_deployment": o.deployment_id,
               **{k: activation[k] for k in ("activation_id", "cutover_id", "database_instance_id", "deployment_id",
                                             "evidence_sha256")},
               "recovery_point": o.point, "source": source,
@@ -475,7 +487,8 @@ def publication_state(d: Path, raw: bytes, gid) -> str:
         raise Refused("an interrupted publication of another rebind is in place")
     if _holds(final, raw, 1, gid):
         return "present"
-    raise Refused("a different rebind is already in place (another target, point or authorization)")
+    raise Refused("a different rebind is already in place (another target, point, deployment or authorization; a previous"
+                  " recovery's rebind is never replaced: a recovery starts from the activation's own protected files)")
 
 
 def _fsync_dir(d: Path):
@@ -488,7 +501,7 @@ def _fsync_dir(d: Path):
 
 def apply(o, row, verify=ssh_verify, stop_at=None) -> str:
     """stop_at (tests only): 'temporary_partial' | 'temporary_written' | 'linked' simulate an interruption there."""
-    raw = plan(o, row, verify)
+    raw = plan(o, row, verify, issued=True)
     d = Path(o.protected_dir)
     gid = os.lstat(d / FILES["activation"]).st_gid
     final, temporary = d / REBIND_NAME, d / TEMPORARY_NAME

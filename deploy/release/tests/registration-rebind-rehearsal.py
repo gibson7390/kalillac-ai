@@ -61,7 +61,8 @@ import restorecheck  # noqa: E402
 PORT = 55501
 TID = secrets.token_hex(16)
 DB = "kalillac_dr_" + TID[:16]
-DEPLOYMENT = "kalillac-rehearsal"
+DEPLOYMENT = "kalillac-rehearsal"                  # the activation's (original) deployment
+RECOVERY_DEPLOYMENT = "kalillac-rehearsal-recovery"  # a recovery is a new deployment
 POINT = secrets.token_hex(16)
 APP_CHECK = r'''
 import json, sys
@@ -81,6 +82,8 @@ try:
     rs._rebind_shape(d["activation"], d["evidence"], d["rebind"], live)
     rs._rebind_anchor(d["rebind"], url)
     rs._evidence_shape(d["activation"], d["evidence"], url, d["rebind"])
+    if rs.serving_deployment(d["activation"], d["rebind"]) != d["recovery_deployment"]:
+        raise RegistrationUnavailable()
     print("APP_ACCEPTS", live)
 except RegistrationUnavailable:
     print("APP_REFUSED", live)
@@ -192,6 +195,8 @@ def main():
         protected = work / "protected"
         protected.mkdir(mode=0o750)
         for name, raw in files.items():
+            if name == ra.FILES["credential"]:          # as the handoff's rotation issues it for the recovery deployment
+                raw = rr.canonical({**json.loads(raw), "deployment_id": RECOVERY_DEPLOYMENT})
             (protected / name).write_bytes(raw)
             os.chmod(protected / name, 0o440)
         # --- the owner's offline signer policy and the machine-attestation allowlist (separate keys) ---------
@@ -209,12 +214,12 @@ def main():
         authorization = work / "authorization"
         endpoint = f"{socket_dir}:{PORT}"
         authorization.write_bytes((rr.HEADER + "\n" + "".join(f"{k}={v}\n" for k, v in zip(rr.AUTH_FIELDS, [
-            POINT, target_identity, TID, DB, endpoint, DEPLOYMENT, activation["activation_id"],
+            POINT, target_identity, TID, DB, endpoint, RECOVERY_DEPLOYMENT, activation["activation_id"],
             activation["evidence_sha256"]]))).encode())
         os.chmod(authorization, 0o600)
         o = argparse.Namespace(protected_dir=str(protected), authorization=str(authorization),
                                recovery_target=str(root), point=POINT, target_identity=target_identity, database=DB,
-                               endpoint=endpoint, deployment_id=DEPLOYMENT, role="kalillac_registration")
+                               endpoint=endpoint, deployment_id=RECOVERY_DEPLOYMENT, role="kalillac_registration")
 
         def receipt():
             return json.loads(sql(receipt_sql, db=DB))
@@ -234,7 +239,8 @@ def main():
         def app(label_ok, label_refused, expect_accept):
             rebind = json.loads((protected / rr.REBIND_NAME).read_bytes())
             data = {"activation": activation, "evidence": json.loads(files[ra.FILES["evidence"]]), "rebind": rebind,
-                    "password": password, "host": str(socket_dir), "port": PORT, "db": DB}
+                    "password": password, "host": str(socket_dir), "port": PORT, "db": DB,
+                    "recovery_deployment": RECOVERY_DEPLOYMENT}
             out = run([a.app_python, "-B", "-c", APP_CHECK], user=app_user, input=json.dumps(data),
                       env={**os.environ, "PYTHONPATH": os.pathsep.join(
                           [str(REPO / "candidate")] + ([os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH")

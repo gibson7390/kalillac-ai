@@ -397,6 +397,7 @@ def test_the_restore_handoff_order_fenced_until_verified():
         'restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT" --database "$DB_NAME"',
         '--identity "$IDENTITY" --files-root "$RECOVERY_FILES_ROOT"',     # the qualified database's own cluster
         '((REG_ACTIVE == 0)) || registration_rebind check || die',        # authorized for this target, read-only
+        '((REG_ACTIVE == 0)) || REGISTRATION_CREDENTIAL_DEPLOYMENT=$DEPLOYMENT_ID',   # the recovery deployment, verified
         "traffic_fence_on",                                              # 1. nothing public from here
         "restore_fence_holds rotation $POST_MIGRATION_LOGIN_ROLES",       # the actual fence, before any change
         "rotate_runtime_credentials", "unfence_only $POST_MIGRATION_LOGIN_ROLES",

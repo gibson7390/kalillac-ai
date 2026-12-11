@@ -534,8 +534,10 @@ acquire_deploy_lock
 # Active registration is carried only through registration_rebind.py: the recovery operator's signed authorization
 # (REGISTRATION_REBIND_AUTHORIZATION, its .sig beside it, verified against the tool's fixed owner signer policy, never
 # a handoff argument) for exactly this point, qualified target, the registered RECOVERY_TARGET, database, its socket
-# endpoint and deployment. Checked in this preflight (nothing changed on refusal),
-# written behind the traffic fence before the start, and proven by the live registration contract before exposure.
+# endpoint and recovery deployment: DEPLOYMENT_ID, a NEW deployment (never the activation's, as the V1 rebind also
+# requires). Checked in this preflight (nothing changed on refusal); the registration credential is then issued for
+# DEPLOYMENT_ID in the credential rotation (REGISTRATION_CREDENTIAL_DEPLOYMENT); the rebind is written behind the
+# traffic fence before the start, and proven by the live registration contract before exposure.
 registration_state=$(psql_ro "SELECT state FROM $DB_SCHEMA.account_registration_activation") \
     || die "the restored registration state cannot be read"
 REG_ACTIVE=0
@@ -591,6 +593,9 @@ FILESTORE=$(restore_binding restored "$RECOVERY_TARGET" --point "$RESTORE_POINT"
 RESTORED_FILES=${BASH_REMATCH[1]}
 log "FileStore: $RECOVERY_FILES_ROOT holds exactly the point's restored FileStore ($FILESTORE)"
 ((REG_ACTIVE == 0)) || registration_rebind check || die "registration is active and this restore is not authorized to carry it"
+# Verified just above for DEPLOYMENT_ID: the rotation (step 2) issues the registration credential for it.
+# shellcheck disable=SC2034  # read by lib.sh rotate_runtime_credentials
+((REG_ACTIVE == 0)) || REGISTRATION_CREDENTIAL_DEPLOYMENT=$DEPLOYMENT_ID
 # Payments (step 4): Stripe reconciliation when the unit's next start enables billing; otherwise (C2R) none may be
 # outstanding at all, shown here before anything changes.
 BILLING_MODE=$(credential_probe billing-unit "${SERVICE%.service}.service") \

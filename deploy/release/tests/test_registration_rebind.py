@@ -33,7 +33,8 @@ import registration_rebind as rr  # noqa: E402
 linux = pytest.mark.skipif(sys.platform != "linux" or not shutil.which("ssh-keygen"),
                            reason="POSIX trust checks and OpenSSH ssh-keygen")
 INSTANCE = "6f1c2f3e-8d4b-4a51-9c3e-2b7d1e0f9a11"
-DEPLOYMENT = "kalillac-production"
+DEPLOYMENT = "kalillac-production"          # the activation's (original) deployment
+RECOVERY = "kalillac-recovery-1"           # a recovery is a new deployment
 POINT = "0123456789abcdef0123456789abcdef"
 TARGET = "7311234567890123456:16999"
 TID = "fedcba9876543210" * 2
@@ -101,6 +102,7 @@ def s(monkeypatch):
         for name, raw in files.items():
             (protected / name).write_bytes(raw)
             os.chmod(protected / name, 0o440)
+        issue(protected, RECOVERY)                  # as the handoff's credential rotation does before `apply`
         root = base / "target-a"
         register(root)
         assert rr.custody(str(root), DR_DB) == f"REGISTRATION_TARGET_CUSTODY {TID}"
@@ -113,7 +115,7 @@ def s(monkeypatch):
                        row={"state": "active_zero_legacy", **{k: activation[k] for k in rr.ROW_KEYS}},
                        o=Namespace(protected_dir=str(protected), authorization=str(auth_dir / "rebind"),
                                    recovery_target=str(root), point=POINT, target_identity=TARGET, database=DR_DB,
-                                   endpoint=endpoint, deployment_id=DEPLOYMENT, role="kalillac_registration"))
+                                   endpoint=endpoint, deployment_id=RECOVERY, role="kalillac_registration"))
         sign(st)
         yield st
     finally:
@@ -122,12 +124,20 @@ def s(monkeypatch):
 
 def sign(st, key="operator", namespace=rr.NAMESPACE, **over):
     values = {"point": POINT, "target": TARGET, "recovery_target": TID, "database": DR_DB, "endpoint": st.endpoint,
-              "deployment": DEPLOYMENT, "activation_id": st.activation["activation_id"],
+              "recovery_deployment": RECOVERY, "activation_id": st.activation["activation_id"],
               "evidence_sha256": st.activation["evidence_sha256"], **over}
     st.auth.write_bytes((rr.HEADER + "\n" + "".join(f"{k}={values[k]}\n" for k in rr.AUTH_FIELDS)).encode())
     Path(str(st.auth) + ".sig").unlink(missing_ok=True)
     subprocess.run(["ssh-keygen", "-Y", "sign", "-n", namespace, "-f", str(st.keys / key), str(st.auth)],
                    check=True, capture_output=True)
+
+
+def issue(protected, deployment):
+    """The registration credential issued for a deployment (lib.sh registration_json_stage): only that field changes."""
+    path = protected / rr.FILES["credential"]
+    os.chmod(path, 0o640)
+    path.write_bytes(rr.canonical({**json.loads(path.read_bytes()), "deployment_id": deployment}))
+    os.chmod(path, 0o440)
 
 
 def snapshot(directory):
