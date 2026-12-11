@@ -124,10 +124,10 @@ jobs:
           from xml.etree import ElementTree
 
           cases = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
-          if len(cases) != 53 or any(
+          if len(cases) != 57 or any(
               case.find(result) is not None for case in cases for result in ("failure", "error", "skipped")
           ):
-              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment, 6 sequence and 4 credential unit tests, all passing")
+              raise SystemExit("Expected 3 context, 9 edge readiness, 20 diagnostic, 11 recovery deployment, 6 sequence and 8 credential unit tests, all passing")
           print("ACTIVATED_FIXTURE_CONTEXT_TESTS_PASS")
           PY
           # The application preflight and commercial catalogue checks, which need the release's pinned dependencies (the
@@ -231,12 +231,21 @@ jobs:
             ACTIVATED_RESTORE_QUALIFICATION_PASS; do
             grep -qxF "$marker" "$evidence/qualification.txt"
           done
+          # The packaged credential guard's sanitized verdicts: D3 its only loader (before and after the decoy), D3 and
+          # the decoy while it is installed, and no residue of D2 or the decoy in the guard's own UNIT_DIRS.
+          only_d3='ACTIVATED_CREDENTIAL_LOADERS expected=d3 exit=0 count=1 units=d3 unexpected=none stderr_lines=0 stderr=none verdict=pass'
+          with_decoy='ACTIVATED_CREDENTIAL_LOADERS expected=d3,decoy exit=0 count=2 units=d3,decoy unexpected=none stderr_lines=0 stderr=none verdict=pass'
+          residue='ACTIVATED_CREDENTIAL_UNIT_RESIDUE dirs=5 missing_dirs=[0-5] fixture_entries=d3:unit;edge:unit fixture_symlinks=0 credential_references=d3 verdict=pass'
+          test "$(grep -cxF "$only_d3" "$evidence/qualification.txt")" = 2
+          test "$(grep -cxF "$with_decoy" "$evidence/qualification.txt")" = 1
+          test "$(grep -cxE "$residue" "$evidence/qualification.txt")" = 2
           if [[ "$ACTIVATED_HANDOFF_ONLY" == yes ]]; then
             for substep in identity-{application,recovery,database,edge}-working-directory \
               identity-recovery-git-bundle activate-registration recovery-checkout-{clone,pin} \
               d2-recovery-create d2-service-inactive d2-service-retired recovery-restore-d2-point target3-custody \
-              second-credential-loaders second-credential-preflight credential-decoy-unload \
-              second-credential-preflight-final second-recovery-handoff; do
+              second-credential-residue second-credential-loaders second-credential-preflight \
+              credential-decoy-loaders credential-decoy-unload second-credential-residue-final \
+              second-credential-loaders-final second-credential-preflight-final second-recovery-handoff; do
               grep -qxF "ACTIVATED_FIXTURE_SUBSTEP_PASS stage=$substep" "$evidence/qualification.txt"
             done
           fi

@@ -494,8 +494,86 @@ TimeoutStopSec=15s
 """)
 
 
+def _loader_class(line, units):
+    """A fixed classification of one line of the packaged loader command's output; the line itself is never printed."""
+    for name, unit in units.items():
+        if line == unit:
+            return name
+    if not line.strip():
+        return "blank"
+    if line.startswith("ACTIVATED_") or re.fullmatch(r"(stage|line|exit)=\S*", line):
+        return "fixture-diagnostic"
+    if line.startswith("ERROR: "):
+        return "guard-error"
+    if re.match(r"\[\d\d:\d\d:\d\dZ\] ", line):
+        return "guard-log"
+    if re.fullmatch(r"kalillac-deploytest-[a-z0-9-]+\.(service|timer)", line):
+        return "fixture-unit"
+    if re.fullmatch(r"[A-Za-z0-9@_.:\\-]+\.(service|timer|socket|mount|path|target)", line):
+        return "other-unit"
+    return "unrecognized"
+
+
+def loaders(stdout, stderr, status, expected, d3, d2, decoy, edge):
+    """The packaged runtime_credential_loaders, from its stdout, stderr and status kept apart: exactly the expected
+    fixture units (each once), an empty stderr and status 0. Prints one sanitized verdict line; exits 1 otherwise."""
+    units = {"d3": d3, "d2": d2, "decoy": decoy, "edge": edge}
+    out = Path(stdout).read_text(errors="replace").splitlines()
+    err = Path(stderr).read_text(errors="replace").splitlines()
+    classes = sorted(_loader_class(line, units) for line in out)
+    want = sorted(expected.split(","))
+    unexpected = sorted({c for c in classes if c not in want} | ({"duplicate"} if len(set(out)) != len(out) else set()))
+    ok = status == "0" and classes == want and not err and not unexpected
+    print(f"ACTIVATED_CREDENTIAL_LOADERS expected={','.join(want)} exit={int(status)} count={len(out)} "
+          f"units={','.join(classes) or 'none'} unexpected={','.join(unexpected) or 'none'} stderr_lines={len(err)} "
+          f"stderr={','.join(sorted({_loader_class(line, units) for line in err})) or 'none'} "
+          f"verdict={'pass' if ok else 'fail'}")
+    sys.exit(0 if ok else 1)
+
+
+def residue(ident, d3, d2, decoy, edge, credentials, *unit_dirs):
+    """Every entry beneath the packaged guard's own UNIT_DIRS (unit files, drop-in directories and files, symlinks):
+    of this fixture's units only D3's unit (and drop-ins) and the edge's, none of D2's or the decoy's, no symlink, and
+    no file but D3's naming a runtime credential file (comma-separated). Prints one sanitized verdict line: counts
+    and fixture identities only, never a path or a file's contents."""
+    prefix = f"kalillac-deploytest-{ident}"
+    needles = [path.encode() for path in credentials.split(",")]
+    identity = {d3: "d3", d2: "d2", decoy: "decoy", edge: "edge"}
+    fixture, symlinks, referencing, missing = {}, 0, set(), 0
+    for root in unit_dirs:
+        if not os.path.isdir(root):
+            missing += 1
+            continue
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            parent = os.path.basename(dirpath)
+            for name in dirnames + filenames:
+                path = os.path.join(dirpath, name)
+                unit = parent[:-2] if parent.endswith(".d") else (name[:-2] if name.endswith(".d") else name)
+                kind = ("symlink" if os.path.islink(path) else "dropin" if parent.endswith(".d") or name.endswith(".d")
+                        else "unit")
+                owner = identity.get(unit, "fixture-other" if unit.startswith(prefix) else "system")
+                if owner != "system":
+                    fixture.setdefault(owner, set()).add(kind)
+                    symlinks += kind == "symlink"
+                if os.path.isfile(path):
+                    try:
+                        data = Path(path).read_bytes()
+                    except OSError:
+                        referencing.add("unreadable")
+                        continue
+                    if any(needle in data for needle in needles):
+                        referencing.add(owner)
+    ok = (set(fixture) - {"edge"} == {"d3"} and "unit" in fixture["d3"] and fixture["d3"] <= {"unit", "dropin"}
+          and symlinks == 0 and referencing == {"d3"})
+    entries = ";".join(k + ":" + ",".join(sorted(v)) for k, v in sorted(fixture.items())) or "none"
+    print(f"ACTIVATED_CREDENTIAL_UNIT_RESIDUE dirs={len(unit_dirs)} missing_dirs={missing} fixture_entries={entries} "
+          f"fixture_symlinks={symlinks} credential_references={','.join(sorted(referencing)) or 'none'} "
+          f"verdict={'pass' if ok else 'fail'}")
+    sys.exit(0 if ok else 1)
+
+
 if __name__ == "__main__":
     commands = {"source": source, "authorization": authorization, "runtime": runtime, "names": names,
                 "legacy": legacy, "ancestry": ancestry, "access": access, "imports": imports, "diagnose": diagnose,
-                "outcome": outcome}
+                "outcome": outcome, "loaders": loaders, "residue": residue}
     commands[sys.argv[1]](*sys.argv[2:])

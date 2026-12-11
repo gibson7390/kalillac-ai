@@ -668,34 +668,61 @@ fixture_step define-second-runtime python3 -I -B "$probe" runtime "$fixture" "$a
     "$third_deployment" "$database3" "$target3_port" "$app_port" "$tls_port" "$app" "$rec" "$db" "$edge" "$service3" 3
 fixture_step install-second-application-unit install -m 0644 "$private/app3.service" "/run/systemd/system/$service3"
 fixture_step systemd-load-second-unit systemctl daemon-reload
-# The packaged credential preflight (lib.sh, unchanged) against D3's configuration: the installed units that load the
-# runtime credentials are exactly D3's service, and runtime_credentials_ok passes. Negative control: an additional
-# unit loading the same credentials, installed and never started, is refused; once removed, the preflight passes.
-packaged_credentials() (   # packaged_credentials <loaders|preflight>
-    set -euo pipefail
-    export KALILLAC_DEPLOY_ENV="$fixture/disposable3.env"
-    # shellcheck source=/dev/null
-    source "$package/lib.sh"
-    load_all_conf
-    case $1 in
-        loaders) runtime_credential_loaders ;;
-        preflight) runtime_credentials_ok && printf '%s\n' RUNTIME_CREDENTIALS_PREFLIGHT_PASS ;;
-    esac
-)
-fixture_step second-credential-loaders packaged_credentials loaders
-[[ $(<"$private/second-credential-loaders.log") == "$service3" ]]
+# The packaged credential guard (lib.sh, unchanged) against D3's configuration, run as the production tools run it: a
+# fresh process, so none of this fixture's traps, shell options or variables reach it, and errexit is not suspended by
+# fixture_step's ||. Hosted run 48841414915: inherited through set -E, the fixture's ERR trap (which prints to stdout)
+# fired on the guard's grep over a missing UNIT_DIRS entry inside a command substitution, and its words were listed
+# as loaders. The loaders' stdout and stderr are kept apart and only their classification is published.
+packaged_credentials() {   # packaged_credentials <unit-dirs|loaders|preflight>
+    /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C KALILLAC_DEPLOY_ENV="$fixture/disposable3.env" \
+        /bin/bash -c '
+            source "$1/lib.sh"
+            case $2 in
+                unit-dirs) printf "%s\n" $UNIT_DIRS ;;
+                loaders) load_all_conf; runtime_credential_loaders ;;
+                preflight) load_all_conf; runtime_credentials_ok; printf "%s\n" RUNTIME_CREDENTIALS_PREFLIGHT_PASS ;;
+                *) exit 64 ;;
+            esac' packaged-credentials "$package" "$1"
+}
+credential_residue() {   # the packaged guard's own UNIT_DIRS: no D2 or decoy entry or fixture symlink; only D3 names a credential
+    local dirs
+    dirs=$(packaged_credentials unit-dirs) || return 1
+    [[ -n $dirs ]] || return 1
+    # shellcheck disable=SC2086  # one directory per word, as the guard itself expands UNIT_DIRS
+    /usr/bin/python3 -I -B "$probe" residue "$id" "$service3" "$service" "$retired_decoy" "$edge_service" \
+        "$private/app-password,$private/registration-password" $dirs
+}
+credential_loaders() {   # credential_loaders <expected classes, comma-separated>: stdout, stderr and status apart
+    local rc=0
+    packaged_credentials loaders >"$private/$stage.stdout" 2>"$private/$stage.stderr" || rc=$?
+    /usr/bin/python3 -I -B "$probe" loaders "$private/$stage.stdout" "$private/$stage.stderr" "$rc" "$1" \
+        "$service3" "$service" "$retired_decoy" "$edge_service"
+}
+credential_step() {   # credential_step <step> <command...>: the step, then its sanitized verdict line, pass or fail
+    local step=$1 rc=0
+    shift
+    fixture_step "$step" "$@" || rc=$?
+    grep -E '^ACTIVATED_CREDENTIAL_(UNIT_RESIDUE|LOADERS) ' "$private/$step.log" || true
+    return "$rc"
+}
+credential_step second-credential-residue credential_residue
+credential_step second-credential-loaders credential_loaders d3
 fixture_step second-credential-preflight packaged_credentials preflight
-grep -qx RUNTIME_CREDENTIALS_PREFLIGHT_PASS "$private/second-credential-preflight.log"
+[[ $(<"$private/second-credential-preflight.log") == RUNTIME_CREDENTIALS_PREFLIGHT_PASS ]]
+# Negative control: an additional unit loading the same credentials, installed and never started, is listed and refused.
 install -m 0644 "$private/app.service" "/run/systemd/system/$retired_decoy"
 fixture_step credential-decoy-load systemctl daemon-reload
 if systemctl is-active --quiet "$retired_decoy"; then exit 1; fi
+credential_step credential-decoy-loaders credential_loaders d3,decoy
 if packaged_credentials preflight >"$private/credential-decoy-refused.log" 2>&1; then exit 1; fi
 grep -Fq "ERROR: $retired_decoy loads the runtime credential $private/app-password but is neither $service3 nor a writer unit" \
     "$private/credential-decoy-refused.log"
 rm -f -- "/run/systemd/system/$retired_decoy"
 fixture_step credential-decoy-unload systemctl daemon-reload
+credential_step second-credential-residue-final credential_residue
+credential_step second-credential-loaders-final credential_loaders d3
 fixture_step second-credential-preflight-final packaged_credentials preflight
-grep -qx RUNTIME_CREDENTIALS_PREFLIGHT_PASS "$private/second-credential-preflight-final.log"
+[[ $(<"$private/second-credential-preflight-final.log") == RUNTIME_CREDENTIALS_PREFLIGHT_PASS ]]
 printf '%s\n' ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS
 fixture_step second-recovery-handoff bash "$script/activated-second-recovery.sh" "$fixture" "$release" "$tooling"
 printf '%s\n' ACTIVATED_RESTORE_QUALIFICATION_PASS

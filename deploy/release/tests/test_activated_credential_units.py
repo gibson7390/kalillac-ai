@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,7 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
+FIXTURE = (HERE / "activated-restore-fixture.sh").read_text()
 RELEASE = HERE.parent
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux") or os.geteuid() != 0,
                                 reason="root-owned credential files, as the preflight requires")
@@ -108,16 +110,116 @@ def test_an_additional_never_started_unit_loading_the_credentials_stays_refused(
 
 
 def test_the_fixture_retires_d2_before_installing_d3_and_runs_the_packaged_preflight():
-    text = (HERE / "activated-restore-fixture.sh").read_text()
+    text = FIXTURE
     needles = ("ACTIVATED_HANDOFF_COLD_CLONE_REFUSED", "fixture_step d2-service-stop", "d2-service-inactive",
                'rm -f -- "/run/systemd/system/$service"', "fixture_step d2-service-retire-reload",
                "d2-service-retired", "ACTIVATED_D2_SERVICE_RETIRED", "mark second-recovery-target",
                'install -m 0644 "$private/app3.service" "/run/systemd/system/$service3"',
-               "fixture_step second-credential-loaders", "fixture_step second-credential-preflight packaged",
+               "credential_step second-credential-residue credential_residue",
+               "credential_step second-credential-loaders credential_loaders d3",
+               "fixture_step second-credential-preflight packaged_credentials preflight",
+               '[[ $(<"$private/second-credential-preflight.log") == RUNTIME_CREDENTIALS_PREFLIGHT_PASS ]]',
                'install -m 0644 "$private/app.service" "/run/systemd/system/$retired_decoy"',
+               "credential_step credential-decoy-loaders credential_loaders d3,decoy",
                "credential-decoy-refused.log", 'rm -f -- "/run/systemd/system/$retired_decoy"',
-               "fixture_step second-credential-preflight-final", "ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS",
-               "fixture_step second-recovery-handoff")
+               "credential_step second-credential-residue-final credential_residue",
+               "credential_step second-credential-loaders-final credential_loaders d3",
+               "fixture_step second-credential-preflight-final packaged_credentials preflight",
+               '[[ $(<"$private/second-credential-preflight-final.log") == RUNTIME_CREDENTIALS_PREFLIGHT_PASS ]]',
+               "ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS", "fixture_step second-recovery-handoff")
     positions = [text.index(needle) for needle in needles]
     assert positions == sorted(positions)
-    assert "source \"$package/lib.sh\"" in text and "runtime_credentials_ok" in text
+    wrapper = text[text.index("packaged_credentials() {"):text.index("credential_residue() {")]
+    # A fresh process, as production runs the guard: no inherited trap, option or variable; the guard's plain call.
+    assert "/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin" in wrapper and "/bin/bash -c '" in wrapper
+    assert "runtime_credentials_ok; printf" in wrapper and "runtime_credentials_ok &&" not in wrapper
+    assert '[[ $(<"$private/second-credential-loaders.log") == "$service3" ]]' not in text
+
+
+# The complete credential section of the fixture, verbatim, in the fixture's own shell context (set -Eeuo pipefail, its
+# ERR trap that prints to stdout, fixture_step), against the packaged lib.sh and its real UNIT_DIRS, inside a private
+# mount namespace: tmpfs over /run/systemd/system and /etc/systemd/system, and /usr/local/lib/systemd/system absent
+# (as on the hosted runner, where the guard's grep over it fails inside a command substitution).
+R12_WRAPPER = r"""packaged_credentials() (   # the r12 form: a subshell of the fixture, inheriting its ERR trap
+    set -euo pipefail
+    export KALILLAC_DEPLOY_ENV="$fixture/disposable3.env"
+    source "$package/lib.sh"
+    load_all_conf
+    case $1 in
+        loaders) runtime_credential_loaders ;;
+        preflight) runtime_credentials_ok && printf '%s\n' RUNTIME_CREDENTIALS_PREFLIGHT_PASS ;;
+    esac
+)
+"""
+EDGE = "kalillac-deploytest-0a1b2c3d4e-nginx.service"
+STEPS = re.findall(r"^credential_step .*\n", FIXTURE, re.M)
+DECOY_IN = 'install -m 0644 "$private/app.service" "/run/systemd/system/$retired_decoy"\n'
+DECOY_OUT = 'rm -f -- "/run/systemd/system/$retired_decoy"\n'
+
+
+def _block(start, end):
+    i = FIXTURE.index(start)
+    return FIXTURE[i:re.compile(end, re.M).search(FIXTURE, i).end()]
+
+
+def _in_fixture_context(fx: Path, units: str, steps: str, override: str = ""):
+    helpers = (_block("fixture_error() {", r"^trap 'fixture_error.*\n") + _block("mark() {", r"\n")
+               + _block("fixture_step() {", r"^}\n"))
+    credential = FIXTURE[FIXTURE.index("packaged_credentials() {"):FIXTURE.index(STEPS[0])]
+    script = "\n".join(("set -Eeuo pipefail", "umask 077", "export LC_ALL=C", f"fixture={fx}", f"private={fx}/private",
+                        f"package={fx}/package", "id=0a1b2c3d4e", f"service={D2}", f"service3={D3}",
+                        f"retired_decoy={DECOY}", f"edge_service={EDGE}", f"probe={HERE}/activated-restore-fixture.py",
+                        "stage=start", helpers, credential, override, steps, "echo CREDENTIAL_SECTION_DONE"))
+    (fx / "section.sh").write_text(script)
+    namespace = ("set -e; mount -t tmpfs tmpfs /run/systemd/system; mount -t tmpfs tmpfs /etc/systemd/system; "
+                 "if [[ -d /usr/local/lib/systemd ]]; then mount -t tmpfs tmpfs /usr/local/lib/systemd; fi; "
+                 f"install -m 0644 {fx}/private/app3.service /run/systemd/system/{D3}; "
+                 f"install -m 0644 {fx}/private/edge.service /run/systemd/system/{EDGE}; "
+                 f"{units} bash {fx}/section.sh")
+    result = subprocess.run(["unshare", "--mount", "--propagation", "private", "bash", "-c", namespace],
+                            capture_output=True, text=True, timeout=120, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"})
+    assert str(fx) not in result.stdout          # only sanitized classifications are printed, never a path
+    return result, [line for line in result.stdout.splitlines() if line.startswith("ACTIVATED_CREDENTIAL_")]
+
+
+def test_the_fixtures_credential_section_lists_exactly_d3_and_the_decoy_while_installed(fixture):
+    os.chmod(fixture, 0o755)
+    result, verdicts = _in_fixture_context(
+        fixture, "", STEPS[0] + STEPS[1] + DECOY_IN + STEPS[2] + DECOY_OUT + STEPS[3] + STEPS[4])
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stdout.rstrip().endswith("CREDENTIAL_SECTION_DONE")
+    residue = ("ACTIVATED_CREDENTIAL_UNIT_RESIDUE dirs=5 missing_dirs=1 fixture_entries=d3:unit;edge:unit "
+               "fixture_symlinks=0 credential_references=d3 verdict=pass")
+    only_d3 = ("ACTIVATED_CREDENTIAL_LOADERS expected=d3 exit=0 count=1 units=d3 unexpected=none stderr_lines=0 "
+               "stderr=none verdict=pass")
+    assert verdicts == [residue, only_d3,
+                        "ACTIVATED_CREDENTIAL_LOADERS expected=d3,decoy exit=0 count=2 units=d3,decoy unexpected=none "
+                        "stderr_lines=0 stderr=none verdict=pass", residue, only_d3]
+    assert "ACTIVATED_FIXTURE_ERROR" not in result.stdout
+
+
+def test_the_r12_wrapper_lists_the_fixtures_own_error_trap_output_and_is_refused(fixture):
+    os.chmod(fixture, 0o755)
+    result, verdicts = _in_fixture_context(fixture, "", STEPS[1], R12_WRAPPER)
+    assert result.returncode != 0
+    assert verdicts == ["ACTIVATED_CREDENTIAL_LOADERS expected=d3 exit=0 count=5 units=d3,fixture-diagnostic,"
+                        "fixture-diagnostic,fixture-diagnostic,fixture-diagnostic unexpected=fixture-diagnostic "
+                        "stderr_lines=0 stderr=none verdict=fail"]
+
+
+@pytest.mark.parametrize("units, residue, loaders", [
+    (f"install -m 0644 {{fx}}/private/app.service /run/systemd/system/{D2};",
+     "fixture_entries=d2:unit;d3:unit;edge:unit fixture_symlinks=0 credential_references=d2,d3 verdict=fail",
+     "count=2 units=d2,d3 unexpected=d2"),
+    ("printf '[Service]\\nEnvironment=READER={fx}/private/app-password\\n' >/etc/systemd/system/stray-reader.service;",
+     "fixture_entries=d3:unit;edge:unit fixture_symlinks=0 credential_references=d3,system verdict=fail",
+     "count=2 units=d3,other-unit unexpected=other-unit"),
+], ids=["d2-left-installed", "foreign-unit-naming-a-credential"])
+def test_an_unexpected_loader_fails_the_residue_and_loader_checks_by_class(fixture, units, residue, loaders):
+    os.chmod(fixture, 0o755)
+    steps = STEPS[0].rstrip("\n") + " || true\n" + STEPS[1].rstrip("\n") + " || true\n"
+    result, verdicts = _in_fixture_context(fixture, units.format(fx=fixture), steps)
+    assert result.returncode == 0, result.stderr
+    assert verdicts == ["ACTIVATED_CREDENTIAL_UNIT_RESIDUE dirs=5 missing_dirs=1 " + residue,
+                        f"ACTIVATED_CREDENTIAL_LOADERS expected=d3 exit=0 {loaders} stderr_lines=0 stderr=none "
+                        "verdict=fail"]

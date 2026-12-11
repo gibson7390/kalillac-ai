@@ -56,9 +56,12 @@ def test_the_second_recovery_is_d2s_own_point_on_a_fresh_custodied_target():
            "recovery-register-target3", "recovery-restore-d2-point", "target3-custody take_custody",
            "ACTIVATED_SECOND_RECOVERY_TARGET_CUSTODY_PASS", '"$third_deployment" target3 3',
            "fixture_step install-second-application-unit", "fixture_step systemd-load-second-unit",
-           "fixture_step second-credential-loaders", "fixture_step second-credential-preflight packaged",
-           "fixture_step credential-decoy-load", "credential-decoy-refused.log", "fixture_step credential-decoy-unload",
-           "fixture_step second-credential-preflight-final", "ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS",
+           "credential_step second-credential-residue", "credential_step second-credential-loaders",
+           "fixture_step second-credential-preflight packaged", "fixture_step credential-decoy-load",
+           "credential_step credential-decoy-loaders", "credential-decoy-refused.log",
+           "fixture_step credential-decoy-unload", "credential_step second-credential-residue-final",
+           "credential_step second-credential-loaders-final", "fixture_step second-credential-preflight-final",
+           "ACTIVATED_SECOND_RECOVERY_CREDENTIAL_PREFLIGHT_PASS",
            "fixture_step second-recovery-handoff", "ACTIVATED_RESTORE_QUALIFICATION_PASS")
     # D2's unit is gone before D3's is installed; nothing after the retirement installs or starts D2's service again.
     after = FIXTURE[FIXTURE.index("fixture_step d2-service-retired"):]
